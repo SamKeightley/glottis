@@ -17,6 +17,12 @@ pub struct Anatomy {
     pub glottal_rest_area_cm2: f32,
     /// Soft-tissue acoustic damping per waveguide step (0.005–0.04).
     pub wall_damping: f32,
+    /// Twin piriform fossa side-branch depth in centimeters (1.4–2.8 cm).
+    pub piriform_length_cm: f32,
+    /// Subglottal trachea and chest resonance coupling strength (0.0–1.0).
+    pub chest_resonance: f32,
+    /// Subtle warm vocal-booth early reflection and 35 ms tail mix (0.0–0.4).
+    pub room_mix: f32,
     /// 8-band long-term average spectrum (LTAS) timbre EQ offsets in dB.
     pub timbre_eq_db: [f32; 8],
 }
@@ -42,6 +48,10 @@ pub struct SpeakingHabits {
     pub fry_tendency: f32,
     /// Fant's LF glottal waveshape parameter (`Rd`: 0.3 = pressed, 1.0 = modal, 2.7 = breathy).
     pub glottal_rd: f32,
+    /// Chaotic false-fold roughness / aperiodic glottal closure perturbation (0.0–1.0).
+    pub gravel: f32,
+    /// Period-doubling diplophonia at `F0/2` and `F0/3` common in deep gravelly voices (0.0–1.0).
+    pub subharmonic: f32,
 }
 
 /// Complete parametric identity of a speaker: physical anatomy + motor habits.
@@ -69,6 +79,9 @@ impl SpeakerProfile {
                 fold_stiffness_scale: 1.0,
                 glottal_rest_area_cm2: 0.015,
                 wall_damping: 0.012,
+                piriform_length_cm: 2.1,
+                chest_resonance: 0.35,
+                room_mix: 0.12,
                 timbre_eq_db: [0.0; 8],
             },
             habits: SpeakingHabits {
@@ -81,6 +94,8 @@ impl SpeakerProfile {
                 breathiness: 0.08,
                 fry_tendency: 0.12,
                 glottal_rd: 0.95,
+                gravel: 0.06,
+                subharmonic: 0.04,
             },
         }
     }
@@ -98,6 +113,9 @@ impl SpeakerProfile {
                 fold_stiffness_scale: 1.12,
                 glottal_rest_area_cm2: 0.022,
                 wall_damping: 0.014,
+                piriform_length_cm: 1.7,
+                chest_resonance: 0.20,
+                room_mix: 0.12,
                 timbre_eq_db: [0.0; 8],
             },
             habits: SpeakingHabits {
@@ -110,6 +128,8 @@ impl SpeakerProfile {
                 breathiness: 0.14,
                 fry_tendency: 0.08,
                 glottal_rd: 1.18,
+                gravel: 0.03,
+                subharmonic: 0.02,
             },
         }
     }
@@ -127,6 +147,9 @@ impl SpeakerProfile {
                 fold_stiffness_scale: 0.95,
                 glottal_rest_area_cm2: 0.010,
                 wall_damping: 0.010,
+                piriform_length_cm: 2.3,
+                chest_resonance: 0.55,
+                room_mix: 0.12,
                 timbre_eq_db: [0.0; 8],
             },
             habits: SpeakingHabits {
@@ -139,6 +162,43 @@ impl SpeakerProfile {
                 breathiness: 0.05,
                 fry_tendency: 0.18,
                 glottal_rd: 0.78,
+                gravel: 0.18,
+                subharmonic: 0.14,
+            },
+        }
+    }
+
+    /// Deep, gravelly veteran profile (~18.8 cm tract, ~88 Hz base `F0`) with strong chest
+    /// resonance, chaotic false-fold gravel, and period-doubling sub-harmonic diplophonia.
+    #[must_use]
+    pub fn gravelly_veteran() -> Self {
+        Self {
+            name: String::from("gravelly-veteran"),
+            anatomy: Anatomy {
+                tract_length_cm: 18.8,
+                pharynx_ratio: 0.51,
+                nasal_length_cm: 13.0,
+                fold_mass_scale: 1.45,
+                fold_stiffness_scale: 0.90,
+                glottal_rest_area_cm2: 0.012,
+                wall_damping: 0.011,
+                piriform_length_cm: 2.35,
+                chest_resonance: 0.65,
+                room_mix: 0.14,
+                timbre_eq_db: [0.0; 8],
+            },
+            habits: SpeakingHabits {
+                base_f0_hz: 88.0,
+                f0_range_semitones: 6.5,
+                speaking_rate: 0.88,
+                articulator_stiffness_hz: 24.0,
+                jitter_amount: 0.008,
+                shimmer_amount: 0.020,
+                breathiness: 0.09,
+                fry_tendency: 0.34,
+                glottal_rd: 0.78,
+                gravel: 0.42,
+                subharmonic: 0.28,
             },
         }
     }
@@ -164,6 +224,12 @@ impl SpeakerProfile {
                     other.anatomy.glottal_rest_area_cm2,
                 ),
                 wall_damping: mix(self.anatomy.wall_damping, other.anatomy.wall_damping),
+                piriform_length_cm: mix(
+                    self.anatomy.piriform_length_cm,
+                    other.anatomy.piriform_length_cm,
+                ),
+                chest_resonance: mix(self.anatomy.chest_resonance, other.anatomy.chest_resonance),
+                room_mix: mix(self.anatomy.room_mix, other.anatomy.room_mix),
                 timbre_eq_db: std::array::from_fn(|i| {
                     mix(self.anatomy.timbre_eq_db[i], other.anatomy.timbre_eq_db[i])
                 }),
@@ -184,6 +250,8 @@ impl SpeakerProfile {
                 breathiness: mix(self.habits.breathiness, other.habits.breathiness),
                 fry_tendency: mix(self.habits.fry_tendency, other.habits.fry_tendency),
                 glottal_rd: mix(self.habits.glottal_rd, other.habits.glottal_rd),
+                gravel: mix(self.habits.gravel, other.habits.gravel),
+                subharmonic: mix(self.habits.subharmonic, other.habits.subharmonic),
             },
         }
     }
@@ -200,6 +268,9 @@ impl SpeakerProfile {
              fold_stiffness_scale={:.4}\n\
              glottal_rest_area_cm2={:.5}\n\
              wall_damping={:.5}\n\
+             piriform_length_cm={:.4}\n\
+             chest_resonance={:.4}\n\
+             room_mix={:.4}\n\
              base_f0_hz={:.2}\n\
              f0_range_semitones={:.3}\n\
              speaking_rate={:.4}\n\
@@ -209,6 +280,8 @@ impl SpeakerProfile {
              breathiness={:.4}\n\
              fry_tendency={:.4}\n\
              glottal_rd={:.4}\n\
+             gravel={:.4}\n\
+             subharmonic={:.4}\n\
              timbre_eq_db={:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}\n",
             self.name,
             self.anatomy.tract_length_cm,
@@ -218,6 +291,9 @@ impl SpeakerProfile {
             self.anatomy.fold_stiffness_scale,
             self.anatomy.glottal_rest_area_cm2,
             self.anatomy.wall_damping,
+            self.anatomy.piriform_length_cm,
+            self.anatomy.chest_resonance,
+            self.anatomy.room_mix,
             self.habits.base_f0_hz,
             self.habits.f0_range_semitones,
             self.habits.speaking_rate,
@@ -227,6 +303,8 @@ impl SpeakerProfile {
             self.habits.breathiness,
             self.habits.fry_tendency,
             self.habits.glottal_rd,
+            self.habits.gravel,
+            self.habits.subharmonic,
             self.anatomy.timbre_eq_db[0],
             self.anatomy.timbre_eq_db[1],
             self.anatomy.timbre_eq_db[2],
@@ -269,6 +347,9 @@ impl SpeakerProfile {
                 "fold_stiffness_scale" => profile.anatomy.fold_stiffness_scale = parse_f32(val)?,
                 "glottal_rest_area_cm2" => profile.anatomy.glottal_rest_area_cm2 = parse_f32(val)?,
                 "wall_damping" => profile.anatomy.wall_damping = parse_f32(val)?,
+                "piriform_length_cm" => profile.anatomy.piriform_length_cm = parse_f32(val)?,
+                "chest_resonance" => profile.anatomy.chest_resonance = parse_f32(val)?,
+                "room_mix" => profile.anatomy.room_mix = parse_f32(val)?,
                 "base_f0_hz" => profile.habits.base_f0_hz = parse_f32(val)?,
                 "f0_range_semitones" => profile.habits.f0_range_semitones = parse_f32(val)?,
                 "speaking_rate" => profile.habits.speaking_rate = parse_f32(val)?,
@@ -280,6 +361,8 @@ impl SpeakerProfile {
                 "breathiness" => profile.habits.breathiness = parse_f32(val)?,
                 "fry_tendency" => profile.habits.fry_tendency = parse_f32(val)?,
                 "glottal_rd" => profile.habits.glottal_rd = parse_f32(val)?,
+                "gravel" => profile.habits.gravel = parse_f32(val)?,
+                "subharmonic" => profile.habits.subharmonic = parse_f32(val)?,
                 "timbre_eq_db" => {
                     let parts: Vec<&str> = val.split(',').collect();
                     if parts.len() != 8 {
@@ -332,6 +415,13 @@ mod tests {
         assert!((parsed.anatomy.tract_length_cm - orig.anatomy.tract_length_cm).abs() < 1e-3);
         assert!((parsed.habits.base_f0_hz - orig.habits.base_f0_hz).abs() < 1e-2);
         assert!((parsed.habits.glottal_rd - orig.habits.glottal_rd).abs() < 1e-3);
+        assert!((parsed.habits.gravel - orig.habits.gravel).abs() < 1e-3);
+        assert!((parsed.habits.subharmonic - orig.habits.subharmonic).abs() < 1e-3);
+        assert!(
+            (parsed.anatomy.piriform_length_cm - orig.anatomy.piriform_length_cm).abs() < 1e-3
+        );
+        assert!((parsed.anatomy.chest_resonance - orig.anatomy.chest_resonance).abs() < 1e-3);
+        assert!((parsed.anatomy.room_mix - orig.anatomy.room_mix).abs() < 1e-3);
         for (got, expected) in parsed
             .anatomy
             .timbre_eq_db
@@ -340,5 +430,31 @@ mod tests {
         {
             assert!((got - expected).abs() < 1e-2, "got {got}, expected {expected}");
         }
+
+        // Verify backwards-compatible defaults when v2 fields are omitted.
+        let legacy = "name=legacy\nbase_f0_hz=140.0\n";
+        let legacy_parsed = SpeakerProfile::from_profile_text(legacy).expect("parse legacy");
+        let defaults = SpeakerProfile::neutral_male();
+        assert!((legacy_parsed.habits.gravel - defaults.habits.gravel).abs() < 1e-6);
+        assert!((legacy_parsed.habits.subharmonic - defaults.habits.subharmonic).abs() < 1e-6);
+        assert!(
+            (legacy_parsed.anatomy.piriform_length_cm - defaults.anatomy.piriform_length_cm).abs()
+                < 1e-6
+        );
+        assert!(
+            (legacy_parsed.anatomy.chest_resonance - defaults.anatomy.chest_resonance).abs() < 1e-6
+        );
+        assert!((legacy_parsed.anatomy.room_mix - defaults.anatomy.room_mix).abs() < 1e-6);
+
+        // Verify gravelly_veteran preset round-trip.
+        let vet = SpeakerProfile::gravelly_veteran();
+        let vet_parsed =
+            SpeakerProfile::from_profile_text(&vet.to_profile_text()).expect("parse veteran");
+        assert!((vet_parsed.habits.base_f0_hz - 88.0).abs() < 1e-2);
+        assert!((vet_parsed.habits.gravel - 0.42).abs() < 1e-3);
+        assert!((vet_parsed.habits.subharmonic - 0.28).abs() < 1e-3);
+        assert!((vet_parsed.anatomy.piriform_length_cm - 2.35).abs() < 1e-3);
+        assert!((vet_parsed.anatomy.chest_resonance - 0.65).abs() < 1e-3);
+        assert!((vet_parsed.anatomy.room_mix - 0.14).abs() < 1e-3);
     }
 }

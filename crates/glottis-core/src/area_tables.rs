@@ -625,6 +625,8 @@ mod tests {
         const N: usize = 2048;
 
         let mut tract = VocalTract::new(MRI_SEGMENTS, DEFAULT_NASAL_SEGMENTS);
+        // Measure the dry anechoic vocal tract without vocal-booth reflection comb ripples.
+        tract.set_acoustic_env(2.1, 0.35, 0.0);
         resample_mri_area(phoneme, NOMINAL_PHARYNX_RATIO, tract.areas_mut());
         let mut rng = Rng::new(12345);
 

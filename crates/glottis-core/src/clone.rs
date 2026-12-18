@@ -6,6 +6,7 @@
 
 use std::f64::consts::{PI, TAU};
 
+use crate::lf_glottis::GlottalWavetable;
 use crate::profile::{Anatomy, SpeakerProfile, SpeakingHabits};
 use crate::prosody::{Phoneme, PhonemeEvent, Utterance};
 use crate::rng::Rng;
@@ -33,6 +34,8 @@ pub struct CloneReport {
     pub harmonicity: f32,
     /// Estimated speaking rate multiplier relative to nominal speech.
     pub speaking_rate: f32,
+    /// Optional single-cycle LPC inverse-filtered glottal pulse wavetable extracted from voiced audio.
+    pub glottal_wavetable: Option<GlottalWavetable>,
 }
 
 /// Analyzes a mono voice recording and fits an anatomical [`SpeakerProfile`].
@@ -59,6 +62,7 @@ pub fn clone_voice_from_samples(
             formants_hz: [500.0, 1500.0, 2500.0],
             harmonicity: 0.75,
             speaking_rate: 1.0,
+            glottal_wavetable: None,
         };
     }
 
@@ -204,6 +208,25 @@ pub fn clone_voice_from_samples(
         *dst = (val * 0.35).clamp(-5.0, 5.0);
     }
 
+    // Nonlinear vocal-fold roughness (sub-harmonic diplophonia & gravel) and v2 anatomy cues.
+    let subharmonic_ratio = estimate_subharmonic_ratio(&lpc_audio, lpc_sr, median_f0);
+    let subharmonic = ((subharmonic_ratio - 0.04) * 1.6).clamp(0.0, 0.85);
+    let aperiodicity_mean = (1.0 - mean_harm).clamp(0.0, 1.0);
+    let gravel = (subharmonic * 0.75
+        + (aperiodicity_mean - 0.12).max(0.0) * 0.45
+        + (shimmer_amount - 0.015).max(0.0) * 4.0)
+        .clamp(0.0, 0.85);
+    let piriform_length_cm = (1.4 + ((tract_length_cm - 13.5) / 5.5) * 1.1).clamp(1.4, 2.8);
+    let chest_resonance = estimate_chest_resonance(ltas_db, median_f0);
+    let room_mix = fallback.anatomy.room_mix;
+
+    let glottal_wavetable = if voiced_frames >= 3 {
+        let table = extract_glottal_wavetable(&lpc_audio, lpc_sr, median_f0);
+        (table.blend > 0.0).then_some(table)
+    } else {
+        None
+    };
+
     let profile = SpeakerProfile {
         name,
         anatomy: Anatomy {
@@ -214,6 +237,9 @@ pub fn clone_voice_from_samples(
             fold_stiffness_scale,
             glottal_rest_area_cm2,
             wall_damping,
+            piriform_length_cm,
+            chest_resonance,
+            room_mix,
             timbre_eq_db,
         },
         habits: SpeakingHabits {
@@ -226,6 +252,8 @@ pub fn clone_voice_from_samples(
             breathiness,
             fry_tendency,
             glottal_rd,
+            gravel,
+            subharmonic,
         },
     };
 
@@ -237,6 +265,7 @@ pub fn clone_voice_from_samples(
         formants_hz: [med_f1, med_f2, med_f3],
         harmonicity: mean_harm,
         speaking_rate,
+        glottal_wavetable,
     }
 }
 
@@ -393,6 +422,373 @@ fn acoustic_loss(measured: &CloneReport, target: &CloneReport) -> f32 {
     let harm_err = (measured.harmonicity - target.harmonicity).abs();
 
     2.5 * f0_err + 1.2 * f1_err + 1.4 * f2_err + 1.8 * f3_err + 1.5 * harm_err
+}
+
+/// Estimates the sub-harmonic amplitude ratio (`F0/2` relative to `F0`) in `[0.0, 1.0]` using
+/// Goertzel power analysis over active voiced frames.
+///
+/// Elevated ratios indicate period-doubling diplophonia and rough/gravelly phonation.
+#[must_use]
+pub fn estimate_subharmonic_ratio(samples: &[f32], sample_rate_hz: f32, median_f0_hz: f32) -> f32 {
+    if samples.len() < 128
+        || !sample_rate_hz.is_finite()
+        || !median_f0_hz.is_finite()
+        || sample_rate_hz <= 0.0
+        || median_f0_hz < 45.0
+        || median_f0_hz >= 0.45 * sample_rate_hz
+    {
+        return 0.0;
+    }
+
+    let min_for_sub = (4.0 * sample_rate_hz / median_f0_hz).round() as usize;
+    let nominal = (sample_rate_hz * 0.064).round() as usize;
+    let frame_len = nominal.max(min_for_sub).clamp(128, 8192).min(samples.len());
+    if frame_len < 128 {
+        return 0.0;
+    }
+    let hop_len = (frame_len / 2).max(1);
+
+    let max_abs = samples
+        .iter()
+        .fold(0.0_f32, |acc, &s| if s.is_finite() { acc.max(s.abs()) } else { acc });
+    if max_abs < 1e-6 {
+        return 0.0;
+    }
+    let rms_threshold = max_abs * 0.08;
+
+    let denom = ((frame_len - 1).max(1)) as f64;
+    let window: Vec<f64> = (0..frame_len)
+        .map(|i| 0.5 * (1.0 - (TAU * (i as f64) / denom).cos()))
+        .collect();
+    let mut windowed = vec![0.0_f64; frame_len];
+
+    let sr_f64 = f64::from(sample_rate_hz);
+    let base_f0 = f64::from(median_f0_hz);
+    let mut ratios = Vec::new();
+
+    let mut start = 0usize;
+    while start + frame_len <= samples.len() {
+        let frame = &samples[start..start + frame_len];
+        if compute_rms(frame) >= rms_threshold {
+            let mean = frame.iter().map(|&s| f64::from(s)).sum::<f64>() / (frame_len as f64);
+            let mut energy = 0.0_f64;
+            for ((dst, &s), &w) in windowed.iter_mut().zip(frame).zip(&window) {
+                let v = (f64::from(s) - mean) * w;
+                *dst = v;
+                energy += v * v;
+            }
+
+            if energy > 1e-12 {
+                // Allow modest local pitch drift around `median_f0_hz`.
+                let mut best_f0 = base_f0;
+                let mut best_p_f0 = 0.0_f64;
+                for &scale in &[0.92_f64, 1.0, 1.08] {
+                    let cand_f0 = (base_f0 * scale).clamp(40.0, 0.45 * sr_f64);
+                    let p = goertzel_power(&windowed, sr_f64, cand_f0);
+                    if p > best_p_f0 {
+                        best_p_f0 = p;
+                        best_f0 = cand_f0;
+                    }
+                }
+
+                // Require meaningful fundamental energy so unvoiced fricatives are skipped.
+                let min_f0_power = 0.002 * (frame_len as f64) * energy;
+                if best_p_f0 > min_f0_power {
+                    let p_sub = goertzel_power(&windowed, sr_f64, best_f0 * 0.5);
+                    let ratio = (p_sub / best_p_f0).sqrt().clamp(0.0, 1.0) as f32;
+                    ratios.push(ratio);
+                }
+            }
+        }
+        start += hop_len;
+    }
+
+    median(&mut ratios).unwrap_or(0.0).clamp(0.0, 1.0)
+}
+
+/// Extracts a normalized 128-sample single-cycle glottal pulse wavetable (`blend = 0.45`) from
+/// the strongest voiced frames via 12th-order LPC inverse filtering and pitch-synchronous averaging.
+///
+/// Returns a disabled default wavetable (`blend = 0.0`) when insufficient voiced speech is present.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn extract_glottal_wavetable(
+    samples: &[f32],
+    sample_rate_hz: f32,
+    median_f0_hz: f32,
+) -> GlottalWavetable {
+    const LPC_ORDER: usize = 12;
+
+    if samples.len() < 256
+        || !sample_rate_hz.is_finite()
+        || !median_f0_hz.is_finite()
+        || sample_rate_hz < 8_000.0
+        || !(45.0..=500.0).contains(&median_f0_hz)
+    {
+        return GlottalWavetable::default();
+    }
+
+    let (audio, sr) = downsample_linear(samples, sample_rate_hz, LPC_TARGET_SR);
+    let period_nom = sr / median_f0_hz;
+    let frame_len = ((sr * 0.045).round() as usize)
+        .max((period_nom * 3.5).ceil() as usize)
+        .clamp(256, 2048);
+    if audio.len() < frame_len {
+        return GlottalWavetable::default();
+    }
+    let hop_len = (frame_len / 2).max(32);
+
+    // Rank frames by RMS energy and keep the strongest voiced candidates.
+    let mut candidates = Vec::new();
+    let mut pos = 0usize;
+    while pos + frame_len <= audio.len() {
+        let rms = compute_rms(&audio[pos..pos + frame_len]);
+        if rms.is_finite() && rms > 1e-5 {
+            candidates.push((pos, rms));
+        }
+        pos += hop_len;
+    }
+    if candidates.is_empty() {
+        return GlottalWavetable::default();
+    }
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let min_f0 = (median_f0_hz * 0.72).max(45.0);
+    let max_f0 = (median_f0_hz * 1.28).min(480.0);
+    let mut accum = [0.0_f64; 128];
+    let mut cycle_count = 0usize;
+    let mut used_frames = 0usize;
+
+    for &(start, _) in candidates.iter().take(24) {
+        if used_frames >= 8 {
+            break;
+        }
+        let frame = &audio[start..start + frame_len];
+        let Some((local_f0, aperiodicity)) = estimate_pitch_yin(frame, sr, min_f0, max_f0) else {
+            continue;
+        };
+        if aperiodicity > 0.25 {
+            continue;
+        }
+        let period = f64::from(sr / local_f0);
+        if period < 12.0 || period * 1.4 >= (frame_len - LPC_ORDER) as f64 {
+            continue;
+        }
+
+        // Fit 12th-order LPC polynomial A(z) on pre-emphasized Hamming-windowed frame.
+        let mean = frame.iter().map(|&s| f64::from(s)).sum::<f64>() / (frame_len as f64);
+        let centered: Vec<f64> = frame.iter().map(|&s| f64::from(s) - mean).collect();
+        let n_minus_1 = ((frame_len - 1).max(1)) as f64;
+        let mut windowed = vec![0.0_f64; frame_len];
+        for i in 0..frame_len {
+            let pre = if i == 0 {
+                centered[0]
+            } else {
+                centered[i] - 0.97 * centered[i - 1]
+            };
+            let win = 0.54 - 0.46 * (TAU * (i as f64) / n_minus_1).cos();
+            windowed[i] = pre * win;
+        }
+        let Some(a) = compute_lpc_coeffs(&windowed, LPC_ORDER) else {
+            continue;
+        };
+
+        // Inverse-filter centered speech with A(z) to recover the glottal flow derivative residual.
+        let mut residual = vec![0.0_f64; frame_len];
+        for i in LPC_ORDER..frame_len {
+            let mut acc = centered[i];
+            for k in 1..=LPC_ORDER {
+                acc += a[k] * centered[i - k];
+            }
+            residual[i] = acc;
+        }
+
+        // Normalize polarity so the sharpest glottal closure instant (GCI) is negative.
+        let mut res_min = 0.0_f64;
+        let mut res_max = 0.0_f64;
+        for &r in &residual[LPC_ORDER..] {
+            res_min = res_min.min(r);
+            res_max = res_max.max(r);
+        }
+        if res_max > res_min.abs() * 1.2 {
+            for r in &mut residual[LPC_ORDER..] {
+                *r = -*r;
+            }
+        }
+
+        // Leaky-integrate residual to obtain glottal volume-velocity flow.
+        let mut flow = vec![0.0_f64; frame_len];
+        let mut state = 0.0_f64;
+        for i in LPC_ORDER..frame_len {
+            state = 0.94 * state + residual[i];
+            flow[i] = state;
+        }
+
+        // Locate strongest GCI inside the safe interior and place it at phase 0.58.
+        let pre_len = (0.58 * period).ceil() as usize;
+        let post_len = (0.42 * period).ceil() as usize;
+        let search_lo = LPC_ORDER + pre_len + 2;
+        let search_hi = frame_len.saturating_sub(post_len + 2);
+        if search_lo >= search_hi {
+            continue;
+        }
+        let mut gci = search_lo;
+        let mut gci_val = residual[search_lo];
+        for (idx, &val) in residual
+            .iter()
+            .enumerate()
+            .take(search_hi)
+            .skip(search_lo + 1)
+        {
+            if val < gci_val {
+                gci_val = val;
+                gci = idx;
+            }
+        }
+
+        // Extract up to 2 cycles anchored on the GCI and pitch-synchronously resample to 128 bins.
+        let mut added_in_frame = 0usize;
+        for &offset_cycles in &[0.0_f64, 1.0, -1.0] {
+            if added_in_frame >= 2 {
+                break;
+            }
+            let cyc_start = (gci as f64) + offset_cycles * period - 0.58 * period;
+            let cyc_end = cyc_start + period;
+            if cyc_start < (LPC_ORDER as f64) || cyc_end >= ((frame_len - 2) as f64) {
+                continue;
+            }
+
+            let mut cycle = [0.0_f64; 128];
+            for (k, slot) in cycle.iter_mut().enumerate() {
+                let t = cyc_start + ((k as f64) / 128.0) * period;
+                let i0 = t.floor() as usize;
+                let frac = t - (i0 as f64);
+                *slot = flow[i0] + (flow[i0 + 1] - flow[i0]) * frac;
+            }
+
+            // Remove linear drift across the cycle so endpoints match at the closed phase.
+            let y0 = cycle[0];
+            let y1 = cycle[127];
+            let mut c_min = f64::INFINITY;
+            let mut c_max = f64::NEG_INFINITY;
+            for (k, slot) in cycle.iter_mut().enumerate() {
+                *slot -= y0 + (y1 - y0) * ((k as f64) / 127.0);
+                c_min = c_min.min(*slot);
+                c_max = c_max.max(*slot);
+            }
+            let range = c_max - c_min;
+            if range > 1e-6 {
+                for (dst, &val) in accum.iter_mut().zip(&cycle) {
+                    *dst += (val - c_min) / range;
+                }
+                cycle_count += 1;
+                added_in_frame += 1;
+            }
+        }
+
+        if added_in_frame > 0 {
+            used_frames += 1;
+        }
+    }
+
+    if cycle_count == 0 {
+        return GlottalWavetable::default();
+    }
+
+    let inv_count = 1.0 / (cycle_count as f64);
+    let mut t_min = f64::INFINITY;
+    let mut t_max = f64::NEG_INFINITY;
+    for slot in &mut accum {
+        *slot *= inv_count;
+        t_min = t_min.min(*slot);
+        t_max = t_max.max(*slot);
+    }
+    let range = t_max - t_min;
+    if range <= 1e-6 {
+        return GlottalWavetable::default();
+    }
+
+    let mut out = [0.0_f32; 128];
+    for (dst, &val) in out.iter_mut().zip(&accum) {
+        *dst = ((val - t_min) / range).clamp(0.0, 1.0) as f32;
+    }
+
+    // Gentle 4-sample edge smoothing toward zero so phase wraparound is click-free.
+    for k in 0..4 {
+        let w = 0.5 * (1.0 - (PI * ((k + 1) as f64) / 5.0).cos()) as f32;
+        out[k] *= w;
+        out[127 - k] *= w;
+    }
+
+    GlottalWavetable {
+        samples: out,
+        blend: 0.45,
+    }
+}
+
+/// Estimates subglottal chest resonance strength from 250 Hz LTAS energy (`ltas_db[0]`) and `F0`.
+fn estimate_chest_resonance(ltas_db: [f32; 8], median_f0_hz: f32) -> f32 {
+    let low_boost = ((ltas_db[0] - 2.0) / 16.0).clamp(0.0, 1.0);
+    let pitch_prior = ((220.0 - median_f0_hz.clamp(75.0, 260.0)) / 145.0).clamp(0.0, 1.0);
+    (0.65 * low_boost + 0.35 * pitch_prior).clamp(0.10, 0.85)
+}
+
+/// Computes single-bin Goertzel squared magnitude for `freq_hz` on a pre-windowed frame.
+fn goertzel_power(windowed: &[f64], sr: f64, freq_hz: f64) -> f64 {
+    let coeff = 2.0 * (TAU * freq_hz / sr).cos();
+    let mut prev1 = 0.0_f64;
+    let mut prev2 = 0.0_f64;
+    for &x in windowed {
+        let cur = x + coeff * prev1 - prev2;
+        prev2 = prev1;
+        prev1 = cur;
+    }
+    (prev1 * prev1 + prev2 * prev2 - coeff * prev1 * prev2).max(0.0)
+}
+
+/// Computes autocorrelation LPC coefficients `A(z) = 1 + sum_{k=1..=order} a[k] z^{-k}` (`order <= 16`).
+fn compute_lpc_coeffs(windowed: &[f64], order: usize) -> Option<[f64; 17]> {
+    let n = windowed.len();
+    if order == 0 || order > 16 || n <= order {
+        return None;
+    }
+    let mut r = [0.0_f64; 17];
+    for lag in 0..=order {
+        let mut sum = 0.0_f64;
+        for i in 0..(n - lag) {
+            sum += windowed[i] * windowed[i + lag];
+        }
+        r[lag] = sum;
+    }
+    if r[0] < 1e-12 {
+        return None;
+    }
+
+    let mut a = [0.0_f64; 17];
+    let mut a_prev = [0.0_f64; 17];
+    let mut err = r[0];
+    a[0] = 1.0;
+
+    for m in 1..=order {
+        let mut acc = r[m];
+        for j in 1..m {
+            acc += a_prev[j] * r[m - j];
+        }
+        let k = -acc / err.max(1e-15);
+        if k.abs() >= 0.9995 {
+            return None;
+        }
+        a[m] = k;
+        for j in 1..m {
+            a[j] = a_prev[j] + k * a_prev[m - j];
+        }
+        err *= 1.0 - k * k;
+        if err <= 1e-15 {
+            return None;
+        }
+        a_prev = a;
+    }
+    Some(a)
 }
 
 /// Computes root-mean-square energy of a frame.
@@ -779,5 +1175,51 @@ mod tests {
         );
         assert!(optimized.profile.anatomy.tract_length_cm.is_finite());
         assert!(optimized.profile.habits.base_f0_hz.is_finite());
+    }
+
+    #[test]
+    fn subharmonic_ratio_distinguishes_clean_and_diplophonic_signals() {
+        let sr = 16_000.0_f32;
+        let f0 = 120.0_f32;
+        let len = 8_000usize;
+        let clean: Vec<f32> = (0..len)
+            .map(|i| (std::f32::consts::TAU * f0 * (i as f32) / sr).sin())
+            .collect();
+        let diplophonic: Vec<f32> = (0..len)
+            .map(|i| {
+                let t = (i as f32) / sr;
+                (std::f32::consts::TAU * f0 * t).sin()
+                    + 0.45 * (std::f32::consts::TAU * (f0 * 0.5) * t).sin()
+            })
+            .collect();
+
+        let r_clean = estimate_subharmonic_ratio(&clean, sr, f0);
+        let r_dip = estimate_subharmonic_ratio(&diplophonic, sr, f0);
+        assert!(r_clean < 0.08, "expected low ratio for clean tone, got {r_clean}");
+        assert!(
+            r_dip > 0.30 && r_dip <= 1.0,
+            "expected elevated ratio for diplophonic tone, got {r_dip}"
+        );
+    }
+
+    #[test]
+    fn extract_glottal_wavetable_returns_normalized_pulse() {
+        let config = SynthConfig::default();
+        let utt = vowel_probe_utterance();
+        let audio = Synthesizer::new(SpeakerProfile::crisp_narrator(), config).synthesize(&utt);
+        let table = extract_glottal_wavetable(&audio, config.sample_rate as f32, 96.0);
+        assert!(
+            (table.blend - 0.45).abs() < 1e-6,
+            "expected blend 0.45, got {}",
+            table.blend
+        );
+        let min_v = table.samples.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_v = table.samples.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(min_v >= 0.0 && max_v <= 1.0);
+        assert!(max_v - min_v > 0.5, "expected non-flat wavetable pulse");
+
+        let silent = vec![0.0_f32; 4_000];
+        let empty = extract_glottal_wavetable(&silent, 16_000.0, 120.0);
+        assert!(empty.blend.abs() < 1e-6);
     }
 }

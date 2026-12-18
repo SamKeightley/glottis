@@ -37,8 +37,8 @@ pub fn text_to_utterance(text: &str) -> Utterance {
     let mut force_stress_next = false;
     let mut emitted_word = false;
 
-    // Natural pre-phrase inhalation breath.
-    events.push(PhonemeEvent::new(Phoneme::Breath, 0.0));
+    // Subtle pre-phrase inhalation breath at the start of a sentence.
+    events.push(PhonemeEvent::with_duration(Phoneme::Breath, 0.0, 0.11));
 
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
     for (idx, raw_token) in tokens.iter().enumerate() {
@@ -139,7 +139,7 @@ pub fn text_to_utterance(text: &str) -> Utterance {
                 }
                 '.' | '!' | '?' if !is_last => {
                     events.push(PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.22));
-                    events.push(PhonemeEvent::new(Phoneme::Breath, 0.0));
+                    events.push(PhonemeEvent::with_duration(Phoneme::Breath, 0.0, 0.11));
                 }
                 _ => {}
             }
@@ -192,6 +192,7 @@ fn lookup_lexicon(word: &str) -> Option<(&'static [Phoneme], usize)> {
         "can't" => Some((&[K, Ae, N, T], 0)),
         "could" => Some((&[K, Uu, D], 0)),
         "did" => Some((&[D, Ih, D], 0)),
+        "didn't" => Some((&[D, Ih, D, Schwa, N, T], 0)),
         "do" => Some((&[D, Oo], 0)),
         "does" => Some((&[D, Uh, Z], 0)),
         "doesn't" => Some((&[D, Uh, Z, Schwa, N, T], 0)),
@@ -206,6 +207,7 @@ fn lookup_lexicon(word: &str) -> Option<(&'static [Phoneme], usize)> {
         "him" => Some((&[H, Ih, M], 0)),
         "his" => Some((&[H, Ih, Z], 0)),
         "i" | "eye" => Some((&[Ah, Ee], 0)),
+        "i'd" | "id" => Some((&[Ah, Ee, D], 0)),
         "i'm" => Some((&[Ah, Ee, M], 0)),
         "if" => Some((&[Ih, F], 0)),
         "in" => Some((&[Ih, N], 0)),
@@ -247,8 +249,10 @@ fn lookup_lexicon(word: &str) -> Option<(&'static [Phoneme], usize)> {
         "we're" => Some((&[W, Ih, R], 0)),
         "were" => Some((&[W, Er], 0)),
         "what" => Some((&[W, Uh, T], 0)),
+        "what's" => Some((&[W, Uh, T, S], 0)),
         "when" => Some((&[W, Eh, N], 0)),
         "where" => Some((&[W, Eh, R], 0)),
+        "where's" | "wheres" => Some((&[W, Eh, R, Z], 0)),
         "which" => Some((&[W, Ih, T, Sh], 0)),
         "while" => Some((&[W, Ah, Ee, L], 0)),
         "who" => Some((&[H, Oo], 0)),
@@ -259,6 +263,7 @@ fn lookup_lexicon(word: &str) -> Option<(&'static [Phoneme], usize)> {
         "won't" => Some((&[W, Oh, Uu, N, T], 0)),
         "would" | "wood" => Some((&[W, Uu, D], 0)),
         "you" => Some((&[Y, Oo], 0)),
+        "you'll" => Some((&[Y, Oo, L], 0)),
         "your" | "you're" => Some((&[Y, Aw, R], 0)),
         "yourself" => Some((&[Y, Aw, R, S, Eh, L, F], 1)),
 
@@ -335,6 +340,7 @@ fn lookup_lexicon(word: &str) -> Option<(&'static [Phoneme], usize)> {
         "about" => Some((&[Schwa, B, Ah, Oo, T], 1)),
         "above" => Some((&[Schwa, B, Uh, V], 1)),
         "across" => Some((&[Schwa, K, R, Aw, S], 1)),
+        "actually" => Some((&[Ae, K, T, Sh, Oo, Schwa, L, Ee], 0)),
         "after" => Some((&[Ae, F, T, Er], 0)),
         "again" => Some((&[Schwa, G, Eh, N], 1)),
         "against" => Some((&[Schwa, G, Eh, N, S, T], 1)),
@@ -391,6 +397,7 @@ fn lookup_lexicon(word: &str) -> Option<(&'static [Phoneme], usize)> {
         "country" => Some((&[K, Uh, N, T, R, Ee], 0)),
         "create" => Some((&[K, R, Ee, Eh, Ee, T], 1)),
         "day" => Some((&[D, Eh, Ee], 0)),
+        "deal" => Some((&[D, Ee, L], 0)),
         "decide" => Some((&[D, Ih, S, Ah, Ee, D], 1)),
         "deep" => Some((&[D, Ee, P], 0)),
         "describe" => Some((&[D, Ih, S, K, R, Ah, Ee, B], 1)),
@@ -451,6 +458,7 @@ fn lookup_lexicon(word: &str) -> Option<(&'static [Phoneme], usize)> {
         "ground" => Some((&[G, R, Ah, Oo, N, D], 0)),
         "group" => Some((&[G, R, Oo, P], 0)),
         "grow" => Some((&[G, R, Oh, Uu], 0)),
+        "guarantee" => Some((&[G, Eh, R, Schwa, N, T, Ee], 2)),
         "hand" => Some((&[H, Ae, N, D], 0)),
         "happen" => Some((&[H, Ae, P, Schwa, N], 0)),
         "happy" => Some((&[H, Ae, P, Ee], 0)),
@@ -507,6 +515,7 @@ fn lookup_lexicon(word: &str) -> Option<(&'static [Phoneme], usize)> {
         "may" => Some((&[M, Eh, Ee], 0)),
         "mean" => Some((&[M, Ee, N], 0)),
         "measure" => Some((&[M, Eh, Zh, Er], 0)),
+        "men" => Some((&[M, Eh, N], 0)),
         "might" => Some((&[M, Ah, Ee, T], 0)),
         "mind" => Some((&[M, Ah, Ee, N, D], 0)),
         "minute" => Some((&[M, Ih, N, Schwa, T], 0)),
@@ -547,8 +556,10 @@ fn lookup_lexicon(word: &str) -> Option<(&'static [Phoneme], usize)> {
         "outside" => Some((&[Ah, Oo, T, S, Ah, Ee, D], 0)),
         "over" => Some((&[Oh, Uu, V, Er], 0)),
         "own" => Some((&[Oh, Uu, N], 0)),
+        "paid" => Some((&[P, Eh, Ee, D], 0)),
         "paper" => Some((&[P, Eh, Ee, P, Er], 0)),
         "part" => Some((&[P, Ah, R, T], 0)),
+        "pay" => Some((&[P, Eh, Ee], 0)),
         "people" => Some((&[P, Ee, P, Schwa, L], 0)),
         "person" => Some((&[P, Er, S, Schwa, N], 0)),
         "picture" => Some((&[P, Ih, K, T, Sh, Er], 0)),
@@ -559,6 +570,7 @@ fn lookup_lexicon(word: &str) -> Option<(&'static [Phoneme], usize)> {
         "possible" => Some((&[P, Ah, S, Schwa, B, Schwa, L], 0)),
         "power" => Some((&[P, Ah, Oo, Er], 0)),
         "problem" => Some((&[P, R, Ah, B, L, Schwa, M], 0)),
+        "promise" => Some((&[P, R, Ah, M, Ih, S], 0)),
         "put" => Some((&[P, Uu, T], 0)),
         "question" => Some((&[K, W, Eh, S, T, Sh, Schwa, N], 0)),
         "quick" => Some((&[K, W, Ih, K], 0)),
@@ -643,6 +655,7 @@ fn lookup_lexicon(word: &str) -> Option<(&'static [Phoneme], usize)> {
         "tonight" => Some((&[T, Schwa, N, Ah, Ee, T], 1)),
         "tree" => Some((&[T, R, Ee], 0)),
         "true" => Some((&[T, R, Oo], 0)),
+        "trust" => Some((&[T, R, Uh, S, T], 0)),
         "try" => Some((&[T, R, Ah, Ee], 0)),
         "turn" => Some((&[T, Er, N], 0)),
         "under" => Some((&[Uh, N, D, Er], 0)),
@@ -1014,5 +1027,38 @@ mod tests {
                 "invalid stress index {stress_idx} for {word} ({vowel_count} vowels)"
             );
         }
+    }
+
+    #[test]
+    fn contractions_dramatic_words_and_nasal_anticipation() {
+        use crate::profile::SpeakerProfile;
+        use crate::prosody::schedule_utterance;
+        use Phoneme::{Ae, Ah, D, Ee, Eh, G, K, L, N, Oo, R, Schwa, Sh, T, W, Z};
+
+        assert_eq!(lookup_lexicon("i'd"), Some((&[Ah, Ee, D][..], 0)));
+        assert_eq!(lookup_lexicon("id"), Some((&[Ah, Ee, D][..], 0)));
+        assert_eq!(lookup_lexicon("where's"), Some((&[W, Eh, R, Z][..], 0)));
+        assert_eq!(lookup_lexicon("wheres"), Some((&[W, Eh, R, Z][..], 0)));
+        assert_eq!(
+            lookup_lexicon("guarantee"),
+            Some((&[G, Eh, R, Schwa, N, T, Ee][..], 2))
+        );
+        assert_eq!(
+            lookup_lexicon("actually"),
+            Some((&[Ae, K, T, Sh, Oo, Schwa, L, Ee][..], 0))
+        );
+
+        let utt = text_to_utterance("men");
+        assert_eq!(utt.events[0].phoneme, Phoneme::Breath);
+        assert_eq!(utt.events[0].duration_s, Some(0.11));
+
+        let profile = SpeakerProfile::neutral_male();
+        let sched = schedule_utterance(&utt, &profile.habits);
+        let vowel = sched
+            .iter()
+            .find(|s| s.phoneme == Eh)
+            .expect("missing /eh/ in men");
+        assert!(vowel.nasal_anticipate > 0.0);
+        assert!((vowel.nasal_anticipate - 0.38).abs() < 1e-5);
     }
 }

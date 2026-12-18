@@ -73,6 +73,11 @@ pub fn convert_voice(
     let mut glottis = GlottisSource::new(config.glottis);
     let mut tract = VocalTract::new(tract_segments, nasal_segments);
     tract.set_fractional_delay(tract_frac);
+    tract.set_acoustic_env(
+        target_profile.anatomy.piriform_length_cm,
+        target_profile.anatomy.chest_resonance,
+        target_profile.anatomy.room_mix,
+    );
     let mut timbre_eq = TimbreEq::from_gains_db(target_profile.anatomy.timbre_eq_db, out_sr_f);
 
     let mut current_state = initial_target;
