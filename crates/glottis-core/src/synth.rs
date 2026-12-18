@@ -227,6 +227,17 @@ impl Synthesizer {
             // Overlapping anticipatory/carryover nasalization opens the velum smoothly before nasals.
             target.velum_open = target.velum_open.max(active.nasal_anticipate);
 
+            // Dynamic stress-linked lung pressure: stressed syllables pop forward naturally while
+            // unstressed syllables sit softer, greatly improving word intelligibility.
+            if active.phoneme.is_vowel() {
+                target.lung_pressure_pa *= 0.68 + 0.56 * active.stress;
+            } else if active.phase == ArticulationPhase::Normal
+                && active.phoneme != Phoneme::Silence
+                && active.phoneme != Phoneme::Breath
+            {
+                target.lung_pressure_pa *= 0.78 + 0.30 * active.stress;
+            }
+
             if active.whisper {
                 target.voicing = 0.0;
                 target.lung_pressure_pa = target.lung_pressure_pa.max(650.0);
@@ -243,13 +254,25 @@ impl Synthesizer {
             let current_state = articulators.step(target, stiffness, dt);
             area_springs.step_toward(&target_areas, stiffness, dt, tract.areas_mut());
 
-            let raw_f0 = evaluate_f0_hz(
+            let mut raw_f0 = evaluate_f0_hz(
                 t_s,
                 total_dur_s,
                 active,
                 utterance.is_question,
                 &self.profile.habits,
             );
+            // Intrinsic micro-prosody: vowels start ~1.2 st higher right after voiceless consonants
+            // (p, t, k, s, f, sh, h), sharpening voiced/voiceless contrast for listeners.
+            if active.phoneme.is_vowel()
+                && event_idx > 0
+                && scheduled[event_idx - 1].phoneme.is_voiceless()
+            {
+                let since_onset = (t_s - active.start_s).max(0.0);
+                if since_onset < 0.045 {
+                    let boost_st = 1.25 * (1.0 - since_onset / 0.045);
+                    raw_f0 *= 2.0_f32.powf(boost_st / 12.0);
+                }
+            }
             smooth_f0 += (raw_f0 - smooth_f0) * f0_smooth_alpha;
             let target_f0 = smooth_f0;
             let phrase_end_factor = ((t_s / total_dur_s.max(1e-4)) - 0.80).clamp(0.0, 0.20) * 5.0;
@@ -277,7 +300,17 @@ impl Synthesizer {
             let noise = active
                 .phoneme
                 .noise_spec(active.phase)
-                .map(|(center_hz, q, gain)| NoiseSpec { center_hz, q, gain });
+                .map(|(center_hz, q, mut gain)| {
+                    // Exponential decay envelope on plosive bursts eliminates blocky noise ticks.
+                    if active.phase == ArticulationPhase::Burst {
+                        let dur = (active.end_s - active.start_s).max(1e-4);
+                        let u = ((t_s - active.start_s) / dur).clamp(0.0, 1.0);
+                        gain *= 0.62 * (-2.8 * u).exp();
+                    } else if active.phase == ArticulationPhase::Aspiration {
+                        gain *= 0.58;
+                    }
+                    NoiseSpec { center_hz, q, gain }
+                });
             let radiated = tract.step_audio_shaped(
                 glottal.excitation,
                 glottal.volume_velocity_cm3_s,

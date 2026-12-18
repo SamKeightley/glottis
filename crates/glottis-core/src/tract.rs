@@ -528,6 +528,28 @@ impl BiquadLowpass {
     }
 }
 
+/// 1st-order allpass filter for gentle harmonic phase dispersion (softens synthetic LF buzz
+/// without altering the magnitude spectrum or formant frequencies).
+#[derive(Debug, Clone, Default)]
+struct AllpassDispersion {
+    x1: f32,
+    y1: f32,
+}
+
+impl AllpassDispersion {
+    const fn new() -> Self {
+        Self { x1: 0.0, y1: 0.0 }
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32, coeff: f32) -> f32 {
+        let y = coeff * x + self.x1 - coeff * self.y1;
+        self.x1 = x;
+        self.y1 = if y.abs() < 1e-20 { 0.0 } else { y };
+        y
+    }
+}
+
 /// 1D branched Kelly–Lochbaum waveguide solver.
 #[derive(Debug, Clone)]
 pub struct VocalTract {
@@ -573,6 +595,10 @@ pub struct VocalTract {
     tracheal_eq: BiquadPeaking,
     /// Broadcast speech presence peaking EQ (`2400 Hz`, `Q = 0.60`, `+4.5 dB`) lifting F2/F3 clarity.
     presence_eq: BiquadPeaking,
+    /// Two-stage allpass phase dispersion scattering sharp LF glottal pulse alignment.
+    allpass_1: AllpassDispersion,
+    /// Second allpass phase-dispersion stage.
+    allpass_2: AllpassDispersion,
     /// One-pole low-pass filter (`280 Hz`) for external throat and cheek wall radiation.
     wall_rad_lpf: OnePoleLowpass,
     /// Anatomical piriform fossa depth in `1.4..=2.8` cm.
@@ -641,6 +667,8 @@ impl VocalTract {
             chest_eq: BiquadPeaking::new(),
             tracheal_eq: BiquadPeaking::new(),
             presence_eq: BiquadPeaking::new(),
+            allpass_1: AllpassDispersion::new(),
+            allpass_2: AllpassDispersion::new(),
             wall_rad_lpf: OnePoleLowpass::new(),
             piriform_length_cm: DEFAULT_PIRIFORM_LENGTH_CM,
             chest_resonance: DEFAULT_CHEST_RESONANCE,
@@ -847,7 +875,7 @@ impl VocalTract {
     /// rate) so that uniform-tube quarter-wave resonances align with `500 / 1500 / 2500 Hz`.
     /// Each internal sub-step uses `wall_damping * 0.5` so total attenuation per audio sample stays
     /// equivalent.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn step_audio_shaped(
         &mut self,
         glottal_excitation: f32,
@@ -949,7 +977,10 @@ impl VocalTract {
             self.chest_resonance * TRACHEAL_EQ_MAX_DB,
             sr,
         );
-        let mut out = self.presence_eq.process(tracheal, 2200.0, 0.65, 2.5, sr);
+        let present = self.presence_eq.process(tracheal, 2200.0, 0.65, 2.8, sr);
+        // Scatter harmonic phases slightly like a real 3D vocal tract (removes buzzy sawtooth edge).
+        let disp_1 = self.allpass_1.process(present, 0.68);
+        let mut out = self.allpass_2.process(disp_1, -0.45);
 
         // Smooth consonant noise envelope (~4 ms) to avoid hard clicks on fricative/burst edges.
         let noise_alpha = {
