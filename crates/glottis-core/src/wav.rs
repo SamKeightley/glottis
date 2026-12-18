@@ -214,6 +214,71 @@ pub fn encode_wav_i16<W: Write>(
     Ok(())
 }
 
+/// Writes mono floating-point samples in `[-1.0, 1.0]` as a 32-bit IEEE float WAV file.
+///
+/// # Errors
+/// Returns an [`io::Error`] if the file cannot be created or written.
+pub fn write_wav_f32<P: AsRef<Path>>(path: P, sample_rate: u32, samples: &[f32]) -> io::Result<()> {
+    let file = File::create(path)?;
+    let mut writer = BufWriter::new(file);
+    encode_wav_f32(&mut writer, sample_rate, samples)?;
+    writer.flush()
+}
+
+/// Encodes mono floating-point samples as a 32-bit IEEE float WAV stream (`AudioFormat = 3`)
+/// into any [`Write`] sink.
+///
+/// # Errors
+/// Returns an [`io::Error`] if writing fails or the payload exceeds 4 GiB.
+pub fn encode_wav_f32<W: Write>(
+    writer: &mut W,
+    sample_rate: u32,
+    samples: &[f32],
+) -> io::Result<()> {
+    let num_channels: u16 = 1;
+    let bits_per_sample: u16 = 32;
+    let block_align: u16 = num_channels * (bits_per_sample / 8);
+    let byte_rate: u32 = sample_rate * u32::from(block_align);
+    let data_bytes: u32 = samples
+        .len()
+        .checked_mul(4)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "WAV payload exceeds 4 GiB"))?;
+    let riff_size: u32 = 36u32
+        .checked_add(data_bytes)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "WAV size overflow"))?;
+
+    // RIFF header
+    writer.write_all(b"RIFF")?;
+    writer.write_all(&riff_size.to_le_bytes())?;
+    writer.write_all(b"WAVE")?;
+
+    // fmt chunk
+    writer.write_all(b"fmt ")?;
+    writer.write_all(&16u32.to_le_bytes())?; // standard fmt chunk size
+    writer.write_all(&3u16.to_le_bytes())?; // AudioFormat = 3 (IEEE float)
+    writer.write_all(&num_channels.to_le_bytes())?;
+    writer.write_all(&sample_rate.to_le_bytes())?;
+    writer.write_all(&byte_rate.to_le_bytes())?;
+    writer.write_all(&block_align.to_le_bytes())?;
+    writer.write_all(&bits_per_sample.to_le_bytes())?;
+
+    // data chunk
+    writer.write_all(b"data")?;
+    writer.write_all(&data_bytes.to_le_bytes())?;
+
+    for &sample in samples {
+        let clamped = if sample.is_finite() {
+            sample.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        writer.write_all(&clamped.to_le_bytes())?;
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,6 +298,26 @@ mod tests {
         assert_eq!(decoded.samples.len(), samples.len());
         for (a, b) in samples.iter().zip(decoded.samples.iter()) {
             assert!((a - b).abs() < 1e-3, "mismatch: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn encodes_and_decodes_wav_f32_roundtrip() {
+        let mut buf = Vec::new();
+        let samples = [0.0_f32, 0.123_456, -0.789_012, 0.999_999, -1.0, 1.0];
+        encode_wav_f32(&mut buf, 48_000, &samples).expect("encode wav f32");
+        assert_eq!(&buf[0..4], b"RIFF");
+        assert_eq!(&buf[8..12], b"WAVE");
+        assert_eq!(u16::from_le_bytes([buf[20], buf[21]]), 3);
+        assert_eq!(u16::from_le_bytes([buf[34], buf[35]]), 32);
+        assert_eq!(&buf[36..40], b"data");
+        assert_eq!(buf.len(), 44 + samples.len() * 4);
+
+        let decoded = decode_wav(&buf).expect("decode wav f32");
+        assert_eq!(decoded.sample_rate, 48_000);
+        assert_eq!(decoded.samples.len(), samples.len());
+        for (a, b) in samples.iter().zip(decoded.samples.iter()) {
+            assert!((a - b).abs() < 1e-6, "mismatch: {a} vs {b}");
         }
     }
 }

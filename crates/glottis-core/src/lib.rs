@@ -10,6 +10,7 @@
 //! - [`glottis`]: Self-oscillating two-mass (Ishizaka–Flanagan) vocal fold solver with pitch-synchronous aspiration.
 //! - [`tract`]: 1D branched Kelly–Lochbaum waveguide (pharynx, oral cavity, nasal branch) with Reynolds turbulence.
 //! - [`wav`]: Pure-Rust WAV encoder and decoder for PCM and float audio.
+//! - [`stream`]: Real-time chunked [`StreamingSynthesizer`] with live speaker-profile morphing.
 //! - [`synth`]: High-level [`Synthesizer`] orchestrating all stages.
 
 #![forbid(unsafe_code)]
@@ -21,6 +22,7 @@ pub mod glottis;
 pub mod profile;
 pub mod prosody;
 pub mod rng;
+pub mod stream;
 pub mod synth;
 pub mod text;
 pub mod tract;
@@ -30,5 +32,6 @@ pub use clone::{CloneReport, clone_voice_from_samples, optimize_cloned_profile};
 pub use convert::convert_voice;
 pub use profile::{Anatomy, SpeakerProfile, SpeakingHabits};
 pub use prosody::{Phoneme, PhonemeEvent, Utterance};
+pub use stream::StreamingSynthesizer;
 pub use synth::{SynthConfig, Synthesizer};
 pub use text::text_to_utterance;
