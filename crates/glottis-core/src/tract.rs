@@ -30,21 +30,21 @@ const PIRIFORM_NOTCH_DB: f32 = -6.5;
 /// Default subglottal chest/tracheal resonance amount (`0.0..=1.0`).
 const DEFAULT_CHEST_RESONANCE: f32 = 0.35;
 /// Center frequency (Hz) of the primary subglottal chest resonance.
-const CHEST_EQ_HZ: f32 = 165.0;
+const CHEST_EQ_HZ: f32 = 180.0;
 /// Quality factor of the primary subglottal chest resonance.
 const CHEST_EQ_Q: f32 = 0.85;
 /// Maximum boost (dB) of the primary subglottal chest resonance at `chest_resonance = 1.0`.
-const CHEST_EQ_MAX_DB: f32 = 5.5;
+const CHEST_EQ_MAX_DB: f32 = 2.0;
 /// Center frequency (Hz) of the secondary tracheal resonance.
 const TRACHEAL_EQ_HZ: f32 = 540.0;
 /// Quality factor of the secondary tracheal resonance.
 const TRACHEAL_EQ_Q: f32 = 2.0;
 /// Maximum boost (dB) of the secondary tracheal resonance at `chest_resonance = 1.0`.
-const TRACHEAL_EQ_MAX_DB: f32 = 2.0;
+const TRACHEAL_EQ_MAX_DB: f32 = 1.0;
 /// Cutoff frequency (Hz) for external throat and cheek wall radiation low-pass filtering.
 const WALL_RAD_LPF_HZ: f32 = 280.0;
 /// Mix gain applied to low-passed internal pharynx pressure for throat/cheek wall radiation.
-const WALL_RAD_MIX: f32 = 0.008;
+const WALL_RAD_MIX: f32 = 0.0018;
 /// Pharynx waveguide segment index tapped for external neck/cheek wall radiation.
 const WALL_RAD_TAP_INDEX: usize = 8;
 /// Default vocal-booth early-reflection wet mix (`0.0..=0.4`).
@@ -569,8 +569,10 @@ pub struct VocalTract {
     piriform_notch: PiriformNotch,
     /// Primary subglottal chest resonance peaking EQ (`165 Hz`, `Q = 0.85`, `+0..+5.5 dB`).
     chest_eq: BiquadPeaking,
-    /// Secondary tracheal resonance peaking EQ (`540 Hz`, `Q = 2.0`, `+0..+2.0 dB`).
+    /// Secondary tracheal resonance peaking EQ (`540 Hz`, `Q = 2.0`, `+0..+1.0 dB`).
     tracheal_eq: BiquadPeaking,
+    /// Broadcast speech presence peaking EQ (`2400 Hz`, `Q = 0.60`, `+4.5 dB`) lifting F2/F3 clarity.
+    presence_eq: BiquadPeaking,
     /// One-pole low-pass filter (`280 Hz`) for external throat and cheek wall radiation.
     wall_rad_lpf: OnePoleLowpass,
     /// Anatomical piriform fossa depth in `1.4..=2.8` cm.
@@ -638,6 +640,7 @@ impl VocalTract {
             piriform_notch: PiriformNotch::new(),
             chest_eq: BiquadPeaking::new(),
             tracheal_eq: BiquadPeaking::new(),
+            presence_eq: BiquadPeaking::new(),
             wall_rad_lpf: OnePoleLowpass::new(),
             piriform_length_cm: DEFAULT_PIRIFORM_LENGTH_CM,
             chest_resonance: DEFAULT_CHEST_RESONANCE,
@@ -869,10 +872,11 @@ impl VocalTract {
         };
 
         let _ = volume_velocity_cm3_s; // Shaped consonant turbulence is handled via `noise` below.
-        // Frequency-dependent soft-tissue lip reflection low-pass (~5.2 kHz at 2x internal rate).
+        // Frequency-dependent soft-tissue lip reflection low-pass (~8.0 kHz at 2x internal rate)
+        // keeps F1/F2/F3/F4 open and bright while damping ultrasonic metallic pipe ringing.
         let sub_sr = sr * 2.0;
         let lip_lpf_alpha = {
-            let rc = 1.0 / (TAU * 5200.0);
+            let rc = 1.0 / (TAU * 8000.0);
             let sub_dt = 1.0 / sub_sr;
             (sub_dt / (rc + sub_dt)).clamp(0.05, 1.0)
         };
@@ -909,7 +913,9 @@ impl VocalTract {
             // Convert exit pressure waves to volume velocity (U ∝ A * p) so open vowels (/a/) and
             // narrow/nasal sounds (/u/, /m/) radiate at balanced physical levels.
             let combined = lip_p * lip_area * 0.85 + nostril_p * nostril_area * velum_gain * 0.45;
-            *slot = combined - 0.92 * self.prev_audio_rad;
+            // True Flanagan +6 dB/oct lip radiation down to ~112 Hz (at 88.2 kHz internal rate)
+            // prevents sub-bass boom from drowning out F2/F3 speech intelligibility.
+            *slot = combined - 0.992 * self.prev_audio_rad;
             self.prev_audio_rad = combined;
         }
 
@@ -924,11 +930,11 @@ impl VocalTract {
         );
         tract_out += wall_rad * WALL_RAD_MIX;
 
-        // Tunable piriform fossa notch + warm 4-pole (24 dB/oct) LPF at 4.4 kHz + subglottal
-        // chest/tracheal resonance on the voiced tract output.
+        // Tunable piriform fossa notch + 4-pole LPF at 5.8 kHz (keeps F1–F4 clear & open)
+        // + subtle subglottal chest/tracheal warmth + broadcast F2/F3 presence lift.
         let notched = self.piriform_notch.process(tract_out, sr);
-        let warm_1 = self.tract_lpf_1.process(notched, 4400.0, sr);
-        let warm_2 = self.tract_lpf_2.process(warm_1, 4400.0, sr);
+        let warm_1 = self.tract_lpf_1.process(notched, 5800.0, sr);
+        let warm_2 = self.tract_lpf_2.process(warm_1, 5800.0, sr);
         let chest = self.chest_eq.process(
             warm_2,
             CHEST_EQ_HZ,
@@ -936,13 +942,14 @@ impl VocalTract {
             self.chest_resonance * CHEST_EQ_MAX_DB,
             sr,
         );
-        let mut out = self.tracheal_eq.process(
+        let tracheal = self.tracheal_eq.process(
             chest,
             TRACHEAL_EQ_HZ,
             TRACHEAL_EQ_Q,
             self.chest_resonance * TRACHEAL_EQ_MAX_DB,
             sr,
         );
+        let mut out = self.presence_eq.process(tracheal, 2400.0, 0.60, 4.5, sr);
 
         // Smooth consonant noise envelope (~4 ms) to avoid hard clicks on fricative/burst edges.
         let noise_alpha = {
@@ -961,15 +968,15 @@ impl VocalTract {
         if self.smooth_noise_gain > 1e-4 {
             let sr_scale = (sr / NOMINAL_SAMPLE_RATE_HZ).sqrt();
             let shaped = self.noise_filter.process(rng.next_bipolar());
-            // Scale bandpass fricative/burst noise to sit naturally (~-10 dB) relative to the
-            // radiated vowel level (~0.015 RMS) so `/s/` is crisp without hissing over vowels.
-            out += shaped * self.smooth_noise_gain * sr_scale * 0.065;
+            // Scale bandpass fricative/burst noise to sit crisply (~-8 dB) relative to the
+            // radiated post-0.992 vowel level so `/s/`, `/t/`, `/k/` are clear without hissing.
+            out += shaped * self.smooth_noise_gain * sr_scale * 0.028;
         } else {
             self.noise_filter.reset();
         }
 
-        // Final gentle anti-aliasing LPF at 6.8 kHz removes harsh hiss while keeping `/s/` crisp.
-        let filtered = self.out_lpf.process(out, 6800.0, sr);
+        // Final gentle anti-aliasing LPF at 7.4 kHz removes ultrasonic hiss while keeping `/s/` crisp.
+        let filtered = self.out_lpf.process(out, 7400.0, sr);
 
         // Blend subtle vocal-booth early reflections & warm damped comb tail.
         let room_out = if self.room_mix > 0.0 {
@@ -1133,6 +1140,6 @@ mod tests {
             assert!(out.is_finite());
             energy += out * out;
         }
-        assert!(energy > 1e-3, "expected audible shaped noise energy");
+        assert!(energy > 1e-4, "expected audible shaped noise energy, got {energy}");
     }
 }

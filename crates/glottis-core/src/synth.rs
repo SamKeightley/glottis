@@ -178,6 +178,10 @@ impl Synthesizer {
             let mut target = active.phoneme.target();
             let mut area_phoneme = active.phoneme;
             let mut stiffness = self.profile.habits.articulator_stiffness_hz;
+            if !active.phoneme.is_vowel() && active.phoneme != Phoneme::Silence {
+                // Consonants require faster articulator snap (~10–14 ms) so stops/liquids stay crisp.
+                stiffness *= 2.4;
+            }
 
             match active.phase {
                 ArticulationPhase::Closure => {

@@ -310,16 +310,16 @@ fn eval_lf_pulse(
         // Closing phase: cosine drop with Rd-controlled skew so te snaps down cleanly.
         let frac = (phase - peak_time) / (close_time - peak_time);
         let rd_norm = ((rd - 0.3) / 2.4).clamp(0.0, 1.0);
-        let skew = (1.0 + (1.0 - rd_norm) * 0.55 + skew_mod).clamp(0.65, 2.2);
-        let tail_amp = (return_time * 1.2).clamp(0.01, 0.20);
+        let skew = (1.0 + (1.0 - rd_norm) * 1.15 + skew_mod).clamp(0.75, 2.8);
+        let tail_amp = (return_time * 0.75).clamp(0.005, 0.14);
         let drop = (FRAC_PI_2 * frac.powf(skew)).cos();
         tail_amp + (1.0 - tail_amp) * drop
     } else {
         let return_end = (close_time + return_time).min(1.0);
         if phase < return_end && return_end > close_time {
             // Return phase: exponential decay blended smoothly to zero at return_end.
-            let tau = return_time * 0.35;
-            let tail_amp = (return_time * 1.2).clamp(0.01, 0.20);
+            let tau = return_time * 0.30;
+            let tail_amp = (return_time * 0.75).clamp(0.005, 0.14);
             let raw_exp = (-(phase - close_time) / tau).exp();
             let end_exp = (-(return_end - close_time) / tau).exp();
             let blend = ((raw_exp - end_exp) / (1.0 - end_exp).max(1e-6)).clamp(0.0, 1.0);
