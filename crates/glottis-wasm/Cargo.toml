@@ -1,0 +1,22 @@
+[package]
+name = "glottis-wasm"
+description = "WebAssembly and WebAudio host bindings for the glottis physical vocal-tract speech synthesizer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+glottis-core = { path = "../glottis-core" }
+wasm-bindgen = { version = "0.2", optional = true }
+
+[features]
+default = []
+wasm-bindings = ["dep:wasm-bindgen"]

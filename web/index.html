@@ -151,6 +151,112 @@
       box-shadow: 0 4px 18px rgba(244, 63, 94, 0.32);
     }
 
+    .btn-mic {
+      appearance: none;
+      border: 1px solid var(--border);
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 0.86rem;
+      padding: 9px 15px;
+      border-radius: 10px;
+      color: var(--text);
+      background: var(--panel-elev);
+      transition: transform 0.12s ease, border-color 0.15s ease, background 0.2s ease, box-shadow 0.2s ease;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+    }
+
+    .btn-mic:hover {
+      border-color: var(--accent-2);
+      background: #1e2842;
+      transform: translateY(-1px);
+    }
+
+    .btn-mic:active {
+      transform: translateY(0);
+    }
+
+    .btn-mic .mic-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #64748b;
+      transition: background 0.2s, box-shadow 0.2s;
+    }
+
+    .btn-mic.active {
+      border-color: var(--warm);
+      background: rgba(249, 115, 22, 0.18);
+      color: #ffedd5;
+      box-shadow: 0 0 18px rgba(249, 115, 22, 0.25);
+    }
+
+    .btn-mic.active .mic-dot {
+      background: var(--warm);
+      box-shadow: 0 0 9px var(--warm);
+      animation: micPulse 1.1s ease-in-out infinite;
+    }
+
+    @keyframes micPulse {
+      0%, 100% { transform: scale(1); opacity: 1; }
+      50% { transform: scale(1.35); opacity: 0.65; }
+    }
+
+    .mic-strip {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 9px 16px;
+      border-radius: 11px;
+      background: rgba(24, 33, 51, 0.92);
+      border: 1px solid var(--border);
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+
+    .mic-strip.visible {
+      display: flex;
+    }
+
+    .mic-strip.active {
+      border-color: rgba(249, 115, 22, 0.45);
+      color: #fed7aa;
+    }
+
+    .mic-strip.error {
+      border-color: rgba(244, 63, 94, 0.48);
+      background: rgba(244, 63, 94, 0.10);
+      color: #fecdd3;
+    }
+
+    .mic-meter-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.76rem;
+    }
+
+    .mic-meter {
+      width: 92px;
+      height: 7px;
+      border-radius: 999px;
+      background: #0f172a;
+      border: 1px solid #26344f;
+      overflow: hidden;
+    }
+
+    .mic-meter-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--emerald), var(--warm));
+      border-radius: 999px;
+      transition: width 0.05s linear;
+    }
+
     .workspace {
       display: grid;
       grid-template-columns: minmax(0, 1.45fr) minmax(320px, 1fr);
@@ -263,6 +369,71 @@
       box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35);
     }
 
+    .tts-row {
+      display: flex;
+      gap: 8px;
+      align-items: stretch;
+    }
+
+    .tts-input {
+      flex: 1;
+      min-width: 0;
+      appearance: none;
+      background: var(--panel-elev);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      color: var(--text);
+      font-size: 0.86rem;
+      padding: 9px 13px;
+      outline: none;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    .tts-input::placeholder {
+      color: #64748b;
+    }
+
+    .tts-input:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.16);
+    }
+
+    .btn-speak {
+      appearance: none;
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      background: rgba(56, 189, 248, 0.14);
+      color: #bae6fd;
+      border-radius: 10px;
+      padding: 0 16px;
+      font-size: 0.84rem;
+      font-weight: 650;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: all 0.14s ease;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .btn-speak:hover {
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.24);
+      color: #fff;
+    }
+
+    .btn-speak.speaking {
+      border-color: rgba(244, 63, 94, 0.55);
+      background: rgba(244, 63, 94, 0.2);
+      color: #ffe4e6;
+    }
+
+    .tts-status {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.72rem;
+      color: var(--accent);
+      min-height: 1em;
+    }
+
     .preset-row {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
@@ -291,6 +462,69 @@
       border-color: var(--accent-2);
       background: rgba(167, 139, 250, 0.18);
       color: #ede9fe;
+    }
+
+    .clone-row {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .btn-clone {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      width: 100%;
+      border: 1px dashed #36496b;
+      background: var(--panel-elev);
+      color: #cbd5e1;
+      border-radius: 10px;
+      padding: 8px 12px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.14s ease;
+    }
+
+    .btn-clone:hover {
+      border-color: var(--emerald);
+      border-style: solid;
+      background: rgba(52, 211, 153, 0.1);
+      color: #d1fae5;
+    }
+
+    .btn-clone input[type="file"] {
+      display: none;
+    }
+
+    .clone-badge {
+      display: none;
+      font-size: 0.73rem;
+      line-height: 1.38;
+      padding: 7px 10px;
+      border-radius: 9px;
+      background: rgba(52, 211, 153, 0.1);
+      border: 1px solid rgba(52, 211, 153, 0.32);
+      color: #a7f3d0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      word-break: break-word;
+    }
+
+    .clone-badge.visible {
+      display: block;
+    }
+
+    .clone-badge.error {
+      background: rgba(244, 63, 94, 0.1);
+      border-color: rgba(244, 63, 94, 0.35);
+      color: #fecdd3;
+    }
+
+    .clone-badge.busy {
+      background: rgba(56, 189, 248, 0.1);
+      border-color: rgba(56, 189, 248, 0.32);
+      color: #bae6fd;
     }
 
     .controls-grid {
@@ -398,6 +632,19 @@
       color: var(--muted);
       padding-bottom: 6px;
     }
+
+    @media (max-width: 640px) {
+      .vowel-bar {
+        grid-template-columns: repeat(3, 1fr);
+      }
+      .tts-row {
+        flex-direction: column;
+      }
+      .btn-speak {
+        padding: 9px 14px;
+        justify-content: center;
+      }
+    }
   </style>
 </head>
 <body>
@@ -415,12 +662,24 @@
           <span class="status-dot" id="statusDot"></span>
           <span id="statusText">Audio Stopped</span>
         </div>
+        <button class="btn-mic" id="micToggleBtn" type="button" title="Real-time voice-to-voice conversion from your microphone">
+          <span class="mic-dot" id="micDot"></span>
+          <span id="micBtnLabel">Live Mic</span>
+        </button>
         <button class="btn-audio" id="audioToggleBtn" type="button">
           <span id="audioBtnIcon">&#9654;</span>
           <span id="audioBtnLabel">Start Audio</span>
         </button>
       </div>
     </header>
+
+    <div class="mic-strip" id="micStrip" role="status" aria-live="polite">
+      <span id="micStatusMsg">Live Mic ready</span>
+      <div class="mic-meter-wrap" id="micMeterWrap">
+        <span id="micPitchReadout">F0: — Hz</span>
+        <div class="mic-meter"><div class="mic-meter-fill" id="micMeterFill"></div></div>
+      </div>
+    </div>
 
     <main class="workspace">
       <section class="card">
@@ -444,6 +703,14 @@
           <button class="vowel-btn" data-vowel="u" type="button"><span class="ipa">/u/</span><span class="ex">who</span></button>
           <button class="vowel-btn" data-vowel="m" type="button"><span class="ipa">/m/</span><span class="ex">hum</span></button>
         </div>
+        <div class="card-header" style="margin-top:4px;">
+          <span class="card-title">Speak Text</span>
+          <span class="tts-status" id="ttsStatus">Supports [pause] &amp; [whisper]…[/whisper]</span>
+        </div>
+        <div class="tts-row">
+          <input class="tts-input" id="ttsInput" type="text" value="Hello world [pause] [whisper] this is glottis [/whisper]" placeholder="Type English text, e.g. Hello world [pause] [whisper] hi [/whisper]" aria-label="Text to speak" />
+          <button class="btn-speak" id="ttsSpeakBtn" type="button">&#9654; Speak</button>
+        </div>
       </section>
 
       <aside class="card">
@@ -454,6 +721,14 @@
           <button class="preset-btn active" data-preset="male" type="button">Neutral Male</button>
           <button class="preset-btn" data-preset="female" type="button">Neutral Female</button>
           <button class="preset-btn" data-preset="narrator" type="button">Crisp Narrator</button>
+        </div>
+
+        <div class="clone-row">
+          <label class="btn-clone" for="wavCloneInput" title="Decode a local WAV recording to estimate F0, tract length, breathiness, and wall damping">
+            <span>&#128194; Clone from WAV</span>
+            <input type="file" id="wavCloneInput" accept=".wav,audio/wav" />
+          </label>
+          <div class="clone-badge" id="cloneBadge" role="status" aria-live="polite"></div>
         </div>
 
         <div class="card-header" style="margin-top:4px;">
@@ -604,27 +879,38 @@
         pharynxRatio: new ArticulatorSpring(targets.pharynxRatio),
         tonguePos: new ArticulatorSpring(targets.tonguePos),
         tongueDiam: new ArticulatorSpring(targets.tongueDiam),
+        tipPos: new ArticulatorSpring(0.84),
+        tipDiam: new ArticulatorSpring(2.6),
         lipOpen: new ArticulatorSpring(targets.lipOpen),
         velum: new ArticulatorSpring(targets.velum),
         breathiness: new ArticulatorSpring(targets.breathiness),
-        wallDamping: new ArticulatorSpring(targets.wallDamping)
+        wallDamping: new ArticulatorSpring(targets.wallDamping),
+        voicing: new ArticulatorSpring(1.0),
+        voiceGain: new ArticulatorSpring(1.0),
+        whisper: new ArticulatorSpring(0.0)
       };
 
       // --- 1D Branched Kelly-Lochbaum Waveguide Engine ---
+      // Runs 2 internal propagation sub-steps per WebAudio sample so 44 segments ~= 17.5 cm at 44.1 kHz
+      // (and 48 segments at 48 kHz), giving physically accurate formant frequencies.
       const MAX_TRACT = 72;
       const NASAL_LEN = 28;
       const C_SOUND_CM_S = 35000.0;
+      const SUBSTEPS_PER_SAMPLE = 2;
 
       const waveguide = {
         sampleRate: 44100,
         tractLen: 44,
         velumIndex: 20,
+        minDiam: 2.0,
+        minSeg: -1,
         fwd: new Float32Array(MAX_TRACT),
         bwd: new Float32Array(MAX_TRACT),
         nextFwd: new Float32Array(MAX_TRACT),
         nextBwd: new Float32Array(MAX_TRACT),
         areas: new Float32Array(MAX_TRACT),
         diameters: new Float32Array(MAX_TRACT),
+        refl: new Float32Array(MAX_TRACT),
         pressureVis: new Float32Array(MAX_TRACT),
 
         nasalFwd: new Float32Array(NASAL_LEN),
@@ -632,6 +918,7 @@
         nextNasalFwd: new Float32Array(NASAL_LEN),
         nextNasalBwd: new Float32Array(NASAL_LEN),
         nasalAreas: new Float32Array(NASAL_LEN),
+        nasalRefl: new Float32Array(NASAL_LEN),
         nasalPressureVis: new Float32Array(NASAL_LEN),
 
         phase: 0.0,
@@ -682,10 +969,13 @@
         return Math.max(24, Math.min(MAX_TRACT - 2, segs));
       }
 
-      function updateTractAreas(tonguePos, tongueDiam, lipOpen, pharynxRatio, tractLen) {
+      function updateTractAreas(tonguePos, tongueDiam, lipOpen, pharynxRatio, tractLen, tipPos = 0.84, tipDiam = 2.6) {
         const nF = Math.max(1, tractLen - 1);
         const split = Math.max(0.35, Math.min(0.60, pharynxRatio));
         const bodyWidth = 0.28;
+        const tipWidth = 0.10;
+        let minDiam = 10.0;
+        let minSeg = -1;
 
         for (let i = 0; i < tractLen; i++) {
           const x = i / nF;
@@ -705,6 +995,16 @@
             d = d * (1.0 - w) + tongueDiam * w;
           }
 
+          // Optional narrow alveolar/dental tongue-tip constriction (for TTS consonants)
+          if (tipDiam < 2.2) {
+            const distTip = Math.abs(x - tipPos);
+            if (distTip < tipWidth) {
+              const w = 0.5 * (1.0 + Math.cos((Math.PI * distTip) / tipWidth));
+              const dTip = d * (1.0 - w) + tipDiam * w;
+              if (dTip < d) d = dTip;
+            }
+          }
+
           // Lip aperture near x = 1.0
           if (x > 0.88) {
             const w = (x - 0.88) / 0.12;
@@ -715,7 +1015,14 @@
           d = Math.max(0.03, d);
           waveguide.diameters[i] = d;
           waveguide.areas[i] = 0.25 * Math.PI * d * d;
+
+          if (i >= 4 && i < tractLen - 2 && d < minDiam) {
+            minDiam = d;
+            minSeg = i;
+          }
         }
+        waveguide.minDiam = minDiam;
+        waveguide.minSeg = minSeg;
       }
 
       // Rosenberg-C glottal flow waveform (smooth, warm, realistic spectral tilt)
@@ -730,66 +1037,199 @@
         return 0.0;
       }
 
+      for (let ns = 0; ns < NASAL_LEN - 1; ns++) {
+        const aL = waveguide.nasalAreas[ns];
+        const aR = waveguide.nasalAreas[ns + 1];
+        waveguide.nasalRefl[ns] = (aL - aR) / (aL + aR);
+      }
+
+      // --- Shared live-mode & TTS state objects (populated below) ---
+      const micState = {
+        active: false,
+        wasAudioRunning: false,
+        rms: 0.0,
+        peakRms: 0.08,
+        gain: 0.0,
+        rawF0: 0.0,
+        baselineF0: 0.0,
+        targetF0: targets.f0,
+        voicing: 0.0,
+        breathBoost: 0.0,
+        hasFormants: false,
+        tonguePos: 0.45,
+        tongueDiam: 1.8,
+        lipOpen: 1.9,
+        f0Hist: []
+      };
+
+      const ttsState = {
+        active: false,
+        wasAudioRunning: false,
+        events: [],
+        idx: 0,
+        elapsed: 0.0,
+        totalDur: 0.0,
+        isQuestion: false,
+        currentLabel: "",
+        uiDirty: false
+      };
+
       function processAudioBlock(out) {
         const sr = waveguide.sampleRate;
         const nSamples = out.length;
         const dtBlock = nSamples / sr;
 
+        // Resolve effective articulatory & phonation targets for the current mode
+        let effF0 = targets.f0;
+        let effTPos = targets.tonguePos;
+        let effTDiam = targets.tongueDiam;
+        let effTipPos = 0.84;
+        let effTipDiam = 2.6;
+        let effLip = targets.lipOpen;
+        let effVelum = targets.velum;
+        let effBreath = targets.breathiness;
+        let effVoicing = 1.0;
+        let effGain = 1.0;
+        let effWhisper = 0.0;
+        let stiff = targets.stiffnessHz;
+
+        if (ttsState.active && ttsState.events.length > 0) {
+          ttsState.elapsed += dtBlock;
+          while (ttsState.idx + 1 < ttsState.events.length && ttsState.elapsed >= ttsState.events[ttsState.idx].end) {
+            ttsState.idx++;
+          }
+          if (ttsState.elapsed >= ttsState.totalDur) {
+            ttsState.active = false;
+            ttsState.currentLabel = "";
+            ttsState.uiDirty = true;
+            if (!ttsState.wasAudioRunning) {
+              isAudioRunning = false;
+              effGain = 0.0;
+            }
+          } else {
+            const ev = ttsState.events[ttsState.idx];
+            const prog = ttsState.totalDur > 0 ? Math.min(1.0, ttsState.elapsed / ttsState.totalDur) : 0.0;
+            // Subtle phrase declination + stress accent + rising question tail
+            const decl = 1.06 - 0.14 * prog;
+            const stressBoost = ev.vowel ? (1.0 + ev.stress * 0.11) : 1.0;
+            const qRise = (ttsState.isQuestion && prog > 0.78) ? (1.0 + ((prog - 0.78) / 0.22) * 0.22) : 1.0;
+            effF0 = Math.max(55.0, Math.min(520.0, targets.f0 * decl * stressBoost * qRise));
+            effTPos = ev.tp;
+            effTDiam = ev.td;
+            effTipPos = ev.tip;
+            effTipDiam = ev.tipd;
+            effLip = ev.lip;
+            effVelum = ev.vel;
+            effBreath = Math.min(0.48, targets.breathiness + (ev.breathBoost || 0.0));
+            effVoicing = ev.v;
+            effGain = ev.g;
+            effWhisper = ev.whisper ? 1.0 : 0.0;
+            stiff = Math.max(stiff, 16.5);
+            ttsState.currentLabel = ev.whisper ? `[whisper] /${ev.sym}/` : `/${ev.sym}/`;
+          }
+        } else if (micState.active) {
+          effF0 = micState.targetF0;
+          effGain = micState.gain;
+          effVoicing = micState.voicing;
+          effBreath = Math.min(0.48, targets.breathiness + micState.breathBoost);
+          if (!isDragging && micState.hasFormants) {
+            effTPos = micState.tonguePos;
+            effTDiam = micState.tongueDiam;
+            effLip = micState.lipOpen;
+          }
+          stiff = Math.max(stiff, 15.0);
+        }
+
         // Sub-step critically damped springs smoothly (4 substeps per audio block)
         const subSteps = 4;
         const subDt = dtBlock / subSteps;
-        const stiff = targets.stiffnessHz;
 
         let curF0 = springs.f0.pos;
         let curLen = springs.tractLength.pos;
         let curPharynx = springs.pharynxRatio.pos;
         let curTPos = springs.tonguePos.pos;
         let curTDiam = springs.tongueDiam.pos;
+        let curTipPos = springs.tipPos.pos;
+        let curTipDiam = springs.tipDiam.pos;
         let curLip = springs.lipOpen.pos;
         let curVelum = springs.velum.pos;
         let curBreath = springs.breathiness.pos;
         let curDamp = springs.wallDamping.pos;
+        let curVoicing = springs.voicing.pos;
+        let curGain = springs.voiceGain.pos;
+        let curWhisper = springs.whisper.pos;
 
         for (let s = 0; s < subSteps; s++) {
-          curF0 = springs.f0.step(targets.f0, stiff * 0.9, subDt);
-          curLen = springs.tractLength.step(targets.tractLength, stiff * 0.7, subDt);
-          curPharynx = springs.pharynxRatio.step(targets.pharynxRatio, stiff * 0.7, subDt);
-          curTPos = springs.tonguePos.step(targets.tonguePos, stiff * 0.85, subDt);
-          curTDiam = Math.max(0.08, springs.tongueDiam.step(targets.tongueDiam, stiff * 0.85, subDt));
-          curLip = Math.max(0.03, springs.lipOpen.step(targets.lipOpen, stiff * 1.15, subDt));
-          curVelum = Math.max(0.0, Math.min(1.0, springs.velum.step(targets.velum, stiff * 0.75, subDt)));
-          curBreath = Math.max(0.0, Math.min(0.5, springs.breathiness.step(targets.breathiness, stiff, subDt)));
-          curDamp = Math.max(0.002, Math.min(0.08, springs.wallDamping.step(targets.wallDamping, stiff, subDt)));
+          curF0 = springs.f0.step(effF0, stiff * 0.95, subDt);
+          curLen = springs.tractLength.step(targets.tractLength, targets.stiffnessHz * 0.7, subDt);
+          curPharynx = springs.pharynxRatio.step(targets.pharynxRatio, targets.stiffnessHz * 0.7, subDt);
+          curTPos = springs.tonguePos.step(effTPos, stiff * 0.9, subDt);
+          curTDiam = Math.max(0.06, springs.tongueDiam.step(effTDiam, stiff * 0.9, subDt));
+          curTipPos = springs.tipPos.step(effTipPos, stiff * 1.15, subDt);
+          curTipDiam = Math.max(0.04, springs.tipDiam.step(effTipDiam, stiff * 1.25, subDt));
+          curLip = Math.max(0.03, springs.lipOpen.step(effLip, stiff * 1.15, subDt));
+          curVelum = Math.max(0.0, Math.min(1.0, springs.velum.step(effVelum, stiff * 0.85, subDt)));
+          curBreath = Math.max(0.0, Math.min(0.55, springs.breathiness.step(effBreath, stiff, subDt)));
+          curDamp = Math.max(0.002, Math.min(0.08, springs.wallDamping.step(targets.wallDamping, targets.stiffnessHz, subDt)));
+          curVoicing = Math.max(0.0, Math.min(1.0, springs.voicing.step(effVoicing, stiff * 1.4, subDt)));
+          curGain = Math.max(0.0, Math.min(1.2, springs.voiceGain.step(effGain, stiff * 1.6, subDt)));
+          curWhisper = Math.max(0.0, Math.min(1.0, springs.whisper.step(effWhisper, stiff * 1.2, subDt)));
         }
 
+        const prevTractLen = waveguide.tractLen;
         const tractLen = computeTractSegments(curLen, sr);
+        if (tractLen < prevTractLen) {
+          for (let seg = tractLen; seg < prevTractLen; seg++) {
+            waveguide.fwd[seg] = 0.0;
+            waveguide.bwd[seg] = 0.0;
+          }
+        }
         waveguide.tractLen = tractLen;
         waveguide.velumIndex = Math.max(4, Math.min(tractLen - 4, Math.floor(tractLen * curPharynx)));
 
-        updateTractAreas(curTPos, curTDiam, curLip, curPharynx, tractLen);
+        updateTractAreas(curTPos, curTDiam, curLip, curPharynx, tractLen, curTipPos, curTipDiam);
 
         const damp = Math.max(0.85, Math.min(0.998, 1.0 - curDamp));
         const velum = waveguide.velumIndex;
-        const aPharynx = Math.max(1e-4, waveguide.areas[velum]);
-        const aOral = Math.max(1e-4, waveguide.areas[velum + 1]);
+        const areas = waveguide.areas;
+        const refl = waveguide.refl;
+        for (let seg = 0; seg < tractLen - 1; seg++) {
+          const aL = Math.max(1e-4, areas[seg]);
+          const aR = Math.max(1e-4, areas[seg + 1]);
+          refl[seg] = (aL - aR) / (aL + aR);
+        }
+
+        const aPharynx = Math.max(1e-4, areas[velum]);
+        const aOral = Math.max(1e-4, areas[velum + 1]);
         const aNasalPort = Math.max(1e-4, curVelum * waveguide.nasalAreas[0]);
         const aSum = aPharynx + aOral + aNasalPort;
         const alphaP = (2.0 * aPharynx) / aSum;
         const alphaO = (2.0 * aOral) / aSum;
         const alphaN = (2.0 * aNasalPort) / aSum;
 
+        // Lightweight aeroacoustic frication at tight oral constrictions (e.g. /s, sh, f, t/)
+        let turbSeg = -1;
+        let turbAmp = 0.0;
+        if (waveguide.minDiam < 0.52 && curGain > 0.05 && (ttsState.active || micState.active)) {
+          turbSeg = waveguide.minSeg;
+          const tightness = Math.max(0.0, Math.min(1.0, (0.52 - waveguide.minDiam) / 0.42));
+          const unvoicedBoost = 0.35 + 0.65 * (1.0 - curVoicing);
+          turbAmp = tightness * unvoicedBoost * curGain * 0.16;
+        }
+
         const fwd = waveguide.fwd;
         const bwd = waveguide.bwd;
         const nextFwd = waveguide.nextFwd;
         const nextBwd = waveguide.nextBwd;
-        const areas = waveguide.areas;
         const nFwd = waveguide.nasalFwd;
         const nBwd = waveguide.nasalBwd;
         const nextNFwd = waveguide.nextNasalFwd;
         const nextNBwd = waveguide.nextNasalBwd;
-        const nAreas = waveguide.nasalAreas;
+        const nRefl = waveguide.nasalRefl;
 
         const envTarget = isAudioRunning ? 1.0 : 0.0;
+        const voiceWeight = curVoicing * (1.0 - curWhisper);
+        const noiseWeight = Math.min(1.0, curBreath + curWhisper * 0.42 + (1.0 - curVoicing) * 0.24);
 
         for (let i = 0; i < nSamples; i++) {
           // Smooth master fade envelope
@@ -806,69 +1246,79 @@
           const dFlow = (flow - waveguide.prevGlottal) * (sr / 44100.0) * 2.2;
           waveguide.prevGlottal = flow;
 
-          // Pitch-synchronous aspiration noise modulated by glottal opening
+          // Pitch-synchronous aspiration noise (and whisper / unvoiced breathiness)
           const white = nextWhite();
           waveguide.aspLp = 0.62 * waveguide.aspLp + 0.38 * white;
-          const aspMod = 0.25 + 0.75 * flow;
-          const aspiration = (white - waveguide.aspLp * 0.45) * curBreath * aspMod * 0.32;
+          const aspMod = 0.25 + 0.75 * (flow * voiceWeight + (1.0 - voiceWeight));
+          const aspiration = (white - waveguide.aspLp * 0.45) * noiseWeight * aspMod * 0.36;
 
-          const glottalExc = (dFlow * (1.0 + pink * 0.02) + aspiration) * 0.55;
+          const glottalExc = (dFlow * voiceWeight * (1.0 + pink * 0.02) + aspiration) * 0.55 * curGain;
+          const turbNoise = turbAmp > 0.0 ? (white - waveguide.aspLp * 0.65) * turbAmp : 0.0;
 
-          // Glottal boundary reflection
-          nextFwd[0] = glottalExc + bwd[0] * 0.75;
+          // 2 internal Kelly-Lochbaum propagation sub-steps per WebAudio sample
+          // (dt_step = 1 / (2 * fs) -> 44 segments ~= 17.5 cm at 44.1 kHz, 48 at 48 kHz)
+          let lipAccum = 0.0;
+          let nostrilAccum = 0.0;
+          for (let sub = 0; sub < SUBSTEPS_PER_SAMPLE; sub++) {
+            // Glottal boundary reflection
+            nextFwd[0] = glottalExc + bwd[0] * 0.75;
 
-          // 2-port Kelly-Lochbaum scattering along main tract
-          for (let seg = 0; seg < tractLen - 1; seg++) {
-            if (seg === velum) continue;
-            const aL = Math.max(1e-4, areas[seg]);
-            const aR = Math.max(1e-4, areas[seg + 1]);
-            const refl = (aL - aR) / (aL + aR);
-            const fW = fwd[seg];
-            const bW = bwd[seg + 1];
-            const scatter = refl * (fW - bW);
-            nextFwd[seg + 1] = (fW + scatter) * damp;
-            nextBwd[seg] = (bW + scatter) * damp;
+            // 2-port Kelly-Lochbaum scattering along main tract
+            for (let seg = 0; seg < tractLen - 1; seg++) {
+              if (seg === velum) continue;
+              const fW = fwd[seg];
+              const bW = bwd[seg + 1];
+              const scatter = refl[seg] * (fW - bW);
+              nextFwd[seg + 1] = (fW + scatter) * damp;
+              nextBwd[seg] = (bW + scatter) * damp;
+            }
+
+            // Inject broadband constriction turbulence for fricatives / releases
+            if (turbSeg >= 0 && turbSeg !== velum && turbSeg < tractLen - 1) {
+              const tSign = sub === 0 ? turbNoise : -turbNoise * 0.85;
+              nextFwd[turbSeg + 1] += tSign * damp;
+              nextBwd[turbSeg] -= tSign * damp;
+            }
+
+            // 3-port velopharyngeal junction
+            const fPh = fwd[velum];
+            const bOr = bwd[velum + 1];
+            const bNa = nBwd[0];
+            const jP = alphaP * fPh + alphaO * bOr + alphaN * bNa;
+            nextBwd[velum] = (jP - fPh) * damp;
+            nextFwd[velum + 1] = (jP - bOr) * damp;
+            nextNFwd[0] = (jP - bNa) * damp;
+
+            // 2-port scattering along nasal branch
+            for (let ns = 0; ns < NASAL_LEN - 1; ns++) {
+              const fW = nFwd[ns];
+              const bW = nBwd[ns + 1];
+              const scatter = nRefl[ns] * (fW - bW);
+              nextNFwd[ns + 1] = (fW + scatter) * damp;
+              nextNBwd[ns] = (bW + scatter) * damp;
+            }
+
+            // Open-end lip & nostril reflections
+            const lipOut = fwd[tractLen - 1];
+            const nostrilOut = nFwd[NASAL_LEN - 1];
+            nextBwd[tractLen - 1] = lipOut * -0.82;
+            nextNBwd[NASAL_LEN - 1] = nostrilOut * -0.85;
+            lipAccum += lipOut;
+            nostrilAccum += nostrilOut;
+
+            // Commit next -> current
+            for (let seg = 0; seg < tractLen; seg++) {
+              fwd[seg] = nextFwd[seg];
+              bwd[seg] = nextBwd[seg];
+            }
+            for (let ns = 0; ns < NASAL_LEN; ns++) {
+              nFwd[ns] = nextNFwd[ns];
+              nBwd[ns] = nextNBwd[ns];
+            }
           }
 
-          // 3-port velopharyngeal junction
-          const fPh = fwd[velum];
-          const bOr = bwd[velum + 1];
-          const bNa = nBwd[0];
-          const jP = alphaP * fPh + alphaO * bOr + alphaN * bNa;
-          nextBwd[velum] = (jP - fPh) * damp;
-          nextFwd[velum + 1] = (jP - bOr) * damp;
-          nextNFwd[0] = (jP - bNa) * damp;
-
-          // 2-port scattering along nasal branch
-          for (let ns = 0; ns < NASAL_LEN - 1; ns++) {
-            const aL = nAreas[ns];
-            const aR = nAreas[ns + 1];
-            const refl = (aL - aR) / (aL + aR);
-            const fW = nFwd[ns];
-            const bW = nBwd[ns + 1];
-            const scatter = refl * (fW - bW);
-            nextNFwd[ns + 1] = (fW + scatter) * damp;
-            nextNBwd[ns] = (bW + scatter) * damp;
-          }
-
-          // Open-end lip & nostril reflections
-          const lipOut = fwd[tractLen - 1];
-          const nostrilOut = nFwd[NASAL_LEN - 1];
-          nextBwd[tractLen - 1] = lipOut * -0.82;
-          nextNBwd[NASAL_LEN - 1] = nostrilOut * -0.85;
-
-          // Commit next -> current
-          for (let seg = 0; seg < tractLen; seg++) {
-            fwd[seg] = nextFwd[seg];
-            bwd[seg] = nextBwd[seg];
-          }
-          for (let ns = 0; ns < NASAL_LEN; ns++) {
-            nFwd[ns] = nextNFwd[ns];
-            nBwd[ns] = nextNBwd[ns];
-          }
-
-          // One-pole radiation filter + DC blocker
-          const rawRad = lipOut * 0.85 + nostrilOut * 0.65;
+          // Average the 2 sub-steps, then apply one-pole radiation filter + DC blocker
+          const rawRad = (lipAccum * 0.5) * 0.85 + (nostrilAccum * 0.5) * 0.65;
           const rad = rawRad - 0.92 * waveguide.prevRad;
           waveguide.prevRad = rawRad;
 
@@ -896,6 +1346,335 @@
         }
       }
 
+      // --- Shared Zero-Dependency DSP Helpers (YIN, LPC, FFT Centroid) ---
+      const LPC_TARGET_SR = 11025.0;
+      const yinDiffBuf = new Float32Array(512);
+      const yinCmndBuf = new Float32Array(512);
+      const lpcWinBuf = new Float32Array(1024);
+      const lpcR = new Float32Array(13);
+      const lpcA = new Float32Array(13);
+      const lpcAPrev = new Float32Array(13);
+      const lpcSpec = new Float32Array(160);
+      let lpcCosTable = null;
+      let lpcSinTable = null;
+      let lpcTableSr = 0;
+
+      function ensureLpcTrigTables(sr) {
+        if (Math.abs(lpcTableSr - sr) < 0.5 && lpcCosTable) return;
+        const bins = 160; // 200..4200 Hz in 25 Hz steps
+        lpcCosTable = new Float32Array(bins * 12);
+        lpcSinTable = new Float32Array(bins * 12);
+        const tau = 2.0 * Math.PI;
+        for (let b = 0; b < bins; b++) {
+          const omega = (tau * (200.0 + b * 25.0)) / sr;
+          const base = b * 12;
+          for (let k = 1; k <= 12; k++) {
+            const ang = omega * k;
+            lpcCosTable[base + k - 1] = Math.cos(ang);
+            lpcSinTable[base + k - 1] = Math.sin(ang);
+          }
+        }
+        lpcTableSr = sr;
+      }
+
+      function computeRms(buf, start, len) {
+        if (len <= 0) return 0.0;
+        let sum = 0.0;
+        const end = start + len;
+        for (let i = start; i < end; i++) {
+          const s = buf[i];
+          sum += s * s;
+        }
+        return Math.sqrt(sum / len);
+      }
+
+      function median(arr) {
+        if (!arr || arr.length === 0) return null;
+        const sorted = Float32Array.from(arr);
+        sorted.sort();
+        const mid = sorted.length >> 1;
+        return (sorted.length & 1) === 0 ? 0.5 * (sorted[mid - 1] + sorted[mid]) : sorted[mid];
+      }
+
+      function downsampleBoxcar(samples, srcLen, srcSr, targetSr, outBuf) {
+        if (srcSr <= targetSr * 1.05) {
+          const len = outBuf ? Math.min(srcLen, outBuf.length) : srcLen;
+          const data = outBuf || new Float32Array(len);
+          for (let i = 0; i < len; i++) data[i] = samples[i];
+          return { data, len, sr: srcSr };
+        }
+        const ratio = srcSr / targetSr;
+        const win = Math.max(1, Math.ceil(ratio));
+        const rawOutLen = Math.floor(srcLen / ratio);
+        const len = outBuf ? Math.min(rawOutLen, outBuf.length) : rawOutLen;
+        const data = outBuf || new Float32Array(len);
+        for (let i = 0; i < len; i++) {
+          const start = Math.floor(i * ratio);
+          const end = Math.min(srcLen, start + win);
+          let sum = 0.0;
+          for (let j = start; j < end; j++) sum += samples[j];
+          data[i] = sum / Math.max(1, end - start);
+        }
+        return { data, len, sr: targetSr };
+      }
+
+      // YIN cumulative mean normalized difference pitch estimator (mirrors clone.rs)
+      function estimatePitchYin(frame, frameLen, sr, minF0, maxF0, threshold = 0.22) {
+        const half = frameLen >> 1;
+        const minLag = Math.max(2, Math.floor(sr / maxF0));
+        const maxLag = Math.min(half - 2, yinDiffBuf.length - 1, Math.ceil(sr / minF0));
+        if (minLag >= maxLag) return null;
+
+        for (let tau = 1; tau <= maxLag; tau++) {
+          let sum = 0.0;
+          for (let j = 0; j < half; j++) {
+            const d = frame[j] - frame[j + tau];
+            sum += d * d;
+          }
+          yinDiffBuf[tau] = sum;
+        }
+
+        yinCmndBuf[0] = 1.0;
+        let running = 0.0;
+        for (let tau = 1; tau <= maxLag; tau++) {
+          running += yinDiffBuf[tau];
+          yinCmndBuf[tau] = running > 1e-12 ? (yinDiffBuf[tau] * tau) / running : 1.0;
+        }
+
+        let tau = -1;
+        for (let t = minLag; t < maxLag; t++) {
+          if (yinCmndBuf[t] < threshold && yinCmndBuf[t] <= yinCmndBuf[t - 1] && yinCmndBuf[t] <= yinCmndBuf[t + 1]) {
+            tau = t;
+            break;
+          }
+        }
+        if (tau < 0) {
+          let minIdx = minLag;
+          let minVal = yinCmndBuf[minLag];
+          for (let t = minLag + 1; t <= maxLag; t++) {
+            if (yinCmndBuf[t] < minVal) {
+              minVal = yinCmndBuf[t];
+              minIdx = t;
+            }
+          }
+          if (minVal >= 0.35) return null;
+          tau = minIdx;
+        }
+
+        let refined = tau;
+        if (tau > 1 && tau < maxLag) {
+          const s0 = yinCmndBuf[tau - 1];
+          const s1 = yinCmndBuf[tau];
+          const s2 = yinCmndBuf[tau + 1];
+          const denom = 2.0 * (2.0 * s1 - s2 - s0);
+          if (Math.abs(denom) > 1e-9) refined = tau + (s2 - s0) / denom;
+        }
+        if (refined <= 0.0) return null;
+        return { f0: sr / refined, aperiodicity: yinCmndBuf[tau] };
+      }
+
+      // 12th-order autocorrelation LPC (Levinson-Durbin) formant estimator
+      function estimateFormantsLpc(frame, frameLen, sr) {
+        const order = 12;
+        const n = Math.min(frameLen, lpcWinBuf.length);
+        if (n <= order + 4) return null;
+
+        const nM1 = n - 1;
+        const tau = 2.0 * Math.PI;
+        for (let i = 0; i < n; i++) {
+          const pre = i === 0 ? frame[0] : frame[i] - 0.97 * frame[i - 1];
+          const win = 0.54 - 0.46 * Math.cos((tau * i) / nM1);
+          lpcWinBuf[i] = pre * win;
+        }
+
+        for (let lag = 0; lag <= order; lag++) {
+          let sum = 0.0;
+          const lim = n - lag;
+          for (let i = 0; i < lim; i++) sum += lpcWinBuf[i] * lpcWinBuf[i + lag];
+          lpcR[lag] = sum;
+        }
+        if (lpcR[0] < 1e-9) return null;
+
+        lpcA.fill(0.0);
+        lpcAPrev.fill(0.0);
+        let err = lpcR[0];
+        for (let m = 1; m <= order; m++) {
+          let acc = lpcR[m];
+          for (let j = 1; j < m; j++) acc += lpcAPrev[j] * lpcR[m - j];
+          const k = -acc / Math.max(1e-12, err);
+          if (Math.abs(k) >= 0.999) return null;
+          lpcA[m] = k;
+          for (let j = 1; j < m; j++) lpcA[j] = lpcAPrev[j] + k * lpcAPrev[m - j];
+          err *= 1.0 - k * k;
+          if (err <= 1e-12) return null;
+          for (let j = 1; j <= m; j++) lpcAPrev[j] = lpcA[j];
+        }
+
+        ensureLpcTrigTables(sr);
+        const bins = 160;
+        for (let b = 0; b < bins; b++) {
+          let re = 1.0;
+          let im = 0.0;
+          const base = b * 12;
+          for (let k = 0; k < 12; k++) {
+            const ak = lpcA[k + 1];
+            re += ak * lpcCosTable[base + k];
+            im -= ak * lpcSinTable[base + k];
+          }
+          lpcSpec[b] = 1.0 / Math.max(1e-12, re * re + im * im);
+        }
+
+        const peaks = [];
+        for (let b = 1; b < bins - 1; b++) {
+          if (lpcSpec[b] > lpcSpec[b - 1] && lpcSpec[b] > lpcSpec[b + 1]) {
+            peaks.push(200.0 + b * 25.0);
+            if (peaks.length === 3) break;
+          }
+        }
+        return peaks.length >= 3 ? peaks : null;
+      }
+
+      // Map (F1, F2) formants to smooth vocal-tract posture (mirrors convert.rs)
+      function formantsToPosture(f1, f2) {
+        const f1Norm = Math.max(0.0, Math.min(1.0, (f1 - 260.0) / 540.0));
+        const f2Norm = Math.max(0.0, Math.min(1.0, (f2 - 800.0) / 1600.0));
+        const tonguePos = Math.max(0.28, Math.min(0.74, 0.30 + 0.40 * f2Norm));
+        const closeness = 1.0 - f1Norm;
+        const extremity = Math.max(Math.abs(f2Norm - 0.5) * 2.0, closeness * 0.8);
+        const tongueDiam = Math.max(0.55, Math.min(2.40, 2.2 - 1.45 * extremity));
+        const rounding = (1.0 - f2Norm) * (1.0 - 0.7 * f1Norm);
+        const lipOpen = Math.max(0.65, Math.min(2.90, 2.0 + 0.85 * f1Norm - 1.35 * rounding));
+        return { tonguePos, tongueDiam, lipOpen };
+      }
+
+      // 256-point radix-2 FFT spectral centroid (Hz) over [150, 4800] Hz
+      const fftRe = new Float32Array(256);
+      const fftIm = new Float32Array(256);
+      const hann256 = new Float32Array(256);
+      for (let i = 0; i < 256; i++) {
+        hann256[i] = 0.5 * (1.0 - Math.cos((2.0 * Math.PI * i) / 255));
+      }
+
+      function computeSpectralCentroid256(frame, offset, sr) {
+        const N = 256;
+        for (let i = 0; i < N; i++) {
+          fftRe[i] = frame[offset + i] * hann256[i];
+          fftIm[i] = 0.0;
+        }
+        // Bit-reversal permutation
+        for (let i = 1, j = 0; i < N; i++) {
+          let bit = N >> 1;
+          for (; j & bit; bit >>= 1) j ^= bit;
+          j ^= bit;
+          if (i < j) {
+            const tr = fftRe[i]; fftRe[i] = fftRe[j]; fftRe[j] = tr;
+            const ti = fftIm[i]; fftIm[i] = fftIm[j]; fftIm[j] = ti;
+          }
+        }
+        for (let len = 2; len <= N; len <<= 1) {
+          const ang = (-2.0 * Math.PI) / len;
+          const wLenR = Math.cos(ang);
+          const wLenI = Math.sin(ang);
+          const half = len >> 1;
+          for (let i = 0; i < N; i += len) {
+            let wR = 1.0;
+            let wI = 0.0;
+            for (let j = 0; j < half; j++) {
+              const uR = fftRe[i + j];
+              const uI = fftIm[i + j];
+              const vR = fftRe[i + j + half] * wR - fftIm[i + j + half] * wI;
+              const vI = fftRe[i + j + half] * wI + fftIm[i + j + half] * wR;
+              fftRe[i + j] = uR + vR;
+              fftIm[i + j] = uI + vI;
+              fftRe[i + j + half] = uR - vR;
+              fftIm[i + j + half] = uI - vI;
+              const nwR = wR * wLenR - wI * wLenI;
+              wI = wR * wLenI + wI * wLenR;
+              wR = nwR;
+            }
+          }
+        }
+        const binHz = sr / N;
+        const lo = Math.max(1, Math.floor(150.0 / binHz));
+        const hi = Math.min((N >> 1) - 1, Math.ceil(4800.0 / binHz));
+        let num = 0.0;
+        let den = 0.0;
+        for (let b = lo; b <= hi; b++) {
+          const mag = Math.hypot(fftRe[b], fftIm[b]);
+          num += b * binHz * mag;
+          den += mag;
+        }
+        return den > 1e-9 ? num / den : 1400.0;
+      }
+
+      // --- Live Microphone Ring Buffer & Real-Time Analyzer ---
+      const MIC_RING_SIZE = 4096;
+      const micRing = new Float32Array(MIC_RING_SIZE);
+      const micFrameBuf = new Float32Array(2048);
+      const micDsBuf = new Float32Array(600);
+      let micRingWrite = 0;
+      let micSamplesSinceAnalysis = 0;
+      let micStream = null;
+      let micSource = null;
+
+      function analyzeMicFrame() {
+        const sr = waveguide.sampleRate;
+        const winLen = Math.max(512, Math.min(2048, Math.round(sr * 0.040)));
+        let readPos = (micRingWrite - winLen + MIC_RING_SIZE) & (MIC_RING_SIZE - 1);
+        for (let i = 0; i < winLen; i++) {
+          micFrameBuf[i] = micRing[readPos];
+          readPos = (readPos + 1) & (MIC_RING_SIZE - 1);
+        }
+
+        const rms = computeRms(micFrameBuf, 0, winLen);
+        micState.rms = rms;
+        micState.peakRms = Math.max(rms, micState.peakRms * 0.994, 0.045);
+
+        const gate = 0.011;
+        if (rms < gate) {
+          micState.gain *= 0.62;
+          if (micState.gain < 0.005) micState.gain = 0.0;
+          micState.rawF0 = 0.0;
+          micState.voicing *= 0.72;
+          micState.breathBoost *= 0.72;
+          micState.hasFormants = false;
+          micState.targetF0 = micState.targetF0 * 0.85 + targets.f0 * 0.15;
+          return;
+        }
+
+        const normRms = Math.max(0.0, Math.min(1.0, (rms - gate) / Math.max(0.055, micState.peakRms - gate)));
+        micState.gain = micState.gain * 0.25 + Math.pow(normRms, 0.62) * 0.75;
+
+        const ds = downsampleBoxcar(micFrameBuf, winLen, sr, LPC_TARGET_SR, micDsBuf);
+        const pitch = estimatePitchYin(ds.data, ds.len, ds.sr, 65.0, 420.0, 0.22);
+        if (pitch) {
+          micState.f0Hist.push(pitch.f0);
+          if (micState.f0Hist.length > 48) micState.f0Hist.shift();
+          const baseline = micState.f0Hist.length >= 3 ? median(micState.f0Hist) : pitch.f0;
+          const relSemi = Math.max(-12.0, Math.min(12.0, 12.0 * Math.log2(pitch.f0 / Math.max(40.0, baseline))));
+          const transposed = Math.max(55.0, Math.min(520.0, targets.f0 * Math.pow(2.0, relSemi / 12.0)));
+          micState.targetF0 = micState.targetF0 * 0.25 + transposed * 0.75;
+          micState.rawF0 = pitch.f0;
+          micState.baselineF0 = baseline;
+          micState.voicing = Math.max(0.35, Math.min(1.0, 1.0 - pitch.aperiodicity * 1.1));
+          micState.breathBoost = 0.0;
+        } else {
+          micState.rawF0 = 0.0;
+          micState.voicing = 0.05;
+          micState.breathBoost = 0.34;
+          micState.targetF0 = micState.targetF0 * 0.85 + targets.f0 * 0.15;
+        }
+
+        const formants = estimateFormantsLpc(ds.data, ds.len, ds.sr);
+        if (formants) {
+          const posture = formantsToPosture(formants[0], formants[1]);
+          micState.tonguePos = micState.hasFormants ? (micState.tonguePos * 0.35 + posture.tonguePos * 0.65) : posture.tonguePos;
+          micState.tongueDiam = micState.hasFormants ? (micState.tongueDiam * 0.35 + posture.tongueDiam * 0.65) : posture.tongueDiam;
+          micState.lipOpen = micState.hasFormants ? (micState.lipOpen * 0.35 + posture.lipOpen * 0.65) : posture.lipOpen;
+          micState.hasFormants = true;
+        }
+      }
+
       // --- WebAudio lifecycle (ScriptProcessorNode for universal file:// support) ---
       let audioCtx = null;
       let scriptNode = null;
@@ -907,13 +1686,51 @@
       const statusDot = document.getElementById("statusDot");
       const statusText = document.getElementById("statusText");
 
+      const micToggleBtn = document.getElementById("micToggleBtn");
+      const micBtnLabel = document.getElementById("micBtnLabel");
+      const micStrip = document.getElementById("micStrip");
+      const micStatusMsg = document.getElementById("micStatusMsg");
+      const micMeterWrap = document.getElementById("micMeterWrap");
+      const micPitchReadout = document.getElementById("micPitchReadout");
+      const micMeterFill = document.getElementById("micMeterFill");
+
+      function ensureAudioEngine() {
+        if (!audioCtx) {
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          audioCtx = new AudioCtx();
+          waveguide.sampleRate = audioCtx.sampleRate;
+          document.getElementById("metSr").textContent = `${(audioCtx.sampleRate / 1000).toFixed(1)} kHz`;
+
+          scriptNode = audioCtx.createScriptProcessor(512, 1, 1);
+          scriptNode.onaudioprocess = (ev) => {
+            if (micState.active && ev.inputBuffer && ev.inputBuffer.numberOfChannels > 0) {
+              const inp = ev.inputBuffer.getChannelData(0);
+              for (let i = 0; i < inp.length; i++) {
+                micRing[micRingWrite] = inp[i];
+                micRingWrite = (micRingWrite + 1) & (MIC_RING_SIZE - 1);
+              }
+              micSamplesSinceAnalysis += inp.length;
+              if (micSamplesSinceAnalysis >= 1024) {
+                micSamplesSinceAnalysis = 0;
+                analyzeMicFrame();
+              }
+            }
+            const out = ev.outputBuffer.getChannelData(0);
+            processAudioBlock(out);
+          };
+          scriptNode.connect(audioCtx.destination);
+        }
+        return audioCtx;
+      }
+
       function updateAudioUI() {
         if (isAudioRunning) {
           audioToggleBtn.classList.add("running");
           audioBtnIcon.innerHTML = "&#9632;";
           audioBtnLabel.textContent = "Stop Audio";
           statusDot.classList.add("active");
-          statusText.textContent = `Live @ ${(waveguide.sampleRate / 1000).toFixed(1)} kHz`;
+          const modeTag = micState.active ? "Mic VC" : (ttsState.active ? "Speaking" : "Live");
+          statusText.textContent = `${modeTag} @ ${(waveguide.sampleRate / 1000).toFixed(1)} kHz`;
         } else {
           audioToggleBtn.classList.remove("running");
           audioBtnIcon.innerHTML = "&#9654;";
@@ -923,33 +1740,521 @@
         }
       }
 
-      function toggleAudio() {
-        if (!audioCtx) {
-          const AudioCtx = window.AudioContext || window.webkitAudioContext;
-          audioCtx = new AudioCtx();
-          waveguide.sampleRate = audioCtx.sampleRate;
-          document.getElementById("metSr").textContent = `${(audioCtx.sampleRate / 1000).toFixed(1)} kHz`;
+      function showMicStrip(mode, message) {
+        micStrip.className = `mic-strip visible ${mode}`;
+        micStatusMsg.textContent = message;
+        micMeterWrap.style.display = mode === "active" ? "inline-flex" : "none";
+      }
 
-          scriptNode = audioCtx.createScriptProcessor(512, 0, 1);
-          scriptNode.onaudioprocess = (ev) => {
-            const out = ev.outputBuffer.getChannelData(0);
-            processAudioBlock(out);
-          };
-          scriptNode.connect(audioCtx.destination);
+      function hideMicStrip() {
+        micStrip.className = "mic-strip";
+      }
+
+      function stopLiveMic(restoreAudio = true) {
+        micState.active = false;
+        micState.gain = 0.0;
+        micState.rms = 0.0;
+        micState.rawF0 = 0.0;
+        micState.hasFormants = false;
+        if (micSource) {
+          try { micSource.disconnect(); } catch (_) {}
+          micSource = null;
         }
+        if (micStream) {
+          micStream.getTracks().forEach((t) => t.stop());
+          micStream = null;
+        }
+        micToggleBtn.classList.remove("active");
+        micBtnLabel.textContent = "Live Mic";
+        hideMicStrip();
+        if (restoreAudio && !micState.wasAudioRunning && !ttsState.active) {
+          isAudioRunning = false;
+        }
+        updateAudioUI();
+      }
 
-        if (!isAudioRunning) {
-          if (audioCtx.state === "suspended") {
-            audioCtx.resume();
+      async function toggleLiveMic() {
+        if (micState.active) {
+          stopLiveMic(true);
+          return;
+        }
+        if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
+          showMicStrip(
+            "error",
+            "Live Mic is unavailable here — browsers restrict microphone access on file:// or insecure origins. Serve via http://localhost or HTTPS."
+          );
+          return;
+        }
+        try {
+          if (ttsState.active) stopTts(false);
+          const ctxAudio = ensureAudioEngine();
+          if (ctxAudio.state === "suspended") await ctxAudio.resume();
+
+          micToggleBtn.disabled = true;
+          micBtnLabel.textContent = "Connecting…";
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+
+          micStream = stream;
+          micSource = ctxAudio.createMediaStreamSource(stream);
+          micSource.connect(scriptNode);
+
+          micRing.fill(0.0);
+          micRingWrite = 0;
+          micSamplesSinceAnalysis = 0;
+          micState.f0Hist.length = 0;
+          micState.peakRms = 0.08;
+          micState.gain = 0.0;
+          micState.rawF0 = 0.0;
+          micState.baselineF0 = 0.0;
+          micState.targetF0 = targets.f0;
+          micState.hasFormants = false;
+          micState.wasAudioRunning = isAudioRunning;
+          micState.active = true;
+          isAudioRunning = true;
+
+          micToggleBtn.classList.add("active");
+          micBtnLabel.textContent = "Stop Mic";
+          showMicStrip("active", "Live Voice-to-Voice active — speak into your mic (use headphones to avoid feedback)");
+          updateAudioUI();
+        } catch (err) {
+          let msg = "Could not access microphone.";
+          if (err && (err.name === "NotAllowedError" || err.name === "PermissionDeniedError")) {
+            msg = "Microphone permission denied. Allow microphone access in your browser and try again.";
+          } else if (err && err.name === "NotFoundError") {
+            msg = "No microphone input device was found.";
+          } else if (err && err.name === "SecurityError") {
+            msg = "Microphone blocked by browser security policy (requires HTTPS or localhost, not file://).";
+          } else if (err && err.message) {
+            msg = `Microphone error: ${err.message}`;
           }
+          showMicStrip("error", msg);
+          micBtnLabel.textContent = "Live Mic";
+        } finally {
+          micToggleBtn.disabled = false;
+        }
+      }
+
+      micToggleBtn.addEventListener("click", toggleLiveMic);
+
+      function toggleAudio() {
+        ensureAudioEngine();
+        if (!isAudioRunning) {
+          if (audioCtx.state === "suspended") audioCtx.resume();
           isAudioRunning = true;
         } else {
+          if (micState.active) stopLiveMic(false);
+          if (ttsState.active) stopTts(false);
           isAudioRunning = false;
         }
         updateAudioUI();
       }
 
       audioToggleBtn.addEventListener("click", toggleAudio);
+
+      // --- WAV Voice File Cloner ---
+      const wavCloneInput = document.getElementById("wavCloneInput");
+      const cloneBadge = document.getElementById("cloneBadge");
+
+      function setCloneBadge(mode, text) {
+        cloneBadge.className = `clone-badge visible ${mode}`;
+        cloneBadge.textContent = text;
+      }
+
+      function analyzeWavSamples(samples, sampleRate) {
+        const sr = Math.max(8000, sampleRate);
+        // Analyze up to the first 15 seconds for responsive offline decoding
+        const maxLen = Math.min(samples.length, Math.floor(sr * 15.0));
+        const frameLen = Math.max(256, Math.min(2048, Math.round(sr * 0.032)));
+        const hopLen = Math.max(80, Math.round(sr * 0.015));
+        if (maxLen < frameLen) return null;
+
+        const frameRms = [];
+        let maxRms = 1e-6;
+        for (let pos = 0; pos + frameLen <= maxLen; pos += hopLen) {
+          const r = computeRms(samples, pos, frameLen);
+          frameRms.push(r);
+          if (r > maxRms) maxRms = r;
+        }
+        const vadThresh = maxRms * 0.12;
+
+        const ds = downsampleBoxcar(samples, maxLen, sr, LPC_TARGET_SR, null);
+        const dsFrameLen = Math.max(256, Math.min(1024, Math.round(ds.sr * 0.040)));
+        const dsHopLen = Math.max(32, Math.round(ds.sr * 0.015));
+
+        const f0Vals = [];
+        const harmVals = [];
+        const f3Vals = [];
+        const centroids = [];
+
+        for (let idx = 0; idx < frameRms.length; idx++) {
+          if (frameRms[idx] < vadThresh) continue;
+          const start = idx * dsHopLen;
+          if (start + dsFrameLen > ds.len) break;
+          const sub = ds.data.subarray(start, start + dsFrameLen);
+
+          const pitch = estimatePitchYin(sub, dsFrameLen, ds.sr, 60.0, 420.0, 0.22);
+          if (pitch) {
+            f0Vals.push(pitch.f0);
+            harmVals.push(Math.max(0.0, Math.min(1.0, 1.0 - pitch.aperiodicity)));
+          }
+          const formants = estimateFormantsLpc(sub, dsFrameLen, ds.sr);
+          if (formants) f3Vals.push(formants[2]);
+          if (dsFrameLen >= 256) centroids.push(computeSpectralCentroid256(sub, 0, ds.sr));
+        }
+
+        if (f0Vals.length === 0) return { voicedFrames: 0 };
+
+        const medF0 = median(f0Vals);
+        const meanHarm = harmVals.reduce((a, b) => a + b, 0) / Math.max(1, harmVals.length);
+        const medCentroid = median(centroids) || 1450.0;
+        const medF3 = median(f3Vals) || 2550.0;
+
+        const baseF0 = Math.max(65, Math.min(340, Math.round(medF0)));
+        const breathiness = Math.max(0.03, Math.min(0.38, (1.0 - meanHarm) * 0.45));
+
+        const tractFromF3 = (5.0 * C_SOUND_CM_S) / (4.0 * Math.max(1800.0, medF3));
+        const centroidTract = 17.5 * Math.pow(1450.0 / Math.max(700.0, Math.min(2800.0, medCentroid)), 0.28);
+        const pitchPriorTract = Math.max(13.5, Math.min(19.2, 17.5 * Math.pow(120.0 / Math.max(75.0, Math.min(280.0, medF0)), 0.24)));
+
+        const rawTract = f3Vals.length >= 4
+          ? (0.50 * tractFromF3 + 0.25 * centroidTract + 0.25 * pitchPriorTract)
+          : (0.55 * centroidTract + 0.45 * pitchPriorTract);
+        const tractLength = Math.round(Math.max(13.2, Math.min(19.5, rawTract)) * 10) / 10;
+        const pharynxRatio = Math.max(0.40, Math.min(0.54, 0.40 + ((tractLength - 13.5) / 6.0) * 0.12));
+
+        // Darker spectral centroid + higher breathiness -> slightly softer/higher wall damping
+        const warmthBias = Math.max(0.0, Math.min(0.008, ((1550.0 - medCentroid) / 1550.0) * 0.009));
+        const wallDamping = Math.round(Math.max(0.006, Math.min(0.040, 0.008 + breathiness * 0.038 + warmthBias)) * 1000) / 1000;
+
+        return {
+          voicedFrames: f0Vals.length,
+          baseF0,
+          tractLength,
+          pharynxRatio,
+          breathiness: Math.round(breathiness * 100) / 100,
+          wallDamping,
+          meanHarm,
+          medCentroid: Math.round(medCentroid)
+        };
+      }
+
+      wavCloneInput.addEventListener("change", async () => {
+        const file = wavCloneInput.files && wavCloneInput.files[0];
+        wavCloneInput.value = "";
+        if (!file) return;
+
+        setCloneBadge("busy", `Analyzing ${file.name}…`);
+        try {
+          const arrayBuf = await file.arrayBuffer();
+          const ctxAudio = ensureAudioEngine();
+          const decoded = await ctxAudio.decodeAudioData(arrayBuf.slice(0));
+
+          const chCount = decoded.numberOfChannels;
+          const length = decoded.length;
+          const mono = new Float32Array(length);
+          const invCh = 1.0 / Math.max(1, chCount);
+          for (let c = 0; c < chCount; c++) {
+            const ch = decoded.getChannelData(c);
+            for (let i = 0; i < length; i++) mono[i] += ch[i] * invCh;
+          }
+
+          setTimeout(() => {
+            const res = analyzeWavSamples(mono, decoded.sampleRate);
+            if (!res || res.voicedFrames === 0) {
+              setCloneBadge("error", `No voiced speech detected in "${file.name}". Try a clearer voice clip.`);
+              return;
+            }
+            targets.f0 = res.baseF0;
+            targets.tractLength = res.tractLength;
+            targets.pharynxRatio = res.pharynxRatio;
+            targets.breathiness = res.breathiness;
+            targets.wallDamping = res.wallDamping;
+            syncSlidersFromTargets();
+            document.querySelectorAll(".preset-btn").forEach((b) => b.classList.remove("active"));
+
+            const shortName = file.name.length > 22 ? `${file.name.slice(0, 19)}…` : file.name;
+            setCloneBadge(
+              "",
+              `Cloned ${shortName} · ${res.baseF0} Hz · ${res.tractLength.toFixed(1)} cm · breath ${res.breathiness.toFixed(2)} · damp ${res.wallDamping.toFixed(3)} (${res.voicedFrames} frames, centroid ${res.medCentroid} Hz)`
+            );
+          }, 16);
+        } catch (err) {
+          setCloneBadge("error", `Could not decode WAV: ${(err && err.message) || "unsupported format"}`);
+        }
+      });
+
+      // --- Quick Text-to-Speech (Compact English G2P + Sequencer) ---
+      // Mirrors glottis-core/src/text.rs & prosody.rs
+      const PHONEMES = {
+        sil: { tp: 0.45, td: 1.9, tip: 0.84, tipd: 2.5, lip: 1.8, vel: 0.0, v: 0.0, g: 0.0, dur: 0.12, vowel: false },
+        br:  { tp: 0.45, td: 2.5, tip: 0.84, tipd: 2.6, lip: 2.4, vel: 0.2, v: 0.0, g: 0.45, dur: 0.14, vowel: false, breathBoost: 0.35 },
+        ah:  { tp: 0.30, td: 0.90, tip: 0.82, tipd: 2.6, lip: 2.8, vel: 0.0, v: 1.0, g: 1.0, dur: 0.14, vowel: true },
+        ae:  { tp: 0.52, td: 1.40, tip: 0.82, tipd: 2.6, lip: 2.6, vel: 0.0, v: 1.0, g: 1.0, dur: 0.14, vowel: true },
+        ee:  { tp: 0.70, td: 0.62, tip: 0.84, tipd: 1.8, lip: 1.9, vel: 0.0, v: 1.0, g: 0.95, dur: 0.125, vowel: true },
+        ih:  { tp: 0.64, td: 1.05, tip: 0.82, tipd: 2.0, lip: 2.1, vel: 0.0, v: 1.0, g: 0.95, dur: 0.092, vowel: true },
+        eh:  { tp: 0.60, td: 1.35, tip: 0.82, tipd: 2.2, lip: 2.2, vel: 0.0, v: 1.0, g: 0.98, dur: 0.12, vowel: true },
+        uh:  { tp: 0.38, td: 1.55, tip: 0.82, tipd: 2.5, lip: 2.2, vel: 0.0, v: 1.0, g: 0.96, dur: 0.092, vowel: true },
+        oo:  { tp: 0.50, td: 0.74, tip: 0.82, tipd: 2.6, lip: 0.65, vel: 0.0, v: 1.0, g: 0.95, dur: 0.125, vowel: true },
+        uu:  { tp: 0.42, td: 1.15, tip: 0.82, tipd: 2.4, lip: 1.05, vel: 0.0, v: 1.0, g: 0.94, dur: 0.092, vowel: true },
+        oh:  { tp: 0.38, td: 1.12, tip: 0.82, tipd: 2.5, lip: 1.02, vel: 0.0, v: 1.0, g: 0.98, dur: 0.14, vowel: true },
+        aw:  { tp: 0.32, td: 1.10, tip: 0.82, tipd: 2.6, lip: 1.55, vel: 0.0, v: 1.0, g: 0.98, dur: 0.14, vowel: true },
+        er:  { tp: 0.54, td: 1.15, tip: 0.76, tipd: 1.0, lip: 1.45, vel: 0.0, v: 1.0, g: 0.95, dur: 0.13, vowel: true },
+        ax:  { tp: 0.46, td: 1.75, tip: 0.82, tipd: 2.4, lip: 1.9, vel: 0.0, v: 1.0, g: 0.88, dur: 0.072, vowel: true },
+        m:   { tp: 0.46, td: 2.1, tip: 0.82, tipd: 2.4, lip: 0.04, vel: 0.94, v: 1.0, g: 0.90, dur: 0.09, vowel: false },
+        n:   { tp: 0.50, td: 1.9, tip: 0.84, tipd: 0.05, lip: 1.8, vel: 0.94, v: 1.0, g: 0.90, dur: 0.088, vowel: false },
+        ng:  { tp: 0.46, td: 0.06, tip: 0.82, tipd: 2.4, lip: 1.9, vel: 0.94, v: 1.0, g: 0.88, dur: 0.09, vowel: false },
+        l:   { tp: 0.44, td: 1.7, tip: 0.85, tipd: 0.55, lip: 2.0, vel: 0.0, v: 1.0, g: 0.92, dur: 0.08, vowel: false },
+        r:   { tp: 0.52, td: 1.2, tip: 0.77, tipd: 0.78, lip: 1.25, vel: 0.0, v: 1.0, g: 0.92, dur: 0.08, vowel: false },
+        w:   { tp: 0.40, td: 0.85, tip: 0.82, tipd: 2.3, lip: 0.55, vel: 0.0, v: 1.0, g: 0.92, dur: 0.072, vowel: false },
+        y:   { tp: 0.70, td: 0.56, tip: 0.84, tipd: 1.3, lip: 2.0, vel: 0.0, v: 1.0, g: 0.92, dur: 0.072, vowel: false },
+        f:   { tp: 0.48, td: 2.0, tip: 0.82, tipd: 2.0, lip: 0.20, vel: 0.0, v: 0.0, g: 0.72, dur: 0.10, vowel: false, breathBoost: 0.28 },
+        v:   { tp: 0.48, td: 2.0, tip: 0.82, tipd: 2.0, lip: 0.26, vel: 0.0, v: 0.82, g: 0.85, dur: 0.082, vowel: false },
+        th:  { tp: 0.56, td: 1.8, tip: 0.89, tipd: 0.22, lip: 1.8, vel: 0.0, v: 0.0, g: 0.70, dur: 0.095, vowel: false, breathBoost: 0.25 },
+        dh:  { tp: 0.56, td: 1.8, tip: 0.89, tipd: 0.28, lip: 1.8, vel: 0.0, v: 0.82, g: 0.84, dur: 0.078, vowel: false },
+        s:   { tp: 0.62, td: 1.6, tip: 0.86, tipd: 0.20, lip: 1.6, vel: 0.0, v: 0.0, g: 0.82, dur: 0.105, vowel: false, breathBoost: 0.30 },
+        z:   { tp: 0.62, td: 1.6, tip: 0.86, tipd: 0.26, lip: 1.6, vel: 0.0, v: 0.82, g: 0.86, dur: 0.082, vowel: false },
+        sh:  { tp: 0.64, td: 1.2, tip: 0.80, tipd: 0.24, lip: 1.15, vel: 0.0, v: 0.0, g: 0.82, dur: 0.105, vowel: false, breathBoost: 0.30 },
+        zh:  { tp: 0.64, td: 1.2, tip: 0.80, tipd: 0.30, lip: 1.15, vel: 0.0, v: 0.82, g: 0.86, dur: 0.082, vowel: false },
+        h:   { tp: 0.45, td: 2.3, tip: 0.82, tipd: 2.4, lip: 2.1, vel: 0.0, v: 0.0, g: 0.72, dur: 0.072, vowel: false, breathBoost: 0.42 },
+        p:   { tp: 0.45, td: 2.1, tip: 0.82, tipd: 2.4, lip: 0.04, vel: 0.0, v: 0.0, g: 0.25, dur: 0.058, vowel: false, burst: "lip" },
+        b:   { tp: 0.45, td: 2.1, tip: 0.82, tipd: 2.4, lip: 0.04, vel: 0.0, v: 0.78, g: 0.55, dur: 0.056, vowel: false },
+        t:   { tp: 0.55, td: 1.9, tip: 0.85, tipd: 0.05, lip: 1.8, vel: 0.0, v: 0.0, g: 0.25, dur: 0.058, vowel: false, burst: "tip" },
+        d:   { tp: 0.55, td: 1.9, tip: 0.85, tipd: 0.05, lip: 1.8, vel: 0.0, v: 0.78, g: 0.55, dur: 0.056, vowel: false },
+        k:   { tp: 0.48, td: 0.06, tip: 0.82, tipd: 2.4, lip: 1.9, vel: 0.0, v: 0.0, g: 0.25, dur: 0.060, vowel: false, burst: "vel" },
+        g:   { tp: 0.48, td: 0.06, tip: 0.82, tipd: 2.4, lip: 1.9, vel: 0.0, v: 0.78, g: 0.55, dur: 0.056, vowel: false }
+      };
+
+      const FUNCTION_WORDS = new Set([
+        "a", "an", "and", "are", "as", "at", "be", "but", "by", "can", "do", "for", "from", "had",
+        "has", "have", "he", "her", "him", "his", "i", "if", "in", "is", "it", "its", "me", "my",
+        "of", "on", "or", "our", "she", "so", "that", "the", "their", "them", "they", "this", "to",
+        "us", "was", "we", "were", "with", "you", "your"
+      ]);
+
+      const LEXICON = {
+        the: ["dh", "ax"], a: ["ax"], an: ["ae", "n"], and: ["ae", "n", "d"], are: ["ah", "r"],
+        be: ["b", "ee"], by: ["b", "ah", "ee"], can: ["k", "ae", "n"], clone: ["k", "l", "oh", "n"],
+        cloned: ["k", "l", "oh", "n", "d"], do: ["d", "oo"], for: ["f", "aw", "r"], from: ["f", "r", "uh", "m"],
+        glottis: ["g", "l", "ah", "t", "ih", "s"], good: ["g", "uu", "d"], have: ["h", "ae", "v"],
+        he: ["h", "ee"], hello: ["h", "eh", "l", "oh"], her: ["h", "er"], here: ["h", "ih", "r"],
+        hi: ["h", "ah", "ee"], his: ["h", "ih", "z"], how: ["h", "ah", "oo"], i: ["ah", "ee"],
+        in: ["ih", "n"], is: ["ih", "z"], it: ["ih", "t"], like: ["l", "ah", "ee", "k"],
+        me: ["m", "ee"], my: ["m", "ah", "ee"], name: ["n", "eh", "ee", "m"], no: ["n", "oh"],
+        not: ["n", "ah", "t"], of: ["uh", "v"], on: ["ah", "n"], one: ["w", "uh", "n"],
+        or: ["aw", "r"], our: ["ah", "oo", "er"], out: ["ah", "oo", "t"], physics: ["f", "ih", "z", "ih", "k", "s"],
+        rust: ["r", "uh", "s", "t"], say: ["s", "eh", "ee"], she: ["sh", "ee"], sing: ["s", "ih", "ng"],
+        so: ["s", "oh"], sound: ["s", "ah", "oo", "n", "d"], speak: ["s", "p", "ee", "k"],
+        speech: ["s", "p", "ee", "t", "sh"], test: ["t", "eh", "s", "t"], text: ["t", "eh", "k", "s", "t"],
+        that: ["dh", "ae", "t"], their: ["dh", "eh", "r"], there: ["dh", "eh", "r"], they: ["dh", "eh", "ee"],
+        this: ["dh", "ih", "s"], to: ["t", "oo"], too: ["t", "oo"], two: ["t", "oo"],
+        voice: ["v", "aw", "ee", "s"], vocal: ["v", "oh", "k", "ax", "l"], was: ["w", "uh", "z"],
+        we: ["w", "ee"], welcome: ["w", "eh", "l", "k", "uh", "m"], what: ["w", "uh", "t"],
+        where: ["w", "eh", "r"], whisper: ["w", "ih", "s", "p", "er"], who: ["h", "oo"],
+        why: ["w", "ah", "ee"], with: ["w", "ih", "th"], world: ["w", "er", "l", "d"],
+        yes: ["y", "eh", "s"], you: ["y", "oo"], your: ["y", "aw", "r"]
+      };
+
+      const DIGRAPHS = {
+        th: ["th"], sh: ["sh"], ch: ["t", "sh"], ph: ["f"], ng: ["ng"], wh: ["w"], ck: ["k"],
+        qu: ["k", "w"], ee: ["ee"], ea: ["ee"], oo: ["oo"], ai: ["eh", "ee"], ay: ["eh", "ee"],
+        oi: ["aw", "ee"], oy: ["aw", "ee"], ou: ["ah", "oo"], ow: ["ah", "oo"], oa: ["oh"],
+        au: ["aw"], aw: ["aw"], ar: ["ah", "r"], er: ["er"], ir: ["er"], ur: ["er"], or: ["aw", "r"]
+      };
+
+      function applyG2pRules(word) {
+        if (LEXICON[word]) return LEXICON[word].slice();
+        const out = [];
+        const len = word.length;
+        let i = 0;
+        while (i < len) {
+          const cur = word[i];
+          const next = i + 1 < len ? word[i + 1] : "";
+          const next2 = i + 2 < len ? word[i + 2] : "";
+          if (cur === "'") { i++; continue; }
+          if (cur === "e" && i + 1 === len && len > 2) { i++; continue; }
+          if (next) {
+            const pair = cur + next;
+            if (DIGRAPHS[pair]) {
+              out.push(...DIGRAPHS[pair]);
+              i += 2;
+              continue;
+            }
+          }
+          const silentE = Boolean(next) && next2 === "e" && i + 3 === len;
+          switch (cur) {
+            case "a": out.push(...(silentE ? ["eh", "ee"] : ["ae"])); break;
+            case "e": out.push(silentE ? "ee" : "eh"); break;
+            case "i": out.push(...(silentE ? ["ah", "ee"] : ["ih"])); break;
+            case "o": out.push(silentE ? "oh" : "ah"); break;
+            case "u": out.push(silentE ? "oo" : "uh"); break;
+            case "c": out.push((next === "e" || next === "i" || next === "y") ? "s" : "k"); break;
+            case "g": out.push(...((next === "e" || next === "i" || next === "y") ? ["d", "zh"] : ["g"])); break;
+            case "j": out.push("d", "zh"); break;
+            case "q": out.push("k"); break;
+            case "x": out.push("k", "s"); break;
+            case "y": out.push(i === 0 ? "y" : "ee"); break;
+            default:
+              out.push(PHONEMES[cur] ? cur : "ax");
+          }
+          if (next === cur && !"aeiou".includes(cur)) i += 2;
+          else i += 1;
+        }
+        return out.length > 0 ? out : ["ax"];
+      }
+
+      function parseTextToEvents(text) {
+        const trimmed = (text || "").trim();
+        if (!trimmed) return { events: [], totalDur: 0, isQuestion: false };
+        const isQuestion = trimmed.endsWith("?");
+
+        // Split tokens while keeping bracketed director tags separate even without spaces
+        const rawTokens = trimmed
+          .replace(/(\[[^\]]+\])/g, " $1 ")
+          .trim()
+          .split(/\s+/);
+
+        const events = [];
+        let t = 0.0;
+        let whisper = false;
+
+        function pushSym(sym, durOverride, stress, isWhisper) {
+          const p = PHONEMES[sym] || PHONEMES.ax;
+          const dur = durOverride != null ? durOverride : p.dur * (1.0 + stress * 0.22);
+          events.push({
+            sym,
+            tp: p.tp, td: p.td, tip: p.tip, tipd: p.tipd, lip: p.lip, vel: p.vel,
+            v: p.v, g: p.g, vowel: p.vowel, breathBoost: p.breathBoost || 0.0,
+            stress, whisper: isWhisper && p.g > 0, start: t, end: t + dur
+          });
+          t += dur;
+          // Brief aspiration release burst after voiceless plosives
+          if (p.burst) {
+            const bDur = 0.022;
+            events.push({
+              sym: `${sym}ʰ`,
+              tp: p.tp, td: p.burst === "vel" ? 0.42 : p.td,
+              tip: p.tip, tipd: p.burst === "tip" ? 0.40 : p.tipd,
+              lip: p.burst === "lip" ? 0.45 : p.lip,
+              vel: 0.0, v: 0.0, g: 0.72, vowel: false, breathBoost: 0.42,
+              stress: 0, whisper: false, start: t, end: t + bDur
+            });
+            t += bDur;
+          }
+        }
+
+        pushSym("br", 0.08, 0, false);
+
+        for (let idx = 0; idx < rawTokens.length; idx++) {
+          const tok = rawTokens[idx];
+          const low = tok.toLowerCase();
+          if (low === "[pause]") {
+            pushSym("sil", 0.32, 0, false);
+            continue;
+          }
+          const pauseMatch = low.match(/^\[pause:(\d+(?:\.\d+)?)ms\]$/);
+          if (pauseMatch) {
+            const sec = Math.max(0.02, Math.min(3.0, parseFloat(pauseMatch[1]) / 1000.0));
+            pushSym("sil", sec, 0, false);
+            continue;
+          }
+          if (low === "[whisper]") { whisper = true; continue; }
+          if (low === "[/whisper]") { whisper = false; continue; }
+          if (low === "[breath]") { pushSym("br", 0.14, 0, false); continue; }
+
+          const clean = low.replace(/[^a-z']/g, "");
+          const punctMatch = tok.match(/[.,!?;:]+$/);
+          const punct = punctMatch ? punctMatch[0][0] : "";
+
+          if (clean) {
+            const isFunc = FUNCTION_WORDS.has(clean);
+            const wordStress = isFunc ? 0.1 : 0.75;
+            const syms = applyG2pRules(clean);
+            let stressedFirst = false;
+            for (const sym of syms) {
+              const isV = Boolean(PHONEMES[sym] && PHONEMES[sym].vowel);
+              let st = wordStress * 0.25;
+              if (isV && !stressedFirst) {
+                st = wordStress;
+                stressedFirst = true;
+              } else if (isV) {
+                st = wordStress * 0.45;
+              }
+              pushSym(sym, null, st, whisper);
+            }
+          }
+
+          if (punct && idx + 1 < rawTokens.length) {
+            if (",;:".includes(punct)) pushSym("sil", 0.14, 0, false);
+            else if (".!?".includes(punct)) pushSym("sil", 0.22, 0, false);
+          }
+        }
+
+        pushSym("sil", 0.16, 0, false);
+        return { events, totalDur: t, isQuestion };
+      }
+
+      const ttsInput = document.getElementById("ttsInput");
+      const ttsSpeakBtn = document.getElementById("ttsSpeakBtn");
+      const ttsStatus = document.getElementById("ttsStatus");
+      const TTS_DEFAULT_HINT = "Supports [pause] & [whisper]…[/whisper]";
+
+      function updateTtsUI() {
+        if (ttsState.active) {
+          ttsSpeakBtn.classList.add("speaking");
+          ttsSpeakBtn.innerHTML = "&#9632; Stop";
+        } else {
+          ttsSpeakBtn.classList.remove("speaking");
+          ttsSpeakBtn.innerHTML = "&#9654; Speak";
+          ttsStatus.textContent = TTS_DEFAULT_HINT;
+        }
+      }
+
+      function stopTts(restoreAudio = true) {
+        ttsState.active = false;
+        ttsState.currentLabel = "";
+        ttsState.uiDirty = false;
+        if (restoreAudio && !ttsState.wasAudioRunning && !micState.active) {
+          isAudioRunning = false;
+        }
+        updateTtsUI();
+        updateAudioUI();
+      }
+
+      function startTts() {
+        if (ttsState.active) {
+          stopTts(true);
+          return;
+        }
+        const parsed = parseTextToEvents(ttsInput.value);
+        if (parsed.events.length === 0) return;
+
+        if (micState.active) stopLiveMic(false);
+        const ctxAudio = ensureAudioEngine();
+        if (ctxAudio.state === "suspended") ctxAudio.resume();
+
+        ttsState.wasAudioRunning = isAudioRunning;
+        ttsState.events = parsed.events;
+        ttsState.totalDur = parsed.totalDur;
+        ttsState.isQuestion = parsed.isQuestion;
+        ttsState.idx = 0;
+        ttsState.elapsed = 0.0;
+        ttsState.currentLabel = "";
+        ttsState.uiDirty = false;
+        ttsState.active = true;
+        isAudioRunning = true;
+
+        clearActiveVowel();
+        updateTtsUI();
+        updateAudioUI();
+      }
+
+      ttsSpeakBtn.addEventListener("click", startTts);
+      ttsInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          startTts();
+        }
+      });
 
       // --- UI controls & bindings ---
       const controls = {
@@ -992,6 +2297,7 @@
         if (!btn) return;
         const v = VOWELS[btn.dataset.vowel];
         if (!v) return;
+        if (ttsState.active) stopTts(false);
         targets.tonguePos = v.tonguePos;
         targets.tongueDiam = v.tongueDiam;
         targets.lipOpen = v.lipOpen;
@@ -1014,6 +2320,7 @@
         targets.wallDamping = p.wallDamping;
         targets.stiffnessHz = p.stiffnessHz;
         syncSlidersFromTargets();
+        cloneBadge.className = "clone-badge";
         document.querySelectorAll(".preset-btn").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
       });
@@ -1145,10 +2452,15 @@
           springs.pharynxRatio.step(targets.pharynxRatio, stiff * 0.7, dt);
           springs.tonguePos.step(targets.tonguePos, stiff * 0.85, dt);
           springs.tongueDiam.step(targets.tongueDiam, stiff * 0.85, dt);
+          springs.tipPos.step(0.84, stiff, dt);
+          springs.tipDiam.step(2.6, stiff, dt);
           springs.lipOpen.step(targets.lipOpen, stiff * 1.15, dt);
           springs.velum.step(targets.velum, stiff * 0.75, dt);
           springs.breathiness.step(targets.breathiness, stiff, dt);
           springs.wallDamping.step(targets.wallDamping, stiff, dt);
+          springs.voicing.step(1.0, stiff, dt);
+          springs.voiceGain.step(1.0, stiff, dt);
+          springs.whisper.step(0.0, stiff, dt);
 
           const len = computeTractSegments(springs.tractLength.pos, waveguide.sampleRate);
           waveguide.tractLen = len;
@@ -1158,13 +2470,33 @@
             Math.max(0.08, springs.tongueDiam.pos),
             Math.max(0.03, springs.lipOpen.pos),
             springs.pharynxRatio.pos,
-            len
+            len,
+            springs.tipPos.pos,
+            Math.max(0.04, springs.tipDiam.pos)
           );
           for (let i = 0; i < len; i++) waveguide.pressureVis[i] *= 0.88;
           for (let i = 0; i < NASAL_LEN; i++) waveguide.nasalPressureVis[i] *= 0.88;
         }
 
         document.getElementById("metSegments").textContent = `${waveguide.tractLen} + ${NASAL_LEN}`;
+
+        if (ttsState.uiDirty) {
+          ttsState.uiDirty = false;
+          updateTtsUI();
+          updateAudioUI();
+        } else if (ttsState.active && ttsState.currentLabel) {
+          ttsStatus.textContent = `Speaking ${ttsState.currentLabel}`;
+        }
+
+        if (micState.active) {
+          const pct = Math.max(0, Math.min(100, Math.round(micState.gain * 100)));
+          micMeterFill.style.width = `${pct}%`;
+          if (micState.rawF0 > 0) {
+            micPitchReadout.textContent = `F0: ${Math.round(micState.rawF0)} → ${Math.round(micState.targetF0)} Hz`;
+          } else {
+            micPitchReadout.textContent = `F0: — (base ${Math.round(targets.f0)} Hz)`;
+          }
+        }
 
         drawSagittalTract(now);
         drawOscilloscope();
@@ -1328,7 +2660,8 @@
         ctx.restore();
 
         // 5. Vibrating Glottis / Vocal Folds indicator at seg 0
-        const gPulse = isAudioRunning ? (0.5 + 0.5 * Math.sin(now * 0.055)) : 0.2;
+        const voiceActivity = Math.max(0, Math.min(1, springs.voiceGain.pos * springs.voicing.pos * (1.0 - springs.whisper.pos)));
+        const gPulse = isAudioRunning ? (0.15 + 0.85 * voiceActivity * (0.5 + 0.5 * Math.sin(now * 0.055))) : 0.2;
         const gx = (outerWall[0].x + innerWall[0].x) * 0.5;
         const gy = (outerWall[0].y + innerWall[0].y) * 0.5;
         ctx.save();

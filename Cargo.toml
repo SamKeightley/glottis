@@ -4,6 +4,7 @@ members = [
     "crates/glottis-core",
     "crates/glottis-gpu",
     "crates/glottis-cli",
+    "crates/glottis-wasm",
 ]
 
 [workspace.package]

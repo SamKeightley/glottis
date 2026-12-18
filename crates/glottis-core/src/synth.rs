@@ -131,7 +131,7 @@ impl Synthesizer {
                 dt,
             );
 
-            let radiated = tract.step(
+            let radiated = tract.step_audio(
                 glottal.excitation,
                 glottal.volume_velocity_cm3_s,
                 current_state.velum_open,
@@ -305,21 +305,41 @@ mod tests {
             [f1s[f1s.len() / 2], f2s[f2s.len() / 2], f3s[f3s.len() / 2]]
         };
 
-        let [a_f1, a_f2, _a_f3] = measure_vowel(Phoneme::Ah);
-        let [i_f1, i_f2, _i_f3] = measure_vowel(Phoneme::Ee);
-        let [u_f1, u_f2, _u_f3] = measure_vowel(Phoneme::Oo);
+        let [a_f1, a_f2, a_f3] = measure_vowel(Phoneme::Ah);
+        let [i_f1, i_f2, i_f3] = measure_vowel(Phoneme::Ee);
+        let [u_f1, u_f2, u_f3] = measure_vowel(Phoneme::Oo);
+        let summary = format!(
+            "[/a/: F1={a_f1:.1}, F2={a_f2:.1}, F3={a_f3:.1}; /i/: F1={i_f1:.1}, F2={i_f2:.1}, F3={i_f3:.1}; /u/: F1={u_f1:.1}, F2={u_f2:.1}, F3={u_f3:.1}]"
+        );
 
         assert!(
-            i_f2 > u_f2 + 150.0,
-            "expected /i/ F2 ({i_f2} Hz) to be well above /u/ F2 ({u_f2} Hz) [/a/: F1={a_f1}, F2={a_f2}; /i/: F1={i_f1}, F2={i_f2}; /u/: F1={u_f1}, F2={u_f2}]"
+            (450.0..=1100.0).contains(&a_f1),
+            "expected /a/ F1 ({a_f1:.1} Hz) in 450..=1100 Hz {summary}"
+        );
+        assert!(
+            (200.0..=600.0).contains(&i_f1),
+            "expected /i/ F1 ({i_f1:.1} Hz) in 200..=600 Hz {summary}"
+        );
+        assert!(
+            (200.0..=650.0).contains(&u_f1),
+            "expected /u/ F1 ({u_f1:.1} Hz) in 200..=650 Hz {summary}"
+        );
+        assert!(
+            (600.0..=1600.0).contains(&u_f2),
+            "expected /u/ F2 ({u_f2:.1} Hz) in 600..=1600 Hz {summary}"
+        );
+        assert!(
+            i_f2 > u_f2 + 300.0,
+            "expected /i/ F2 ({i_f2:.1} Hz) to be > /u/ F2 + 300 Hz ({:.1} Hz) {summary}",
+            u_f2 + 300.0
         );
         assert!(
             a_f1 > i_f1 + 50.0,
-            "expected /a/ F1 ({a_f1} Hz) to be above /i/ F1 ({i_f1} Hz) [/a/: F1={a_f1}, F2={a_f2}; /i/: F1={i_f1}, F2={i_f2}; /u/: F1={u_f1}, F2={u_f2}]"
+            "expected /a/ F1 ({a_f1:.1} Hz) to be above /i/ F1 ({i_f1:.1} Hz) {summary}"
         );
         assert!(
             a_f1 > u_f1 + 50.0,
-            "expected /a/ F1 ({a_f1} Hz) to be above /u/ F1 ({u_f1} Hz) [/a/: F1={a_f1}, F2={a_f2}; /i/: F1={i_f1}, F2={i_f2}; /u/: F1={u_f1}, F2={u_f2}]"
+            "expected /a/ F1 ({a_f1:.1} Hz) to be above /u/ F1 ({u_f1:.1} Hz) {summary}"
         );
     }
 }

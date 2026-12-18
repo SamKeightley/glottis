@@ -18,10 +18,11 @@ Instead of relying on large black-box neural networks, `glottis` models the **ph
 
 | Path | Purpose | External Dependencies |
 | :--- | :--- | :--- |
-| `crates/glottis-core` | Pure-Rust physical speech engine, speaker anatomy profiles, streaming synthesizer, prosody, and 16-bit/32-bit float WAV I/O | **None (0)** |
-| `crates/glottis-gpu` | `wgpu` compute shaders (WGSL) for 1D branched waveguide, 2D FDTD simulation, and GPU-batched anatomical voice fitting | `wgpu` |
-| `crates/glottis-cli` | Command-line synthesizer, voice cloner/converter, streamer, and benchmark runner | `glottis-core` (optional `glottis-gpu`) |
-| `web/index.html` | Offline interactive 2D sagittal vocal-tract studio (WebAudio Kelly–Lochbaum + spring-mass articulators) | **None (0)** |
+| `crates/glottis-core` | Pure-Rust physical speech engine, 2× oversampled waveguide, speaker anatomy profiles, streaming synth/converter, prosody, and 16-bit/32-bit float WAV I/O | **None (0)** |
+| `crates/glottis-gpu` | `wgpu` compute shaders (WGSL) for 1D branched waveguide, 2D FDTD simulation, and GPU-batched anatomical voice fitting | `wgpu` (optional) |
+| `crates/glottis-wasm` | WebAssembly (`wasm32-unknown-unknown`) safe Rust wrapper exposing `WasmEngine` | `glottis-core` (optional `wasm-bindgen`) |
+| `crates/glottis-cli` | Command-line synthesizer, voice cloner/converter, real-time PCM pipe streamer, and benchmark runner | `glottis-core` (optional `glottis-gpu`) |
+| `web/index.html` | Offline interactive 2D sagittal vocal-tract studio (live mic, WAV cloning, TTS, WebAudio Kelly–Lochbaum) | **None (0)** |
 
 ## Documentation
 
@@ -49,9 +50,15 @@ cargo run -p glottis-cli -- \
 
 # Stream-synthesize with live mid-utterance speaker anatomy morphing (male -> female)
 cargo run -p glottis-cli -- \
-  --stream-morph \
-  --text "My vocal tract smoothly transforms from one anatomy into another as I speak." \
+  --profile male \
+  --stream-morph female \
   --out morphed_stream.wav
+
+# Real-time streaming voice conversion via raw little-endian f32 mono PCM pipe (44.1 kHz)
+# (works with ffmpeg, sox, or any live microphone capture piped into stdin)
+cargo run --release -p glottis-cli -- \
+  --profile female \
+  --pipe-convert < mic_in.f32 > voice_out.f32
 
 # Run synthesis throughput & real-time factor (RTF) benchmark
 cargo run --release -p glottis-cli -- --benchmark
@@ -95,4 +102,6 @@ Open `web/index.html` directly in any modern browser (works completely offline o
 
 - **Live 2D Sagittal Cross-Section:** Visualizes the glottis, piriform fossa, pharynx, oral cavity, branching nasal cavity, and lips with real-time animated acoustic wave pressure glow and an output oscilloscope.
 - **Direct Manipulation & Presets:** Click or drag directly inside the vocal tract to shape the tongue, switch between `Neutral Male`, `Neutral Female`, and `Crisp Narrator` anatomies, or click `/a/`, `/e/`, `/i/`, `/o/`, `/u/`, `/m/` to glide articulators smoothly with critically damped spring physics.
-- **Real-Time WebAudio Physics:** Runs a 1D branched Kelly–Lochbaum waveguide with glottal pulse excitation, pitch-synchronous aspiration, and soft limiting directly in the browser.
+- **Live Microphone Voice-to-Voice (`Live Mic`):** Captures mic input via WebAudio, runs real-time YIN pitch + RMS + LPC formant tracking, and drives the physical waveguide live with the active or cloned anatomy.
+- **Browser WAV Voice Cloner & Text-to-Speech:** Load any local `.wav` file to automatically clone its pitch, tract length, breathiness, and wall damping, then type sentences (with `[pause]` and `[whisper]`) into the inline `Speak Text` box.
+- **Real-Time WebAudio Physics:** Runs a 2× oversampled 1D branched Kelly–Lochbaum waveguide (`44` segments = 17.5 cm, `500/1500/2510 Hz` uniform-tube resonances) with glottal pulse excitation, pitch-synchronous aspiration, and soft limiting directly in the browser.

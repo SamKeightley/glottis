@@ -4,14 +4,16 @@
 #![forbid(unsafe_code)]
 
 use std::env;
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
 use glottis_core::wav::{read_wav, write_wav_f32, write_wav_i16};
 use glottis_core::{
-    Phoneme, PhonemeEvent, SpeakerProfile, StreamingSynthesizer, SynthConfig, Synthesizer,
-    Utterance, clone_voice_from_samples, convert_voice, optimize_cloned_profile, text_to_utterance,
+    Phoneme, PhonemeEvent, SpeakerProfile, StreamingConverter, StreamingSynthesizer, SynthConfig,
+    Synthesizer, Utterance, clone_voice_from_samples, convert_voice, optimize_cloned_profile,
+    text_to_utterance,
 };
 
 const STREAM_CHUNK_SIZE: usize = 512;
@@ -35,6 +37,7 @@ impl WavFormat {
 enum RunMode {
     Synthesize,
     Convert(String),
+    PipeConvert,
     StreamMorph(String),
     Benchmark,
     Fdtd2d,
@@ -71,6 +74,7 @@ fn print_usage() {
     eprintln!("MODE:");
     eprintln!("  --text <sentence>           Synthesize English text (supports [stress], [whisper], [breath], [pause:200ms])");
     eprintln!("  --convert <source.wav>      Speech-to-speech: preserve source acting/prosody with target anatomy");
+    eprintln!("  --pipe-convert              Real-time streaming voice conversion: raw LE f32 mono PCM stdin -> stdout (44.1 kHz)");
     eprintln!("  --stream-morph <target>     Stream 512-sample chunks morphing live to male|female|narrator across /a e i o u/");
     eprintln!("  --benchmark                 Run CPU (and GPU when built with --features gpu) synthesis benchmarks");
     eprintln!("  --fdtd-2d                   Synthesize a 0.6s /a/ vowel via 2D GPU Yee FDTD (requires --features gpu)");
@@ -119,6 +123,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--save-profile" => cli.save_profile = Some(next_val("--save-profile")?),
             "--profile" => cli.profile_name = next_val("--profile")?,
             "--convert" => cli.mode = RunMode::Convert(next_val("--convert")?),
+            "--pipe-convert" => cli.mode = RunMode::PipeConvert,
             "--stream-morph" => cli.mode = RunMode::StreamMorph(next_val("--stream-morph")?),
             "--benchmark" => cli.mode = RunMode::Benchmark,
             "--fdtd-2d" => cli.mode = RunMode::Fdtd2d,
@@ -581,6 +586,49 @@ fn run_fdtd_2d(_profile: &SpeakerProfile, _config: SynthConfig) -> Result<Vec<f3
     ))
 }
 
+fn run_pipe_convert(profile: SpeakerProfile, config: SynthConfig) -> io::Result<()> {
+    let mut stdin = io::stdin().lock();
+    let mut stdout = io::stdout().lock();
+    let mut converter = StreamingConverter::new(profile, config);
+    let mut in_bytes = [0u8; STREAM_CHUNK_SIZE * 4];
+    let mut in_samples = [0.0_f32; STREAM_CHUNK_SIZE];
+    let mut out_samples = [0.0_f32; STREAM_CHUNK_SIZE];
+    let mut out_bytes = [0u8; STREAM_CHUNK_SIZE * 4];
+    let mut carry = [0u8; 4];
+    let mut carry_len = 0usize;
+
+    loop {
+        let read = stdin.read(&mut in_bytes[carry_len..])?;
+        if read == 0 {
+            break;
+        }
+        in_bytes[..carry_len].copy_from_slice(&carry[..carry_len]);
+        let total_bytes = carry_len + read;
+        let sample_count = total_bytes / 4;
+        let consumed = sample_count * 4;
+        carry_len = total_bytes - consumed;
+        if carry_len > 0 {
+            carry[..carry_len].copy_from_slice(&in_bytes[consumed..total_bytes]);
+        }
+        if sample_count == 0 {
+            continue;
+        }
+
+        let (chunks, _) = in_bytes[..consumed].as_chunks::<4>();
+        for (i, &chunk) in chunks.iter().enumerate() {
+            in_samples[i] = f32::from_le_bytes(chunk);
+        }
+        converter.process_chunk(&in_samples[..sample_count], &mut out_samples[..sample_count]);
+        for (i, &sample) in out_samples[..sample_count].iter().enumerate() {
+            out_bytes[i * 4..(i + 1) * 4].copy_from_slice(&sample.to_le_bytes());
+        }
+        stdout.write_all(&out_bytes[..consumed])?;
+        stdout.flush()?;
+    }
+
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let cli = match parse_args() {
         Ok(c) => c,
@@ -615,6 +663,13 @@ fn main() -> ExitCode {
     let (samples, label) = match cli.mode {
         RunMode::Benchmark => {
             run_benchmark(&profile, config);
+            return ExitCode::SUCCESS;
+        }
+        RunMode::PipeConvert => {
+            if let Err(err) = run_pipe_convert(profile, config) {
+                eprintln!("error in --pipe-convert: {err}");
+                return ExitCode::FAILURE;
+            }
             return ExitCode::SUCCESS;
         }
         RunMode::Convert(ref src_path) => {
