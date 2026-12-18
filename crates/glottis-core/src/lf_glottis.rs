@@ -19,6 +19,8 @@ pub struct LfGlottis {
     jitter_noise: PinkNoise,
     /// Pink ($1/f$) noise filter for biological amplitude shimmer.
     shimmer_noise: PinkNoise,
+    /// One-pole low-pass filter smoothing glottal aspiration (warm breath, no ultrasonic static).
+    asp_lpf: f32,
 }
 
 impl Default for LfGlottis {
@@ -37,6 +39,7 @@ impl LfGlottis {
             smooth_voicing: 0.0,
             jitter_noise: PinkNoise::new(),
             shimmer_noise: PinkNoise::new(),
+            asp_lpf: 0.0,
         }
     }
 
@@ -106,15 +109,24 @@ impl LfGlottis {
         let volume_velocity_cm3_s = (voiced_flow + unvoiced_flow).clamp(0.0, 550.0);
 
         // Pitch-synchronous aspiration during voicing + open-glottis aspiration when abducted.
-        let rd_breath_boost = ((rd - 1.0).max(0.0) / 1.7) * 0.20;
-        let chink_boost = (anatomy.glottal_rest_area_cm2 / 0.05).clamp(0.0, 1.0) * 0.08;
+        // Low-pass filter aspiration at ~1.8 kHz so breath sounds like warm air, not harsh static.
+        let rd_breath_boost = ((rd - 1.0).max(0.0) / 1.7) * 0.14;
+        let chink_boost = (anatomy.glottal_rest_area_cm2 / 0.05).clamp(0.0, 1.0) * 0.04;
         let voiced_asp_gain = (habits.breathiness + rd_breath_boost + chink_boost)
             * (0.25 + 0.75 * pulse)
             * pressure_norm
             * self.smooth_voicing
-            * 0.45;
-        let unvoiced_asp_gain = 0.35 * pressure_norm * (1.0 - self.smooth_voicing);
-        let aspiration = rng.next_bipolar() * (voiced_asp_gain + unvoiced_asp_gain);
+            * 0.14;
+        let unvoiced_asp_gain = 0.12 * pressure_norm * (1.0 - self.smooth_voicing);
+        let raw_asp = rng.next_bipolar() * (voiced_asp_gain + unvoiced_asp_gain);
+        let asp_alpha = if dt > 0.0 {
+            let rc = 1.0 / (TAU * 1800.0);
+            (dt / (rc + dt)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.asp_lpf += (raw_asp - self.asp_lpf) * asp_alpha;
+        let aspiration = self.asp_lpf;
 
         let voiced_flow_norm = (voiced_flow / 500.0).clamp(0.0, 2.5);
         let excitation = (voiced_flow_norm * 1.5 + aspiration).clamp(-2.5, 2.5);
