@@ -1,6 +1,8 @@
 //! 1D branched Kelly–Lochbaum vocal-tract waveguide (pharynx + oral + nasal branch)
 //! with soft-tissue wall losses, lip/nostril radiation, and Reynolds-number aeroacoustic turbulence.
 
+use std::f32::consts::TAU;
+
 use crate::rng::Rng;
 
 /// Default number of oral+pharynx waveguide segments (44 segments ≈ 17.5 cm at 44.1 kHz).
@@ -11,6 +13,185 @@ pub const DEFAULT_NASAL_SEGMENTS: usize = 28;
 const NU_AIR: f32 = 0.16;
 /// Critical Reynolds number above which turbulent frication noise is generated.
 const RE_CRITICAL: f32 = 1200.0;
+/// Reference sample rate used to normalize shaped-noise energy scaling.
+const NOMINAL_SAMPLE_RATE_HZ: f32 = 44_100.0;
+/// Center frequency (Hz) of the human piriform fossa anti-resonance notch.
+const PIRIFORM_NOTCH_HZ: f32 = 4700.0;
+/// Quality factor of the piriform fossa anti-resonance notch.
+const PIRIFORM_NOTCH_Q: f32 = 4.0;
+/// Depth (dB) of the piriform fossa anti-resonance notch.
+const PIRIFORM_NOTCH_DB: f32 = -5.0;
+
+/// Spectral shaping specification for injected fricative or plosive-burst noise.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NoiseSpec {
+    /// Bandpass center frequency in Hz.
+    pub center_hz: f32,
+    /// Bandpass quality factor (higher values produce a narrower spectral peak).
+    pub q: f32,
+    /// Linear amplitude gain applied to the filtered noise.
+    pub gain: f32,
+}
+
+/// Lightweight zero-dependency second-order (biquad) bandpass filter using RBJ
+/// constant-`0 dB`-peak-gain coefficients and Transposed Direct Form II state.
+#[derive(Debug, Clone, Copy)]
+pub struct BiquadBandpass {
+    b0: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+    cached_center_hz: f32,
+    cached_q: f32,
+    cached_sample_rate_hz: f32,
+}
+
+impl Default for BiquadBandpass {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BiquadBandpass {
+    /// Creates a new zero-initialized bandpass filter configured for `4000 Hz`, `Q = 2.0` at
+    /// `44.1 kHz`.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut filter = Self {
+            b0: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: 0.0,
+            z2: 0.0,
+            cached_center_hz: 0.0,
+            cached_q: 0.0,
+            cached_sample_rate_hz: 0.0,
+        };
+        filter.configure(4000.0, 2.0, NOMINAL_SAMPLE_RATE_HZ);
+        filter
+    }
+
+    /// Updates filter coefficients if `center_hz`, `q`, or `sample_rate_hz` changed.
+    pub fn configure(&mut self, center_hz: f32, q: f32, sample_rate_hz: f32) {
+        let sr = if sample_rate_hz.is_finite() {
+            sample_rate_hz.max(8000.0)
+        } else {
+            NOMINAL_SAMPLE_RATE_HZ
+        };
+        let fc = if center_hz.is_finite() {
+            center_hz.clamp(20.0, sr * 0.45)
+        } else {
+            4000.0
+        };
+        let q_safe = if q.is_finite() {
+            q.clamp(0.25, 30.0)
+        } else {
+            2.0
+        };
+
+        if (fc - self.cached_center_hz).abs() < 1e-3
+            && (q_safe - self.cached_q).abs() < 1e-4
+            && (sr - self.cached_sample_rate_hz).abs() < 1e-2
+        {
+            return;
+        }
+
+        let w0 = TAU * fc / sr;
+        let (sin_w0, cos_w0) = w0.sin_cos();
+        let alpha = sin_w0 / (2.0 * q_safe);
+        let inv_a0 = 1.0 / (1.0 + alpha);
+
+        self.b0 = alpha * inv_a0;
+        self.b2 = -alpha * inv_a0;
+        self.a1 = (-2.0 * cos_w0) * inv_a0;
+        self.a2 = (1.0 - alpha) * inv_a0;
+        self.cached_center_hz = fc;
+        self.cached_q = q_safe;
+        self.cached_sample_rate_hz = sr;
+    }
+
+    /// Clears internal filter delay state.
+    pub fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
+    /// Processes a single input sample and returns the bandpass-filtered output.
+    #[inline]
+    pub fn process(&mut self, input: f32) -> f32 {
+        let out = self.b0 * input + self.z1;
+        self.z1 = -self.a1 * out + self.z2;
+        self.z2 = self.b2 * input - self.a2 * out;
+        out
+    }
+}
+
+/// Subtle peaking-EQ anti-resonance filter modeling the human piriform fossa (`-5 dB` around
+/// `4700 Hz`, `Q = 4.0`).
+#[derive(Debug, Clone, Copy)]
+struct PiriformNotch {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+    cached_sample_rate_hz: f32,
+}
+
+impl PiriformNotch {
+    fn new() -> Self {
+        let mut filter = Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: 0.0,
+            z2: 0.0,
+            cached_sample_rate_hz: 0.0,
+        };
+        filter.configure(NOMINAL_SAMPLE_RATE_HZ);
+        filter
+    }
+
+    fn configure(&mut self, sample_rate_hz: f32) {
+        let sr = if sample_rate_hz.is_finite() {
+            sample_rate_hz.max(8000.0)
+        } else {
+            NOMINAL_SAMPLE_RATE_HZ
+        };
+        if (sr - self.cached_sample_rate_hz).abs() < 1e-2 {
+            return;
+        }
+        let fc = PIRIFORM_NOTCH_HZ.clamp(100.0, sr * 0.45);
+        let w0 = TAU * fc / sr;
+        let (sin_w0, cos_w0) = w0.sin_cos();
+        let alpha = sin_w0 / (2.0 * PIRIFORM_NOTCH_Q);
+        let amp = 10.0_f32.powf(PIRIFORM_NOTCH_DB / 40.0);
+        let inv_a0 = 1.0 / (1.0 + alpha / amp);
+
+        self.b0 = (1.0 + alpha * amp) * inv_a0;
+        self.b1 = (-2.0 * cos_w0) * inv_a0;
+        self.b2 = (1.0 - alpha * amp) * inv_a0;
+        self.a1 = self.b1;
+        self.a2 = (1.0 - alpha / amp) * inv_a0;
+        self.cached_sample_rate_hz = sr;
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32, sample_rate_hz: f32) -> f32 {
+        self.configure(sample_rate_hz);
+        let out = self.b0 * input + self.z1;
+        self.z1 = self.b1 * input - self.a1 * out + self.z2;
+        self.z2 = self.b2 * input - self.a2 * out;
+        out
+    }
+}
 
 /// 1D branched Kelly–Lochbaum waveguide solver.
 #[derive(Debug, Clone)]
@@ -41,6 +222,16 @@ pub struct VocalTract {
     prev_rad: f32,
     /// One-pole radiation differentiator state for [`Self::step_audio`] volume-velocity output.
     prev_audio_rad: f32,
+    /// Fractional tract-length delay in `[0.0, 1.0]` segments (applied via 2-sample interpolation).
+    fractional_delay: f32,
+    /// Previous internal-step forward wave at the lip for fractional tract-length interpolation.
+    prev_lip_fwd: f32,
+    /// Previous internal-step backward wave at the lip for fractional tract-length interpolation.
+    prev_lip_bwd: f32,
+    /// Bandpass filter shaping injected fricative and plosive-burst noise.
+    noise_filter: BiquadBandpass,
+    /// Subtle piriform fossa anti-resonance notch (`-5 dB` at `4700 Hz`, `Q = 4.0`).
+    piriform_notch: PiriformNotch,
 }
 
 impl VocalTract {
@@ -79,6 +270,11 @@ impl VocalTract {
             velum_index,
             prev_rad: 0.0,
             prev_audio_rad: 0.0,
+            fractional_delay: 0.0,
+            prev_lip_fwd: 0.0,
+            prev_lip_bwd: 0.0,
+            noise_filter: BiquadBandpass::new(),
+            piriform_notch: PiriformNotch::new(),
         }
     }
 
@@ -91,6 +287,17 @@ impl VocalTract {
     /// Returns a mutable slice of the main tract cross-sectional areas (cm²).
     pub fn areas_mut(&mut self) -> &mut [f32] {
         &mut self.areas
+    }
+
+    /// Sets the fractional tract-length extension in `[0.0, 1.0]` segments used by
+    /// [`Self::step_audio_shaped`] for smooth continuous formant tuning between discrete segment
+    /// counts.
+    pub fn set_fractional_delay(&mut self, frac: f32) {
+        self.fractional_delay = if frac.is_finite() {
+            frac.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
     }
 
     /// Advances the waveguide by one sample, injecting `glottal_excitation` at the glottis
@@ -200,11 +407,7 @@ impl VocalTract {
 
     /// Advances the waveguide by one audio sample using 2× internal oversampling.
     ///
-    /// An un-staggered 1D Kelly–Lochbaum waveguide with `44` segments (`17.5 cm` at `c = 35000 cm/s`)
-    /// requires two internal propagation steps per `44.1 kHz` audio sample (`88.2 kHz` internal wave
-    /// rate) so that uniform-tube quarter-wave resonances align with `500 / 1500 / 2500 Hz`.
-    /// Each internal sub-step uses `wall_damping * 0.5` so total attenuation per audio sample stays
-    /// equivalent.
+    /// Delegates to [`Self::step_audio_shaped`] with `noise = None` at `44.1 kHz`.
     pub fn step_audio(
         &mut self,
         glottal_excitation: f32,
@@ -213,15 +416,54 @@ impl VocalTract {
         wall_damping: f32,
         rng: &mut Rng,
     ) -> f32 {
+        self.step_audio_shaped(
+            glottal_excitation,
+            volume_velocity_cm3_s,
+            velum_open,
+            wall_damping,
+            None,
+            NOMINAL_SAMPLE_RATE_HZ,
+            rng,
+        )
+    }
+
+    /// Advances the waveguide by one audio sample using 2× internal oversampling, optional
+    /// fractional tract-length interpolation, a piriform fossa anti-resonance notch (`-5 dB` at
+    /// `4700 Hz`, `Q = 4.0`), and optional bandpass-shaped consonant noise.
+    ///
+    /// An un-staggered 1D Kelly–Lochbaum waveguide with `44` segments (`17.5 cm` at `c = 35000 cm/s`)
+    /// requires two internal propagation steps per `44.1 kHz` audio sample (`88.2 kHz` internal wave
+    /// rate) so that uniform-tube quarter-wave resonances align with `500 / 1500 / 2500 Hz`.
+    /// Each internal sub-step uses `wall_damping * 0.5` so total attenuation per audio sample stays
+    /// equivalent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_audio_shaped(
+        &mut self,
+        glottal_excitation: f32,
+        volume_velocity_cm3_s: f32,
+        velum_open: f32,
+        wall_damping: f32,
+        noise: Option<NoiseSpec>,
+        sample_rate_hz: f32,
+        rng: &mut Rng,
+    ) -> f32 {
         let sub_damping = wall_damping * 0.5;
         let velum_gain = velum_open.clamp(0.0, 1.0);
-        let lip_area = self.areas[self.areas.len() - 1];
-        let nostril_area = self.nasal_areas[self.nasal_areas.len() - 1];
+        let last = self.areas.len() - 1;
+        let nasal_last = self.nasal_areas.len() - 1;
+        let lip_area = self.areas[last];
+        let nostril_area = self.nasal_areas[nasal_last];
+        let frac = self.fractional_delay;
+        let sr = if sample_rate_hz.is_finite() {
+            sample_rate_hz.max(8000.0)
+        } else {
+            NOMINAL_SAMPLE_RATE_HZ
+        };
 
         let mut s = [0.0_f32; 2];
         for slot in &mut s {
-            let lip_p = self.fwd[self.areas.len() - 1];
-            let nostril_p = self.nasal_fwd[self.nasal_areas.len() - 1];
+            let lip_p = self.fwd[last];
+            let nostril_p = self.nasal_fwd[nasal_last];
             let _ = self.step(
                 glottal_excitation,
                 volume_velocity_cm3_s,
@@ -229,6 +471,17 @@ impl VocalTract {
                 sub_damping,
                 rng,
             );
+            // Passive 2-sample linear fractional delay on forward & reflected lip waves extends
+            // the round-trip tract length smoothly by up to 1.0 full segment (2 sub-steps).
+            let forward_lip = self.fwd[last];
+            let backward_lip = self.bwd[last];
+            if frac > 0.0 {
+                self.fwd[last] = forward_lip + frac * (self.prev_lip_fwd - forward_lip);
+                self.bwd[last] = backward_lip + frac * (self.prev_lip_bwd - backward_lip);
+            }
+            self.prev_lip_fwd = forward_lip;
+            self.prev_lip_bwd = backward_lip;
+
             // Gate closed-velum nasal injection so oral vowels are not colored by the nasal branch.
             self.nasal_fwd[0] *= velum_gain;
             // Convert exit pressure waves to volume velocity (U ∝ A * p) so open vowels (/a/) and
@@ -237,7 +490,25 @@ impl VocalTract {
             *slot = combined - 0.92 * self.prev_audio_rad;
             self.prev_audio_rad = combined;
         }
-        f32::midpoint(s[0], s[1])
+
+        let tract_out = f32::midpoint(s[0], s[1]);
+        let mut out = self.piriform_notch.process(tract_out, sr);
+
+        if let Some(spec) = noise {
+            if spec.gain.is_finite() && spec.gain > 0.0 {
+                self.noise_filter.configure(spec.center_hz, spec.q, sr);
+                // Compensate white-noise bandpass RMS (∝ 1/sqrt(sr)) relative to 44.1 kHz.
+                let sr_scale = (sr / NOMINAL_SAMPLE_RATE_HZ).sqrt();
+                let shaped = self.noise_filter.process(rng.next_bipolar());
+                // Scale bandpass fricative/burst noise to sit naturally (~-3 to -6 dB) relative
+                // to the radiated vowel level (~0.035 RMS).
+                out += shaped * spec.gain * sr_scale * 0.22;
+            }
+        } else {
+            self.noise_filter.reset();
+        }
+
+        out
     }
 }
 
@@ -261,5 +532,68 @@ mod tests {
             energy += out * out;
         }
         assert!(energy > 1e-4, "expected non-trivial acoustic output");
+    }
+
+    #[test]
+    fn bandpass_and_piriform_notch_have_expected_responses() {
+        let sr = 44_100.0_f32;
+        let mut bp = BiquadBandpass::new();
+        bp.configure(5000.0, 4.0, sr);
+
+        let measure_bp = |freq: f32| -> f32 {
+            let mut f = BiquadBandpass::new();
+            f.configure(5000.0, 4.0, sr);
+            let mut rms = 0.0_f32;
+            for n in 0..2048 {
+                let x = (TAU * freq * (n as f32) / sr).sin();
+                let y = f.process(x);
+                if n >= 512 {
+                    rms += y * y;
+                }
+            }
+            (rms / 1536.0).sqrt()
+        };
+        let pass = measure_bp(5000.0);
+        let stop = measure_bp(800.0);
+        assert!(pass > stop * 5.0, "bandpass pass={pass} stop={stop}");
+
+        let measure_notch = |freq: f32| -> f32 {
+            let mut f = PiriformNotch::new();
+            let mut rms = 0.0_f32;
+            for n in 0..2048 {
+                let x = (TAU * freq * (n as f32) / sr).sin();
+                let y = f.process(x, sr);
+                if n >= 512 {
+                    rms += y * y;
+                }
+            }
+            (rms / 1536.0).sqrt()
+        };
+        let at_1k = measure_notch(1000.0);
+        let at_notch = measure_notch(4700.0);
+        let ratio_db = 20.0 * (at_notch / at_1k).log10();
+        assert!(
+            (-5.8..-4.2).contains(&ratio_db),
+            "expected ~-5 dB piriform notch, got {ratio_db:.2} dB"
+        );
+    }
+
+    #[test]
+    fn step_audio_shaped_handles_fractional_delay_and_noise() {
+        let mut tract = VocalTract::new(DEFAULT_TRACT_SEGMENTS, DEFAULT_NASAL_SEGMENTS);
+        tract.set_fractional_delay(0.5);
+        let mut rng = Rng::new(7);
+        let spec = NoiseSpec {
+            center_hz: 6200.0,
+            q: 3.5,
+            gain: 0.25,
+        };
+        let mut energy = 0.0_f32;
+        for _ in 0..1024 {
+            let out = tract.step_audio_shaped(0.0, 0.0, 0.0, 0.015, Some(spec), 48_000.0, &mut rng);
+            assert!(out.is_finite());
+            energy += out * out;
+        }
+        assert!(energy > 1e-3, "expected audible shaped noise energy");
     }
 }

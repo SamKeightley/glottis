@@ -17,6 +17,8 @@ pub struct Anatomy {
     pub glottal_rest_area_cm2: f32,
     /// Soft-tissue acoustic damping per waveguide step (0.005–0.04).
     pub wall_damping: f32,
+    /// 8-band long-term average spectrum (LTAS) timbre EQ offsets in dB.
+    pub timbre_eq_db: [f32; 8],
 }
 
 /// Speaker-specific motor control and prosodic habits.
@@ -38,6 +40,8 @@ pub struct SpeakingHabits {
     pub breathiness: f32,
     /// Tendency toward phrase-final sub-harmonic vocal fry (0.0–0.5).
     pub fry_tendency: f32,
+    /// Fant's LF glottal waveshape parameter (`Rd`: 0.3 = pressed, 1.0 = modal, 2.7 = breathy).
+    pub glottal_rd: f32,
 }
 
 /// Complete parametric identity of a speaker: physical anatomy + motor habits.
@@ -65,6 +69,7 @@ impl SpeakerProfile {
                 fold_stiffness_scale: 1.0,
                 glottal_rest_area_cm2: 0.015,
                 wall_damping: 0.012,
+                timbre_eq_db: [0.0; 8],
             },
             habits: SpeakingHabits {
                 base_f0_hz: 118.0,
@@ -75,6 +80,7 @@ impl SpeakerProfile {
                 shimmer_amount: 0.015,
                 breathiness: 0.08,
                 fry_tendency: 0.12,
+                glottal_rd: 0.95,
             },
         }
     }
@@ -92,6 +98,7 @@ impl SpeakerProfile {
                 fold_stiffness_scale: 1.12,
                 glottal_rest_area_cm2: 0.022,
                 wall_damping: 0.014,
+                timbre_eq_db: [0.0; 8],
             },
             habits: SpeakingHabits {
                 base_f0_hz: 210.0,
@@ -102,6 +109,7 @@ impl SpeakerProfile {
                 shimmer_amount: 0.014,
                 breathiness: 0.14,
                 fry_tendency: 0.08,
+                glottal_rd: 1.18,
             },
         }
     }
@@ -119,6 +127,7 @@ impl SpeakerProfile {
                 fold_stiffness_scale: 0.95,
                 glottal_rest_area_cm2: 0.010,
                 wall_damping: 0.010,
+                timbre_eq_db: [0.0; 8],
             },
             habits: SpeakingHabits {
                 base_f0_hz: 96.0,
@@ -129,6 +138,7 @@ impl SpeakerProfile {
                 shimmer_amount: 0.010,
                 breathiness: 0.05,
                 fry_tendency: 0.18,
+                glottal_rd: 0.78,
             },
         }
     }
@@ -154,6 +164,9 @@ impl SpeakerProfile {
                     other.anatomy.glottal_rest_area_cm2,
                 ),
                 wall_damping: mix(self.anatomy.wall_damping, other.anatomy.wall_damping),
+                timbre_eq_db: std::array::from_fn(|i| {
+                    mix(self.anatomy.timbre_eq_db[i], other.anatomy.timbre_eq_db[i])
+                }),
             },
             habits: SpeakingHabits {
                 base_f0_hz: mix(self.habits.base_f0_hz, other.habits.base_f0_hz),
@@ -170,6 +183,7 @@ impl SpeakerProfile {
                 shimmer_amount: mix(self.habits.shimmer_amount, other.habits.shimmer_amount),
                 breathiness: mix(self.habits.breathiness, other.habits.breathiness),
                 fry_tendency: mix(self.habits.fry_tendency, other.habits.fry_tendency),
+                glottal_rd: mix(self.habits.glottal_rd, other.habits.glottal_rd),
             },
         }
     }
@@ -193,7 +207,9 @@ impl SpeakerProfile {
              jitter_amount={:.5}\n\
              shimmer_amount={:.5}\n\
              breathiness={:.4}\n\
-             fry_tendency={:.4}\n",
+             fry_tendency={:.4}\n\
+             glottal_rd={:.4}\n\
+             timbre_eq_db={:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}\n",
             self.name,
             self.anatomy.tract_length_cm,
             self.anatomy.pharynx_ratio,
@@ -210,6 +226,15 @@ impl SpeakerProfile {
             self.habits.shimmer_amount,
             self.habits.breathiness,
             self.habits.fry_tendency,
+            self.habits.glottal_rd,
+            self.anatomy.timbre_eq_db[0],
+            self.anatomy.timbre_eq_db[1],
+            self.anatomy.timbre_eq_db[2],
+            self.anatomy.timbre_eq_db[3],
+            self.anatomy.timbre_eq_db[4],
+            self.anatomy.timbre_eq_db[5],
+            self.anatomy.timbre_eq_db[6],
+            self.anatomy.timbre_eq_db[7],
         )
     }
 
@@ -254,6 +279,20 @@ impl SpeakerProfile {
                 "shimmer_amount" => profile.habits.shimmer_amount = parse_f32(val)?,
                 "breathiness" => profile.habits.breathiness = parse_f32(val)?,
                 "fry_tendency" => profile.habits.fry_tendency = parse_f32(val)?,
+                "glottal_rd" => profile.habits.glottal_rd = parse_f32(val)?,
+                "timbre_eq_db" => {
+                    let parts: Vec<&str> = val.split(',').collect();
+                    if parts.len() != 8 {
+                        return Err(format!(
+                            "line {}: expected 8 comma-separated floats for `timbre_eq_db`, got {}",
+                            line_no + 1,
+                            parts.len()
+                        ));
+                    }
+                    for (slot, part) in profile.anatomy.timbre_eq_db.iter_mut().zip(parts) {
+                        *slot = parse_f32(part.trim())?;
+                    }
+                }
                 _ => {}
             }
         }
@@ -285,11 +324,21 @@ mod tests {
 
     #[test]
     fn profile_text_roundtrip() {
-        let orig = SpeakerProfile::crisp_narrator();
+        let mut orig = SpeakerProfile::crisp_narrator();
+        orig.anatomy.timbre_eq_db = [2.5, -1.0, 0.0, 3.25, -4.5, 1.75, 0.5, -2.0];
         let serialized = orig.to_profile_text();
         let parsed = SpeakerProfile::from_profile_text(&serialized).expect("parse profile");
         assert_eq!(parsed.name, orig.name);
         assert!((parsed.anatomy.tract_length_cm - orig.anatomy.tract_length_cm).abs() < 1e-3);
         assert!((parsed.habits.base_f0_hz - orig.habits.base_f0_hz).abs() < 1e-2);
+        assert!((parsed.habits.glottal_rd - orig.habits.glottal_rd).abs() < 1e-3);
+        for (got, expected) in parsed
+            .anatomy
+            .timbre_eq_db
+            .iter()
+            .zip(orig.anatomy.timbre_eq_db)
+        {
+            assert!((got - expected).abs() < 1e-2, "got {got}, expected {expected}");
+        }
     }
 }

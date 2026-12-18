@@ -196,6 +196,14 @@ pub fn clone_voice_from_samples(
     let wall_damping = (0.010 + breathiness * 0.035).clamp(0.008, 0.032);
     let fry_tendency = if median_f0 < 140.0 { 0.14 } else { 0.08 };
 
+    // Estimate 8-band LTAS spectral tilt -> Fant's Rd voice quality & gentle timbre EQ.
+    let ltas_db = crate::timbre::measure_ltas_db(samples, sr);
+    let glottal_rd = crate::timbre::estimate_glottal_rd_from_tilt(ltas_db, mean_harm);
+    let mut timbre_eq_db = [0.0_f32; 8];
+    for (dst, &val) in timbre_eq_db.iter_mut().zip(ltas_db.iter()) {
+        *dst = (val * 0.35).clamp(-5.0, 5.0);
+    }
+
     let profile = SpeakerProfile {
         name,
         anatomy: Anatomy {
@@ -206,6 +214,7 @@ pub fn clone_voice_from_samples(
             fold_stiffness_scale,
             glottal_rest_area_cm2,
             wall_damping,
+            timbre_eq_db,
         },
         habits: SpeakingHabits {
             base_f0_hz: median_f0.clamp(70.0, 320.0),
@@ -216,6 +225,7 @@ pub fn clone_voice_from_samples(
             shimmer_amount,
             breathiness,
             fry_tendency,
+            glottal_rd,
         },
     };
 
@@ -357,7 +367,7 @@ fn evaluate_profile_loss(
 ) -> f32 {
     let config = SynthConfig {
         sample_rate,
-        seed: 0x676C_6F74_7469_7301,
+        ..SynthConfig::default()
     };
     let audio = Synthesizer::new(candidate.clone(), config).synthesize(probe);
     let measured = clone_voice_from_samples(&audio, sample_rate, "");

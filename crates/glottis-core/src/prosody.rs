@@ -81,6 +81,20 @@ pub enum Phoneme {
     G,
 }
 
+/// Sub-phonemic articulation phase used to model 3-phase plosive stops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArticulationPhase {
+    /// Steady-state or continuous phoneme articulation (vowels, fricatives, nasals, etc.).
+    #[default]
+    Normal,
+    /// Complete oral closure with supraglottal air-pressure buildup (plosive phase 1).
+    Closure,
+    /// Transient release burst at the place of articulation (plosive phase 2).
+    Burst,
+    /// Post-release aspiration / voice onset time (VOT) interval (plosive phase 3).
+    Aspiration,
+}
+
 impl Phoneme {
     /// Returns `true` if this phoneme is a vowel nucleus.
     #[must_use]
@@ -102,18 +116,67 @@ impl Phoneme {
         )
     }
 
+    /// Returns `true` if this phoneme is an oral plosive (stop) consonant.
+    #[must_use]
+    pub const fn is_plosive(self) -> bool {
+        matches!(
+            self,
+            Self::P | Self::B | Self::T | Self::D | Self::K | Self::G
+        )
+    }
+
+    /// Returns `true` if this phoneme is a voiceless obstruent or glottal fricative.
+    #[must_use]
+    pub const fn is_voiceless(self) -> bool {
+        matches!(
+            self,
+            Self::P | Self::T | Self::K | Self::F | Self::Th | Self::S | Self::Sh | Self::H
+        )
+    }
+
+    /// Returns `(center_hz, q, gain)` bandpass filter parameters for shaped consonant
+    /// turbulence noise in the given [`ArticulationPhase`], or `None` when silent/voiced-only.
+    #[must_use]
+    pub const fn noise_spec(self, phase: ArticulationPhase) -> Option<(f32, f32, f32)> {
+        match (self, phase) {
+            // Plosive release bursts
+            (Self::P | Self::B, ArticulationPhase::Burst) => Some((900.0, 1.4, 0.55)),
+            (Self::T | Self::D, ArticulationPhase::Burst) => Some((3600.0, 2.2, 0.65)),
+            (Self::K | Self::G, ArticulationPhase::Burst) => Some((2100.0, 1.8, 0.60)),
+            // Plosive aspiration (VOT)
+            (Self::P | Self::T | Self::K, ArticulationPhase::Aspiration) => {
+                Some((1800.0, 0.9, 0.28))
+            }
+            (Self::B | Self::D | Self::G, ArticulationPhase::Aspiration) => {
+                Some((1400.0, 0.9, 0.10))
+            }
+            // Fricatives
+            (Self::S, ArticulationPhase::Normal) => Some((6200.0, 3.2, 0.52)),
+            (Self::Z, ArticulationPhase::Normal) => Some((6000.0, 3.0, 0.32)),
+            (Self::Sh, ArticulationPhase::Normal) => Some((3400.0, 2.2, 0.52)),
+            (Self::Zh, ArticulationPhase::Normal) => Some((3200.0, 2.0, 0.30)),
+            (Self::F, ArticulationPhase::Normal) => Some((4500.0, 0.75, 0.28)),
+            (Self::V, ArticulationPhase::Normal) => Some((4200.0, 0.75, 0.18)),
+            (Self::Th, ArticulationPhase::Normal) => Some((4800.0, 0.7, 0.26)),
+            (Self::Dh, ArticulationPhase::Normal) => Some((4400.0, 0.7, 0.16)),
+            (Self::H, ArticulationPhase::Normal) => Some((1600.0, 0.85, 0.24)),
+            _ => None,
+        }
+    }
+
     /// Base intrinsic duration in seconds (before Klatt stress & speaking-rate scaling).
     #[must_use]
     pub const fn intrinsic_duration_s(self) -> f32 {
         match self {
-            Self::Breath => 0.16,
-            Self::Ah | Self::Ae | Self::Oh | Self::Aw | Self::Er => 0.145,
-            Self::Silence | Self::Ee | Self::Oo | Self::Eh => 0.125,
-            Self::S | Self::Sh | Self::F | Self::Th => 0.105,
-            Self::Ih | Self::Uh | Self::Uu | Self::M | Self::N | Self::Ng => 0.092,
-            Self::Z | Self::Zh | Self::V | Self::Dh | Self::L | Self::R => 0.082,
-            Self::Schwa | Self::H | Self::W | Self::Y => 0.072,
-            Self::P | Self::B | Self::T | Self::D | Self::K | Self::G => 0.062,
+            Self::Breath => 0.14,
+            Self::Ah | Self::Ae | Self::Oh | Self::Aw | Self::Er => 0.125,
+            Self::Silence => 0.115,
+            Self::Ee | Self::Oo | Self::Eh => 0.108,
+            Self::S | Self::Sh | Self::F | Self::Th => 0.094,
+            Self::Ih | Self::Uh | Self::Uu | Self::M | Self::N | Self::Ng => 0.080,
+            Self::Z | Self::Zh | Self::V | Self::Dh | Self::L | Self::R => 0.072,
+            Self::Schwa | Self::H | Self::W | Self::Y => 0.062,
+            Self::P | Self::B | Self::T | Self::D | Self::K | Self::G => 0.060,
         }
     }
 
@@ -552,6 +615,8 @@ impl Utterance {
 pub struct ScheduledPhoneme {
     /// Phoneme identity.
     pub phoneme: Phoneme,
+    /// Sub-phonemic articulation phase (for 3-phase plosives).
+    pub phase: ArticulationPhase,
     /// Start time in seconds.
     pub start_s: f32,
     /// End time in seconds.
@@ -562,18 +627,46 @@ pub struct ScheduledPhoneme {
     pub whisper: bool,
 }
 
-/// Resolves an [`Utterance`] into concrete Klatt-scaled timestamps.
+/// Resolves an [`Utterance`] into concrete Klatt-scaled timestamps, automatically
+/// expanding plosive consonants into 3-phase closure, burst, and aspiration (VOT) spans.
 #[must_use]
 pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec<ScheduledPhoneme> {
     let rate = habits.speaking_rate.clamp(0.4, 2.5);
     let total_events = utterance.events.len();
     let mut cursor = 0.0_f32;
-    let mut out = Vec::with_capacity(total_events);
+    let mut out = Vec::with_capacity(total_events + total_events / 2);
 
     for (idx, ev) in utterance.events.iter().enumerate() {
-        let base = ev.duration_s.unwrap_or_else(|| ev.phoneme.intrinsic_duration_s());
+        let stress = ev.stress.clamp(0.0, 1.0);
+        if ev.phoneme.is_plosive() {
+            let voiceless = ev.phoneme.is_voiceless();
+            let closure_dur = if voiceless { 0.052 } else { 0.048 } / rate;
+            let burst_dur = 0.011 / rate;
+            let aspiration_dur = if voiceless { 0.042 } else { 0.008 } / rate;
+
+            for (phase, dur) in [
+                (ArticulationPhase::Closure, closure_dur),
+                (ArticulationPhase::Burst, burst_dur),
+                (ArticulationPhase::Aspiration, aspiration_dur),
+            ] {
+                out.push(ScheduledPhoneme {
+                    phoneme: ev.phoneme,
+                    phase,
+                    start_s: cursor,
+                    end_s: cursor + dur,
+                    stress,
+                    whisper: ev.whisper,
+                });
+                cursor += dur;
+            }
+            continue;
+        }
+
+        let base = ev
+            .duration_s
+            .unwrap_or_else(|| ev.phoneme.intrinsic_duration_s());
         // Klatt-style lengthening: stressed syllables and phrase-final syllables lengthen naturally.
-        let stress_scale = 0.82 + 0.36 * ev.stress.clamp(0.0, 1.0);
+        let stress_scale = 0.82 + 0.36 * stress;
         let final_scale = if idx + 2 >= total_events && ev.phoneme != Phoneme::Silence {
             1.22
         } else {
@@ -582,9 +675,10 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
         let dur = (base * stress_scale * final_scale) / rate;
         out.push(ScheduledPhoneme {
             phoneme: ev.phoneme,
+            phase: ArticulationPhase::Normal,
             start_s: cursor,
             end_s: cursor + dur,
-            stress: ev.stress.clamp(0.0, 1.0),
+            stress,
             whisper: ev.whisper,
         });
         cursor += dur;
@@ -608,26 +702,106 @@ pub fn evaluate_f0_hz(
         0.0
     };
 
-    // Phrase-level declination: gentle downward drift across a statement, rising tail for questions.
+    // Phrase-level declination: expressive downward arc across statements, rising tail for questions.
     let phrase_semitones = if is_question {
-        if progress > 0.78 {
-            let tail = (progress - 0.78) / 0.22;
-            -1.2 + tail * habits.f0_range_semitones * 0.65
+        if progress > 0.76 {
+            let tail = (progress - 0.76) / 0.24;
+            -0.76 + tail * habits.f0_range_semitones * 0.85
         } else {
-            -1.2 * progress
+            -progress
         }
     } else {
-        // Slight initial arch followed by natural statement declination.
-        let arch = (progress * std::f32::consts::PI).sin() * 0.8;
-        arch - 2.6 * progress
+        // Onset +1.6 st arching to -3.8 st at phrase end (~5.4 st natural fall).
+        let arch = (progress * std::f32::consts::PI).sin() * 0.9;
+        1.6 + arch - 5.4 * progress
     };
 
-    // Accent bump on stressed phonemes (smooth raised-cosine arch within the phoneme).
+    // Accent bump on stressed phonemes (smooth half-sine arch within the phoneme).
     let local_dur = (active.end_s - active.start_s).max(1e-4);
     let local_u = ((t_s - active.start_s) / local_dur).clamp(0.0, 1.0);
     let accent_shape = (local_u * std::f32::consts::PI).sin();
-    let accent_semitones = active.stress * habits.f0_range_semitones * 0.35 * accent_shape;
+    let accent_semitones = active.stress * habits.f0_range_semitones * 0.58 * accent_shape;
 
     let total_semitones = phrase_semitones + accent_semitones;
     habits.base_f0_hz * 2.0_f32.powf(total_semitones / 12.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::SpeakerProfile;
+
+    #[test]
+    fn expands_plosives_into_three_phases() {
+        let profile = SpeakerProfile::neutral_male();
+        let utt = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::P, 0.5),
+                PhonemeEvent::new(Phoneme::Ah, 0.9),
+                PhonemeEvent::new(Phoneme::B, 0.4),
+            ],
+            is_question: false,
+        };
+        let sched = schedule_utterance(&utt, &profile.habits);
+        assert_eq!(sched.len(), 7);
+        assert_eq!(sched[0].phase, ArticulationPhase::Closure);
+        assert_eq!(sched[1].phase, ArticulationPhase::Burst);
+        assert_eq!(sched[2].phase, ArticulationPhase::Aspiration);
+        assert!((sched[0].end_s - sched[0].start_s - 0.052).abs() < 1e-5);
+        assert!((sched[1].end_s - sched[1].start_s - 0.011).abs() < 1e-5);
+        assert!((sched[2].end_s - sched[2].start_s - 0.042).abs() < 1e-5);
+
+        assert_eq!(sched[3].phase, ArticulationPhase::Normal);
+
+        assert_eq!(sched[4].phase, ArticulationPhase::Closure);
+        assert_eq!(sched[5].phase, ArticulationPhase::Burst);
+        assert_eq!(sched[6].phase, ArticulationPhase::Aspiration);
+        assert!((sched[4].end_s - sched[4].start_s - 0.048).abs() < 1e-5);
+        assert!((sched[5].end_s - sched[5].start_s - 0.011).abs() < 1e-5);
+        assert!((sched[6].end_s - sched[6].start_s - 0.008).abs() < 1e-5);
+    }
+
+    #[test]
+    fn noise_spec_matches_consonant_classes() {
+        assert_eq!(
+            Phoneme::P.noise_spec(ArticulationPhase::Burst),
+            Some((900.0, 1.4, 0.55))
+        );
+        assert_eq!(
+            Phoneme::T.noise_spec(ArticulationPhase::Aspiration),
+            Some((1800.0, 0.9, 0.28))
+        );
+        assert_eq!(
+            Phoneme::D.noise_spec(ArticulationPhase::Aspiration),
+            Some((1400.0, 0.9, 0.10))
+        );
+        assert_eq!(
+            Phoneme::S.noise_spec(ArticulationPhase::Normal),
+            Some((6200.0, 3.2, 0.52))
+        );
+        assert_eq!(Phoneme::P.noise_spec(ArticulationPhase::Closure), None);
+        assert_eq!(Phoneme::Ah.noise_spec(ArticulationPhase::Normal), None);
+    }
+
+    #[test]
+    fn f0_contour_is_expressive_for_statements_and_questions() {
+        let profile = SpeakerProfile::neutral_male();
+        let active_unstressed = ScheduledPhoneme {
+            phoneme: Phoneme::Ah,
+            phase: ArticulationPhase::Normal,
+            start_s: 0.0,
+            end_s: 1.0,
+            stress: 0.0,
+            whisper: false,
+        };
+        let f0_start = evaluate_f0_hz(0.0, 1.0, &active_unstressed, false, &profile.habits);
+        let f0_end = evaluate_f0_hz(1.0, 1.0, &active_unstressed, false, &profile.habits);
+        let drop_st = 12.0 * (f0_start / f0_end).log2();
+        assert!((drop_st - 5.4).abs() < 0.05);
+
+        let q_pre = evaluate_f0_hz(0.76, 1.0, &active_unstressed, true, &profile.habits);
+        let q_end = evaluate_f0_hz(1.0, 1.0, &active_unstressed, true, &profile.habits);
+        let rise_st = 12.0 * (q_end / q_pre).log2();
+        assert!((rise_st - profile.habits.f0_range_semitones * 0.85).abs() < 0.05);
+    }
 }
