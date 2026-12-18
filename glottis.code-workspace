@@ -1,0 +1,16 @@
+{
+  "folders": [
+    {
+      "name": "glottis",
+      "path": "."
+    }
+  ],
+  "settings": {
+    "rust-analyzer.check.command": "clippy",
+    "rust-analyzer.check.extraArgs": ["--", "-D", "warnings"],
+    "editor.formatOnSave": true,
+    "files.exclude": {
+      "target": true
+    }
+  }
+}
