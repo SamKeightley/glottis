@@ -179,4 +179,147 @@ mod tests {
             .synthesize(&utterance);
         assert_ne!(male.len(), female.len()); // Different speaking rates
     }
+
+    #[test]
+    fn ten_second_utterance_and_extreme_profiles_stay_stable() {
+        use crate::prosody::{Phoneme, PhonemeEvent};
+
+        let cycle = [
+            Phoneme::Ah,
+            Phoneme::M,
+            Phoneme::Ee,
+            Phoneme::S,
+            Phoneme::P,
+            Phoneme::Oo,
+            Phoneme::N,
+            Phoneme::T,
+            Phoneme::Sh,
+            Phoneme::K,
+            Phoneme::Eh,
+            Phoneme::F,
+        ];
+        // ~12 phonemes * ~0.10 s * 10 cycles > 10 seconds at 1.0x speaking rate.
+        let mut events = Vec::with_capacity(cycle.len() * 10 + 1);
+        events.push(PhonemeEvent::new(Phoneme::Breath, 0.0));
+        for _ in 0..10 {
+            for &ph in &cycle {
+                events.push(PhonemeEvent::new(ph, 0.6));
+            }
+        }
+        let long_utterance = Utterance {
+            events,
+            is_question: false,
+        };
+
+        let config = SynthConfig::default();
+        let audio = Synthesizer::new(SpeakerProfile::neutral_male(), config)
+            .synthesize(&long_utterance);
+        assert!(
+            audio.len() >= (config.sample_rate as usize) * 10,
+            "expected >= 10 seconds of audio, got {} samples",
+            audio.len()
+        );
+        assert!(
+            audio.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+            "10-second utterance produced non-finite or unbounded output"
+        );
+        let rms = (audio.iter().map(|s| s * s).sum::<f32>() / (audio.len() as f32)).sqrt();
+        assert!(rms > 0.01, "expected audible RMS in 10s utterance, got {rms}");
+
+        // Extreme short high-F0 tract (13.0 cm).
+        let mut short_high = SpeakerProfile::neutral_female();
+        short_high.anatomy.tract_length_cm = 13.0;
+        short_high.anatomy.nasal_length_cm = 9.5;
+        short_high.anatomy.fold_mass_scale = 0.55;
+        short_high.anatomy.fold_stiffness_scale = 1.35;
+        short_high.habits.base_f0_hz = 310.0;
+
+        // Extreme long low-F0 tract (19.5 cm).
+        let mut long_low = SpeakerProfile::crisp_narrator();
+        long_low.anatomy.tract_length_cm = 19.5;
+        long_low.anatomy.nasal_length_cm = 13.8;
+        long_low.anatomy.fold_mass_scale = 1.65;
+        long_low.anatomy.fold_stiffness_scale = 0.78;
+        long_low.habits.base_f0_hz = 72.0;
+
+        let short_utterance = Utterance::demo_phrase();
+        for profile in [short_high, long_low] {
+            let out = Synthesizer::new(profile.clone(), config).synthesize(&short_utterance);
+            assert!(
+                !out.is_empty()
+                    && out.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+                "extreme profile `{}` produced unstable output",
+                profile.name
+            );
+            let p_rms = (out.iter().map(|s| s * s).sum::<f32>() / (out.len() as f32)).sqrt();
+            assert!(
+                p_rms > 0.01,
+                "extreme profile `{}` produced silent output: {p_rms}",
+                profile.name
+            );
+        }
+    }
+
+    #[test]
+    fn cardinal_vowels_have_distinct_formant_profiles() {
+        use crate::clone::{LPC_TARGET_SR, downsample_linear, estimate_formants_lpc};
+        use crate::prosody::{Phoneme, PhonemeEvent};
+
+        let profile = SpeakerProfile::neutral_male();
+        let config = SynthConfig::default();
+        let synth = Synthesizer::new(profile, config);
+
+        let measure_vowel = |phoneme: Phoneme| -> [f32; 3] {
+            let utterance = Utterance {
+                events: vec![PhonemeEvent::with_duration(phoneme, 0.5, 0.45)],
+                is_question: false,
+            };
+            let audio = synth.synthesize(&utterance);
+            let (down, sr) = downsample_linear(&audio, config.sample_rate as f32, LPC_TARGET_SR);
+
+            // Analyze steady-state middle region (skip initial articulator settling).
+            let start = (down.len() * 35) / 100;
+            let end = (down.len() * 85) / 100;
+            let frame_len = ((sr * 0.040).round() as usize).clamp(256, 1024);
+            let hop = ((sr * 0.010).round() as usize).max(32);
+
+            let mut f1s = Vec::new();
+            let mut f2s = Vec::new();
+            let mut f3s = Vec::new();
+            let mut pos = start;
+            while pos + frame_len <= end {
+                if let Some([f1, f2, f3]) = estimate_formants_lpc(&down[pos..pos + frame_len], sr) {
+                    f1s.push(f1);
+                    f2s.push(f2);
+                    f3s.push(f3);
+                }
+                pos += hop;
+            }
+            assert!(
+                !f1s.is_empty(),
+                "failed to extract LPC formants for vowel {phoneme:?}"
+            );
+            f1s.sort_by(f32::total_cmp);
+            f2s.sort_by(f32::total_cmp);
+            f3s.sort_by(f32::total_cmp);
+            [f1s[f1s.len() / 2], f2s[f2s.len() / 2], f3s[f3s.len() / 2]]
+        };
+
+        let [a_f1, a_f2, _a_f3] = measure_vowel(Phoneme::Ah);
+        let [i_f1, i_f2, _i_f3] = measure_vowel(Phoneme::Ee);
+        let [u_f1, u_f2, _u_f3] = measure_vowel(Phoneme::Oo);
+
+        assert!(
+            i_f2 > u_f2 + 150.0,
+            "expected /i/ F2 ({i_f2} Hz) to be well above /u/ F2 ({u_f2} Hz) [/a/: F1={a_f1}, F2={a_f2}; /i/: F1={i_f1}, F2={i_f2}; /u/: F1={u_f1}, F2={u_f2}]"
+        );
+        assert!(
+            a_f1 > i_f1 + 50.0,
+            "expected /a/ F1 ({a_f1} Hz) to be above /i/ F1 ({i_f1} Hz) [/a/: F1={a_f1}, F2={a_f2}; /i/: F1={i_f1}, F2={i_f2}; /u/: F1={u_f1}, F2={u_f2}]"
+        );
+        assert!(
+            a_f1 > u_f1 + 50.0,
+            "expected /a/ F1 ({a_f1} Hz) to be above /u/ F1 ({u_f1} Hz) [/a/: F1={a_f1}, F2={a_f2}; /i/: F1={i_f1}, F2={i_f2}; /u/: F1={u_f1}, F2={u_f2}]"
+        );
+    }
 }

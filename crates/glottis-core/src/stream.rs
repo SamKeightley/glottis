@@ -1,0 +1,277 @@
+//! Real-time chunked streaming speech synthesizer with live speaker-profile morphing.
+//!
+//! [`StreamingSynthesizer`] exposes a zero-allocation [`StreamingSynthesizer::render_chunk`]
+//! callback suitable for live audio output, interactive formant/pitch control, and smooth
+//! mid-utterance voice morphing via [`StreamingSynthesizer::set_profile`].
+
+use crate::articulator::{ArticulatorBank, ArticulatorTarget, build_tract_areas};
+use crate::glottis::{GlottalControl, TwoMassGlottis};
+use crate::profile::{Anatomy, SpeakerProfile, SpeakingHabits};
+use crate::prosody::Phoneme;
+use crate::rng::Rng;
+use crate::synth::SynthConfig;
+use crate::tract::{DEFAULT_NASAL_SEGMENTS, DEFAULT_TRACT_SEGMENTS, VocalTract};
+
+/// Real-time stateful physical vocal-tract synthesizer with zero-allocation chunk rendering
+/// and continuous live anatomy/habit morphing.
+#[derive(Debug, Clone)]
+pub struct StreamingSynthesizer {
+    config: SynthConfig,
+    profile: SpeakerProfile,
+    target_profile: SpeakerProfile,
+    articulators: ArticulatorBank,
+    glottis: TwoMassGlottis,
+    tract: VocalTract,
+    rng: Rng,
+    current_state: ArticulatorTarget,
+    target_phoneme: Phoneme,
+    target_f0_hz: f32,
+    current_f0_hz: f32,
+    whisper: bool,
+    sample_counter: u64,
+    control_stride: usize,
+    dt: f32,
+}
+
+impl StreamingSynthesizer {
+    /// Creates a new real-time [`StreamingSynthesizer`] initialized at `profile` and `config`.
+    #[must_use]
+    pub fn new(profile: SpeakerProfile, config: SynthConfig) -> Self {
+        let sample_rate = config.sample_rate.max(8_000);
+        let dt = 1.0 / (sample_rate as f32);
+        let control_stride = (sample_rate / 1000).max(1) as usize;
+
+        let tract_segments = ((profile.anatomy.tract_length_cm / 17.5)
+            * (DEFAULT_TRACT_SEGMENTS as f32))
+            .round()
+            .clamp(24.0, 64.0) as usize;
+        let nasal_segments = ((profile.anatomy.nasal_length_cm / 12.2)
+            * (DEFAULT_NASAL_SEGMENTS as f32))
+            .round()
+            .clamp(16.0, 44.0) as usize;
+
+        let initial_state = ArticulatorTarget::neutral();
+        let mut tract = VocalTract::new(tract_segments, nasal_segments);
+        build_tract_areas(&initial_state, &profile.anatomy, tract.areas_mut());
+
+        let base_f0 = profile.habits.base_f0_hz.clamp(45.0, 600.0);
+
+        Self {
+            config,
+            target_profile: profile.clone(),
+            profile,
+            articulators: ArticulatorBank::new(initial_state),
+            glottis: TwoMassGlottis::new(),
+            tract,
+            rng: Rng::new(config.seed),
+            current_state: initial_state,
+            target_phoneme: Phoneme::Schwa,
+            target_f0_hz: base_f0,
+            current_f0_hz: base_f0,
+            whisper: false,
+            sample_counter: 0,
+            control_stride,
+            dt,
+        }
+    }
+
+    /// Returns the currently active (live-morphed) [`SpeakerProfile`].
+    #[must_use]
+    pub const fn profile(&self) -> &SpeakerProfile {
+        &self.profile
+    }
+
+    /// Returns the active [`SynthConfig`].
+    #[must_use]
+    pub const fn config(&self) -> SynthConfig {
+        self.config
+    }
+
+    /// Updates the target [`SpeakerProfile`], smoothly morphing anatomy and speaking habits
+    /// live during subsequent [`Self::render_chunk`] calls without resetting waveguide state.
+    pub fn set_profile(&mut self, profile: SpeakerProfile) {
+        self.target_profile = profile;
+    }
+
+    /// Updates the live articulatory target phoneme, fundamental frequency (`F0` in Hz),
+    /// and whisper delivery mode.
+    pub fn set_target(&mut self, phoneme: Phoneme, target_f0_hz: f32, whisper: bool) {
+        self.target_phoneme = phoneme;
+        self.target_f0_hz = target_f0_hz.clamp(45.0, 600.0);
+        self.whisper = whisper;
+    }
+
+    /// Renders mono floating-point audio in `[-1.0, 1.0]` directly into `out` without allocating.
+    pub fn render_chunk(&mut self, out: &mut [f32]) {
+        let control_dt = self.dt * (self.control_stride as f32);
+        let profile_alpha = 1.0 - (-control_dt / 0.040).exp();
+        let f0_alpha = 1.0 - (-control_dt / 0.015).exp();
+        let stride_u64 = self.control_stride as u64;
+
+        for slot in out.iter_mut() {
+            if self.sample_counter.is_multiple_of(stride_u64) {
+                morph_anatomy(
+                    &mut self.profile.anatomy,
+                    &self.target_profile.anatomy,
+                    profile_alpha,
+                );
+                morph_habits(
+                    &mut self.profile.habits,
+                    &self.target_profile.habits,
+                    profile_alpha,
+                );
+                self.current_f0_hz += (self.target_f0_hz - self.current_f0_hz) * f0_alpha;
+
+                let mut target = self.target_phoneme.target();
+                if self.whisper {
+                    target.voicing = 0.0;
+                    target.lung_pressure_pa = target.lung_pressure_pa.max(650.0);
+                }
+                self.current_state = self.articulators.step(
+                    target,
+                    self.profile.habits.articulator_stiffness_hz,
+                    control_dt,
+                );
+                build_tract_areas(
+                    &self.current_state,
+                    &self.profile.anatomy,
+                    self.tract.areas_mut(),
+                );
+            }
+
+            let glottal = self.glottis.step(
+                GlottalControl {
+                    target_f0_hz: self.current_f0_hz,
+                    lung_pressure_pa: self.current_state.lung_pressure_pa,
+                    voicing: self.current_state.voicing,
+                    phrase_end_factor: 0.0,
+                },
+                &self.profile.anatomy,
+                &self.profile.habits,
+                &mut self.rng,
+                self.dt,
+            );
+
+            let radiated = self.tract.step(
+                glottal.excitation,
+                glottal.volume_velocity_cm3_s,
+                self.current_state.velum_open,
+                self.profile.anatomy.wall_damping,
+                &mut self.rng,
+            );
+
+            *slot = if radiated.is_finite() {
+                (radiated * 0.65).tanh()
+            } else {
+                0.0
+            };
+            self.sample_counter = self.sample_counter.wrapping_add(1);
+        }
+    }
+}
+
+/// Smoothly interpolates [`Anatomy`] fields in place without heap allocation.
+#[inline]
+fn morph_anatomy(cur: &mut Anatomy, target: &Anatomy, alpha: f32) {
+    cur.tract_length_cm += (target.tract_length_cm - cur.tract_length_cm) * alpha;
+    cur.pharynx_ratio += (target.pharynx_ratio - cur.pharynx_ratio) * alpha;
+    cur.nasal_length_cm += (target.nasal_length_cm - cur.nasal_length_cm) * alpha;
+    cur.fold_mass_scale += (target.fold_mass_scale - cur.fold_mass_scale) * alpha;
+    cur.fold_stiffness_scale += (target.fold_stiffness_scale - cur.fold_stiffness_scale) * alpha;
+    cur.glottal_rest_area_cm2 += (target.glottal_rest_area_cm2 - cur.glottal_rest_area_cm2) * alpha;
+    cur.wall_damping += (target.wall_damping - cur.wall_damping) * alpha;
+}
+
+/// Smoothly interpolates [`SpeakingHabits`] fields in place without heap allocation.
+#[inline]
+fn morph_habits(cur: &mut SpeakingHabits, target: &SpeakingHabits, alpha: f32) {
+    cur.base_f0_hz += (target.base_f0_hz - cur.base_f0_hz) * alpha;
+    cur.f0_range_semitones += (target.f0_range_semitones - cur.f0_range_semitones) * alpha;
+    cur.speaking_rate += (target.speaking_rate - cur.speaking_rate) * alpha;
+    cur.articulator_stiffness_hz +=
+        (target.articulator_stiffness_hz - cur.articulator_stiffness_hz) * alpha;
+    cur.jitter_amount += (target.jitter_amount - cur.jitter_amount) * alpha;
+    cur.shimmer_amount += (target.shimmer_amount - cur.shimmer_amount) * alpha;
+    cur.breathiness += (target.breathiness - cur.breathiness) * alpha;
+    cur.fry_tendency += (target.fry_tendency - cur.fry_tendency) * alpha;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_multi_chunk_with_live_morphing_is_smooth_and_audible() {
+        let male = SpeakerProfile::neutral_male();
+        let female = SpeakerProfile::neutral_female();
+        let mut synth = StreamingSynthesizer::new(male, SynthConfig::default());
+
+        let chunk_size = 256usize;
+        let num_chunks = 120usize; // ~0.7 s at 44.1 kHz
+        let mut all_samples = Vec::with_capacity(chunk_size * num_chunks);
+        let mut chunk = [0.0_f32; 256];
+
+        for idx in 0..num_chunks {
+            match idx {
+                0 => synth.set_target(Phoneme::Ah, 120.0, false),
+                35 => {
+                    // Morph speaker profile live mid-utterance without resetting wave state.
+                    synth.set_profile(female.clone());
+                    synth.set_target(Phoneme::Ee, 205.0, false);
+                }
+                75 => synth.set_target(Phoneme::Oo, 185.0, false),
+                100 => synth.set_target(Phoneme::S, 185.0, true),
+                _ => {}
+            }
+            synth.render_chunk(&mut chunk);
+            all_samples.extend_from_slice(&chunk);
+        }
+
+        assert!(
+            all_samples
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+            "streamed audio contained non-finite or out-of-range samples"
+        );
+
+        let rms = (all_samples.iter().map(|s| s * s).sum::<f32>() / (all_samples.len() as f32))
+            .sqrt();
+        assert!(rms > 0.01, "expected audible streamed RMS, got {rms}");
+
+        // Verify no hard step-discontinuity click at chunk boundaries, especially at chunk 35.
+        let boundary = 35 * chunk_size;
+        let jump = (all_samples[boundary] - all_samples[boundary - 1]).abs();
+        assert!(
+            jump < 0.35,
+            "unexpected discontinuity click at live profile morph boundary: {jump}"
+        );
+
+        // Verify the active profile actually morphed toward the target female profile.
+        assert!(
+            (synth.profile().anatomy.pharynx_ratio - female.anatomy.pharynx_ratio).abs() < 0.02,
+            "expected live profile anatomy to morph toward target"
+        );
+    }
+
+    #[test]
+    fn streaming_chunk_sizes_produce_identical_waveform() {
+        let profile = SpeakerProfile::neutral_male();
+        let config = SynthConfig::default();
+
+        let mut synth_a = StreamingSynthesizer::new(profile.clone(), config);
+        synth_a.set_target(Phoneme::Ah, 125.0, false);
+        let mut buf_a = vec![0.0_f32; 1024];
+        synth_a.render_chunk(&mut buf_a);
+
+        let mut synth_b = StreamingSynthesizer::new(profile, config);
+        synth_b.set_target(Phoneme::Ah, 125.0, false);
+        let mut buf_b = vec![0.0_f32; 1024];
+        for chunk in buf_b.chunks_mut(128) {
+            synth_b.render_chunk(chunk);
+        }
+
+        for (a, b) in buf_a.iter().zip(buf_b.iter()) {
+            assert!((a - b).abs() < 1e-6, "chunk boundary divergence: {a} vs {b}");
+        }
+    }
+}
