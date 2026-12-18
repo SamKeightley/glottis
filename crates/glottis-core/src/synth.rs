@@ -165,6 +165,10 @@ impl Synthesizer {
         let mut area_springs = AreaSpringBank::new(tract_segments);
         area_springs.reset(&target_areas);
         let mut last_area_phoneme = Phoneme::Schwa;
+        // 90 ms low-pass F0 smoother turns target accents into a natural, continuous human pitch
+        // arc without 10 Hz per-phoneme FM warble.
+        let mut smooth_f0 = self.profile.habits.base_f0_hz;
+        let f0_smooth_alpha = 1.0 - (-dt / 0.090).exp();
 
         for sample_idx in 0..total_samples {
             let t_s = (sample_idx as f32) * dt;
@@ -179,8 +183,8 @@ impl Synthesizer {
             let mut area_phoneme = active.phoneme;
             let mut stiffness = self.profile.habits.articulator_stiffness_hz;
             if !active.phoneme.is_vowel() && active.phoneme != Phoneme::Silence {
-                // Consonants require faster articulator snap (~10–14 ms) so stops/liquids stay crisp.
-                stiffness *= 2.4;
+                // Consonants move moderately faster (~18 ms) for crisp yet natural articulation.
+                stiffness *= 1.45;
             }
 
             match active.phase {
@@ -239,18 +243,22 @@ impl Synthesizer {
             let current_state = articulators.step(target, stiffness, dt);
             area_springs.step_toward(&target_areas, stiffness, dt, tract.areas_mut());
 
-            let target_f0 = evaluate_f0_hz(
+            let raw_f0 = evaluate_f0_hz(
                 t_s,
                 total_dur_s,
                 active,
                 utterance.is_question,
                 &self.profile.habits,
             );
+            smooth_f0 += (raw_f0 - smooth_f0) * f0_smooth_alpha;
+            let target_f0 = smooth_f0;
             let phrase_end_factor = ((t_s / total_dur_s.max(1e-4)) - 0.80).clamp(0.0, 0.20) * 5.0;
 
             let mut sample_habits = self.profile.habits;
-            if active.gravel_boost > 0.0 {
-                sample_habits.gravel = (sample_habits.gravel + active.gravel_boost * 0.45).clamp(0.0, 1.0);
+            if active.gravel_boost > 0.0 && sample_habits.gravel > 0.05 {
+                sample_habits.gravel =
+                    (sample_habits.gravel + active.gravel_boost * sample_habits.gravel * 0.35)
+                        .clamp(0.0, 1.0);
             }
 
             let glottal = glottis.step(

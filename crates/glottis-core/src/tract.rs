@@ -48,16 +48,16 @@ const WALL_RAD_MIX: f32 = 0.0018;
 /// Pharynx waveguide segment index tapped for external neck/cheek wall radiation.
 const WALL_RAD_TAP_INDEX: usize = 8;
 /// Default vocal-booth early-reflection wet mix (`0.0..=0.4`).
-const DEFAULT_ROOM_MIX: f32 = 0.12;
+const DEFAULT_ROOM_MIX: f32 = 0.05;
 /// Maximum vocal-booth early-reflection wet mix.
 const MAX_ROOM_MIX: f32 = 0.4;
 /// Fixed power-of-two ring buffer length for the vocal-booth early-reflection delay line
-/// (2048 samples ≈ 46.4 ms at 44.1 kHz).
-const BOOTH_BUF_LEN: usize = 2048;
+/// (4096 samples ≈ 92.8 ms at 44.1 kHz).
+const BOOTH_BUF_LEN: usize = 4096;
 /// Bitmask for wrap-around indexing into [`BOOTH_BUF_LEN`].
 const BOOTH_BUF_MASK: usize = BOOTH_BUF_LEN - 1;
-/// Early-reflection tap delays in seconds (3.1, 7.4, 13.8, 24.5 ms).
-const BOOTH_TAP_DELAYS_S: [f32; 4] = [0.0031, 0.0074, 0.0138, 0.0245];
+/// Early-reflection tap delays in seconds (> 11 ms to avoid metallic comb filtering).
+const BOOTH_TAP_DELAYS_S: [f32; 4] = [0.0113, 0.0197, 0.0311, 0.0439];
 /// Early-reflection tap gains with decaying alternating signs.
 const BOOTH_TAP_GAINS: [f32; 4] = [0.55, -0.38, 0.24, -0.15];
 /// Feedback gain for the damped vocal-booth comb tail.
@@ -915,7 +915,7 @@ impl VocalTract {
             let combined = lip_p * lip_area * 0.85 + nostril_p * nostril_area * velum_gain * 0.45;
             // True Flanagan +6 dB/oct lip radiation down to ~112 Hz (at 88.2 kHz internal rate)
             // prevents sub-bass boom from drowning out F2/F3 speech intelligibility.
-            *slot = combined - 0.992 * self.prev_audio_rad;
+            *slot = combined - 0.980 * self.prev_audio_rad;
             self.prev_audio_rad = combined;
         }
 
@@ -949,7 +949,7 @@ impl VocalTract {
             self.chest_resonance * TRACHEAL_EQ_MAX_DB,
             sr,
         );
-        let mut out = self.presence_eq.process(tracheal, 2400.0, 0.60, 4.5, sr);
+        let mut out = self.presence_eq.process(tracheal, 2200.0, 0.65, 2.5, sr);
 
         // Smooth consonant noise envelope (~4 ms) to avoid hard clicks on fricative/burst edges.
         let noise_alpha = {

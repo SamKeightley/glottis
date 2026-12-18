@@ -132,10 +132,10 @@ impl LfGlottis {
         let pink = self.gravel_noise.next_sample(rng).clamp(-1.0, 1.0);
         let rough = 0.55 * chaos + 0.45 * pink;
 
-        self.cycle_amp_mod = (1.0 + sub * 0.26 * sub_signal + gravel * 0.28 * rough).clamp(0.55, 1.45);
-        self.cycle_f0_mod = (1.0 + sub * 0.14 * sub_signal + gravel * 0.10 * rough).clamp(0.72, 1.28);
-        self.cycle_rd_mod = (sub * 0.18 * (-sub_signal) + gravel * 0.35 * rough).clamp(-0.45, 0.55);
-        self.cycle_skew_mod = (sub * 0.12 * sub_signal + gravel * 0.28 * rough).clamp(-0.40, 0.45);
+        self.cycle_amp_mod = (1.0 + sub * 0.08 * sub_signal + gravel * 0.09 * rough).clamp(0.84, 1.16);
+        self.cycle_f0_mod = (1.0 + sub * 0.018 * sub_signal + gravel * 0.015 * rough).clamp(0.95, 1.05);
+        self.cycle_rd_mod = (sub * 0.06 * (-sub_signal) + gravel * 0.12 * rough).clamp(-0.18, 0.22);
+        self.cycle_skew_mod = (sub * 0.04 * sub_signal + gravel * 0.08 * rough).clamp(-0.10, 0.12);
     }
 
     /// Advances the LF glottal source by one sample (`dt = 1 / sample_rate`).
@@ -165,8 +165,8 @@ impl LfGlottis {
         let fry_strength = (habits.fry_tendency * phrase_end_factor.clamp(0.0, 1.0)).clamp(0.0, 1.0);
         let (fry_f0_mod, fry_amp_mod) = if fry_strength > 0.01 {
             let angle = self.fry_phase * TAU;
-            let f0_mod = 1.0 - fry_strength * 0.35 * angle.sin().max(0.0);
-            let amp_mod = 1.0 - fry_strength * 0.25 * angle.cos().max(0.0);
+            let f0_mod = 1.0 - fry_strength * 0.06 * angle.sin().max(0.0);
+            let amp_mod = 1.0 - fry_strength * 0.08 * angle.cos().max(0.0);
             (f0_mod, amp_mod)
         } else {
             (1.0, 1.0)
@@ -484,8 +484,8 @@ mod tests {
         let min_a = amp_mods.iter().copied().fold(f32::INFINITY, f32::min);
         let max_a = amp_mods.iter().copied().fold(0.0_f32, f32::max);
         assert!(
-            max_a - min_a > 0.08,
-            "expected noticeable cycle-to-cycle modulation, got range [{min_a:.3}, {max_a:.3}]"
+            max_a - min_a > 0.03,
+            "expected subtle organic cycle-to-cycle modulation, got range [{min_a:.3}, {max_a:.3}]"
         );
     }
 

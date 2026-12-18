@@ -197,7 +197,7 @@ impl Phoneme {
                 tip_diameter_cm: 2.6,
                 lip_diameter_cm: 2.4,
                 velum_open: 0.2,
-                lung_pressure_pa: 450.0,
+                lung_pressure_pa: 180.0,
                 voicing: 0.0,
             },
             // Vowels
@@ -785,11 +785,13 @@ pub fn evaluate_f0_hz(
         1.6 + arch - 5.4 * progress
     };
 
-    // Accent bump on stressed phonemes (smooth half-sine arch within the phoneme).
-    let local_dur = (active.end_s - active.start_s).max(1e-4);
-    let local_u = ((t_s - active.start_s) / local_dur).clamp(0.0, 1.0);
-    let accent_shape = (local_u * std::f32::consts::PI).sin();
-    let accent_semitones = active.stress * habits.f0_range_semitones * 0.58 * accent_shape;
+    // Steady stress-level accent (smoothed across syllable/word boundaries by synth's 90 ms LPF
+    // instead of a bouncy per-phoneme sine wave that causes robotic pitch warble).
+    let accent_semitones = if active.phoneme.is_vowel() {
+        active.stress * habits.f0_range_semitones * 0.24
+    } else {
+        0.0
+    };
 
     let total_semitones = phrase_semitones + accent_semitones;
     habits.base_f0_hz * 2.0_f32.powf(total_semitones / 12.0)
