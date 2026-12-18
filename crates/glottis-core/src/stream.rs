@@ -129,7 +129,7 @@ impl StreamingSynthesizer {
     pub fn render_chunk(&mut self, out: &mut [f32]) {
         let control_dt = self.dt * (self.control_stride as f32);
         let profile_alpha = 1.0 - (-control_dt / 0.040).exp();
-        let f0_alpha = 1.0 - (-control_dt / 0.015).exp();
+        let f0_alpha = 1.0 - (-self.dt / 0.015).exp();
         let stride_u64 = self.control_stride as u64;
 
         for slot in out.iter_mut() {
@@ -144,30 +144,31 @@ impl StreamingSynthesizer {
                     &self.target_profile.habits,
                     profile_alpha,
                 );
-                self.current_f0_hz += (self.target_f0_hz - self.current_f0_hz) * f0_alpha;
-
-                let mut target = self.target_phoneme.target();
-                if self.whisper {
-                    target.voicing = 0.0;
-                    target.lung_pressure_pa = target.lung_pressure_pa.max(650.0);
-                }
-                self.current_state = self.articulators.step(
-                    target,
-                    self.profile.habits.articulator_stiffness_hz,
-                    control_dt,
-                );
                 resample_mri_area(
                     self.target_phoneme,
                     self.profile.anatomy.pharynx_ratio,
                     &mut self.target_areas,
                 );
-                self.area_springs.step_toward(
-                    &self.target_areas,
-                    self.profile.habits.articulator_stiffness_hz,
-                    control_dt,
-                    self.tract.areas_mut(),
-                );
             }
+
+            // Step pitch, articulators, and MRI log-area springs at full audio rate (zero zipper noise).
+            self.current_f0_hz += (self.target_f0_hz - self.current_f0_hz) * f0_alpha;
+            let mut target = self.target_phoneme.target();
+            if self.whisper {
+                target.voicing = 0.0;
+                target.lung_pressure_pa = target.lung_pressure_pa.max(650.0);
+            }
+            self.current_state = self.articulators.step(
+                target,
+                self.profile.habits.articulator_stiffness_hz,
+                self.dt,
+            );
+            self.area_springs.step_toward(
+                &self.target_areas,
+                self.profile.habits.articulator_stiffness_hz,
+                self.dt,
+                self.tract.areas_mut(),
+            );
 
             let glottal = self.glottis.step(
                 GlottalControl {

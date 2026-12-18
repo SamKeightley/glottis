@@ -588,10 +588,10 @@ impl VocalTract {
         let warm_1 = self.tract_lpf_1.process(notched, 4400.0, sr);
         let mut out = self.tract_lpf_2.process(warm_1, 4400.0, sr);
 
-        // Smooth consonant noise envelope (~3 ms) to avoid hard clicks on fricative/burst edges.
+        // Smooth consonant noise envelope (~4 ms) to avoid hard clicks on fricative/burst edges.
         let noise_alpha = {
             let dt = 1.0 / sr;
-            (dt / (0.003 + dt)).clamp(0.01, 1.0)
+            (dt / (0.004 + dt)).clamp(0.01, 1.0)
         };
         let target_noise_gain = noise.map_or(0.0, |spec| {
             if spec.gain.is_finite() && spec.gain > 0.0 {
@@ -605,15 +605,15 @@ impl VocalTract {
         if self.smooth_noise_gain > 1e-4 {
             let sr_scale = (sr / NOMINAL_SAMPLE_RATE_HZ).sqrt();
             let shaped = self.noise_filter.process(rng.next_bipolar());
-            // Scale bandpass fricative/burst noise to sit naturally (~-4 to -8 dB) relative
-            // to the radiated vowel level (~0.035 RMS).
-            out += shaped * self.smooth_noise_gain * sr_scale * 0.28;
+            // Scale bandpass fricative/burst noise to sit naturally (~-10 dB) relative to the
+            // radiated vowel level (~0.015 RMS) so `/s/` is crisp without hissing over vowels.
+            out += shaped * self.smooth_noise_gain * sr_scale * 0.065;
         } else {
             self.noise_filter.reset();
         }
 
-        // Final gentle anti-aliasing LPF at 7.8 kHz removes ultrasonic hiss while keeping `/s/` crisp.
-        self.out_lpf.process(out, 7800.0, sr)
+        // Final gentle anti-aliasing LPF at 6.8 kHz removes harsh hiss while keeping `/s/` crisp.
+        self.out_lpf.process(out, 6800.0, sr)
     }
 }
 
