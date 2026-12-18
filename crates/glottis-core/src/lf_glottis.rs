@@ -6,6 +6,24 @@ use crate::glottis::{GlottalControl, GlottalOutput};
 use crate::profile::{Anatomy, SpeakingHabits};
 use crate::rng::{PinkNoise, Rng};
 
+/// Optional single-cycle inverse-filtered glottal flow wavetable blended with the LF pulse.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlottalWavetable {
+    /// Normalized single-cycle glottal pulse samples in `[0.0, 1.0]`.
+    pub samples: [f32; 128],
+    /// Crossfade blend factor (`0.0` = pure parametric LF, `1.0` = pure wavetable).
+    pub blend: f32,
+}
+
+impl Default for GlottalWavetable {
+    fn default() -> Self {
+        Self {
+            samples: [0.0; 128],
+            blend: 0.0,
+        }
+    }
+}
+
 /// Parametric LF glottal pulse generator with exact phase accumulation and biological modulation.
 #[derive(Debug, Clone)]
 pub struct LfGlottis {
@@ -19,8 +37,27 @@ pub struct LfGlottis {
     jitter_noise: PinkNoise,
     /// Pink ($1/f$) noise filter for biological amplitude shimmer.
     shimmer_noise: PinkNoise,
+    /// Pink ($1/f$) noise filter for low-frequency cycle-level gravel perturbation.
+    gravel_noise: PinkNoise,
     /// One-pole low-pass filter smoothing glottal aspiration (warm breath, no ultrasonic static).
     asp_lpf: f32,
+    /// One-pole low-pass filter (~900 Hz) for soft false-fold rumble noise.
+    rumble_lpf: f32,
+    /// Completed glottal cycle counter driving sub-harmonic diplophonia.
+    cycle_index: u64,
+    /// Per-cycle amplitude multiplier from diplophonia and chaotic gravel.
+    cycle_amp_mod: f32,
+    /// Per-cycle additive `Rd` offset from diplophonia and chaotic gravel.
+    cycle_rd_mod: f32,
+    /// Per-cycle `F0` multiplier from diplophonia and chaotic gravel.
+    cycle_f0_mod: f32,
+    /// Per-cycle closing-skew offset modulating glottal closure sharpness.
+    cycle_skew_mod: f32,
+    /// Deterministic logistic-map chaos state (`r = 3.82`) updated once per glottal cycle.
+    chaos_state: f32,
+    /// Optional real inverse-filtered glottal pulse wavetable blended with the LF pulse.
+    /// Boxed to keep `LfGlottis` compact when no wavetable is attached.
+    wavetable: Option<Box<GlottalWavetable>>,
 }
 
 impl Default for LfGlottis {
@@ -39,8 +76,66 @@ impl LfGlottis {
             smooth_voicing: 0.0,
             jitter_noise: PinkNoise::new(),
             shimmer_noise: PinkNoise::new(),
+            gravel_noise: PinkNoise::new(),
             asp_lpf: 0.0,
+            rumble_lpf: 0.0,
+            cycle_index: 0,
+            cycle_amp_mod: 1.0,
+            cycle_rd_mod: 0.0,
+            cycle_f0_mod: 1.0,
+            cycle_skew_mod: 0.0,
+            chaos_state: 0.37,
+            wavetable: None,
         }
+    }
+
+    /// Sets the optional inverse-filtered glottal pulse wavetable (clamping `blend` to `[0.0, 1.0]`).
+    pub fn set_wavetable(&mut self, mut table: GlottalWavetable) {
+        if table.blend <= 0.0 || !table.blend.is_finite() {
+            self.wavetable = None;
+            return;
+        }
+        table.blend = table.blend.clamp(0.0, 1.0);
+        self.wavetable = Some(Box::new(table));
+    }
+
+    /// Updates cycle-level diplophonia (`F0/2`, `F0/3`) and chaotic gravel modulation on phase wrap.
+    fn update_cycle_modulation(&mut self, habits: &SpeakingHabits, rng: &mut Rng) {
+        self.cycle_index = self.cycle_index.wrapping_add(1);
+        let gravel = habits.gravel.clamp(0.0, 1.0);
+        let sub = habits.subharmonic.clamp(0.0, 1.0);
+
+        if gravel <= 1e-6 && sub <= 1e-6 {
+            self.cycle_amp_mod = 1.0;
+            self.cycle_rd_mod = 0.0;
+            self.cycle_f0_mod = 1.0;
+            self.cycle_skew_mod = 0.0;
+            return;
+        }
+
+        // Sub-harmonic diplophonia: exact zero-mean F0/2 alternation and gentle F0/3 beating.
+        let sub2 = if self.cycle_index.is_multiple_of(2) {
+            1.0_f32
+        } else {
+            -1.0_f32
+        };
+        let sub3 = if self.cycle_index.is_multiple_of(3) {
+            1.0_f32
+        } else {
+            -0.5_f32
+        };
+        let sub_signal = sub2 * 0.72 + sub3 * 0.28;
+
+        // Deterministic logistic-map chaos (r = 3.82) blended with 1/f pink noise for organic gravel.
+        self.chaos_state = (3.82 * self.chaos_state * (1.0 - self.chaos_state)).clamp(0.01, 0.99);
+        let chaos = ((self.chaos_state - 0.62) * 2.0).clamp(-1.0, 1.0);
+        let pink = self.gravel_noise.next_sample(rng).clamp(-1.0, 1.0);
+        let rough = 0.55 * chaos + 0.45 * pink;
+
+        self.cycle_amp_mod = (1.0 + sub * 0.26 * sub_signal + gravel * 0.28 * rough).clamp(0.55, 1.45);
+        self.cycle_f0_mod = (1.0 + sub * 0.14 * sub_signal + gravel * 0.10 * rough).clamp(0.72, 1.28);
+        self.cycle_rd_mod = (sub * 0.18 * (-sub_signal) + gravel * 0.35 * rough).clamp(-0.45, 0.55);
+        self.cycle_skew_mod = (sub * 0.12 * sub_signal + gravel * 0.28 * rough).clamp(-0.40, 0.45);
     }
 
     /// Advances the LF glottal source by one sample (`dt = 1 / sample_rate`).
@@ -77,7 +172,8 @@ impl LfGlottis {
             (1.0, 1.0)
         };
 
-        let effective_f0 = (target_f0_hz * jitter * fry_f0_mod).clamp(45.0, 600.0);
+        let effective_f0 =
+            (target_f0_hz * jitter * fry_f0_mod * self.cycle_f0_mod).clamp(45.0, 600.0);
 
         // Smooth voicing envelope (~2 ms time constant) so transitions never click.
         let voice_alpha = if dt > 0.0 {
@@ -87,22 +183,33 @@ impl LfGlottis {
         };
         self.smooth_voicing += (voicing.clamp(0.0, 1.0) - self.smooth_voicing) * voice_alpha;
 
-        // Evaluate Fant's Rd-parameterized LF volume-velocity pulse U_g(phase).
-        let rd = habits.glottal_rd.clamp(0.3, 2.7);
+        // Evaluate Fant's Rd-parameterized LF volume-velocity pulse U_g(phase), optionally blended
+        // with an inverse-filtered real glottal wavetable.
+        let rd = (habits.glottal_rd + self.cycle_rd_mod).clamp(0.3, 2.7);
         let (tp, te, ra) = lf_timing_params(rd);
-        let pulse = eval_lf_pulse(self.phase, rd, tp, te, ra);
+        let lf_pulse = eval_lf_pulse(self.phase, rd, tp, te, ra, self.cycle_skew_mod);
+        let pulse = match self.wavetable.as_deref() {
+            Some(table) if table.blend > 0.0 => {
+                let blend = table.blend.clamp(0.0, 1.0);
+                let wt = sample_wavetable(&table.samples, self.phase);
+                (lf_pulse * (1.0 - blend) + wt * blend).clamp(0.0, 1.0)
+            }
+            _ => lf_pulse,
+        };
 
         // Advance exact phase accumulators after evaluating at current phase.
         self.phase += effective_f0 * dt;
         if self.phase >= 1.0 {
             self.phase -= self.phase.floor();
+            self.update_cycle_modulation(habits, rng);
         }
         self.fry_phase = (self.fry_phase + (target_f0_hz.max(0.0) * 0.5) * dt).fract();
 
         // Scale glottal volume velocity realistically (0..550 cm³/s) proportional to sqrt(P_lung).
         let pressure_pos = lung_pressure_pa.max(0.0);
         let pressure_norm = (pressure_pos / 1000.0).sqrt();
-        let peak_flow = (420.0 * pressure_norm * shimmer * fry_amp_mod).clamp(0.0, 550.0);
+        let peak_flow =
+            (420.0 * pressure_norm * shimmer * fry_amp_mod * self.cycle_amp_mod).clamp(0.0, 550.0);
 
         let voiced_flow = pulse * peak_flow * self.smooth_voicing;
         let unvoiced_flow = (1.0 - self.smooth_voicing) * 320.0 * pressure_norm;
@@ -128,8 +235,20 @@ impl LfGlottis {
         self.asp_lpf += (raw_asp - self.asp_lpf) * asp_alpha;
         let aspiration = self.asp_lpf;
 
+        // Soft low-passed (~900 Hz) false-fold rumble noise for gravelly voices.
+        let gravel = habits.gravel.clamp(0.0, 1.0);
+        let raw_rumble =
+            rng.next_bipolar() * gravel * pulse * self.smooth_voicing * pressure_norm * 0.08;
+        let rumble_alpha = if dt > 0.0 {
+            let rc = 1.0 / (TAU * 900.0);
+            (dt / (rc + dt)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.rumble_lpf += (raw_rumble - self.rumble_lpf) * rumble_alpha;
+
         let voiced_flow_norm = (voiced_flow / 500.0).clamp(0.0, 2.5);
-        let excitation = (voiced_flow_norm * 1.5 + aspiration).clamp(-2.5, 2.5);
+        let excitation = (voiced_flow_norm * 1.5 + aspiration + self.rumble_lpf).clamp(-2.5, 2.5);
 
         let abduction_area = (1.0 - self.smooth_voicing) * 0.28;
         let glottal_area_cm2 =
@@ -163,9 +282,27 @@ fn lf_timing_params(rd: f32) -> (f32, f32, f32) {
     (peak_time, close_time, return_param)
 }
 
+/// Linearly interpolates a 128-sample cyclic glottal wavetable at normalized `phase` in `[0, 1)`.
+#[inline]
+fn sample_wavetable(samples: &[f32; 128], phase: f32) -> f32 {
+    let wrapped = phase.rem_euclid(1.0);
+    let pos = wrapped * 128.0;
+    let idx0 = (pos as usize) & 127;
+    let idx1 = (idx0 + 1) & 127;
+    let frac = pos - (idx0 as f32);
+    samples[idx0] + (samples[idx1] - samples[idx0]) * frac
+}
+
 /// Evaluates the normalized glottal volume-velocity waveform `U_g(phase)` in `[0.0, 1.0]`.
 #[inline]
-fn eval_lf_pulse(phase: f32, rd: f32, peak_time: f32, close_time: f32, return_time: f32) -> f32 {
+fn eval_lf_pulse(
+    phase: f32,
+    rd: f32,
+    peak_time: f32,
+    close_time: f32,
+    return_time: f32,
+    skew_mod: f32,
+) -> f32 {
     if phase < peak_time {
         // Opening phase: smooth raised-cosine rise from 0 to 1.
         0.5 * (1.0 - (PI * phase / peak_time).cos())
@@ -173,7 +310,7 @@ fn eval_lf_pulse(phase: f32, rd: f32, peak_time: f32, close_time: f32, return_ti
         // Closing phase: cosine drop with Rd-controlled skew so te snaps down cleanly.
         let frac = (phase - peak_time) / (close_time - peak_time);
         let rd_norm = ((rd - 0.3) / 2.4).clamp(0.0, 1.0);
-        let skew = 1.0 + (1.0 - rd_norm) * 0.55;
+        let skew = (1.0 + (1.0 - rd_norm) * 0.55 + skew_mod).clamp(0.65, 2.2);
         let tail_amp = (return_time * 1.2).clamp(0.01, 0.20);
         let drop = (FRAC_PI_2 * frac.powf(skew)).cos();
         tail_amp + (1.0 - tail_amp) * drop
@@ -309,5 +446,80 @@ mod tests {
             max_exc = max_exc.max(out.excitation.abs());
         }
         assert!(max_exc > 0.05, "expected unvoiced aspiration noise");
+    }
+
+    #[test]
+    fn lf_glottis_gravel_and_subharmonic_modulate_cycles() {
+        let mut profile = SpeakerProfile::gravelly_veteran();
+        profile.habits.jitter_amount = 0.0;
+        profile.habits.shimmer_amount = 0.0;
+        profile.habits.fry_tendency = 0.0;
+
+        let mut glottis = LfGlottis::new();
+        let mut rng = Rng::new(123);
+        let dt = 1.0 / 44_100.0;
+        let mut amp_mods = Vec::new();
+        let mut last_cycle = 0;
+
+        for _ in 0..22_050 {
+            let out = glottis.step(
+                GlottalControl {
+                    target_f0_hz: 90.0,
+                    lung_pressure_pa: 950.0,
+                    voicing: 1.0,
+                    phrase_end_factor: 0.0,
+                },
+                &profile.anatomy,
+                &profile.habits,
+                &mut rng,
+                dt,
+            );
+            assert!(out.excitation.is_finite());
+            if glottis.cycle_index != last_cycle {
+                last_cycle = glottis.cycle_index;
+                amp_mods.push(glottis.cycle_amp_mod);
+            }
+        }
+        assert!(amp_mods.len() > 20);
+        let min_a = amp_mods.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_a = amp_mods.iter().copied().fold(0.0_f32, f32::max);
+        assert!(
+            max_a - min_a > 0.08,
+            "expected noticeable cycle-to-cycle modulation, got range [{min_a:.3}, {max_a:.3}]"
+        );
+    }
+
+    #[test]
+    fn lf_glottis_wavetable_crossfade_changes_pulse() {
+        let mut profile = SpeakerProfile::neutral_male();
+        profile.habits.jitter_amount = 0.0;
+        profile.habits.shimmer_amount = 0.0;
+        profile.habits.gravel = 0.0;
+        profile.habits.subharmonic = 0.0;
+        profile.habits.breathiness = 0.0;
+
+        let mut base = LfGlottis::new();
+        let mut blended = LfGlottis::new();
+        blended.set_wavetable(GlottalWavetable {
+            samples: [0.5; 128],
+            blend: 1.0,
+        });
+
+        let mut rng_a = Rng::new(1);
+        let mut rng_b = Rng::new(1);
+        let dt = 1.0 / 44_100.0;
+        let ctrl = GlottalControl {
+            target_f0_hz: 120.0,
+            lung_pressure_pa: 1000.0,
+            voicing: 1.0,
+            phrase_end_factor: 0.0,
+        };
+        let mut max_diff = 0.0_f32;
+        for _ in 0..2_000 {
+            let a = base.step(ctrl, &profile.anatomy, &profile.habits, &mut rng_a, dt);
+            let b = blended.step(ctrl, &profile.anatomy, &profile.habits, &mut rng_b, dt);
+            max_diff = max_diff.max((a.volume_velocity_cm3_s - b.volume_velocity_cm3_s).abs());
+        }
+        assert!(max_diff > 50.0, "expected wavetable blend to alter flow");
     }
 }

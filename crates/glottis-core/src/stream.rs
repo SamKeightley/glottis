@@ -61,6 +61,11 @@ impl StreamingSynthesizer {
         let initial_state = ArticulatorTarget::neutral();
         let mut tract = VocalTract::new(tract_segments, nasal_segments);
         tract.set_fractional_delay(frac);
+        tract.set_acoustic_env(
+            profile.anatomy.piriform_length_cm,
+            profile.anatomy.chest_resonance,
+            profile.anatomy.room_mix,
+        );
         let mut target_areas = vec![2.0_f32; tract_segments];
         resample_mri_area(
             Phoneme::Schwa,
@@ -144,6 +149,11 @@ impl StreamingSynthesizer {
                     &self.target_profile.habits,
                     profile_alpha,
                 );
+                self.tract.set_acoustic_env(
+                    self.profile.anatomy.piriform_length_cm,
+                    self.profile.anatomy.chest_resonance,
+                    self.profile.anatomy.room_mix,
+                );
                 resample_mri_area(
                     self.target_phoneme,
                     self.profile.anatomy.pharynx_ratio,
@@ -218,6 +228,9 @@ pub(crate) fn morph_anatomy(cur: &mut Anatomy, target: &Anatomy, alpha: f32) {
     cur.fold_stiffness_scale += (target.fold_stiffness_scale - cur.fold_stiffness_scale) * alpha;
     cur.glottal_rest_area_cm2 += (target.glottal_rest_area_cm2 - cur.glottal_rest_area_cm2) * alpha;
     cur.wall_damping += (target.wall_damping - cur.wall_damping) * alpha;
+    cur.piriform_length_cm += (target.piriform_length_cm - cur.piriform_length_cm) * alpha;
+    cur.chest_resonance += (target.chest_resonance - cur.chest_resonance) * alpha;
+    cur.room_mix += (target.room_mix - cur.room_mix) * alpha;
     for (c, &t) in cur.timbre_eq_db.iter_mut().zip(target.timbre_eq_db.iter()) {
         *c += (t - *c) * alpha;
     }
@@ -236,6 +249,8 @@ pub(crate) fn morph_habits(cur: &mut SpeakingHabits, target: &SpeakingHabits, al
     cur.breathiness += (target.breathiness - cur.breathiness) * alpha;
     cur.fry_tendency += (target.fry_tendency - cur.fry_tendency) * alpha;
     cur.glottal_rd += (target.glottal_rd - cur.glottal_rd) * alpha;
+    cur.gravel += (target.gravel - cur.gravel) * alpha;
+    cur.subharmonic += (target.subharmonic - cur.subharmonic) * alpha;
 }
 
 #[cfg(test)]

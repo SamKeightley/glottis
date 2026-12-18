@@ -31,9 +31,12 @@ pub mod timbre;
 pub mod tract;
 pub mod wav;
 
-pub use clone::{CloneReport, clone_voice_from_samples, optimize_cloned_profile};
+pub use clone::{
+    CloneReport, clone_voice_from_samples, estimate_subharmonic_ratio, extract_glottal_wavetable,
+    optimize_cloned_profile,
+};
 pub use convert::{StreamingConverter, convert_voice};
-pub use lf_glottis::LfGlottis;
+pub use lf_glottis::{GlottalWavetable, LfGlottis};
 pub use profile::{Anatomy, SpeakerProfile, SpeakingHabits};
 pub use prosody::{ArticulationPhase, Phoneme, PhonemeEvent, Utterance};
 pub use stream::StreamingSynthesizer;

@@ -11,9 +11,9 @@ use std::time::Instant;
 
 use glottis_core::wav::{read_wav, write_wav_f32, write_wav_i16};
 use glottis_core::{
-    GlottisKind, Phoneme, PhonemeEvent, SpeakerProfile, StreamingConverter, StreamingSynthesizer,
-    SynthConfig, Synthesizer, Utterance, clone_voice_from_samples, convert_voice,
-    optimize_cloned_profile, text_to_utterance,
+    GlottalWavetable, GlottisKind, Phoneme, PhonemeEvent, SpeakerProfile, StreamingConverter,
+    StreamingSynthesizer, SynthConfig, Synthesizer, Utterance, clone_voice_from_samples,
+    convert_voice, optimize_cloned_profile, text_to_utterance,
 };
 
 const STREAM_CHUNK_SIZE: usize = 512;
@@ -69,7 +69,7 @@ fn print_usage() {
     eprintln!("  --optimize-steps <N>        Iterative synthesis-by-analysis refinement steps (default: 0)");
     eprintln!("  --gpu-fit                   Refine cloned anatomy via batched GPU evolutionary fitting");
     eprintln!("  --load-profile <file>       Load a saved .glottis speaker profile");
-    eprintln!("  --profile <name>            Built-in preset: male, female, narrator, morph (default: male)");
+    eprintln!("  --profile <name>            Built-in preset: male, female, narrator, veteran, morph (default: male)");
     eprintln!("  --save-profile <file>       Save the resolved/cloned speaker profile to disk");
     eprintln!();
     eprintln!("MODE:");
@@ -157,14 +157,15 @@ fn parse_named_preset(name: &str, allow_morph: bool) -> Result<SpeakerProfile, S
         "male" => Ok(SpeakerProfile::neutral_male()),
         "female" => Ok(SpeakerProfile::neutral_female()),
         "narrator" => Ok(SpeakerProfile::crisp_narrator()),
+        "veteran" | "gravelly-veteran" => Ok(SpeakerProfile::gravelly_veteran()),
         "morph" if allow_morph => {
             Ok(SpeakerProfile::neutral_male().lerp(&SpeakerProfile::neutral_female(), 0.5))
         }
         other if allow_morph => Err(format!(
-            "error: unknown profile `{other}` (expected: male, female, narrator, morph)"
+            "error: unknown profile `{other}` (expected: male, female, narrator, veteran, morph)"
         )),
         other => Err(format!(
-            "error: unknown morph target `{other}` (expected: male, female, narrator)"
+            "error: unknown morph target `{other}` (expected: male, female, narrator, veteran)"
         )),
     }
 }
@@ -182,12 +183,12 @@ fn write_output_wav(
     result.map_err(|err| format!("error writing `{path}` ({}): {err}", format.label()))
 }
 
-fn resolve_profile(cli: &CliArgs) -> Result<SpeakerProfile, String> {
+fn resolve_profile(cli: &CliArgs) -> Result<(SpeakerProfile, Option<GlottalWavetable>), String> {
     if let Some(ref profile_path) = cli.load_profile {
         let profile = SpeakerProfile::load_from_file(profile_path)
             .map_err(|err| format!("error loading profile `{profile_path}`: {err}"))?;
         println!("Loaded speaker profile `{}` from `{profile_path}`", profile.name);
-        return Ok(profile);
+        return Ok((profile, None));
     }
 
     if let Some(ref wav_path) = cli.clone_path {
@@ -232,14 +233,17 @@ fn resolve_profile(cli: &CliArgs) -> Result<SpeakerProfile, String> {
             report.formants_hz[2],
         );
         println!(
-            "  Fitted anatomy: tract={:.2} cm, pharynx={:.2}, harmonicity={:.2}, rate={:.2}x, crispness={:.1} Hz",
+            "  Fitted anatomy: tract={:.2} cm, pharynx={:.2}, piriform={:.2} cm, chest={:.2}, Rd={:.2}, gravel={:.2}, SHR={:.2}, harmonicity={:.2}",
             report.profile.anatomy.tract_length_cm,
             report.profile.anatomy.pharynx_ratio,
+            report.profile.anatomy.piriform_length_cm,
+            report.profile.anatomy.chest_resonance,
+            report.profile.habits.glottal_rd,
+            report.profile.habits.gravel,
+            report.profile.habits.subharmonic,
             report.harmonicity,
-            report.speaking_rate,
-            report.profile.habits.articulator_stiffness_hz,
         );
-        return Ok(report.profile);
+        return Ok((report.profile, report.glottal_wavetable));
     }
 
     if cli.gpu_fit {
@@ -255,7 +259,7 @@ fn resolve_profile(cli: &CliArgs) -> Result<SpeakerProfile, String> {
         }
     }
 
-    parse_named_preset(&cli.profile_name, true)
+    parse_named_preset(&cli.profile_name, true).map(|p| (p, None))
 }
 
 #[cfg(feature = "gpu")]
@@ -644,6 +648,7 @@ fn run_pipe_convert(profile: SpeakerProfile, config: SynthConfig) -> io::Result<
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn main() -> ExitCode {
     let cli = match parse_args() {
         Ok(c) => c,
@@ -658,7 +663,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let profile = match resolve_profile(&cli) {
+    let (profile, wavetable) = match resolve_profile(&cli) {
         Ok(p) => p,
         Err(msg) => {
             eprintln!("{msg}");
@@ -729,7 +734,10 @@ fn main() -> ExitCode {
                 .as_deref()
                 .map_or_else(Utterance::demo_phrase, text_to_utterance);
             let synth = Synthesizer::new(profile.clone(), config);
-            (synth.synthesize(&utterance), profile.name.clone())
+            (
+                synth.synthesize_with_wavetable(&utterance, wavetable),
+                profile.name.clone(),
+            )
         }
     };
 

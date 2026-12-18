@@ -15,12 +15,57 @@ const NU_AIR: f32 = 0.16;
 const RE_CRITICAL: f32 = 1200.0;
 /// Reference sample rate used to normalize shaped-noise energy scaling.
 const NOMINAL_SAMPLE_RATE_HZ: f32 = 44_100.0;
-/// Center frequency (Hz) of the human piriform fossa anti-resonance notch.
-const PIRIFORM_NOTCH_HZ: f32 = 4700.0;
-/// Quality factor of the piriform fossa anti-resonance notch.
-const PIRIFORM_NOTCH_Q: f32 = 4.0;
-/// Depth (dB) of the piriform fossa anti-resonance notch.
-const PIRIFORM_NOTCH_DB: f32 = -5.0;
+/// Speed of sound in warm humid vocal-tract air (cm/s).
+const SPEED_OF_SOUND_CM_S: f32 = 35_000.0;
+/// Minimum anatomical piriform fossa depth (cm).
+const MIN_PIRIFORM_LENGTH_CM: f32 = 1.4;
+/// Maximum anatomical piriform fossa depth (cm).
+const MAX_PIRIFORM_LENGTH_CM: f32 = 2.8;
+/// Default anatomical piriform fossa depth (cm) yielding a ~4167 Hz quarter-wave notch.
+const DEFAULT_PIRIFORM_LENGTH_CM: f32 = 2.1;
+/// Quality factor of the twin piriform fossa anti-resonance notch.
+const PIRIFORM_NOTCH_Q: f32 = 3.8;
+/// Depth (dB) of the twin piriform fossa anti-resonance notch.
+const PIRIFORM_NOTCH_DB: f32 = -6.5;
+/// Default subglottal chest/tracheal resonance amount (`0.0..=1.0`).
+const DEFAULT_CHEST_RESONANCE: f32 = 0.35;
+/// Center frequency (Hz) of the primary subglottal chest resonance.
+const CHEST_EQ_HZ: f32 = 165.0;
+/// Quality factor of the primary subglottal chest resonance.
+const CHEST_EQ_Q: f32 = 0.85;
+/// Maximum boost (dB) of the primary subglottal chest resonance at `chest_resonance = 1.0`.
+const CHEST_EQ_MAX_DB: f32 = 5.5;
+/// Center frequency (Hz) of the secondary tracheal resonance.
+const TRACHEAL_EQ_HZ: f32 = 540.0;
+/// Quality factor of the secondary tracheal resonance.
+const TRACHEAL_EQ_Q: f32 = 2.0;
+/// Maximum boost (dB) of the secondary tracheal resonance at `chest_resonance = 1.0`.
+const TRACHEAL_EQ_MAX_DB: f32 = 2.0;
+/// Cutoff frequency (Hz) for external throat and cheek wall radiation low-pass filtering.
+const WALL_RAD_LPF_HZ: f32 = 280.0;
+/// Mix gain applied to low-passed internal pharynx pressure for throat/cheek wall radiation.
+const WALL_RAD_MIX: f32 = 0.008;
+/// Pharynx waveguide segment index tapped for external neck/cheek wall radiation.
+const WALL_RAD_TAP_INDEX: usize = 8;
+/// Default vocal-booth early-reflection wet mix (`0.0..=0.4`).
+const DEFAULT_ROOM_MIX: f32 = 0.12;
+/// Maximum vocal-booth early-reflection wet mix.
+const MAX_ROOM_MIX: f32 = 0.4;
+/// Fixed power-of-two ring buffer length for the vocal-booth early-reflection delay line
+/// (2048 samples ≈ 46.4 ms at 44.1 kHz).
+const BOOTH_BUF_LEN: usize = 2048;
+/// Bitmask for wrap-around indexing into [`BOOTH_BUF_LEN`].
+const BOOTH_BUF_MASK: usize = BOOTH_BUF_LEN - 1;
+/// Early-reflection tap delays in seconds (3.1, 7.4, 13.8, 24.5 ms).
+const BOOTH_TAP_DELAYS_S: [f32; 4] = [0.0031, 0.0074, 0.0138, 0.0245];
+/// Early-reflection tap gains with decaying alternating signs.
+const BOOTH_TAP_GAINS: [f32; 4] = [0.55, -0.38, 0.24, -0.15];
+/// Feedback gain for the damped vocal-booth comb tail.
+const BOOTH_FEEDBACK: f32 = 0.28;
+/// Low-pass damping cutoff (Hz) inside the vocal-booth comb feedback loop.
+const BOOTH_DAMP_HZ: f32 = 3200.0;
+/// Cutoff frequency (Hz) of the final 1-pole DC-blocking high-pass filter.
+const DC_BLOCK_HZ: f32 = 30.0;
 
 /// Spectral shaping specification for injected fricative or plosive-burst noise.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -129,10 +174,9 @@ impl BiquadBandpass {
     }
 }
 
-/// Subtle peaking-EQ anti-resonance filter modeling the human piriform fossa (`-5 dB` around
-/// `4700 Hz`, `Q = 4.0`).
+/// Zero-dependency RBJ peaking-EQ biquad (Transposed Direct Form II) with cached coefficients.
 #[derive(Debug, Clone, Copy)]
-struct PiriformNotch {
+struct BiquadPeaking {
     b0: f32,
     b1: f32,
     b2: f32,
@@ -140,12 +184,15 @@ struct PiriformNotch {
     a2: f32,
     z1: f32,
     z2: f32,
-    cached_sample_rate_hz: f32,
+    cached_fc: f32,
+    cached_q: f32,
+    cached_gain_db: f32,
+    cached_sr: f32,
 }
 
-impl PiriformNotch {
-    fn new() -> Self {
-        let mut filter = Self {
+impl BiquadPeaking {
+    const fn new() -> Self {
+        Self {
             b0: 1.0,
             b1: 0.0,
             b2: 0.0,
@@ -153,43 +200,270 @@ impl PiriformNotch {
             a2: 0.0,
             z1: 0.0,
             z2: 0.0,
-            cached_sample_rate_hz: 0.0,
-        };
-        filter.configure(NOMINAL_SAMPLE_RATE_HZ);
-        filter
+            cached_fc: 0.0,
+            cached_q: 0.0,
+            cached_gain_db: 0.0,
+            cached_sr: 0.0,
+        }
     }
 
-    fn configure(&mut self, sample_rate_hz: f32) {
+    fn configure(&mut self, center_hz: f32, q: f32, gain_db: f32, sample_rate_hz: f32) {
         let sr = if sample_rate_hz.is_finite() {
             sample_rate_hz.max(8000.0)
         } else {
             NOMINAL_SAMPLE_RATE_HZ
         };
-        if (sr - self.cached_sample_rate_hz).abs() < 1e-2 {
+        let fc = if center_hz.is_finite() {
+            center_hz.clamp(20.0, sr * 0.45)
+        } else {
+            1000.0
+        };
+        let q_safe = if q.is_finite() {
+            q.clamp(0.2, 30.0)
+        } else {
+            1.0
+        };
+        let db = if gain_db.is_finite() {
+            gain_db.clamp(-24.0, 24.0)
+        } else {
+            0.0
+        };
+
+        if (fc - self.cached_fc).abs() < 1e-3
+            && (q_safe - self.cached_q).abs() < 1e-4
+            && (db - self.cached_gain_db).abs() < 1e-4
+            && (sr - self.cached_sr).abs() < 1e-2
+        {
             return;
         }
-        let fc = PIRIFORM_NOTCH_HZ.clamp(100.0, sr * 0.45);
-        let w0 = TAU * fc / sr;
-        let (sin_w0, cos_w0) = w0.sin_cos();
-        let alpha = sin_w0 / (2.0 * PIRIFORM_NOTCH_Q);
-        let amp = 10.0_f32.powf(PIRIFORM_NOTCH_DB / 40.0);
-        let inv_a0 = 1.0 / (1.0 + alpha / amp);
 
-        self.b0 = (1.0 + alpha * amp) * inv_a0;
-        self.b1 = (-2.0 * cos_w0) * inv_a0;
-        self.b2 = (1.0 - alpha * amp) * inv_a0;
-        self.a1 = self.b1;
-        self.a2 = (1.0 - alpha / amp) * inv_a0;
-        self.cached_sample_rate_hz = sr;
+        if db.abs() < 1e-4 {
+            self.b0 = 1.0;
+            self.b1 = 0.0;
+            self.b2 = 0.0;
+            self.a1 = 0.0;
+            self.a2 = 0.0;
+        } else {
+            let w0 = TAU * fc / sr;
+            let (sin_w0, cos_w0) = w0.sin_cos();
+            let alpha = sin_w0 / (2.0 * q_safe);
+            let amp = 10.0_f32.powf(db / 40.0);
+            let inv_a0 = 1.0 / (1.0 + alpha / amp);
+
+            self.b0 = (1.0 + alpha * amp) * inv_a0;
+            self.b1 = (-2.0 * cos_w0) * inv_a0;
+            self.b2 = (1.0 - alpha * amp) * inv_a0;
+            self.a1 = self.b1;
+            self.a2 = (1.0 - alpha / amp) * inv_a0;
+        }
+        self.cached_fc = fc;
+        self.cached_q = q_safe;
+        self.cached_gain_db = db;
+        self.cached_sr = sr;
+    }
+
+    #[inline]
+    fn process(
+        &mut self,
+        input: f32,
+        center_hz: f32,
+        q: f32,
+        gain_db: f32,
+        sample_rate_hz: f32,
+    ) -> f32 {
+        self.configure(center_hz, q, gain_db, sample_rate_hz);
+        let out = self.b0 * input + self.z1;
+        self.z1 = self.b1 * input - self.a1 * out + self.z2;
+        self.z2 = self.b2 * input - self.a2 * out;
+        out
+    }
+}
+
+/// Tunable quarter-wave anti-resonance filter modeling the twin human piriform fossae
+/// (`f = 35_000 / (4 * length_cm)` Hz, `-6.5 dB`, `Q = 3.8`).
+#[derive(Debug, Clone, Copy)]
+struct PiriformNotch {
+    center_hz: f32,
+    eq: BiquadPeaking,
+}
+
+impl PiriformNotch {
+    fn new() -> Self {
+        let mut filter = Self {
+            center_hz: 0.0,
+            eq: BiquadPeaking::new(),
+        };
+        filter.set_length_cm(DEFAULT_PIRIFORM_LENGTH_CM);
+        filter
+    }
+
+    fn set_length_cm(&mut self, length_cm: f32) {
+        let clamped = length_cm.clamp(MIN_PIRIFORM_LENGTH_CM, MAX_PIRIFORM_LENGTH_CM);
+        self.center_hz = SPEED_OF_SOUND_CM_S / (4.0 * clamped);
+        let sr = if self.eq.cached_sr >= 8000.0 {
+            self.eq.cached_sr
+        } else {
+            NOMINAL_SAMPLE_RATE_HZ
+        };
+        self.eq
+            .configure(self.center_hz, PIRIFORM_NOTCH_Q, PIRIFORM_NOTCH_DB, sr);
+    }
+
+    #[cfg(test)]
+    fn center_hz(&self) -> f32 {
+        self.center_hz
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32, sample_rate_hz: f32) -> f32 {
+        self.eq.process(
+            input,
+            self.center_hz,
+            PIRIFORM_NOTCH_Q,
+            PIRIFORM_NOTCH_DB,
+            sample_rate_hz,
+        )
+    }
+}
+
+/// One-pole RC low-pass filter with cached smoothing coefficient.
+#[derive(Debug, Clone, Copy)]
+struct OnePoleLowpass {
+    alpha: f32,
+    state: f32,
+    cached_fc: f32,
+    cached_sr: f32,
+}
+
+impl OnePoleLowpass {
+    const fn new() -> Self {
+        Self {
+            alpha: 1.0,
+            state: 0.0,
+            cached_fc: 0.0,
+            cached_sr: 0.0,
+        }
+    }
+
+    #[inline]
+    fn configure(&mut self, cutoff_hz: f32, sample_rate_hz: f32) {
+        let sr = sample_rate_hz.max(8000.0);
+        let fc = cutoff_hz.clamp(10.0, sr * 0.45);
+        if (self.cached_fc - fc).abs() < 1e-2 && (self.cached_sr - sr).abs() < 1e-2 {
+            return;
+        }
+        let rc = 1.0 / (TAU * fc);
+        let dt = 1.0 / sr;
+        self.alpha = (dt / (rc + dt)).clamp(1e-4, 1.0);
+        self.cached_fc = fc;
+        self.cached_sr = sr;
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32, cutoff_hz: f32, sample_rate_hz: f32) -> f32 {
+        self.configure(cutoff_hz, sample_rate_hz);
+        self.state += (input - self.state) * self.alpha;
+        self.state
+    }
+}
+
+/// Zero-allocation 4-tap early-reflection delay line with a damped 1-pole feedback comb
+/// emulating a warm vocal booth (~46 ms fixed ring buffer at 44.1 kHz).
+#[derive(Debug, Clone)]
+struct VocalBooth {
+    buf: [f32; BOOTH_BUF_LEN],
+    write_pos: usize,
+    taps: [usize; 4],
+    damp_lpf: OnePoleLowpass,
+    cached_sr: f32,
+}
+
+impl VocalBooth {
+    fn new() -> Self {
+        let mut booth = Self {
+            buf: [0.0; BOOTH_BUF_LEN],
+            write_pos: 0,
+            taps: [1; 4],
+            damp_lpf: OnePoleLowpass::new(),
+            cached_sr: 0.0,
+        };
+        booth.configure(NOMINAL_SAMPLE_RATE_HZ);
+        booth
+    }
+
+    #[inline]
+    fn configure(&mut self, sample_rate_hz: f32) {
+        let sr = sample_rate_hz.max(8000.0);
+        if (self.cached_sr - sr).abs() < 1e-2 {
+            return;
+        }
+        for (slot, delay_s) in self.taps.iter_mut().zip(BOOTH_TAP_DELAYS_S) {
+            let samples = (delay_s * sr).round() as usize;
+            *slot = samples.clamp(1, BOOTH_BUF_LEN - 1);
+        }
+        self.damp_lpf.configure(BOOTH_DAMP_HZ, sr);
+        self.cached_sr = sr;
     }
 
     #[inline]
     fn process(&mut self, input: f32, sample_rate_hz: f32) -> f32 {
         self.configure(sample_rate_hz);
-        let out = self.b0 * input + self.z1;
-        self.z1 = self.b1 * input - self.a1 * out + self.z2;
-        self.z2 = self.b2 * input - self.a2 * out;
-        out
+        let wp = self.write_pos;
+        let t0 = self.buf[wp.wrapping_sub(self.taps[0]) & BOOTH_BUF_MASK];
+        let t1 = self.buf[wp.wrapping_sub(self.taps[1]) & BOOTH_BUF_MASK];
+        let t2 = self.buf[wp.wrapping_sub(self.taps[2]) & BOOTH_BUF_MASK];
+        let t3 = self.buf[wp.wrapping_sub(self.taps[3]) & BOOTH_BUF_MASK];
+
+        let wet = t0 * BOOTH_TAP_GAINS[0]
+            + t1 * BOOTH_TAP_GAINS[1]
+            + t2 * BOOTH_TAP_GAINS[2]
+            + t3 * BOOTH_TAP_GAINS[3];
+
+        let damped = self.damp_lpf.process(t3, BOOTH_DAMP_HZ, sample_rate_hz);
+        self.buf[wp] = input + damped * BOOTH_FEEDBACK;
+        self.write_pos = (wp + 1) & BOOTH_BUF_MASK;
+        wet
+    }
+}
+
+/// One-pole DC-blocking high-pass filter (`30 Hz` cutoff) with cached coefficient.
+#[derive(Debug, Clone, Copy)]
+struct BiquadDcBlock {
+    alpha: f32,
+    prev_x: f32,
+    prev_y: f32,
+    cached_sr: f32,
+}
+
+impl BiquadDcBlock {
+    const fn new() -> Self {
+        Self {
+            alpha: 0.0,
+            prev_x: 0.0,
+            prev_y: 0.0,
+            cached_sr: 0.0,
+        }
+    }
+
+    #[inline]
+    fn configure(&mut self, sample_rate_hz: f32) {
+        let sr = sample_rate_hz.max(8000.0);
+        if (self.cached_sr - sr).abs() < 1e-2 {
+            return;
+        }
+        let rc = 1.0 / (TAU * DC_BLOCK_HZ);
+        let dt = 1.0 / sr;
+        self.alpha = (rc / (rc + dt)).clamp(0.0, 0.9999);
+        self.cached_sr = sr;
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32, sample_rate_hz: f32) -> f32 {
+        self.configure(sample_rate_hz);
+        let y = self.alpha * (self.prev_y + input - self.prev_x);
+        self.prev_x = input;
+        self.prev_y = if y.abs() < 1e-20 { 0.0 } else { y };
+        self.prev_y
     }
 }
 
@@ -291,8 +565,20 @@ pub struct VocalTract {
     prev_lip_bwd: f32,
     /// Bandpass filter shaping injected fricative and plosive-burst noise.
     noise_filter: BiquadBandpass,
-    /// Subtle piriform fossa anti-resonance notch (`-5 dB` at `4700 Hz`, `Q = 4.0`).
+    /// Tunable twin piriform fossa anti-resonance notch (`-6.5 dB`, `Q = 3.8`).
     piriform_notch: PiriformNotch,
+    /// Primary subglottal chest resonance peaking EQ (`165 Hz`, `Q = 0.85`, `+0..+5.5 dB`).
+    chest_eq: BiquadPeaking,
+    /// Secondary tracheal resonance peaking EQ (`540 Hz`, `Q = 2.0`, `+0..+2.0 dB`).
+    tracheal_eq: BiquadPeaking,
+    /// One-pole low-pass filter (`280 Hz`) for external throat and cheek wall radiation.
+    wall_rad_lpf: OnePoleLowpass,
+    /// Anatomical piriform fossa depth in `1.4..=2.8` cm.
+    piriform_length_cm: f32,
+    /// Subglottal chest/tracheal resonance amount in `0.0..=1.0`.
+    chest_resonance: f32,
+    /// Wet mix for subtle vocal-booth early reflections in `0.0..=0.4`.
+    room_mix: f32,
     /// One-pole frequency-dependent lip reflection state (soft-tissue high-frequency damping).
     lip_refl_lpf: f32,
     /// First 2-pole Butterworth LPF stage smoothing voiced tract output (~4.4 kHz).
@@ -301,6 +587,10 @@ pub struct VocalTract {
     tract_lpf_2: BiquadLowpass,
     /// Final warm output anti-aliasing LPF (~7.8 kHz, keeps crisp `/s/` without ultrasonic hiss).
     out_lpf: BiquadLowpass,
+    /// Subtle zero-allocation 4-tap vocal-booth early-reflection delay line + damped comb.
+    vocal_booth: VocalBooth,
+    /// Final 1-pole DC-blocking high-pass filter (`30 Hz`).
+    dc_block: BiquadDcBlock,
     /// Smoothed consonant noise envelope gain (~3 ms time constant) to prevent clicks.
     smooth_noise_gain: f32,
 }
@@ -346,10 +636,18 @@ impl VocalTract {
             prev_lip_bwd: 0.0,
             noise_filter: BiquadBandpass::new(),
             piriform_notch: PiriformNotch::new(),
+            chest_eq: BiquadPeaking::new(),
+            tracheal_eq: BiquadPeaking::new(),
+            wall_rad_lpf: OnePoleLowpass::new(),
+            piriform_length_cm: DEFAULT_PIRIFORM_LENGTH_CM,
+            chest_resonance: DEFAULT_CHEST_RESONANCE,
+            room_mix: DEFAULT_ROOM_MIX,
             lip_refl_lpf: 0.0,
             tract_lpf_1: BiquadLowpass::new(),
             tract_lpf_2: BiquadLowpass::new(),
             out_lpf: BiquadLowpass::new(),
+            vocal_booth: VocalBooth::new(),
+            dc_block: BiquadDcBlock::new(),
             smooth_noise_gain: 0.0,
         }
     }
@@ -374,6 +672,38 @@ impl VocalTract {
         } else {
             0.0
         };
+    }
+
+    /// Configures the acoustic environment parameters used by [`Self::step_audio_shaped`].
+    ///
+    /// - `piriform_length_cm`: depth of the twin piriform fossae in `1.4..=2.8` cm (default `2.1`),
+    ///   tuning the quarter-wave anti-resonance notch to `35_000 / (4 * piriform_length_cm)` Hz.
+    /// - `chest_resonance`: subglottal chest and tracheal resonance amount in `0.0..=1.0`
+    ///   (default `0.35`).
+    /// - `room_mix`: wet blend for the vocal-booth early reflections in `0.0..=0.4`
+    ///   (default `0.12`; `0.0` yields pure dry anechoic output).
+    pub fn set_acoustic_env(
+        &mut self,
+        piriform_length_cm: f32,
+        chest_resonance: f32,
+        room_mix: f32,
+    ) {
+        self.piriform_length_cm = if piriform_length_cm.is_finite() {
+            piriform_length_cm.clamp(MIN_PIRIFORM_LENGTH_CM, MAX_PIRIFORM_LENGTH_CM)
+        } else {
+            DEFAULT_PIRIFORM_LENGTH_CM
+        };
+        self.chest_resonance = if chest_resonance.is_finite() {
+            chest_resonance.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_CHEST_RESONANCE
+        };
+        self.room_mix = if room_mix.is_finite() {
+            room_mix.clamp(0.0, MAX_ROOM_MIX)
+        } else {
+            DEFAULT_ROOM_MIX
+        };
+        self.piriform_notch.set_length_cm(self.piriform_length_cm);
     }
 
     /// Advances the waveguide by one sample, injecting `glottal_excitation` at the glottis
@@ -504,8 +834,10 @@ impl VocalTract {
     }
 
     /// Advances the waveguide by one audio sample using 2× internal oversampling, optional
-    /// fractional tract-length interpolation, a piriform fossa anti-resonance notch (`-5 dB` at
-    /// `4700 Hz`, `Q = 4.0`), and optional bandpass-shaped consonant noise.
+    /// fractional tract-length interpolation, throat/cheek wall radiation, a tunable piriform fossa
+    /// anti-resonance notch (`-6.5 dB`, `Q = 3.8`), subglottal chest/tracheal resonance, optional
+    /// bandpass-shaped consonant noise, subtle vocal-booth early reflections, and a `30 Hz` DC
+    /// blocker.
     ///
     /// An un-staggered 1D Kelly–Lochbaum waveguide with `44` segments (`17.5 cm` at `c = 35000 cm/s`)
     /// requires two internal propagation steps per `44.1 kHz` audio sample (`88.2 kHz` internal wave
@@ -581,12 +913,36 @@ impl VocalTract {
             self.prev_audio_rad = combined;
         }
 
-        let tract_out = f32::midpoint(s[0], s[1]);
-        // Warm 4-pole (24 dB/oct) low-pass at 4.4 kHz + piriform fossa notch eliminates metallic
-        // high-frequency waveguide ringing while keeping F1/F2/F3 rich and clear.
+        let mut tract_out = f32::midpoint(s[0], s[1]);
+        // External throat & cheek wall radiation (280 Hz 1-pole LPF on internal pharynx pressure)
+        // preserves subtle bodily warmth during voiced stop/nasal closures.
+        let pharynx_idx = WALL_RAD_TAP_INDEX.min(last);
+        let wall_rad = self.wall_rad_lpf.process(
+            self.fwd[pharynx_idx] + self.bwd[pharynx_idx],
+            WALL_RAD_LPF_HZ,
+            sr,
+        );
+        tract_out += wall_rad * WALL_RAD_MIX;
+
+        // Tunable piriform fossa notch + warm 4-pole (24 dB/oct) LPF at 4.4 kHz + subglottal
+        // chest/tracheal resonance on the voiced tract output.
         let notched = self.piriform_notch.process(tract_out, sr);
         let warm_1 = self.tract_lpf_1.process(notched, 4400.0, sr);
-        let mut out = self.tract_lpf_2.process(warm_1, 4400.0, sr);
+        let warm_2 = self.tract_lpf_2.process(warm_1, 4400.0, sr);
+        let chest = self.chest_eq.process(
+            warm_2,
+            CHEST_EQ_HZ,
+            CHEST_EQ_Q,
+            self.chest_resonance * CHEST_EQ_MAX_DB,
+            sr,
+        );
+        let mut out = self.tracheal_eq.process(
+            chest,
+            TRACHEAL_EQ_HZ,
+            TRACHEAL_EQ_Q,
+            self.chest_resonance * TRACHEAL_EQ_MAX_DB,
+            sr,
+        );
 
         // Smooth consonant noise envelope (~4 ms) to avoid hard clicks on fricative/burst edges.
         let noise_alpha = {
@@ -613,7 +969,18 @@ impl VocalTract {
         }
 
         // Final gentle anti-aliasing LPF at 6.8 kHz removes harsh hiss while keeping `/s/` crisp.
-        self.out_lpf.process(out, 6800.0, sr)
+        let filtered = self.out_lpf.process(out, 6800.0, sr);
+
+        // Blend subtle vocal-booth early reflections & warm damped comb tail.
+        let room_out = if self.room_mix > 0.0 {
+            let booth_wet = self.vocal_booth.process(filtered, sr);
+            filtered * (1.0 - self.room_mix) + booth_wet * self.room_mix
+        } else {
+            filtered
+        };
+
+        // Remove any residual DC drift.
+        self.dc_block.process(room_out, sr)
     }
 }
 
@@ -675,11 +1042,78 @@ mod tests {
             (rms / 1536.0).sqrt()
         };
         let at_1k = measure_notch(1000.0);
-        let at_notch = measure_notch(4700.0);
+        let default_fc = SPEED_OF_SOUND_CM_S / (4.0 * DEFAULT_PIRIFORM_LENGTH_CM);
+        let at_notch = measure_notch(default_fc);
         let ratio_db = 20.0 * (at_notch / at_1k).log10();
         assert!(
-            (-5.8..-4.2).contains(&ratio_db),
-            "expected ~-5 dB piriform notch, got {ratio_db:.2} dB"
+            (-7.3..-5.7).contains(&ratio_db),
+            "expected ~-6.5 dB piriform notch at {default_fc:.1} Hz, got {ratio_db:.2} dB"
+        );
+    }
+
+    #[test]
+    fn set_acoustic_env_tunes_piriform_notch_inversely_with_length() {
+        let mut tract = VocalTract::new(DEFAULT_TRACT_SEGMENTS, DEFAULT_NASAL_SEGMENTS);
+        let f_default = tract.piriform_notch.center_hz();
+        let expected_default = SPEED_OF_SOUND_CM_S / (4.0 * DEFAULT_PIRIFORM_LENGTH_CM);
+        assert!((f_default - expected_default).abs() < 1e-2);
+
+        tract.set_acoustic_env(2.35, 0.5, 0.1);
+        let f_long = tract.piriform_notch.center_hz();
+        tract.set_acoustic_env(1.7, 0.5, 0.1);
+        let f_short = tract.piriform_notch.center_hz();
+
+        assert!(
+            f_short > f_default && f_default > f_long,
+            "expected shorter fossa to give higher notch: short={f_short} default={f_default} long={f_long}"
+        );
+        let ratio = f_short / f_long;
+        let expected_ratio = 2.35 / 1.7;
+        assert!(
+            (ratio - expected_ratio).abs() < 1e-4,
+            "expected 1/L ratio {expected_ratio}, got {ratio}"
+        );
+    }
+
+    #[test]
+    fn vocal_booth_room_mix_produces_decaying_stable_tail() {
+        let sr = NOMINAL_SAMPLE_RATE_HZ;
+        let mut booth = VocalBooth::new();
+        let mut energies = [0.0_f32; 4];
+        for n in 0..8192 {
+            let x = if n == 0 { 1.0 } else { 0.0 };
+            let y = booth.process(x, sr);
+            assert!(y.is_finite(), "booth produced non-finite sample at {n}");
+            assert!(y.abs() < 2.0, "booth blew up at {n}: {y}");
+            energies[n / 2048] += y * y;
+        }
+        assert!(energies[0] > 0.1, "expected early reflections, got {}", energies[0]);
+        assert!(energies[1] > 1e-4, "expected comb tail, got {}", energies[1]);
+        assert!(
+            energies[0] > energies[1] && energies[1] > energies[2] && energies[2] > energies[3],
+            "expected monotonically decaying tail: {energies:?}"
+        );
+
+        let mut dry_tract = VocalTract::new(DEFAULT_TRACT_SEGMENTS, DEFAULT_NASAL_SEGMENTS);
+        let mut wet_tract = VocalTract::new(DEFAULT_TRACT_SEGMENTS, DEFAULT_NASAL_SEGMENTS);
+        dry_tract.set_acoustic_env(2.1, 0.35, 0.0);
+        wet_tract.set_acoustic_env(2.1, 0.35, 0.3);
+        let mut rng_dry = Rng::new(42);
+        let mut rng_wet = Rng::new(42);
+
+        let mut tail_diff = 0.0_f32;
+        for n in 0..4096 {
+            let exc = if n == 0 { 1.0 } else { 0.0 };
+            let d = dry_tract.step_audio_shaped(exc, 0.0, 0.0, 0.02, None, sr, &mut rng_dry);
+            let w = wet_tract.step_audio_shaped(exc, 0.0, 0.0, 0.02, None, sr, &mut rng_wet);
+            assert!(d.is_finite() && w.is_finite());
+            if n >= 1024 {
+                tail_diff += (w - d) * (w - d);
+            }
+        }
+        assert!(
+            tail_diff > 1e-6,
+            "expected room_mix > 0 to alter/extend impulse tail, diff={tail_diff}"
         );
     }
 

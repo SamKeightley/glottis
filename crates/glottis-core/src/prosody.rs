@@ -625,6 +625,34 @@ pub struct ScheduledPhoneme {
     pub stress: f32,
     /// Whether this phoneme should be whispered.
     pub whisper: bool,
+    /// Anticipatory or carryover nasalization weight (`0.0..=1.0`) for early velum opening.
+    pub nasal_anticipate: f32,
+    /// Extra vocal-fold gravel/creak boost (`0.0..=1.0`) on stressed and phrase-final vowels.
+    pub gravel_boost: f32,
+}
+
+const fn is_nasal(phoneme: Phoneme) -> bool {
+    matches!(phoneme, Phoneme::M | Phoneme::N | Phoneme::Ng)
+}
+
+fn is_phrase_break(event: &PhonemeEvent) -> bool {
+    event.phoneme == Phoneme::Breath
+        || (event.phoneme == Phoneme::Silence && event.duration_s.unwrap_or(0.115) >= 0.10)
+}
+
+fn is_in_phrase_final_syllable(events: &[PhonemeEvent], vowel_idx: usize) -> bool {
+    let mut seen_boundary = false;
+    for ev in &events[vowel_idx + 1..] {
+        if is_phrase_break(ev) {
+            break;
+        }
+        if ev.phoneme == Phoneme::Silence || !ev.phoneme.is_vowel() {
+            seen_boundary = true;
+        } else if seen_boundary {
+            return false;
+        }
+    }
+    true
 }
 
 /// Resolves an [`Utterance`] into concrete Klatt-scaled timestamps, automatically
@@ -640,7 +668,11 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
         let stress = ev.stress.clamp(0.0, 1.0);
         if ev.phoneme.is_plosive() {
             let voiceless = ev.phoneme.is_voiceless();
-            let closure_dur = if voiceless { 0.052 } else { 0.048 } / rate;
+            let preceded_by_s_or_n = idx
+                .checked_sub(1)
+                .is_some_and(|i| matches!(utterance.events[i].phoneme, Phoneme::S | Phoneme::N));
+            let closure_scale = if preceded_by_s_or_n { 0.75 } else { 1.0 };
+            let closure_dur = if voiceless { 0.052 } else { 0.048 } * closure_scale / rate;
             let burst_dur = 0.011 / rate;
             let aspiration_dur = if voiceless { 0.042 } else { 0.008 } / rate;
 
@@ -656,6 +688,8 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                     end_s: cursor + dur,
                     stress,
                     whisper: ev.whisper,
+                    nasal_anticipate: 0.0,
+                    gravel_boost: 0.0,
                 });
                 cursor += dur;
             }
@@ -673,6 +707,39 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             1.0
         };
         let dur = (base * stress_scale * final_scale) / rate;
+
+        let nasal_anticipate = if ev.phoneme.is_vowel() {
+            let next_non_silence_is_nasal = utterance.events[idx + 1..]
+                .iter()
+                .map(|e| e.phoneme)
+                .find(|&p| p != Phoneme::Silence)
+                .is_some_and(is_nasal);
+            let prev_is_nasal = idx
+                .checked_sub(1)
+                .is_some_and(|i| is_nasal(utterance.events[i].phoneme));
+            if next_non_silence_is_nasal {
+                0.38
+            } else if prev_is_nasal {
+                0.18
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        let gravel_boost = if ev.phoneme.is_vowel() {
+            if is_in_phrase_final_syllable(&utterance.events, idx) && stress >= 0.5 {
+                0.35
+            } else if stress >= 0.85 {
+                0.25
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
         out.push(ScheduledPhoneme {
             phoneme: ev.phoneme,
             phase: ArticulationPhase::Normal,
@@ -680,6 +747,8 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             end_s: cursor + dur,
             stress,
             whisper: ev.whisper,
+            nasal_anticipate,
+            gravel_boost,
         });
         cursor += dur;
     }
@@ -793,6 +862,8 @@ mod tests {
             end_s: 1.0,
             stress: 0.0,
             whisper: false,
+            nasal_anticipate: 0.0,
+            gravel_boost: 0.0,
         };
         let f0_start = evaluate_f0_hz(0.0, 1.0, &active_unstressed, false, &profile.habits);
         let f0_end = evaluate_f0_hz(1.0, 1.0, &active_unstressed, false, &profile.habits);
@@ -803,5 +874,58 @@ mod tests {
         let q_end = evaluate_f0_hz(1.0, 1.0, &active_unstressed, true, &profile.habits);
         let rise_st = 12.0 * (q_end / q_pre).log2();
         assert!((rise_st - profile.habits.f0_range_semitones * 0.85).abs() < 0.05);
+    }
+
+    #[test]
+    fn schedules_coarticulation_and_cluster_closure_shortening() {
+        let profile = SpeakerProfile::neutral_male();
+        let utt = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::S, 0.3),
+                PhonemeEvent::new(Phoneme::T, 0.3),
+                PhonemeEvent::new(Phoneme::Ah, 0.9),
+                PhonemeEvent::new(Phoneme::N, 0.3),
+                PhonemeEvent::new(Phoneme::D, 0.3),
+                PhonemeEvent::new(Phoneme::Oh, 0.85),
+                PhonemeEvent::new(Phoneme::Uu, 0.3),
+                PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.16),
+            ],
+            is_question: false,
+        };
+        let sched = schedule_utterance(&utt, &profile.habits);
+        let t_closure = sched
+            .iter()
+            .find(|s| s.phoneme == Phoneme::T && s.phase == ArticulationPhase::Closure)
+            .expect("missing /t/ closure");
+        assert!((t_closure.end_s - t_closure.start_s - 0.052 * 0.75).abs() < 1e-5);
+
+        let d_closure = sched
+            .iter()
+            .find(|s| s.phoneme == Phoneme::D && s.phase == ArticulationPhase::Closure)
+            .expect("missing /d/ closure");
+        assert!((d_closure.end_s - d_closure.start_s - 0.048 * 0.75).abs() < 1e-5);
+
+        let ah = sched.iter().find(|s| s.phoneme == Phoneme::Ah).expect("missing /a/");
+        assert!((ah.nasal_anticipate - 0.38).abs() < 1e-5);
+        assert!((ah.gravel_boost - 0.25).abs() < 1e-5);
+
+        let oh = sched.iter().find(|s| s.phoneme == Phoneme::Oh).expect("missing /o/");
+        assert!((oh.gravel_boost - 0.35).abs() < 1e-5);
+
+        // Carryover nasalization: "no" -> /n/ /o/
+        let utt_no = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::N, 0.3),
+                PhonemeEvent::new(Phoneme::Oh, 0.85),
+                PhonemeEvent::new(Phoneme::Uu, 0.3),
+            ],
+            is_question: false,
+        };
+        let sched_no = schedule_utterance(&utt_no, &profile.habits);
+        let no_oh = sched_no
+            .iter()
+            .find(|s| s.phoneme == Phoneme::Oh)
+            .expect("missing /o/");
+        assert!((no_oh.nasal_anticipate - 0.18).abs() < 1e-5);
     }
 }

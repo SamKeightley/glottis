@@ -421,6 +421,7 @@ mod tests {
             formants_hz: [560.0, 1780.0, 2950.0],
             harmonicity: 0.84,
             speaking_rate: 1.05,
+            glottal_wavetable: None,
         };
 
         let config = BatchFitConfig {

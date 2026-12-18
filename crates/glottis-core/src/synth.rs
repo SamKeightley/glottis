@@ -4,7 +4,7 @@
 use crate::area_tables::{AreaSpringBank, resample_mri_area};
 use crate::articulator::{ArticulatorBank, ArticulatorTarget};
 use crate::glottis::{GlottalControl, GlottalOutput, TwoMassGlottis};
-use crate::lf_glottis::LfGlottis;
+use crate::lf_glottis::{GlottalWavetable, LfGlottis};
 use crate::profile::{Anatomy, SpeakerProfile, SpeakingHabits};
 use crate::prosody::{ArticulationPhase, Phoneme, Utterance, evaluate_f0_hz, schedule_utterance};
 use crate::rng::Rng;
@@ -102,8 +102,19 @@ impl Synthesizer {
 
     /// Synthesizes an [`Utterance`] into normalized mono floating-point audio in `[-1.0, 1.0]`.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn synthesize(&self, utterance: &Utterance) -> Vec<f32> {
+        self.synthesize_with_wavetable(utterance, None)
+    }
+
+    /// Synthesizes an [`Utterance`] using an optional LPC inverse-filtered [`GlottalWavetable`]
+    /// harvested from a reference voice recording (applied when `config.glottis == GlottisKind::Lf`).
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn synthesize_with_wavetable(
+        &self,
+        utterance: &Utterance,
+        wavetable: Option<GlottalWavetable>,
+    ) -> Vec<f32> {
         let scheduled = schedule_utterance(utterance, &self.profile.habits);
         let Some(last) = scheduled.last() else {
             return Vec::new();
@@ -129,8 +140,16 @@ impl Synthesizer {
         let mut rng = Rng::new(self.config.seed);
         let mut articulators = ArticulatorBank::new(ArticulatorTarget::neutral());
         let mut glottis = GlottisSource::new(self.config.glottis);
+        if let (GlottisSource::Lf(lf), Some(table)) = (&mut glottis, wavetable) {
+            lf.set_wavetable(table);
+        }
         let mut tract = VocalTract::new(tract_segments, nasal_segments);
         tract.set_fractional_delay(frac);
+        tract.set_acoustic_env(
+            self.profile.anatomy.piriform_length_cm,
+            self.profile.anatomy.chest_resonance,
+            self.profile.anatomy.room_mix,
+        );
         let mut timbre_eq =
             TimbreEq::from_gains_db(self.profile.anatomy.timbre_eq_db, sample_rate_hz);
 
@@ -197,6 +216,9 @@ impl Synthesizer {
                 ArticulationPhase::Normal => {}
             }
 
+            // Overlapping anticipatory/carryover nasalization opens the velum smoothly before nasals.
+            target.velum_open = target.velum_open.max(active.nasal_anticipate);
+
             if active.whisper {
                 target.voicing = 0.0;
                 target.lung_pressure_pa = target.lung_pressure_pa.max(650.0);
@@ -222,6 +244,11 @@ impl Synthesizer {
             );
             let phrase_end_factor = ((t_s / total_dur_s.max(1e-4)) - 0.80).clamp(0.0, 0.20) * 5.0;
 
+            let mut sample_habits = self.profile.habits;
+            if active.gravel_boost > 0.0 {
+                sample_habits.gravel = (sample_habits.gravel + active.gravel_boost * 0.45).clamp(0.0, 1.0);
+            }
+
             let glottal = glottis.step(
                 GlottalControl {
                     target_f0_hz: target_f0,
@@ -230,7 +257,7 @@ impl Synthesizer {
                     phrase_end_factor,
                 },
                 &self.profile.anatomy,
-                &self.profile.habits,
+                &sample_habits,
                 &mut rng,
                 dt,
             );
