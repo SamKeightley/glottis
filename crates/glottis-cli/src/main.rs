@@ -11,9 +11,9 @@ use std::time::Instant;
 
 use glottis_core::wav::{read_wav, write_wav_f32, write_wav_i16};
 use glottis_core::{
-    Phoneme, PhonemeEvent, SpeakerProfile, StreamingConverter, StreamingSynthesizer, SynthConfig,
-    Synthesizer, Utterance, clone_voice_from_samples, convert_voice, optimize_cloned_profile,
-    text_to_utterance,
+    GlottisKind, Phoneme, PhonemeEvent, SpeakerProfile, StreamingConverter, StreamingSynthesizer,
+    SynthConfig, Synthesizer, Utterance, clone_voice_from_samples, convert_voice,
+    optimize_cloned_profile, text_to_utterance,
 };
 
 const STREAM_CHUNK_SIZE: usize = 512;
@@ -52,6 +52,7 @@ struct CliArgs {
     save_profile: Option<String>,
     text_input: Option<String>,
     mode: RunMode,
+    glottis: GlottisKind,
     wav_format: WavFormat,
     out_path: String,
     show_help: bool,
@@ -81,6 +82,7 @@ fn print_usage() {
     eprintln!();
     eprintln!("OUTPUT OPTIONS:");
     eprintln!("  --out <path.wav>            Output WAV path (default: glottis_demo.wav)");
+    eprintln!("  --glottis <lf|two-mass>     Vocal-fold excitation model (default: lf)");
     eprintln!("  --wav-f32                   Write 32-bit IEEE float WAV instead of 16-bit PCM");
     eprintln!("  --help                      Show this help message");
 }
@@ -95,6 +97,7 @@ fn parse_args() -> Result<CliArgs, String> {
         save_profile: None,
         text_input: None,
         mode: RunMode::Synthesize,
+        glottis: GlottisKind::Lf,
         wav_format: WavFormat::Pcm16,
         out_path: String::from("glottis_demo.wav"),
         show_help: false,
@@ -128,6 +131,18 @@ fn parse_args() -> Result<CliArgs, String> {
             "--benchmark" => cli.mode = RunMode::Benchmark,
             "--fdtd-2d" => cli.mode = RunMode::Fdtd2d,
             "--text" => cli.text_input = Some(next_val("--text")?),
+            "--glottis" => {
+                let raw = next_val("--glottis")?;
+                cli.glottis = match raw.as_str() {
+                    "lf" => GlottisKind::Lf,
+                    "two-mass" => GlottisKind::TwoMass,
+                    other => {
+                        return Err(format!(
+                            "error: unknown --glottis `{other}` (expected: lf, two-mass)"
+                        ));
+                    }
+                };
+            }
             "--wav-f32" => cli.wav_format = WavFormat::Float32,
             "--out" => cli.out_path = next_val("--out")?,
             other => return Err(format!("error: unknown argument `{other}`")),
@@ -659,7 +674,10 @@ fn main() -> ExitCode {
         println!("Saved speaker profile `{}` -> {save_path}", profile.name);
     }
 
-    let config = SynthConfig::default();
+    let config = SynthConfig {
+        glottis: cli.glottis,
+        ..SynthConfig::default()
+    };
     let (samples, label) = match cli.mode {
         RunMode::Benchmark => {
             run_benchmark(&profile, config);

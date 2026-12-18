@@ -10,11 +10,12 @@ use crate::clone::{
     LPC_TARGET_SR, compute_rms, downsample_linear, estimate_formants_lpc, estimate_pitch_yin,
     median,
 };
-use crate::glottis::{GlottalControl, TwoMassGlottis};
+use crate::glottis::GlottalControl;
 use crate::profile::SpeakerProfile;
 use crate::rng::Rng;
 use crate::stream::{morph_anatomy, morph_habits};
-use crate::synth::SynthConfig;
+use crate::synth::{GlottisSource, SynthConfig};
+use crate::timbre::TimbreEq;
 use crate::tract::{DEFAULT_NASAL_SEGMENTS, DEFAULT_TRACT_SEGMENTS, VocalTract};
 
 /// Analyzed acoustic-to-articulatory control frame sampled at ~10 ms intervals.
@@ -53,11 +54,12 @@ pub fn convert_voice(
     let dt = 1.0 / out_sr_f;
     let total_dur_s = (total_samples as f32) * dt;
 
-    // Scale waveguide segment counts to the target speaker's vocal-tract dimensions.
-    let tract_segments = ((target_profile.anatomy.tract_length_cm / 17.5)
+    // Scale waveguide segment counts with fractional delay to the target speaker's vocal tract.
+    let exact_segments = ((target_profile.anatomy.tract_length_cm / 17.5)
         * (DEFAULT_TRACT_SEGMENTS as f32))
-        .round()
-        .clamp(24.0, 64.0) as usize;
+        .clamp(24.0, 64.0);
+    let tract_segments = exact_segments.floor() as usize;
+    let tract_frac = exact_segments - (tract_segments as f32);
     let nasal_segments = ((target_profile.anatomy.nasal_length_cm / 12.2)
         * (DEFAULT_NASAL_SEGMENTS as f32))
         .round()
@@ -68,8 +70,10 @@ pub fn convert_voice(
         .first()
         .map_or_else(ArticulatorTarget::neutral, |f| f.articulator);
     let mut articulators = ArticulatorBank::new(initial_target);
-    let mut glottis = TwoMassGlottis::new();
+    let mut glottis = GlottisSource::new(config.glottis);
     let mut tract = VocalTract::new(tract_segments, nasal_segments);
+    tract.set_fractional_delay(tract_frac);
+    let mut timbre_eq = TimbreEq::from_gains_db(target_profile.anatomy.timbre_eq_db, out_sr_f);
 
     let control_stride = (out_sr / 1000).max(1) as usize; // ~1 kHz articulator update
     let mut current_state = initial_target;
@@ -121,7 +125,7 @@ pub fn convert_voice(
             target_profile.anatomy.wall_damping,
             &mut rng,
         );
-        output.push(radiated);
+        output.push(timbre_eq.process_sample(radiated));
     }
 
     // Peak-normalize to -1 dBFS (0.89) for immediate audibility without clipping.
@@ -160,7 +164,7 @@ pub struct StreamingConverter {
     profile: SpeakerProfile,
     target_profile: SpeakerProfile,
     articulators: ArticulatorBank,
-    glottis: TwoMassGlottis,
+    glottis: GlottisSource,
     tract: VocalTract,
     rng: Rng,
     current_state: ArticulatorTarget,
@@ -222,7 +226,7 @@ impl StreamingConverter {
             profile: target_profile.clone(),
             target_profile,
             articulators: ArticulatorBank::new(initial_state),
-            glottis: TwoMassGlottis::new(),
+            glottis: GlottisSource::new(config.glottis),
             tract,
             rng: Rng::new(config.seed),
             current_state: initial_state,

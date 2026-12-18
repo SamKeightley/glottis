@@ -4,13 +4,15 @@
 //! callback suitable for live audio output, interactive formant/pitch control, and smooth
 //! mid-utterance voice morphing via [`StreamingSynthesizer::set_profile`].
 
-use crate::articulator::{ArticulatorBank, ArticulatorTarget, build_tract_areas};
-use crate::glottis::{GlottalControl, TwoMassGlottis};
+use crate::area_tables::{AreaSpringBank, resample_mri_area};
+use crate::articulator::{ArticulatorBank, ArticulatorTarget};
+use crate::glottis::GlottalControl;
 use crate::profile::{Anatomy, SpeakerProfile, SpeakingHabits};
-use crate::prosody::Phoneme;
+use crate::prosody::{ArticulationPhase, Phoneme};
 use crate::rng::Rng;
-use crate::synth::SynthConfig;
-use crate::tract::{DEFAULT_NASAL_SEGMENTS, DEFAULT_TRACT_SEGMENTS, VocalTract};
+use crate::synth::{GlottisSource, SynthConfig};
+use crate::timbre::TimbreEq;
+use crate::tract::{DEFAULT_NASAL_SEGMENTS, DEFAULT_TRACT_SEGMENTS, NoiseSpec, VocalTract};
 
 /// Real-time stateful physical vocal-tract synthesizer with zero-allocation chunk rendering
 /// and continuous live anatomy/habit morphing.
@@ -20,8 +22,11 @@ pub struct StreamingSynthesizer {
     profile: SpeakerProfile,
     target_profile: SpeakerProfile,
     articulators: ArticulatorBank,
-    glottis: TwoMassGlottis,
+    area_springs: AreaSpringBank,
+    target_areas: Vec<f32>,
+    glottis: GlottisSource,
     tract: VocalTract,
+    timbre_eq: TimbreEq,
     rng: Rng,
     current_state: ArticulatorTarget,
     target_phoneme: Phoneme,
@@ -30,6 +35,7 @@ pub struct StreamingSynthesizer {
     whisper: bool,
     sample_counter: u64,
     control_stride: usize,
+    sample_rate_hz: f32,
     dt: f32,
 }
 
@@ -38,13 +44,15 @@ impl StreamingSynthesizer {
     #[must_use]
     pub fn new(profile: SpeakerProfile, config: SynthConfig) -> Self {
         let sample_rate = config.sample_rate.max(8_000);
-        let dt = 1.0 / (sample_rate as f32);
+        let sample_rate_hz = sample_rate as f32;
+        let dt = 1.0 / sample_rate_hz;
         let control_stride = (sample_rate / 1000).max(1) as usize;
 
-        let tract_segments = ((profile.anatomy.tract_length_cm / 17.5)
+        let exact_segments = ((profile.anatomy.tract_length_cm / 17.5)
             * (DEFAULT_TRACT_SEGMENTS as f32))
-            .round()
-            .clamp(24.0, 64.0) as usize;
+            .clamp(24.0, 64.0);
+        let tract_segments = exact_segments.floor() as usize;
+        let frac = exact_segments - (tract_segments as f32);
         let nasal_segments = ((profile.anatomy.nasal_length_cm / 12.2)
             * (DEFAULT_NASAL_SEGMENTS as f32))
             .round()
@@ -52,8 +60,18 @@ impl StreamingSynthesizer {
 
         let initial_state = ArticulatorTarget::neutral();
         let mut tract = VocalTract::new(tract_segments, nasal_segments);
-        build_tract_areas(&initial_state, &profile.anatomy, tract.areas_mut());
+        tract.set_fractional_delay(frac);
+        let mut target_areas = vec![2.0_f32; tract_segments];
+        resample_mri_area(
+            Phoneme::Schwa,
+            profile.anatomy.pharynx_ratio,
+            &mut target_areas,
+        );
+        tract.areas_mut().copy_from_slice(&target_areas);
+        let mut area_springs = AreaSpringBank::new(tract_segments);
+        area_springs.reset(&target_areas);
 
+        let timbre_eq = TimbreEq::from_gains_db(profile.anatomy.timbre_eq_db, sample_rate_hz);
         let base_f0 = profile.habits.base_f0_hz.clamp(45.0, 600.0);
 
         Self {
@@ -61,8 +79,11 @@ impl StreamingSynthesizer {
             target_profile: profile.clone(),
             profile,
             articulators: ArticulatorBank::new(initial_state),
-            glottis: TwoMassGlottis::new(),
+            area_springs,
+            target_areas,
+            glottis: GlottisSource::new(config.glottis),
             tract,
+            timbre_eq,
             rng: Rng::new(config.seed),
             current_state: initial_state,
             target_phoneme: Phoneme::Schwa,
@@ -71,6 +92,7 @@ impl StreamingSynthesizer {
             whisper: false,
             sample_counter: 0,
             control_stride,
+            sample_rate_hz,
             dt,
         }
     }
@@ -90,6 +112,8 @@ impl StreamingSynthesizer {
     /// Updates the target [`SpeakerProfile`], smoothly morphing anatomy and speaking habits
     /// live during subsequent [`Self::render_chunk`] calls without resetting waveguide state.
     pub fn set_profile(&mut self, profile: SpeakerProfile) {
+        self.timbre_eq =
+            TimbreEq::from_gains_db(profile.anatomy.timbre_eq_db, self.sample_rate_hz);
         self.target_profile = profile;
     }
 
@@ -132,9 +156,15 @@ impl StreamingSynthesizer {
                     self.profile.habits.articulator_stiffness_hz,
                     control_dt,
                 );
-                build_tract_areas(
-                    &self.current_state,
-                    &self.profile.anatomy,
+                resample_mri_area(
+                    self.target_phoneme,
+                    self.profile.anatomy.pharynx_ratio,
+                    &mut self.target_areas,
+                );
+                self.area_springs.step_toward(
+                    &self.target_areas,
+                    self.profile.habits.articulator_stiffness_hz,
+                    control_dt,
                     self.tract.areas_mut(),
                 );
             }
@@ -152,16 +182,23 @@ impl StreamingSynthesizer {
                 self.dt,
             );
 
-            let radiated = self.tract.step_audio(
+            let noise = self
+                .target_phoneme
+                .noise_spec(ArticulationPhase::Normal)
+                .map(|(center_hz, q, gain)| NoiseSpec { center_hz, q, gain });
+            let radiated = self.tract.step_audio_shaped(
                 glottal.excitation,
                 glottal.volume_velocity_cm3_s,
                 self.current_state.velum_open,
                 self.profile.anatomy.wall_damping,
+                noise,
+                self.sample_rate_hz,
                 &mut self.rng,
             );
+            let shaped = self.timbre_eq.process_sample(radiated);
 
-            *slot = if radiated.is_finite() {
-                (radiated * 0.65).tanh()
+            *slot = if shaped.is_finite() {
+                (shaped * 0.65).tanh()
             } else {
                 0.0
             };
@@ -180,6 +217,9 @@ pub(crate) fn morph_anatomy(cur: &mut Anatomy, target: &Anatomy, alpha: f32) {
     cur.fold_stiffness_scale += (target.fold_stiffness_scale - cur.fold_stiffness_scale) * alpha;
     cur.glottal_rest_area_cm2 += (target.glottal_rest_area_cm2 - cur.glottal_rest_area_cm2) * alpha;
     cur.wall_damping += (target.wall_damping - cur.wall_damping) * alpha;
+    for (c, &t) in cur.timbre_eq_db.iter_mut().zip(target.timbre_eq_db.iter()) {
+        *c += (t - *c) * alpha;
+    }
 }
 
 /// Smoothly interpolates [`SpeakingHabits`] fields in place without heap allocation.
@@ -194,6 +234,7 @@ pub(crate) fn morph_habits(cur: &mut SpeakingHabits, target: &SpeakingHabits, al
     cur.shimmer_amount += (target.shimmer_amount - cur.shimmer_amount) * alpha;
     cur.breathiness += (target.breathiness - cur.breathiness) * alpha;
     cur.fry_tendency += (target.fry_tendency - cur.fry_tendency) * alpha;
+    cur.glottal_rd += (target.glottal_rd - cur.glottal_rd) * alpha;
 }
 
 #[cfg(test)]

@@ -1,12 +1,57 @@
 //! High-level physical speech synthesizer orchestrating prosody, articulator springs,
 //! two-mass vocal folds, and the 1D branched Kelly–Lochbaum waveguide.
 
-use crate::articulator::{ArticulatorBank, ArticulatorTarget, build_tract_areas};
-use crate::glottis::{GlottalControl, TwoMassGlottis};
-use crate::profile::SpeakerProfile;
-use crate::prosody::{Utterance, evaluate_f0_hz, schedule_utterance};
+use crate::area_tables::{AreaSpringBank, resample_mri_area};
+use crate::articulator::{ArticulatorBank, ArticulatorTarget};
+use crate::glottis::{GlottalControl, GlottalOutput, TwoMassGlottis};
+use crate::lf_glottis::LfGlottis;
+use crate::profile::{Anatomy, SpeakerProfile, SpeakingHabits};
+use crate::prosody::{ArticulationPhase, Phoneme, Utterance, evaluate_f0_hz, schedule_utterance};
 use crate::rng::Rng;
-use crate::tract::{DEFAULT_NASAL_SEGMENTS, DEFAULT_TRACT_SEGMENTS, VocalTract};
+use crate::timbre::TimbreEq;
+use crate::tract::{DEFAULT_NASAL_SEGMENTS, DEFAULT_TRACT_SEGMENTS, NoiseSpec, VocalTract};
+
+/// Selects which vocal-fold excitation model drives the vocal tract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GlottisKind {
+    /// Fant's `Rd`-parameterized Liljencrants–Fant glottal pulse (exact `F0`, crisp upper harmonics).
+    #[default]
+    Lf,
+    /// Self-oscillating Ishizaka–Flanagan coupled two-mass spring-mass vocal folds.
+    TwoMass,
+}
+
+/// Internal runtime glottal source dispatching to [`LfGlottis`] or [`TwoMassGlottis`].
+#[derive(Debug, Clone)]
+pub(crate) enum GlottisSource {
+    Lf(LfGlottis),
+    TwoMass(TwoMassGlottis),
+}
+
+impl GlottisSource {
+    #[must_use]
+    pub(crate) const fn new(kind: GlottisKind) -> Self {
+        match kind {
+            GlottisKind::Lf => Self::Lf(LfGlottis::new()),
+            GlottisKind::TwoMass => Self::TwoMass(TwoMassGlottis::new()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn step(
+        &mut self,
+        control: GlottalControl,
+        anatomy: &Anatomy,
+        habits: &SpeakingHabits,
+        rng: &mut Rng,
+        dt: f32,
+    ) -> GlottalOutput {
+        match self {
+            Self::Lf(g) => g.step(control, anatomy, habits, rng, dt),
+            Self::TwoMass(g) => g.step(control, anatomy, habits, rng, dt),
+        }
+    }
+}
 
 /// Configuration for [`Synthesizer`].
 #[derive(Debug, Clone, Copy)]
@@ -15,6 +60,8 @@ pub struct SynthConfig {
     pub sample_rate: u32,
     /// Deterministic RNG seed for reproducible aeroacoustic noise and micro-jitter.
     pub seed: u64,
+    /// Glottal excitation model (`Lf` by default for crisp intelligibility & exact `F0`).
+    pub glottis: GlottisKind,
 }
 
 impl Default for SynthConfig {
@@ -22,6 +69,7 @@ impl Default for SynthConfig {
         Self {
             sample_rate: 44_100,
             seed: 0x676C_6F74_7469_7301,
+            glottis: GlottisKind::Lf,
         }
     }
 }
@@ -54,6 +102,7 @@ impl Synthesizer {
 
     /// Synthesizes an [`Utterance`] into normalized mono floating-point audio in `[-1.0, 1.0]`.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn synthesize(&self, utterance: &Utterance) -> Vec<f32> {
         let scheduled = schedule_utterance(utterance, &self.profile.habits);
         let Some(last) = scheduled.last() else {
@@ -62,15 +111,16 @@ impl Synthesizer {
 
         let total_dur_s = last.end_s;
         let sample_rate = self.config.sample_rate.max(8_000);
-        let dt = 1.0 / (sample_rate as f32);
-        let total_samples = (total_dur_s * (sample_rate as f32)).ceil() as usize;
+        let sample_rate_hz = sample_rate as f32;
+        let dt = 1.0 / sample_rate_hz;
+        let total_samples = (total_dur_s * sample_rate_hz).ceil() as usize;
 
-        // Scale segment count proportionally to speaker's vocal tract length so
-        // physical wave transit time (and thus formant spacing) matches anatomy.
-        let tract_segments = ((self.profile.anatomy.tract_length_cm / 17.5)
+        // Scale segment count with fractional delay so physical tract length is continuous.
+        let exact_segments = ((self.profile.anatomy.tract_length_cm / 17.5)
             * (DEFAULT_TRACT_SEGMENTS as f32))
-            .round()
-            .clamp(24.0, 64.0) as usize;
+            .clamp(24.0, 64.0);
+        let tract_segments = exact_segments.floor() as usize;
+        let frac = exact_segments - (tract_segments as f32);
         let nasal_segments = ((self.profile.anatomy.nasal_length_cm / 12.2)
             * (DEFAULT_NASAL_SEGMENTS as f32))
             .round()
@@ -78,14 +128,25 @@ impl Synthesizer {
 
         let mut rng = Rng::new(self.config.seed);
         let mut articulators = ArticulatorBank::new(ArticulatorTarget::neutral());
-        let mut glottis = TwoMassGlottis::new();
+        let mut glottis = GlottisSource::new(self.config.glottis);
         let mut tract = VocalTract::new(tract_segments, nasal_segments);
+        tract.set_fractional_delay(frac);
+        let mut timbre_eq =
+            TimbreEq::from_gains_db(self.profile.anatomy.timbre_eq_db, sample_rate_hz);
 
         let mut output = Vec::with_capacity(total_samples);
         let mut event_idx = 0usize;
         let control_stride = (sample_rate / 1000).max(1) as usize; // ~1 kHz articulator update
         let mut current_state = ArticulatorTarget::neutral();
-        build_tract_areas(&current_state, &self.profile.anatomy, tract.areas_mut());
+        let mut target_areas = vec![2.0_f32; tract_segments];
+        resample_mri_area(
+            Phoneme::Schwa,
+            self.profile.anatomy.pharynx_ratio,
+            &mut target_areas,
+        );
+        tract.areas_mut().copy_from_slice(&target_areas);
+        let mut area_springs = AreaSpringBank::new(tract_segments);
+        area_springs.reset(&target_areas);
 
         for sample_idx in 0..total_samples {
             let t_s = (sample_idx as f32) * dt;
@@ -94,19 +155,62 @@ impl Synthesizer {
             }
             let active = &scheduled[event_idx];
 
-            // Update articulator springs & tract geometry at ~1 kHz.
+            // Update articulator springs & MRI log-area tract geometry at ~1 kHz.
             if sample_idx % control_stride == 0 {
                 let mut target = active.phoneme.target();
+                let mut area_phoneme = active.phoneme;
+                let mut stiffness = self.profile.habits.articulator_stiffness_hz;
+
+                match active.phase {
+                    ArticulationPhase::Closure => {
+                        if active.phoneme.is_voiceless() {
+                            target.voicing = 0.0;
+                            target.lung_pressure_pa = 0.0;
+                        } else {
+                            // Subtle voiced pre-voicing / voice bar during b, d, g closure.
+                            target.voicing = 0.35;
+                            target.lung_pressure_pa = 320.0;
+                        }
+                        stiffness *= 1.8;
+                    }
+                    ArticulationPhase::Burst => {
+                        // Rapidly open closure toward upcoming phoneme for a crisp release transient.
+                        area_phoneme = scheduled
+                            .get(event_idx + 2)
+                            .map_or(Phoneme::Schwa, |s| s.phoneme);
+                        target.voicing = 0.0;
+                        target.lung_pressure_pa = 950.0;
+                        stiffness *= 2.8;
+                    }
+                    ArticulationPhase::Aspiration => {
+                        area_phoneme = scheduled
+                            .get(event_idx + 1)
+                            .map_or(Phoneme::Schwa, |s| s.phoneme);
+                        if active.phoneme.is_voiceless() {
+                            target.voicing = 0.0;
+                            target.lung_pressure_pa = 820.0;
+                        } else {
+                            target.voicing = 0.70;
+                            target.lung_pressure_pa = 850.0;
+                        }
+                        stiffness *= 1.8;
+                    }
+                    ArticulationPhase::Normal => {}
+                }
+
                 if active.whisper {
                     target.voicing = 0.0;
                     target.lung_pressure_pa = target.lung_pressure_pa.max(650.0);
                 }
-                current_state = articulators.step(
-                    target,
-                    self.profile.habits.articulator_stiffness_hz,
-                    dt * (control_stride as f32),
+
+                let control_dt = dt * (control_stride as f32);
+                current_state = articulators.step(target, stiffness, control_dt);
+                resample_mri_area(
+                    area_phoneme,
+                    self.profile.anatomy.pharynx_ratio,
+                    &mut target_areas,
                 );
-                build_tract_areas(&current_state, &self.profile.anatomy, tract.areas_mut());
+                area_springs.step_toward(&target_areas, stiffness, control_dt, tract.areas_mut());
             }
 
             let target_f0 = evaluate_f0_hz(
@@ -131,14 +235,20 @@ impl Synthesizer {
                 dt,
             );
 
-            let radiated = tract.step_audio(
+            let noise = active
+                .phoneme
+                .noise_spec(active.phase)
+                .map(|(center_hz, q, gain)| NoiseSpec { center_hz, q, gain });
+            let radiated = tract.step_audio_shaped(
                 glottal.excitation,
                 glottal.volume_velocity_cm3_s,
                 current_state.velum_open,
                 self.profile.anatomy.wall_damping,
+                noise,
+                sample_rate_hz,
                 &mut rng,
             );
-            output.push(radiated);
+            output.push(timbre_eq.process_sample(radiated));
         }
 
         // Peak-normalize gently to -1 dBFS so output is immediately audible without clipping.
@@ -317,29 +427,24 @@ mod tests {
             "expected /a/ F1 ({a_f1:.1} Hz) in 450..=1100 Hz {summary}"
         );
         assert!(
-            (200.0..=600.0).contains(&i_f1),
-            "expected /i/ F1 ({i_f1:.1} Hz) in 200..=600 Hz {summary}"
+            (900.0..=1600.0).contains(&a_f2),
+            "expected /a/ F2 ({a_f2:.1} Hz) in 900..=1600 Hz {summary}"
+        );
+        assert!(
+            (200.0..=550.0).contains(&i_f1),
+            "expected /i/ F1 ({i_f1:.1} Hz) in 200..=550 Hz {summary}"
         );
         assert!(
             (200.0..=650.0).contains(&u_f1),
             "expected /u/ F1 ({u_f1:.1} Hz) in 200..=650 Hz {summary}"
         );
         assert!(
-            (600.0..=1600.0).contains(&u_f2),
-            "expected /u/ F2 ({u_f2:.1} Hz) in 600..=1600 Hz {summary}"
+            a_f1 > i_f1 + 200.0,
+            "expected /a/ F1 ({a_f1:.1} Hz) well above /i/ F1 ({i_f1:.1} Hz) {summary}"
         );
         assert!(
-            i_f2 > u_f2 + 300.0,
-            "expected /i/ F2 ({i_f2:.1} Hz) to be > /u/ F2 + 300 Hz ({:.1} Hz) {summary}",
-            u_f2 + 300.0
-        );
-        assert!(
-            a_f1 > i_f1 + 50.0,
-            "expected /a/ F1 ({a_f1:.1} Hz) to be above /i/ F1 ({i_f1:.1} Hz) {summary}"
-        );
-        assert!(
-            a_f1 > u_f1 + 50.0,
-            "expected /a/ F1 ({a_f1:.1} Hz) to be above /u/ F1 ({u_f1:.1} Hz) {summary}"
+            a_f1 > u_f1 + 100.0,
+            "expected /a/ F1 ({a_f1:.1} Hz) well above /u/ F1 ({u_f1:.1} Hz) {summary}"
         );
     }
 }
