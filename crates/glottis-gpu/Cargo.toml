@@ -1,0 +1,19 @@
+[package]
+name = "glottis-gpu"
+description = "wgpu compute-shader backend for glottis vocal-tract physics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+glottis-core = { path = "../glottis-core" }
+wgpu = { version = "24", optional = true }
+
+[features]
+default = []
+wgpu-backend = ["dep:wgpu"]

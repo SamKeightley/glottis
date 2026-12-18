@@ -1,0 +1,19 @@
+[package]
+name = "glottis-cli"
+description = "Command-line physical speech synthesizer and diagnostic WAV runner for glottis"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+glottis-core = { path = "../glottis-core" }
+glottis-gpu = { path = "../glottis-gpu", optional = true }
+
+[features]
+default = []
+gpu = ["dep:glottis-gpu", "glottis-gpu/wgpu-backend"]

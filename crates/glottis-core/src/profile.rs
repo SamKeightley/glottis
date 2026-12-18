@@ -1,0 +1,295 @@
+//! Physical speaker anatomy and motor-habit profile definitions.
+
+/// Physical dimensions and tissue properties of a speaker's vocal apparatus.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Anatomy {
+    /// Total vocal tract length from glottis to lips in centimeters (typically 13.0–19.5 cm).
+    pub tract_length_cm: f32,
+    /// Fraction of the tract occupied by the pharynx vs. oral cavity (typically 0.40–0.55).
+    pub pharynx_ratio: f32,
+    /// Length of the branching nasal cavity in centimeters (typically 10.0–13.5 cm).
+    pub nasal_length_cm: f32,
+    /// Multiplier on vocal-fold mass (larger mass -> lower natural register).
+    pub fold_mass_scale: f32,
+    /// Multiplier on vocal-fold stiffness.
+    pub fold_stiffness_scale: f32,
+    /// Resting glottal chink area in cm² (higher -> breathier phonation).
+    pub glottal_rest_area_cm2: f32,
+    /// Soft-tissue acoustic damping per waveguide step (0.005–0.04).
+    pub wall_damping: f32,
+}
+
+/// Speaker-specific motor control and prosodic habits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpeakingHabits {
+    /// Habitual fundamental frequency (`F0`) in Hz.
+    pub base_f0_hz: f32,
+    /// Expressive pitch excursion in semitones.
+    pub f0_range_semitones: f32,
+    /// Global speaking rate multiplier (1.0 = normal, >1.0 = faster).
+    pub speaking_rate: f32,
+    /// Articulator spring cutoff frequency in Hz (low = slurred/relaxed, high = crisp).
+    pub articulator_stiffness_hz: f32,
+    /// $1/f$ micro-fluctuation on vocal-fold tension (0.002–0.02).
+    pub jitter_amount: f32,
+    /// $1/f$ micro-fluctuation on subglottal lung pressure (0.005–0.04).
+    pub shimmer_amount: f32,
+    /// Pitch-synchronous glottal aspiration noise gain (0.02–0.40).
+    pub breathiness: f32,
+    /// Tendency toward phrase-final sub-harmonic vocal fry (0.0–0.5).
+    pub fry_tendency: f32,
+}
+
+/// Complete parametric identity of a speaker: physical anatomy + motor habits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpeakerProfile {
+    /// Human-readable label for this profile.
+    pub name: String,
+    /// Physical vocal-tract and glottal dimensions.
+    pub anatomy: Anatomy,
+    /// Prosodic and articulatory control habits.
+    pub habits: SpeakingHabits,
+}
+
+impl SpeakerProfile {
+    /// Adult male reference profile (~17.5 cm tract, ~118 Hz base `F0`).
+    #[must_use]
+    pub fn neutral_male() -> Self {
+        Self {
+            name: String::from("neutral-male"),
+            anatomy: Anatomy {
+                tract_length_cm: 17.5,
+                pharynx_ratio: 0.48,
+                nasal_length_cm: 12.2,
+                fold_mass_scale: 1.15,
+                fold_stiffness_scale: 1.0,
+                glottal_rest_area_cm2: 0.015,
+                wall_damping: 0.012,
+            },
+            habits: SpeakingHabits {
+                base_f0_hz: 118.0,
+                f0_range_semitones: 6.5,
+                speaking_rate: 1.0,
+                articulator_stiffness_hz: 20.0,
+                jitter_amount: 0.006,
+                shimmer_amount: 0.015,
+                breathiness: 0.08,
+                fry_tendency: 0.12,
+            },
+        }
+    }
+
+    /// Adult female reference profile (~14.8 cm tract, ~210 Hz base `F0`).
+    #[must_use]
+    pub fn neutral_female() -> Self {
+        Self {
+            name: String::from("neutral-female"),
+            anatomy: Anatomy {
+                tract_length_cm: 14.8,
+                pharynx_ratio: 0.43,
+                nasal_length_cm: 10.8,
+                fold_mass_scale: 0.72,
+                fold_stiffness_scale: 1.12,
+                glottal_rest_area_cm2: 0.022,
+                wall_damping: 0.014,
+            },
+            habits: SpeakingHabits {
+                base_f0_hz: 210.0,
+                f0_range_semitones: 8.0,
+                speaking_rate: 1.02,
+                articulator_stiffness_hz: 23.0,
+                jitter_amount: 0.005,
+                shimmer_amount: 0.014,
+                breathiness: 0.14,
+                fry_tendency: 0.08,
+            },
+        }
+    }
+
+    /// Crisp, deep narrator profile with firm articulation and low breathiness.
+    #[must_use]
+    pub fn crisp_narrator() -> Self {
+        Self {
+            name: String::from("crisp-narrator"),
+            anatomy: Anatomy {
+                tract_length_cm: 18.4,
+                pharynx_ratio: 0.50,
+                nasal_length_cm: 12.8,
+                fold_mass_scale: 1.35,
+                fold_stiffness_scale: 0.95,
+                glottal_rest_area_cm2: 0.010,
+                wall_damping: 0.010,
+            },
+            habits: SpeakingHabits {
+                base_f0_hz: 96.0,
+                f0_range_semitones: 7.5,
+                speaking_rate: 0.92,
+                articulator_stiffness_hz: 30.0,
+                jitter_amount: 0.004,
+                shimmer_amount: 0.010,
+                breathiness: 0.05,
+                fry_tendency: 0.18,
+            },
+        }
+    }
+
+    /// Linearly interpolates between two speaker profiles (`t` in `[0.0, 1.0]`).
+    #[must_use]
+    pub fn lerp(&self, other: &Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        Self {
+            name: format!("morph({},{},{t:.2})", self.name, other.name),
+            anatomy: Anatomy {
+                tract_length_cm: mix(self.anatomy.tract_length_cm, other.anatomy.tract_length_cm),
+                pharynx_ratio: mix(self.anatomy.pharynx_ratio, other.anatomy.pharynx_ratio),
+                nasal_length_cm: mix(self.anatomy.nasal_length_cm, other.anatomy.nasal_length_cm),
+                fold_mass_scale: mix(self.anatomy.fold_mass_scale, other.anatomy.fold_mass_scale),
+                fold_stiffness_scale: mix(
+                    self.anatomy.fold_stiffness_scale,
+                    other.anatomy.fold_stiffness_scale,
+                ),
+                glottal_rest_area_cm2: mix(
+                    self.anatomy.glottal_rest_area_cm2,
+                    other.anatomy.glottal_rest_area_cm2,
+                ),
+                wall_damping: mix(self.anatomy.wall_damping, other.anatomy.wall_damping),
+            },
+            habits: SpeakingHabits {
+                base_f0_hz: mix(self.habits.base_f0_hz, other.habits.base_f0_hz),
+                f0_range_semitones: mix(
+                    self.habits.f0_range_semitones,
+                    other.habits.f0_range_semitones,
+                ),
+                speaking_rate: mix(self.habits.speaking_rate, other.habits.speaking_rate),
+                articulator_stiffness_hz: mix(
+                    self.habits.articulator_stiffness_hz,
+                    other.habits.articulator_stiffness_hz,
+                ),
+                jitter_amount: mix(self.habits.jitter_amount, other.habits.jitter_amount),
+                shimmer_amount: mix(self.habits.shimmer_amount, other.habits.shimmer_amount),
+                breathiness: mix(self.habits.breathiness, other.habits.breathiness),
+                fry_tendency: mix(self.habits.fry_tendency, other.habits.fry_tendency),
+            },
+        }
+    }
+
+    /// Serializes this profile into a human-readable, zero-dependency key-value text format.
+    #[must_use]
+    pub fn to_profile_text(&self) -> String {
+        format!(
+            "name={}\n\
+             tract_length_cm={:.4}\n\
+             pharynx_ratio={:.4}\n\
+             nasal_length_cm={:.4}\n\
+             fold_mass_scale={:.4}\n\
+             fold_stiffness_scale={:.4}\n\
+             glottal_rest_area_cm2={:.5}\n\
+             wall_damping={:.5}\n\
+             base_f0_hz={:.2}\n\
+             f0_range_semitones={:.3}\n\
+             speaking_rate={:.4}\n\
+             articulator_stiffness_hz={:.3}\n\
+             jitter_amount={:.5}\n\
+             shimmer_amount={:.5}\n\
+             breathiness={:.4}\n\
+             fry_tendency={:.4}\n",
+            self.name,
+            self.anatomy.tract_length_cm,
+            self.anatomy.pharynx_ratio,
+            self.anatomy.nasal_length_cm,
+            self.anatomy.fold_mass_scale,
+            self.anatomy.fold_stiffness_scale,
+            self.anatomy.glottal_rest_area_cm2,
+            self.anatomy.wall_damping,
+            self.habits.base_f0_hz,
+            self.habits.f0_range_semitones,
+            self.habits.speaking_rate,
+            self.habits.articulator_stiffness_hz,
+            self.habits.jitter_amount,
+            self.habits.shimmer_amount,
+            self.habits.breathiness,
+            self.habits.fry_tendency,
+        )
+    }
+
+    /// Parses a [`SpeakerProfile`] from the key-value text format produced by [`Self::to_profile_text`].
+    ///
+    /// Missing keys inherit defaults from [`Self::neutral_male`].
+    ///
+    /// # Errors
+    /// Returns an error string if a numeric field cannot be parsed.
+    pub fn from_profile_text(text: &str) -> Result<Self, String> {
+        let mut profile = Self::neutral_male();
+        for (line_no, raw_line) in text.lines().enumerate() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, val)) = line.split_once('=') else {
+                return Err(format!("line {}: expected key=value", line_no + 1));
+            };
+            let key = key.trim();
+            let val = val.trim();
+            let parse_f32 = |v: &str| {
+                v.parse::<f32>()
+                    .map_err(|err| format!("line {}: invalid float for `{key}`: {err}", line_no + 1))
+            };
+            match key {
+                "name" => val.clone_into(&mut profile.name),
+                "tract_length_cm" => profile.anatomy.tract_length_cm = parse_f32(val)?,
+                "pharynx_ratio" => profile.anatomy.pharynx_ratio = parse_f32(val)?,
+                "nasal_length_cm" => profile.anatomy.nasal_length_cm = parse_f32(val)?,
+                "fold_mass_scale" => profile.anatomy.fold_mass_scale = parse_f32(val)?,
+                "fold_stiffness_scale" => profile.anatomy.fold_stiffness_scale = parse_f32(val)?,
+                "glottal_rest_area_cm2" => profile.anatomy.glottal_rest_area_cm2 = parse_f32(val)?,
+                "wall_damping" => profile.anatomy.wall_damping = parse_f32(val)?,
+                "base_f0_hz" => profile.habits.base_f0_hz = parse_f32(val)?,
+                "f0_range_semitones" => profile.habits.f0_range_semitones = parse_f32(val)?,
+                "speaking_rate" => profile.habits.speaking_rate = parse_f32(val)?,
+                "articulator_stiffness_hz" => {
+                    profile.habits.articulator_stiffness_hz = parse_f32(val)?;
+                }
+                "jitter_amount" => profile.habits.jitter_amount = parse_f32(val)?,
+                "shimmer_amount" => profile.habits.shimmer_amount = parse_f32(val)?,
+                "breathiness" => profile.habits.breathiness = parse_f32(val)?,
+                "fry_tendency" => profile.habits.fry_tendency = parse_f32(val)?,
+                _ => {}
+            }
+        }
+        Ok(profile)
+    }
+
+    /// Saves this speaker profile to disk.
+    ///
+    /// # Errors
+    /// Returns an [`std::io::Error`] if the file cannot be written.
+    pub fn save_to_file<P: AsRef<std::path::Path>>(&self, path: P) -> std::io::Result<()> {
+        std::fs::write(path, self.to_profile_text())
+    }
+
+    /// Loads a speaker profile from disk.
+    ///
+    /// # Errors
+    /// Returns an [`std::io::Error`] if the file cannot be read or parsed.
+    pub fn load_from_file<P: AsRef<std::path::Path>>(path: P) -> std::io::Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        Self::from_profile_text(&text)
+            .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidData, msg))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_text_roundtrip() {
+        let orig = SpeakerProfile::crisp_narrator();
+        let serialized = orig.to_profile_text();
+        let parsed = SpeakerProfile::from_profile_text(&serialized).expect("parse profile");
+        assert_eq!(parsed.name, orig.name);
+        assert!((parsed.anatomy.tract_length_cm - orig.anatomy.tract_length_cm).abs() < 1e-3);
+        assert!((parsed.habits.base_f0_hz - orig.habits.base_f0_hz).abs() < 1e-2);
+    }
+}
