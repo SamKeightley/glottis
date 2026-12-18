@@ -75,7 +75,6 @@ pub fn convert_voice(
     tract.set_fractional_delay(tract_frac);
     let mut timbre_eq = TimbreEq::from_gains_db(target_profile.anatomy.timbre_eq_db, out_sr_f);
 
-    let control_stride = (out_sr / 1000).max(1) as usize; // ~1 kHz articulator update
     let mut current_state = initial_target;
     build_tract_areas(&current_state, &target_profile.anatomy, tract.areas_mut());
 
@@ -93,15 +92,10 @@ pub fn convert_voice(
         let f0_b = frames[idx1].target_f0_hz;
         let target_f0 = f0_a + (f0_b - f0_a) * frac;
 
-        if sample_idx % control_stride == 0 {
-            let target = lerp_articulator(&frames[idx0].articulator, &frames[idx1].articulator, frac);
-            current_state = articulators.step(
-                target,
-                target_profile.habits.articulator_stiffness_hz,
-                dt * (control_stride as f32),
-            );
-            build_tract_areas(&current_state, &target_profile.anatomy, tract.areas_mut());
-        }
+        let target = lerp_articulator(&frames[idx0].articulator, &frames[idx1].articulator, frac);
+        current_state =
+            articulators.step(target, target_profile.habits.articulator_stiffness_hz, dt);
+        build_tract_areas(&current_state, &target_profile.anatomy, tract.areas_mut());
 
         let phrase_end_factor = ((t_s / total_dur_s.max(1e-4)) - 0.80).clamp(0.0, 0.20) * 5.0;
 

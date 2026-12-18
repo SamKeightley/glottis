@@ -136,8 +136,6 @@ impl Synthesizer {
 
         let mut output = Vec::with_capacity(total_samples);
         let mut event_idx = 0usize;
-        let control_stride = (sample_rate / 1000).max(1) as usize; // ~1 kHz articulator update
-        let mut current_state = ArticulatorTarget::neutral();
         let mut target_areas = vec![2.0_f32; tract_segments];
         resample_mri_area(
             Phoneme::Schwa,
@@ -147,6 +145,7 @@ impl Synthesizer {
         tract.areas_mut().copy_from_slice(&target_areas);
         let mut area_springs = AreaSpringBank::new(tract_segments);
         area_springs.reset(&target_areas);
+        let mut last_area_phoneme = Phoneme::Schwa;
 
         for sample_idx in 0..total_samples {
             let t_s = (sample_idx as f32) * dt;
@@ -155,63 +154,64 @@ impl Synthesizer {
             }
             let active = &scheduled[event_idx];
 
-            // Update articulator springs & MRI log-area tract geometry at ~1 kHz.
-            if sample_idx % control_stride == 0 {
-                let mut target = active.phoneme.target();
-                let mut area_phoneme = active.phoneme;
-                let mut stiffness = self.profile.habits.articulator_stiffness_hz;
+            // Update articulator springs & MRI log-area tract geometry at full audio rate
+            // (eliminates 1 kHz control-rate zipper crackle across waveguide junctions & lips).
+            let mut target = active.phoneme.target();
+            let mut area_phoneme = active.phoneme;
+            let mut stiffness = self.profile.habits.articulator_stiffness_hz;
 
-                match active.phase {
-                    ArticulationPhase::Closure => {
-                        if active.phoneme.is_voiceless() {
-                            target.voicing = 0.0;
-                            target.lung_pressure_pa = 0.0;
-                        } else {
-                            // Subtle voiced pre-voicing / voice bar during b, d, g closure.
-                            target.voicing = 0.35;
-                            target.lung_pressure_pa = 320.0;
-                        }
-                        stiffness *= 1.8;
-                    }
-                    ArticulationPhase::Burst => {
-                        // Rapidly open closure toward upcoming phoneme for a crisp release transient.
-                        area_phoneme = scheduled
-                            .get(event_idx + 2)
-                            .map_or(Phoneme::Schwa, |s| s.phoneme);
+            match active.phase {
+                ArticulationPhase::Closure => {
+                    if active.phoneme.is_voiceless() {
                         target.voicing = 0.0;
-                        target.lung_pressure_pa = 950.0;
-                        stiffness *= 2.8;
+                        target.lung_pressure_pa = 0.0;
+                    } else {
+                        // Subtle voiced pre-voicing / voice bar during b, d, g closure.
+                        target.voicing = 0.35;
+                        target.lung_pressure_pa = 320.0;
                     }
-                    ArticulationPhase::Aspiration => {
-                        area_phoneme = scheduled
-                            .get(event_idx + 1)
-                            .map_or(Phoneme::Schwa, |s| s.phoneme);
-                        if active.phoneme.is_voiceless() {
-                            target.voicing = 0.0;
-                            target.lung_pressure_pa = 820.0;
-                        } else {
-                            target.voicing = 0.70;
-                            target.lung_pressure_pa = 850.0;
-                        }
-                        stiffness *= 1.8;
-                    }
-                    ArticulationPhase::Normal => {}
+                    stiffness *= 1.5;
                 }
-
-                if active.whisper {
+                ArticulationPhase::Burst => {
+                    // Rapidly open closure toward upcoming phoneme for a crisp release transient.
+                    area_phoneme = scheduled
+                        .get(event_idx + 2)
+                        .map_or(Phoneme::Schwa, |s| s.phoneme);
                     target.voicing = 0.0;
-                    target.lung_pressure_pa = target.lung_pressure_pa.max(650.0);
+                    target.lung_pressure_pa = 880.0;
+                    stiffness *= 2.0;
                 }
+                ArticulationPhase::Aspiration => {
+                    area_phoneme = scheduled
+                        .get(event_idx + 1)
+                        .map_or(Phoneme::Schwa, |s| s.phoneme);
+                    if active.phoneme.is_voiceless() {
+                        target.voicing = 0.0;
+                        target.lung_pressure_pa = 780.0;
+                    } else {
+                        target.voicing = 0.70;
+                        target.lung_pressure_pa = 850.0;
+                    }
+                    stiffness *= 1.5;
+                }
+                ArticulationPhase::Normal => {}
+            }
 
-                let control_dt = dt * (control_stride as f32);
-                current_state = articulators.step(target, stiffness, control_dt);
+            if active.whisper {
+                target.voicing = 0.0;
+                target.lung_pressure_pa = target.lung_pressure_pa.max(650.0);
+            }
+
+            if area_phoneme != last_area_phoneme {
                 resample_mri_area(
                     area_phoneme,
                     self.profile.anatomy.pharynx_ratio,
                     &mut target_areas,
                 );
-                area_springs.step_toward(&target_areas, stiffness, control_dt, tract.areas_mut());
+                last_area_phoneme = area_phoneme;
             }
+            let current_state = articulators.step(target, stiffness, dt);
+            area_springs.step_toward(&target_areas, stiffness, dt, tract.areas_mut());
 
             let target_f0 = evaluate_f0_hz(
                 t_s,
@@ -251,14 +251,34 @@ impl Synthesizer {
             output.push(timbre_eq.process_sample(radiated));
         }
 
-        // Peak-normalize gently to -1 dBFS so output is immediately audible without clipping.
-        let peak = output
-            .iter()
-            .fold(0.0_f32, |acc, &s| if s.is_finite() { acc.max(s.abs()) } else { acc });
-        if peak > 1e-6 {
-            let gain = 0.89 / peak;
+        // RMS-aware loudness leveling with gentle soft-knee limiting so speech stays warm and
+        // consistent without letting a single plosive transient crush the vowels.
+        let mut active_sq_sum = 0.0_f64;
+        let mut active_count = 0u64;
+        let peak = output.iter().fold(0.0_f32, |acc, &s| {
+            if s.is_finite() {
+                acc.max(s.abs())
+            } else {
+                acc
+            }
+        });
+        let gate = peak * 0.05;
+        for &s in &output {
+            if s.is_finite() && s.abs() >= gate {
+                active_sq_sum += f64::from(s) * f64::from(s);
+                active_count += 1;
+            }
+        }
+        if active_count > 0 && peak > 1e-6 {
+            let active_rms = (active_sq_sum / (active_count as f64)).sqrt() as f32;
+            let rms_gain = (0.20 / active_rms.max(1e-5)).min(1.6 / peak);
             for sample in &mut output {
-                *sample = (*sample * gain).clamp(-1.0, 1.0);
+                let scaled = if sample.is_finite() {
+                    *sample * rms_gain
+                } else {
+                    0.0
+                };
+                *sample = scaled.tanh() * 0.89;
             }
         }
 
