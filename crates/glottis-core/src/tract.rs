@@ -193,6 +193,67 @@ impl PiriformNotch {
     }
 }
 
+/// 2-pole Butterworth low-pass biquad (Transposed Direct Form II) with cached coefficients.
+#[derive(Debug, Clone, Default)]
+struct BiquadLowpass {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+    cached_fc: f32,
+    cached_sr: f32,
+}
+
+impl BiquadLowpass {
+    const fn new() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: 0.0,
+            z2: 0.0,
+            cached_fc: 0.0,
+            cached_sr: 0.0,
+        }
+    }
+
+    #[inline]
+    fn configure(&mut self, cutoff_hz: f32, sample_rate_hz: f32) {
+        let sr = sample_rate_hz.max(8000.0);
+        let fc = cutoff_hz.clamp(100.0, sr * 0.45);
+        if (self.cached_fc - fc).abs() < 1.0 && (self.cached_sr - sr).abs() < 1.0 {
+            return;
+        }
+        let w0 = TAU * fc / sr;
+        let (sin_w0, cos_w0) = w0.sin_cos();
+        let alpha = sin_w0 / std::f32::consts::SQRT_2; // Butterworth Q = 1/sqrt(2)
+        let inv_a0 = 1.0 / (1.0 + alpha);
+        let one_minus_cos = 1.0 - cos_w0;
+
+        self.b0 = (one_minus_cos * 0.5) * inv_a0;
+        self.b1 = one_minus_cos * inv_a0;
+        self.b2 = self.b0;
+        self.a1 = (-2.0 * cos_w0) * inv_a0;
+        self.a2 = (1.0 - alpha) * inv_a0;
+        self.cached_fc = fc;
+        self.cached_sr = sr;
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32, cutoff_hz: f32, sample_rate_hz: f32) -> f32 {
+        self.configure(cutoff_hz, sample_rate_hz);
+        let out = self.b0 * input + self.z1;
+        self.z1 = self.b1 * input - self.a1 * out + self.z2;
+        self.z2 = self.b2 * input - self.a2 * out;
+        out
+    }
+}
+
 /// 1D branched Kelly–Lochbaum waveguide solver.
 #[derive(Debug, Clone)]
 pub struct VocalTract {
@@ -232,6 +293,16 @@ pub struct VocalTract {
     noise_filter: BiquadBandpass,
     /// Subtle piriform fossa anti-resonance notch (`-5 dB` at `4700 Hz`, `Q = 4.0`).
     piriform_notch: PiriformNotch,
+    /// One-pole frequency-dependent lip reflection state (soft-tissue high-frequency damping).
+    lip_refl_lpf: f32,
+    /// First 2-pole Butterworth LPF stage smoothing voiced tract output (~4.4 kHz).
+    tract_lpf_1: BiquadLowpass,
+    /// Second 2-pole Butterworth LPF stage (24 dB/oct total roll-off above ~4.4 kHz).
+    tract_lpf_2: BiquadLowpass,
+    /// Final warm output anti-aliasing LPF (~7.8 kHz, keeps crisp `/s/` without ultrasonic hiss).
+    out_lpf: BiquadLowpass,
+    /// Smoothed consonant noise envelope gain (~3 ms time constant) to prevent clicks.
+    smooth_noise_gain: f32,
 }
 
 impl VocalTract {
@@ -275,6 +346,11 @@ impl VocalTract {
             prev_lip_bwd: 0.0,
             noise_filter: BiquadBandpass::new(),
             piriform_notch: PiriformNotch::new(),
+            lip_refl_lpf: 0.0,
+            tract_lpf_1: BiquadLowpass::new(),
+            tract_lpf_2: BiquadLowpass::new(),
+            out_lpf: BiquadLowpass::new(),
+            smooth_noise_gain: 0.0,
         }
     }
 
@@ -460,17 +536,31 @@ impl VocalTract {
             NOMINAL_SAMPLE_RATE_HZ
         };
 
+        let _ = volume_velocity_cm3_s; // Shaped consonant turbulence is handled via `noise` below.
+        // Frequency-dependent soft-tissue lip reflection low-pass (~5.2 kHz at 2x internal rate).
+        let sub_sr = sr * 2.0;
+        let lip_lpf_alpha = {
+            let rc = 1.0 / (TAU * 5200.0);
+            let sub_dt = 1.0 / sub_sr;
+            (sub_dt / (rc + sub_dt)).clamp(0.05, 1.0)
+        };
+
         let mut s = [0.0_f32; 2];
         for slot in &mut s {
             let lip_p = self.fwd[last];
             let nostril_p = self.nasal_fwd[nasal_last];
             let _ = self.step(
                 glottal_excitation,
-                volume_velocity_cm3_s,
+                0.0,
                 velum_open,
                 sub_damping,
                 rng,
             );
+            // Frequency-dependent lip reflection removes harsh metallic pipe ringing above ~5 kHz.
+            let raw_bwd = self.bwd[last];
+            self.lip_refl_lpf += (raw_bwd - self.lip_refl_lpf) * lip_lpf_alpha;
+            self.bwd[last] = self.lip_refl_lpf;
+
             // Passive 2-sample linear fractional delay on forward & reflected lip waves extends
             // the round-trip tract length smoothly by up to 1.0 full segment (2 sub-steps).
             let forward_lip = self.fwd[last];
@@ -492,23 +582,38 @@ impl VocalTract {
         }
 
         let tract_out = f32::midpoint(s[0], s[1]);
-        let mut out = self.piriform_notch.process(tract_out, sr);
+        // Warm 4-pole (24 dB/oct) low-pass at 4.4 kHz + piriform fossa notch eliminates metallic
+        // high-frequency waveguide ringing while keeping F1/F2/F3 rich and clear.
+        let notched = self.piriform_notch.process(tract_out, sr);
+        let warm_1 = self.tract_lpf_1.process(notched, 4400.0, sr);
+        let mut out = self.tract_lpf_2.process(warm_1, 4400.0, sr);
 
-        if let Some(spec) = noise {
+        // Smooth consonant noise envelope (~3 ms) to avoid hard clicks on fricative/burst edges.
+        let noise_alpha = {
+            let dt = 1.0 / sr;
+            (dt / (0.003 + dt)).clamp(0.01, 1.0)
+        };
+        let target_noise_gain = noise.map_or(0.0, |spec| {
             if spec.gain.is_finite() && spec.gain > 0.0 {
                 self.noise_filter.configure(spec.center_hz, spec.q, sr);
-                // Compensate white-noise bandpass RMS (∝ 1/sqrt(sr)) relative to 44.1 kHz.
-                let sr_scale = (sr / NOMINAL_SAMPLE_RATE_HZ).sqrt();
-                let shaped = self.noise_filter.process(rng.next_bipolar());
-                // Scale bandpass fricative/burst noise to sit naturally (~-3 to -6 dB) relative
-                // to the radiated vowel level (~0.035 RMS).
-                out += shaped * spec.gain * sr_scale * 0.22;
+                spec.gain
+            } else {
+                0.0
             }
+        });
+        self.smooth_noise_gain += (target_noise_gain - self.smooth_noise_gain) * noise_alpha;
+        if self.smooth_noise_gain > 1e-4 {
+            let sr_scale = (sr / NOMINAL_SAMPLE_RATE_HZ).sqrt();
+            let shaped = self.noise_filter.process(rng.next_bipolar());
+            // Scale bandpass fricative/burst noise to sit naturally (~-4 to -8 dB) relative
+            // to the radiated vowel level (~0.035 RMS).
+            out += shaped * self.smooth_noise_gain * sr_scale * 0.28;
         } else {
             self.noise_filter.reset();
         }
 
-        out
+        // Final gentle anti-aliasing LPF at 7.8 kHz removes ultrasonic hiss while keeping `/s/` crisp.
+        self.out_lpf.process(out, 7800.0, sr)
     }
 }
 
