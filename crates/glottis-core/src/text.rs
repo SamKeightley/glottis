@@ -102,13 +102,19 @@ pub fn text_to_utterance(text: &str) -> Utterance {
 
             let (phonemes, primary_vowel_idx) = word_to_phonemes_with_stress(&word_clean);
             if emitted_word
-                && phonemes.first().copied().is_some_and(Phoneme::is_vowel)
                 && !matches!(
                     events.last().map(|e| e.phoneme),
                     Some(Phoneme::Silence | Phoneme::Breath)
                 )
             {
-                events.push(PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.024));
+                let gap = if phonemes.first().copied().is_some_and(Phoneme::is_vowel) {
+                    0.024
+                } else if !is_function {
+                    0.026
+                } else {
+                    0.014
+                };
+                events.push(PhonemeEvent::with_duration(Phoneme::Silence, 0.0, gap));
             }
 
             let mut vowel_idx = 0usize;

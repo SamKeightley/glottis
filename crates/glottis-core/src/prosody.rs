@@ -168,11 +168,11 @@ impl Phoneme {
     #[must_use]
     pub const fn intrinsic_duration_s(self) -> f32 {
         match self {
-            Self::Breath => 0.14,
-            Self::Ah | Self::Ae | Self::Oh | Self::Aw | Self::Er => 0.125,
+            Self::Breath => 0.09,
+            Self::Ah | Self::Ae | Self::Oh | Self::Aw | Self::Er => 0.105,
             Self::Silence => 0.115,
-            Self::Ee | Self::Oo | Self::Eh => 0.108,
-            Self::S | Self::Sh | Self::F | Self::Th => 0.094,
+            Self::Ee | Self::Oo | Self::Eh => 0.092,
+            Self::S | Self::Sh | Self::F | Self::Th => 0.082,
             Self::Ih | Self::Uh | Self::Uu | Self::M | Self::N | Self::Ng => 0.080,
             Self::Z | Self::Zh | Self::V | Self::Dh | Self::L | Self::R => 0.072,
             Self::Schwa | Self::H | Self::W | Self::Y => 0.062,
@@ -197,7 +197,7 @@ impl Phoneme {
                 tip_diameter_cm: 2.6,
                 lip_diameter_cm: 2.4,
                 velum_open: 0.2,
-                lung_pressure_pa: 180.0,
+                lung_pressure_pa: 90.0,
                 voicing: 0.0,
             },
             // Vowels
@@ -699,8 +699,13 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
         let base = ev
             .duration_s
             .unwrap_or_else(|| ev.phoneme.intrinsic_duration_s());
-        // Klatt-style lengthening: stressed syllables and phrase-final syllables lengthen naturally.
-        let stress_scale = 0.82 + 0.36 * stress;
+        // Klatt-style lengthening: stronger contrast between crisp unstressed syllables and
+        // expressive stressed/phrase-final syllables.
+        let stress_scale = if ev.phoneme.is_vowel() {
+            0.66 + 0.60 * stress
+        } else {
+            0.84 + 0.28 * stress
+        };
         let final_scale = if idx + 2 >= total_events && ev.phoneme != Phoneme::Silence {
             1.22
         } else {
