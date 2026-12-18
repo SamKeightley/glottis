@@ -209,7 +209,7 @@ impl StreamingSynthesizer {
             let shaped = self.timbre_eq.process_sample(radiated);
 
             *slot = if shaped.is_finite() {
-                (shaped * 6.5).tanh()
+                (shaped * 14.0).tanh()
             } else {
                 0.0
             };
