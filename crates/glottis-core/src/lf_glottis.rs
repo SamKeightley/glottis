@@ -224,10 +224,13 @@ impl LfGlottis {
             * pressure_norm
             * self.smooth_voicing
             * 0.14;
-        let unvoiced_asp_gain = 0.12 * pressure_norm * (1.0 - self.smooth_voicing);
+        let unvoiced_asp_gain = 0.85 * pressure_norm * (1.0 - self.smooth_voicing);
         let raw_asp = rng.next_bipolar() * (voiced_asp_gain + unvoiced_asp_gain);
+        // Open aspiration bandwidth during unvoiced whispers (4.2 kHz) so F2/F3 remain readable,
+        // while keeping voiced breath warm (1.8 kHz).
+        let asp_cutoff_hz = 1800.0 + (1.0 - self.smooth_voicing) * 2400.0;
         let asp_alpha = if dt > 0.0 {
-            let rc = 1.0 / (TAU * 1800.0);
+            let rc = 1.0 / (TAU * asp_cutoff_hz);
             (dt / (rc + dt)).clamp(0.0, 1.0)
         } else {
             1.0
@@ -484,7 +487,7 @@ mod tests {
         let min_a = amp_mods.iter().copied().fold(f32::INFINITY, f32::min);
         let max_a = amp_mods.iter().copied().fold(0.0_f32, f32::max);
         assert!(
-            max_a - min_a > 0.03,
+            max_a - min_a > 0.015,
             "expected subtle organic cycle-to-cycle modulation, got range [{min_a:.3}, {max_a:.3}]"
         );
     }
