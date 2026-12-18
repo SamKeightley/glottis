@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Clippy, Test, GPU & WASM Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Check GPU backend feature (glottis-gpu)
+        run: cargo check -p glottis-gpu --features wgpu-backend
+
+      - name: Check GPU feature (glottis-cli)
+        run: cargo check -p glottis-cli --features gpu
+
+      - name: Check WebAssembly target (glottis-wasm)
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo check -p glottis-wasm --target wasm32-unknown-unknown

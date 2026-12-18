@@ -37,6 +37,8 @@
 ## Phase 5: Polish & Ecosystem (Completed)
 - [x] Inline SSML-lite director tags (`[stress]`, `[whisper]`, `[/whisper]`, `[breath]`, `[pause:200ms]`)
 - [x] Speech-to-speech physical voice conversion (`convert_voice`, `--convert <source.wav>`)
-- [x] Acoustic validation test suite: cardinal vowel formant verification and 10-second continuous synthesis numerical stability tests
+- [x] Real-time chunked streaming voice conversion (`StreamingConverter`, `--pipe-convert` stdin/stdout raw PCM) for live microphone pipelines
+- [x] True 2× oversampled waveguide acoustics (`VocalTract::step_audio`, closed-velum gating, single lip-radiation differentiator) with calibrated Peterson–Barney cardinal vowel formant tests and 10-second continuous synthesis stability tests
 - [x] CLI workflows for high-dynamic-range output (`--wav-f32`), streaming live morphing (`--stream-morph`), performance profiling (`--benchmark`), and GPU synthesis/fitting (`--features gpu` with `--gpu-fit` and `--fdtd-2d`)
-- [x] Zero-dependency offline interactive browser studio (`web/index.html`) with live 2D sagittal vocal-tract visualization, spring-mass articulator gliding, and real-time WebAudio Kelly–Lochbaum synthesis
+- [x] WebAssembly crate (`crates/glottis-wasm` with optional `wasm-bindgen`) and GitHub Actions CI (`.github/workflows/ci.yml`)
+- [x] Zero-dependency offline interactive browser studio (`web/index.html`) with live 2D sagittal vocal-tract visualization, live microphone voice-to-voice conversion, browser WAV voice cloning, inline TTS, and 2× oversampled WebAudio Kelly–Lochbaum synthesis

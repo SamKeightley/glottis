@@ -39,6 +39,8 @@ pub struct VocalTract {
     velum_index: usize,
     /// One-pole high-pass radiation filter state (lips + nostrils).
     prev_rad: f32,
+    /// One-pole radiation differentiator state for [`Self::step_audio`] volume-velocity output.
+    prev_audio_rad: f32,
 }
 
 impl VocalTract {
@@ -76,6 +78,7 @@ impl VocalTract {
             nasal_areas,
             velum_index,
             prev_rad: 0.0,
+            prev_audio_rad: 0.0,
         }
     }
 
@@ -193,6 +196,48 @@ impl VocalTract {
         let radiated = combined - 0.92 * self.prev_rad;
         self.prev_rad = combined;
         radiated
+    }
+
+    /// Advances the waveguide by one audio sample using 2× internal oversampling.
+    ///
+    /// An un-staggered 1D Kelly–Lochbaum waveguide with `44` segments (`17.5 cm` at `c = 35000 cm/s`)
+    /// requires two internal propagation steps per `44.1 kHz` audio sample (`88.2 kHz` internal wave
+    /// rate) so that uniform-tube quarter-wave resonances align with `500 / 1500 / 2500 Hz`.
+    /// Each internal sub-step uses `wall_damping * 0.5` so total attenuation per audio sample stays
+    /// equivalent.
+    pub fn step_audio(
+        &mut self,
+        glottal_excitation: f32,
+        volume_velocity_cm3_s: f32,
+        velum_open: f32,
+        wall_damping: f32,
+        rng: &mut Rng,
+    ) -> f32 {
+        let sub_damping = wall_damping * 0.5;
+        let velum_gain = velum_open.clamp(0.0, 1.0);
+        let lip_area = self.areas[self.areas.len() - 1];
+        let nostril_area = self.nasal_areas[self.nasal_areas.len() - 1];
+
+        let mut s = [0.0_f32; 2];
+        for slot in &mut s {
+            let lip_p = self.fwd[self.areas.len() - 1];
+            let nostril_p = self.nasal_fwd[self.nasal_areas.len() - 1];
+            let _ = self.step(
+                glottal_excitation,
+                volume_velocity_cm3_s,
+                velum_open,
+                sub_damping,
+                rng,
+            );
+            // Gate closed-velum nasal injection so oral vowels are not colored by the nasal branch.
+            self.nasal_fwd[0] *= velum_gain;
+            // Convert exit pressure waves to volume velocity (U ∝ A * p) so open vowels (/a/) and
+            // narrow/nasal sounds (/u/, /m/) radiate at balanced physical levels.
+            let combined = lip_p * lip_area * 0.85 + nostril_p * nostril_area * velum_gain * 0.45;
+            *slot = combined - 0.92 * self.prev_audio_rad;
+            self.prev_audio_rad = combined;
+        }
+        f32::midpoint(s[0], s[1])
     }
 }
 

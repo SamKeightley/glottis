@@ -152,7 +152,7 @@ impl StreamingSynthesizer {
                 self.dt,
             );
 
-            let radiated = self.tract.step(
+            let radiated = self.tract.step_audio(
                 glottal.excitation,
                 glottal.volume_velocity_cm3_s,
                 self.current_state.velum_open,
@@ -172,7 +172,7 @@ impl StreamingSynthesizer {
 
 /// Smoothly interpolates [`Anatomy`] fields in place without heap allocation.
 #[inline]
-fn morph_anatomy(cur: &mut Anatomy, target: &Anatomy, alpha: f32) {
+pub(crate) fn morph_anatomy(cur: &mut Anatomy, target: &Anatomy, alpha: f32) {
     cur.tract_length_cm += (target.tract_length_cm - cur.tract_length_cm) * alpha;
     cur.pharynx_ratio += (target.pharynx_ratio - cur.pharynx_ratio) * alpha;
     cur.nasal_length_cm += (target.nasal_length_cm - cur.nasal_length_cm) * alpha;
@@ -184,7 +184,7 @@ fn morph_anatomy(cur: &mut Anatomy, target: &Anatomy, alpha: f32) {
 
 /// Smoothly interpolates [`SpeakingHabits`] fields in place without heap allocation.
 #[inline]
-fn morph_habits(cur: &mut SpeakingHabits, target: &SpeakingHabits, alpha: f32) {
+pub(crate) fn morph_habits(cur: &mut SpeakingHabits, target: &SpeakingHabits, alpha: f32) {
     cur.base_f0_hz += (target.base_f0_hz - cur.base_f0_hz) * alpha;
     cur.f0_range_semitones += (target.f0_range_semitones - cur.f0_range_semitones) * alpha;
     cur.speaking_rate += (target.speaking_rate - cur.speaking_rate) * alpha;

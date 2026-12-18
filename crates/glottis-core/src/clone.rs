@@ -4,7 +4,7 @@
 //! recording (YIN pitch tracking, jitter/shimmer, harmonicity, Levinson–Durbin LPC formants,
 //! vocal-tract length estimation, and syllable speaking rate) with zero external dependencies.
 
-use std::f32::consts::TAU;
+use std::f64::consts::{PI, TAU};
 
 use crate::profile::{Anatomy, SpeakerProfile, SpeakingHabits};
 use crate::prosody::{Phoneme, PhonemeEvent, Utterance};
@@ -80,7 +80,7 @@ pub fn clone_voice_from_samples(
         .copied()
         .fold(0.0_f32, f32::max)
         .max(1e-6);
-    let vad_threshold = max_rms * 0.12;
+    let vad_threshold = max_rms * 0.06;
 
     // Estimate syllable rate from smoothed RMS envelope peaks.
     let speaking_rate = estimate_speaking_rate(&frame_rms_all, vad_threshold, (hop_len as f32) / sr);
@@ -113,16 +113,19 @@ pub fn clone_voice_from_samples(
                 f0_values.push(f0);
                 rms_voiced.push(rms);
                 harmonicities.push((1.0 - aperiodicity).clamp(0.0, 1.0));
-            }
-            if let Some([f1, f2, f3]) = estimate_formants_lpc(lpc_frame, lpc_sr) {
-                f1_vals.push(f1);
-                f2_vals.push(f2);
-                f3_vals.push(f3);
-                let centroid = (f1 + f2 + f3) / 3.0;
-                if let Some(prev) = prev_centroid {
-                    centroid_flux_vals.push((centroid - prev).abs());
+                let lpc_order = if f0 > 190.0 { 12 } else { 14 };
+                if let Some([f1, f2, f3]) =
+                    estimate_formants_lpc_with_order(lpc_frame, lpc_sr, lpc_order)
+                {
+                    f1_vals.push(f1);
+                    f2_vals.push(f2);
+                    f3_vals.push(f3);
+                    let centroid = (f1 + f2 + f3) / 3.0;
+                    if let Some(prev) = prev_centroid {
+                        centroid_flux_vals.push((centroid - prev).abs());
+                    }
+                    prev_centroid = Some(centroid);
                 }
-                prev_centroid = Some(centroid);
             }
         }
     }
@@ -503,43 +506,68 @@ pub(crate) fn estimate_pitch_yin(frame: &[f32], sr: f32, min_f0: f32, max_f0: f3
     Some((sr / refined_tau, cmnd[tau]))
 }
 
-/// Estimates `[F1, F2, F3]` in Hz via 12th-order autocorrelation LPC (Levinson–Durbin).
+/// Estimates `[F1, F2, F3]` in Hz via 14th-order autocorrelation LPC (Levinson–Durbin)
+/// followed by polynomial root extraction (Durand–Kerner) so closely spaced formants
+/// (such as `F1`/`F2` in `/a/` and `/u/`) are resolved cleanly without merging.
 pub(crate) fn estimate_formants_lpc(frame: &[f32], sr: f32) -> Option<[f32; 3]> {
+    estimate_formants_lpc_with_order(frame, sr, 14)
+}
+
+/// Estimates `[F1, F2, F3]` in Hz via `order`-th-order autocorrelation LPC (`order <= 16`).
+fn estimate_formants_lpc_with_order(frame: &[f32], sr: f32, order: usize) -> Option<[f32; 3]> {
+    const MAX_ORDER: usize = 16;
+    let order = order.clamp(6, MAX_ORDER);
     let n = frame.len();
-    let order = 12usize;
     if n <= order + 4 {
         return None;
     }
 
-    // Pre-emphasis + Hamming window to flatten glottal spectral tilt.
-    let mut windowed = vec![0.0_f32; n];
-    let n_minus_1 = (n - 1) as f32;
+    // Remove DC offset, apply low-frequency tilt flattening (canceling the residual -6 dB/oct
+    // below ~1.1 kHz from the 2x-oversampled leaky lip-radiation filter) plus standard pre-emphasis
+    // and Hamming window so LPC resolves F1 cleanly without F0 dominance.
+    let mean = frame.iter().map(|&s| f64::from(s)).sum::<f64>() / (n as f64);
+    let mut windowed = vec![0.0_f64; n];
+    let n_minus_1 = (n - 1) as f64;
+    let pre_emphasis = 0.97_f64;
+    let shelf_pole = (-TAU * 1050.0 / f64::from(sr)).exp().clamp(0.0, 0.85);
+    let mut prev_cur = 0.0_f64;
+    let mut prev_shelf = 0.0_f64;
+    let mut prev_pre_in = 0.0_f64;
     for i in 0..n {
-        let pre = if i == 0 {
-            frame[0]
+        let cur = f64::from(frame[i]) - mean;
+        let shelf = if i == 0 {
+            cur
         } else {
-            frame[i] - 0.97 * frame[i - 1]
+            cur - 0.98 * prev_cur + shelf_pole * prev_shelf
         };
-        let win = 0.54 - 0.46 * (TAU * (i as f32) / n_minus_1).cos();
+        let pre = if i == 0 {
+            shelf
+        } else {
+            shelf - pre_emphasis * prev_pre_in
+        };
+        prev_cur = cur;
+        prev_shelf = shelf;
+        prev_pre_in = shelf;
+        let win = 0.54 - 0.46 * (TAU * (i as f64) / n_minus_1).cos();
         windowed[i] = pre * win;
     }
 
     // Autocorrelation lags r[0..=order].
-    let mut r = [0.0_f32; 13];
+    let mut r = [0.0_f64; MAX_ORDER + 1];
     for lag in 0..=order {
-        let mut sum = 0.0_f32;
+        let mut sum = 0.0_f64;
         for i in 0..(n - lag) {
             sum += windowed[i] * windowed[i + lag];
         }
         r[lag] = sum;
     }
-    if r[0] < 1e-9 {
+    if r[0] < 1e-12 {
         return None;
     }
 
     // Levinson–Durbin recursion for LPC polynomial A(z) = 1 + sum_{k=1..p} a[k] z^{-k}.
-    let mut a = [0.0_f32; 13];
-    let mut a_prev = [0.0_f32; 13];
+    let mut a = [0.0_f64; MAX_ORDER + 1];
+    let mut a_prev = [0.0_f64; MAX_ORDER + 1];
     let mut err = r[0];
 
     for m in 1..=order {
@@ -547,8 +575,8 @@ pub(crate) fn estimate_formants_lpc(frame: &[f32], sr: f32) -> Option<[f32; 3]> 
         for j in 1..m {
             acc += a_prev[j] * r[m - j];
         }
-        let k = -acc / err.max(1e-12);
-        if k.abs() >= 0.999 {
+        let k = -acc / err.max(1e-15);
+        if k.abs() >= 0.9995 {
             return None;
         }
         a[m] = k;
@@ -556,43 +584,79 @@ pub(crate) fn estimate_formants_lpc(frame: &[f32], sr: f32) -> Option<[f32; 3]> 
             a[j] = a_prev[j] + k * a_prev[m - j];
         }
         err *= 1.0 - k * k;
-        if err <= 1e-12 {
+        if err <= 1e-15 {
             return None;
         }
         a_prev = a;
     }
 
-    // Evaluate LPC magnitude spectrum |1 / A(e^{jw})| from 200 Hz to 4200 Hz in 25 Hz steps.
-    let step_hz = 25.0_f32;
-    let bins = ((4200.0 - 200.0) / step_hz) as usize;
-    let mut spec = Vec::with_capacity(bins);
-    for b in 0..bins {
-        let freq = 200.0 + (b as f32) * step_hz;
-        let omega = TAU * freq / sr;
-        let mut re = 1.0_f32;
-        let mut im = 0.0_f32;
-        for (k, &ak) in a.iter().enumerate().skip(1) {
-            let angle = omega * (k as f32);
-            re += ak * angle.cos();
-            im -= ak * angle.sin();
-        }
-        let mag_sq = (re * re + im * im).max(1e-12);
-        spec.push(1.0 / mag_sq);
-    }
+    // Find roots of the monic polynomial z^p + a[1] z^{p-1} + ... + a[p] using Durand–Kerner.
+    let mut roots = [(0.0_f64, 0.0_f64); MAX_ORDER];
+    find_monic_roots(&a[1..=order], &mut roots[..order]);
 
-    // Collect spectral peaks (formant candidates).
-    let mut peaks = Vec::new();
-    for b in 1..(spec.len() - 1) {
-        if spec[b] > spec[b - 1] && spec[b] > spec[b + 1] {
-            let freq = 200.0 + (b as f32) * step_hz;
-            peaks.push(freq);
+    // Collect upper-half-plane complex conjugate poles with plausible speech formant frequencies
+    // and bandwidths.
+    let sr_f64 = f64::from(sr);
+    let mut formants = Vec::with_capacity(order / 2);
+    for &(zr, zi) in &roots[..order] {
+        if zi <= 1e-5 {
+            continue;
+        }
+        let mag = zr.hypot(zi);
+        if !(0.25..1.0).contains(&mag) {
+            continue;
+        }
+        let freq = (zi.atan2(zr) * sr_f64 / TAU) as f32;
+        let bandwidth = (-mag.ln() * sr_f64 / PI) as f32;
+        if (200.0..=4200.0).contains(&freq) && bandwidth < 1100.0 {
+            formants.push(freq);
         }
     }
 
-    if peaks.len() >= 3 {
-        Some([peaks[0], peaks[1], peaks[2]])
+    formants.sort_by(f32::total_cmp);
+    if formants.len() >= 3 {
+        Some([formants[0], formants[1], formants[2]])
     } else {
         None
+    }
+}
+
+/// Finds all complex roots of the monic polynomial `z^p + a[1] z^{p-1} + ... + a[p]`
+/// via Durand–Kerner iteration.
+fn find_monic_roots(coeffs: &[f64], roots: &mut [(f64, f64)]) {
+    let p = coeffs.len();
+    for (k, slot) in roots.iter_mut().enumerate() {
+        let angle = TAU * (k as f64) / (p as f64) + 0.123_456;
+        *slot = (0.85 * angle.cos(), 0.85 * angle.sin());
+    }
+    for _ in 0..48 {
+        let mut max_delta = 0.0_f64;
+        for i in 0..p {
+            let (zr, zi) = roots[i];
+            let (mut pr, mut pi) = (1.0_f64, 0.0_f64);
+            for &ak in coeffs {
+                (pr, pi) = (pr * zr - pi * zi + ak, pr * zi + pi * zr);
+            }
+            let (mut dr, mut di) = (1.0_f64, 0.0_f64);
+            for (j, &(wr, wi)) in roots.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let (xr, xi) = (zr - wr, zi - wi);
+                (dr, di) = (dr * xr - di * xi, dr * xi + di * xr);
+            }
+            let denom = dr * dr + di * di;
+            if denom <= 1e-30 {
+                continue;
+            }
+            let qr = (pr * dr + pi * di) / denom;
+            let qi = (pi * dr - pr * di) / denom;
+            roots[i] = (zr - qr, zi - qi);
+            max_delta = max_delta.max(qr.hypot(qi));
+        }
+        if max_delta < 1e-8 {
+            break;
+        }
     }
 }
 

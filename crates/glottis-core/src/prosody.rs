@@ -139,11 +139,11 @@ impl Phoneme {
             },
             // Vowels
             Self::Ah => ArticulatorTarget {
-                tongue_index: 0.28,
-                tongue_diameter_cm: 0.85,
+                tongue_index: 0.24,
+                tongue_diameter_cm: 0.75,
                 tip_index: 0.82,
                 tip_diameter_cm: 3.0,
-                lip_diameter_cm: 3.0,
+                lip_diameter_cm: 3.2,
                 velum_open: 0.0,
                 lung_pressure_pa: 900.0,
                 voicing: 1.0,
@@ -160,7 +160,7 @@ impl Phoneme {
             },
             Self::Ee => ArticulatorTarget {
                 tongue_index: 0.66,
-                tongue_diameter_cm: 0.65,
+                tongue_diameter_cm: 0.75,
                 tip_index: 0.84,
                 tip_diameter_cm: 1.6,
                 lip_diameter_cm: 2.4,
@@ -199,11 +199,11 @@ impl Phoneme {
                 voicing: 1.0,
             },
             Self::Oo => ArticulatorTarget {
-                tongue_index: 0.52,
-                tongue_diameter_cm: 0.70,
+                tongue_index: 0.45,
+                tongue_diameter_cm: 0.80,
                 tip_index: 0.82,
                 tip_diameter_cm: 2.8,
-                lip_diameter_cm: 0.68,
+                lip_diameter_cm: 0.72,
                 velum_open: 0.0,
                 lung_pressure_pa: 850.0,
                 voicing: 1.0,

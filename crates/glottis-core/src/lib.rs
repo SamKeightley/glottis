@@ -29,7 +29,7 @@ pub mod tract;
 pub mod wav;
 
 pub use clone::{CloneReport, clone_voice_from_samples, optimize_cloned_profile};
-pub use convert::convert_voice;
+pub use convert::{StreamingConverter, convert_voice};
 pub use profile::{Anatomy, SpeakerProfile, SpeakingHabits};
 pub use prosody::{Phoneme, PhonemeEvent, Utterance};
 pub use stream::StreamingSynthesizer;

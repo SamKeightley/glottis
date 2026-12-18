@@ -23,8 +23,6 @@ pub struct TwoMassGlottis {
     shimmer_noise: PinkNoise,
     /// Low-frequency vocal-fry modulation phase.
     fry_phase: f32,
-    /// Smoothed glottal flow for DC/derivative stability.
-    prev_flow: f32,
 }
 
 /// Instantaneous control inputs to the vocal-fold solver.
@@ -69,7 +67,6 @@ impl TwoMassGlottis {
             jitter_noise: PinkNoise::new(),
             shimmer_noise: PinkNoise::new(),
             fry_phase: 0.0,
-            prev_flow: 0.0,
         }
     }
 
@@ -183,11 +180,9 @@ impl TwoMassGlottis {
         let aspiration_gain = habits.breathiness + (1.0 - voicing) * 0.35;
         let aspiration = rng.next_bipolar() * aspiration_gain * flow_norm * 0.45;
 
-        // Glottal flow derivative gives the acoustic pressure source strength (LF-like spectral tilt).
-        let flow_deriv = (flow - self.prev_flow) / (dt * 200_000.0);
-        self.prev_flow = flow;
-
-        let excitation = (flow_deriv * 0.65 + flow_norm * 0.35 * voicing + aspiration).clamp(-2.5, 2.5);
+        // Inject normalized glottal volume velocity plus pitch-synchronous aspiration directly;
+        // the vocal tract's lip-radiation filter supplies the single +6 dB/octave differentiation.
+        let excitation = (flow_norm * 1.5 * voicing + aspiration).clamp(-2.5, 2.5);
 
         GlottalOutput {
             excitation,
