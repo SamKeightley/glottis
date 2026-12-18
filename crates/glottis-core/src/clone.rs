@@ -204,8 +204,10 @@ pub fn clone_voice_from_samples(
     let ltas_db = crate::timbre::measure_ltas_db(samples, sr);
     let glottal_rd = crate::timbre::estimate_glottal_rd_from_tilt(ltas_db, mean_harm);
     let mut timbre_eq_db = [0.0_f32; 8];
-    for (dst, &val) in timbre_eq_db.iter_mut().zip(ltas_db.iter()) {
-        *dst = (val * 0.35).clamp(-5.0, 5.0);
+    for (idx, (dst, &val)) in timbre_eq_db.iter_mut().zip(ltas_db.iter()).enumerate() {
+        let clamped = (val * 0.18).clamp(-2.8, 2.8);
+        // Avoid stacking extra sub-bass boost on 250 Hz when cloning deep voices.
+        *dst = if idx == 0 { clamped.min(0.8) } else { clamped };
     }
 
     // Nonlinear vocal-fold roughness (sub-harmonic diplophonia & gravel) and v2 anatomy cues.
@@ -722,7 +724,7 @@ pub fn extract_glottal_wavetable(
 
     GlottalWavetable {
         samples: out,
-        blend: 0.45,
+        blend: 0.18,
     }
 }
 
@@ -836,7 +838,7 @@ fn estimate_speaking_rate(frame_rms: &[f32], threshold: f32, hop_s: f32) -> f32 
         return 1.0;
     }
     let syllables_per_sec = (peaks as f32) / voiced_dur_s;
-    (syllables_per_sec / 4.2).clamp(0.75, 1.35)
+    (syllables_per_sec / 6.2).clamp(0.85, 1.15)
 }
 
 /// YIN cumulative mean normalized difference pitch estimator.
@@ -1209,8 +1211,8 @@ mod tests {
         let audio = Synthesizer::new(SpeakerProfile::crisp_narrator(), config).synthesize(&utt);
         let table = extract_glottal_wavetable(&audio, config.sample_rate as f32, 96.0);
         assert!(
-            (table.blend - 0.45).abs() < 1e-6,
-            "expected blend 0.45, got {}",
+            (table.blend - 0.18).abs() < 1e-6,
+            "expected blend 0.18, got {}",
             table.blend
         );
         let min_v = table.samples.iter().copied().fold(f32::INFINITY, f32::min);

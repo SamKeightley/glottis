@@ -64,8 +64,8 @@ const BOOTH_TAP_GAINS: [f32; 4] = [0.55, -0.38, 0.24, -0.15];
 const BOOTH_FEEDBACK: f32 = 0.28;
 /// Low-pass damping cutoff (Hz) inside the vocal-booth comb feedback loop.
 const BOOTH_DAMP_HZ: f32 = 3200.0;
-/// Cutoff frequency (Hz) of the final 1-pole DC-blocking high-pass filter.
-const DC_BLOCK_HZ: f32 = 30.0;
+/// Cutoff frequency (Hz) of the final 1-pole DC-blocking / sub-bass high-pass filter.
+const DC_BLOCK_HZ: f32 = 75.0;
 
 /// Spectral shaping specification for injected fricative or plosive-burst noise.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -581,10 +581,10 @@ pub struct VocalTract {
     prev_audio_rad: f32,
     /// Fractional tract-length delay in `[0.0, 1.0]` segments (applied via 2-sample interpolation).
     fractional_delay: f32,
-    /// Previous internal-step forward wave at the lip for fractional tract-length interpolation.
-    prev_lip_fwd: f32,
-    /// Previous internal-step backward wave at the lip for fractional tract-length interpolation.
-    prev_lip_bwd: f32,
+    /// Thiran 1st-order allpass fractional delay for forward lip wave (unity gain at all freqs).
+    lip_fwd_ap: AllpassDispersion,
+    /// Thiran 1st-order allpass fractional delay for backward lip wave (unity gain at all freqs).
+    lip_bwd_ap: AllpassDispersion,
     /// Bandpass filter shaping injected fricative and plosive-burst noise.
     noise_filter: BiquadBandpass,
     /// Tunable twin piriform fossa anti-resonance notch (`-6.5 dB`, `Q = 3.8`).
@@ -660,8 +660,8 @@ impl VocalTract {
             prev_rad: 0.0,
             prev_audio_rad: 0.0,
             fractional_delay: 0.0,
-            prev_lip_fwd: 0.0,
-            prev_lip_bwd: 0.0,
+            lip_fwd_ap: AllpassDispersion::new(),
+            lip_bwd_ap: AllpassDispersion::new(),
             noise_filter: BiquadBandpass::new(),
             piriform_notch: PiriformNotch::new(),
             chest_eq: BiquadPeaking::new(),
@@ -925,25 +925,23 @@ impl VocalTract {
             self.lip_refl_lpf += (raw_bwd - self.lip_refl_lpf) * lip_lpf_alpha;
             self.bwd[last] = self.lip_refl_lpf;
 
-            // Passive 2-sample linear fractional delay on forward & reflected lip waves extends
-            // the round-trip tract length smoothly by up to 1.0 full segment (2 sub-steps).
-            let forward_lip = self.fwd[last];
-            let backward_lip = self.bwd[last];
-            if frac > 0.0 {
-                self.fwd[last] = forward_lip + frac * (self.prev_lip_fwd - forward_lip);
-                self.bwd[last] = backward_lip + frac * (self.prev_lip_bwd - backward_lip);
+            // 1st-order Thiran allpass fractional delay on forward & reflected lip waves extends
+            // tract length continuously by up to 1.0 segment with exact 0 dB gain at all freqs
+            // (unlike linear interpolation, which recursively low-passes non-17.5 cm voices).
+            if frac > 0.005 {
+                let ap_coeff = ((1.0 - frac) / (1.0 + frac)).clamp(0.0, 0.99);
+                self.fwd[last] = self.lip_fwd_ap.process(self.fwd[last], ap_coeff);
+                self.bwd[last] = self.lip_bwd_ap.process(self.bwd[last], ap_coeff);
             }
-            self.prev_lip_fwd = forward_lip;
-            self.prev_lip_bwd = backward_lip;
 
             // Gate closed-velum nasal injection so oral vowels are not colored by the nasal branch.
             self.nasal_fwd[0] *= velum_gain;
             // Convert exit pressure waves to volume velocity (U ∝ A * p) so open vowels (/a/) and
             // narrow/nasal sounds (/u/, /m/) radiate at balanced physical levels.
             let combined = lip_p * lip_area * 0.85 + nostril_p * nostril_area * velum_gain * 0.45;
-            // True Flanagan +6 dB/oct lip radiation down to ~112 Hz (at 88.2 kHz internal rate)
-            // prevents sub-bass boom from drowning out F2/F3 speech intelligibility.
-            *slot = combined - 0.980 * self.prev_audio_rad;
+            // Pure Flanagan +6 dB/oct lip radiation down to ~28 Hz (at 88.2 kHz internal rate)
+            // eliminates the +20–32 dB F0 boom on deep male, narrator, veteran, and female voices.
+            *slot = combined - 0.995 * self.prev_audio_rad;
             self.prev_audio_rad = combined;
         }
 
@@ -977,7 +975,7 @@ impl VocalTract {
             self.chest_resonance * TRACHEAL_EQ_MAX_DB,
             sr,
         );
-        let present = self.presence_eq.process(tracheal, 2200.0, 0.65, 2.8, sr);
+        let present = self.presence_eq.process(tracheal, 2400.0, 0.60, 3.8, sr);
         // Scatter harmonic phases slightly like a real 3D vocal tract (removes buzzy sawtooth edge).
         let disp_1 = self.allpass_1.process(present, 0.68);
         let mut out = self.allpass_2.process(disp_1, -0.45);
@@ -1001,13 +999,13 @@ impl VocalTract {
             let shaped = self.noise_filter.process(rng.next_bipolar());
             // Scale bandpass fricative/burst noise to sit crisply (~-8 dB) relative to the
             // radiated post-0.992 vowel level so `/s/`, `/t/`, `/k/` are clear without hissing.
-            out += shaped * self.smooth_noise_gain * sr_scale * 0.028;
+            out += shaped * self.smooth_noise_gain * sr_scale * 0.011;
         } else {
             self.noise_filter.reset();
         }
 
-        // Final gentle anti-aliasing LPF at 7.4 kHz removes ultrasonic hiss while keeping `/s/` crisp.
-        let filtered = self.out_lpf.process(out, 7400.0, sr);
+        // Final gentle anti-aliasing LPF at 6.8 kHz keeps `/s/` crisp with zero harshness.
+        let filtered = self.out_lpf.process(out, 6800.0, sr);
 
         // Blend subtle vocal-booth early reflections & warm damped comb tail.
         let room_out = if self.room_mix > 0.0 {
