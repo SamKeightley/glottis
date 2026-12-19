@@ -68,7 +68,7 @@ impl Default for SpatialConfig {
     fn default() -> Self {
         Self {
             head_angle_deg: 0.0,
-            mic_distance_m: 0.25,
+            mic_distance_m: 0.35,
             proximity_enable: true,
             oral_micro_transients: true,
         }

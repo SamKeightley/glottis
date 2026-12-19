@@ -891,19 +891,22 @@ fn run_intelligibility() {
     println!();
     println!("Per-Profile 13-Band LTAS & Speech Intelligibility Metrics:");
     println!(
-        "{:<18} {:>10} {:>10} {:>10} {:>10} {:>10}",
-        "Profile", "LTAS RMSE", "F3-F1", "Duty", "Crest", "CVR"
+        "{:<18} {:>9} {:>9} {:>7} {:>9} {:>9} {:>9} {:>9} {:>7}",
+        "Profile", "LTAS RMSE", "F3-F1", "Duty", "Crest", "CVR", "SII Clar", "/i/ F2", "SylMod"
     );
-    println!("{}", "-".repeat(72));
+    println!("{}", "-".repeat(96));
     for prof in &report.profiles {
         println!(
-            "{:<18} {:>7.2} dB {:>+7.2} dB {:>8.1}% {:>7.2} dB {:>+7.2} dB",
+            "{:<18} {:>6.2} dB {:>+6.2} dB {:>6.1}% {:>6.2} dB {:>+6.2} dB {:>+6.2} dB {:>+6.2} dB {:>7.2}",
             prof.name,
             prof.ltas_rmse_db,
             prof.f3_minus_f1_db,
             prof.active_duty_cycle * 100.0,
             prof.crest_factor_db,
             prof.consonant_vowel_ratio_db,
+            prof.clarity_band_ratio_db,
+            prof.vowel_i_f2_prominence_db,
+            prof.syllable_mod_depth,
         );
     }
 }

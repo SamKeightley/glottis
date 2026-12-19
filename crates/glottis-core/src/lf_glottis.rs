@@ -324,6 +324,9 @@ pub struct LfGlottis {
     tremor_noise: PinkNoise,
     /// One-pole low-pass filter smoothing glottal aspiration (warm breath, no ultrasonic static).
     asp_lpf: f32,
+    /// One-pole high-pass filter (~900 Hz) placing voiced aspiration shimmer in the F3/F4 band
+    /// (Klatt & Klatt 1990) rather than low-frequency F1 mud.
+    asp_hpf: f32,
     /// One-pole low-pass filter (~1.4 kHz) for false-fold ventricular rasp noise.
     rumble_lpf: f32,
     /// One-pole high-pass state (~320 Hz) removing sub-bass mud from false-fold rasp noise.
@@ -380,6 +383,7 @@ impl LfGlottis {
             gravel_noise: PinkNoise::new(),
             tremor_noise: PinkNoise::new(),
             asp_lpf: 0.0,
+            asp_hpf: 0.0,
             rumble_lpf: 0.0,
             rumble_hpf: 0.0,
             lf_coeffs: LfCycleCoeffs::uninitialized(),
@@ -847,19 +851,28 @@ impl LfGlottis {
             * self.smooth_voicing
             * 0.13;
         let unvoiced_asp_gain =
-            0.28 * pressure_norm * aero_asp_factor * (1.0 - self.smooth_voicing);
+            0.11 * pressure_norm * aero_asp_factor * (1.0 - self.smooth_voicing);
         let raw_asp = rng.next_bipolar() * (voiced_asp_gain + unvoiced_asp_gain);
-        // Open aspiration bandwidth during unvoiced whispers (4.2 kHz) so F2/F3 remain readable,
-        // while keeping voiced breath warm (2.0 kHz).
-        let asp_cutoff_hz = 2_000.0 + (1.0 - self.smooth_voicing) * 2_200.0;
+        // Klatt & Klatt (1990): voiced glottal aspiration sits naturally in the F3/F4 band
+        // (~900–3800 Hz) for airy human vocal-cord warmth without muddying F1, while unvoiced
+        // whisper/VOT spans a full readable 4.4 kHz bandwidth.
+        let asp_cutoff_hz = 3_800.0 + (1.0 - self.smooth_voicing) * 600.0;
         let asp_alpha = if dt > 0.0 {
             let rc = 1.0 / (TAU * asp_cutoff_hz);
             (dt / (rc + dt)).clamp(0.0, 1.0)
         } else {
             1.0
         };
+        let asp_hp_alpha = if dt > 0.0 {
+            let rc = 1.0 / (TAU * 900.0);
+            (dt / (rc + dt)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         self.asp_lpf += (raw_asp - self.asp_lpf) * asp_alpha;
-        let aspiration = self.asp_lpf;
+        self.asp_hpf += (self.asp_lpf - self.asp_hpf) * asp_hp_alpha;
+        let hp_asp = self.asp_lpf - self.asp_hpf;
+        let aspiration = hp_asp * self.smooth_voicing + self.asp_lpf * (1.0 - self.smooth_voicing);
 
         // Band-shaped (320–1400 Hz) epilaryngeal / false-fold friction noise peaking near the
         // high-velocity closing phase, enhanced when ventricular false folds engage.
@@ -913,9 +926,15 @@ impl LfGlottis {
 }
 
 /// Computes normalized LF cycle timings `(tp, te, ra)` from Fant's `Rd` parameter and skew offset.
+///
+/// Uses a physically calibrated return-phase curve that preserves crisp modal glottal closure
+/// (`Rd = 0.5..1.0 -> Ra ≈ 0.005..0.013`, corner `f_a ≈ 1.5–3.5 kHz`) for clear F2/F3 harmonic
+/// excitation while opening smoothly into soft breathy spectral tilt for `Rd > 1.0`.
 #[inline]
 fn lf_timing_params(rd: f32, skew_mod: f32) -> (f32, f32, f32) {
-    let return_param = ((-1.0 + 4.8 * rd) * 0.01).clamp(0.005, 0.14);
+    let rd_excess = (rd - 0.5).max(0.0);
+    let return_param = (0.0045 + 0.011 * rd_excess + 0.024 * rd_excess * rd_excess)
+        .clamp(0.004, 0.14);
     let skew_param = ((22.4 + 11.8 * rd) * 0.01 + skew_mod).clamp(0.18, 0.62);
 
     let freq_denom = (0.11 * rd - return_param * (0.5 + 1.2 * skew_param)).max(0.015);

@@ -91,6 +91,15 @@ pub struct ProfileIntelligibility {
     pub crest_factor_db: f32,
     /// Consonant-to-vowel RMS ratio in dB (`-14..0 dB` intelligible range).
     pub consonant_vowel_ratio_db: f32,
+    /// Unweighted ANSI SII speech-clarity band (`1000–3500 Hz`) relative to fundamental hum
+    /// (`100–350 Hz`) in dB; guards directly against muffled bass-heavy voices.
+    pub clarity_band_ratio_db: f32,
+    /// Sustained `/i/` vowel `F2` (`1900–2700 Hz`) peak prominence relative to `max(F0, F1)` in dB
+    /// (real clear human `/i/` sits around `-12..-22 dB`, never `-35..-60 dB`).
+    pub vowel_i_f2_prominence_db: f32,
+    /// Coefficient of variation of the 40 ms speech RMS envelope (`0.35..1.2`), measuring crisp
+    /// syllabic consonant-vowel modulation depth rather than flat robotic drone.
+    pub syllable_mod_depth: f32,
 }
 
 /// Full automated intelligibility report across all 12 vowels, `/r/`, `/l/`, and built-in voices.
@@ -158,20 +167,23 @@ impl IntelligibilityReport {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "{:<18} {:>9} {:>9} {:>8} {:>9} {:>9}",
-            "Profile", "LTAS RMSE", "F3-F1 dB", "Duty %", "Crest dB", "CVR dB"
+            "{:<18} {:>9} {:>9} {:>8} {:>9} {:>9} {:>9} {:>9} {:>8}",
+            "Profile", "LTAS RMSE", "F3-F1 dB", "Duty %", "Crest dB", "CVR dB", "SII Clar", "/i/ F2", "SylMod"
         );
-        let _ = writeln!(out, "{}", "-".repeat(67));
+        let _ = writeln!(out, "{}", "-".repeat(95));
         for p in &self.profiles {
             let _ = writeln!(
                 out,
-                "{:<18} {:>8.2}d {:>+8.2}d {:>7.1}% {:>8.2}d {:>+8.2}d",
+                "{:<18} {:>8.2}d {:>+8.2}d {:>7.1}% {:>8.2}d {:>+8.2}d {:>+8.2}d {:>+8.2}d {:>7.2}",
                 p.name,
                 p.ltas_rmse_db,
                 p.f3_minus_f1_db,
                 p.active_duty_cycle * 100.0,
                 p.crest_factor_db,
-                p.consonant_vowel_ratio_db
+                p.consonant_vowel_ratio_db,
+                p.clarity_band_ratio_db,
+                p.vowel_i_f2_prominence_db,
+                p.syllable_mod_depth
             );
         }
         out
@@ -499,6 +511,122 @@ fn measure_consonant_vowel_ratio_db(
     (20.0 * (mean_cons_rms / mean_vowel_rms).log10()) as f32
 }
 
+/// Measures unweighted ANSI SII clarity-band (`1000–3500 Hz`) energy relative to low-frequency
+/// fundamental hum (`100–350 Hz`) in dB, plus 40 ms syllabic RMS modulation depth (CV).
+fn measure_sii_clarity_and_syllable_mod(samples: &[f32], sample_rate_hz: f32) -> (f32, f32) {
+    let win_len = ((sample_rate_hz * 0.040).round() as usize).clamp(64, 2048);
+    if samples.len() < win_len {
+        return (-40.0, 0.0);
+    }
+    let hop_len = (win_len / 2).max(1);
+    let fs = f64::from(sample_rate_hz);
+    let denom = ((win_len - 1).max(1)) as f64;
+    let window: Vec<f64> = (0..win_len)
+        .map(|i| 0.54 - 0.46 * (TAU * (i as f64) / denom).cos())
+        .collect();
+
+    let low_probes: [f64; 4] = [120.0, 180.0, 240.0, 320.0];
+    let clar_probes: [f64; 6] = [1100.0, 1450.0, 1850.0, 2300.0, 2850.0, 3400.0];
+    let low_coeffs: [f64; 4] = std::array::from_fn(|i| 2.0 * (TAU * low_probes[i] / fs).cos());
+    let clar_coeffs: [f64; 6] = std::array::from_fn(|i| 2.0 * (TAU * clar_probes[i] / fs).cos());
+
+    let mut windowed = vec![0.0_f64; win_len];
+    let mut low_sum = 0.0_f64;
+    let mut clar_sum = 0.0_f64;
+    let mut frame_rms_vals = Vec::new();
+    let mut pos = 0usize;
+    while pos + win_len <= samples.len() {
+        let mut sq = 0.0_f64;
+        for i in 0..win_len {
+            let s = samples[pos + i];
+            let v = if s.is_finite() { f64::from(s) } else { 0.0 };
+            sq += v * v;
+            windowed[i] = v * window[i];
+        }
+        let rms = (sq / (win_len as f64)).sqrt() as f32;
+        frame_rms_vals.push(rms);
+        if rms >= ACTIVE_FRAME_RMS_GATE {
+            for &c in &low_coeffs {
+                low_sum += goertzel_power(&windowed, c);
+            }
+            for &c in &clar_coeffs {
+                clar_sum += goertzel_power(&windowed, c);
+            }
+        }
+        pos += hop_len;
+    }
+
+    let low_avg = (low_sum / 4.0).max(1e-24);
+    let clar_avg = (clar_sum / 6.0).max(1e-24);
+    let clarity_db = (10.0 * (clar_avg / low_avg).log10()) as f32;
+
+    // Syllabic envelope modulation depth (std / mean across non-leading/trailing speech span).
+    let mean_rms = frame_rms_vals.iter().copied().sum::<f32>() / (frame_rms_vals.len().max(1) as f32);
+    let mod_depth = if mean_rms > 1e-5 {
+        let var = frame_rms_vals
+            .iter()
+            .map(|&r| {
+                let d = r - mean_rms;
+                d * d
+            })
+            .sum::<f32>()
+            / (frame_rms_vals.len().max(1) as f32);
+        var.sqrt() / mean_rms
+    } else {
+        0.0
+    };
+
+    (clarity_db, mod_depth)
+}
+
+/// Measures actual synthesized `/i/` vowel `F2` peak prominence (`1900–2750 Hz`) relative to
+/// `max(F0, F1)` (`90–550 Hz`) in dB directly on the rendered audio waveform.
+fn measure_vowel_i_f2_prominence_db(profile: &SpeakerProfile, config: SynthConfig) -> f32 {
+    use crate::prosody::{PhonemeEvent, Utterance};
+
+    let utt = Utterance {
+        events: vec![PhonemeEvent::with_duration(Phoneme::Ee, 0.85, 0.32)],
+        is_question: false,
+    };
+    let audio = Synthesizer::new(profile.clone(), config).synthesize(&utt);
+    let sr = f64::from(config.sample_rate);
+    let start = (audio.len() * 40) / 100;
+    let end = (audio.len() * 85) / 100;
+    if end <= start + 256 {
+        return -60.0;
+    }
+    let slice = &audio[start..end];
+    let n = slice.len();
+    let denom = ((n - 1).max(1)) as f64;
+    let windowed: Vec<f64> = slice
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| {
+            let v = if s.is_finite() { f64::from(s) } else { 0.0 };
+            v * (0.54 - 0.46 * (TAU * (i as f64) / denom).cos())
+        })
+        .collect();
+
+    let peak_band = |lo_hz: usize, hi_hz: usize| -> f64 {
+        let mut best = 1e-24_f64;
+        let mut f = lo_hz;
+        while f <= hi_hz {
+            let coeff = 2.0 * (TAU * (f as f64) / sr).cos();
+            best = best.max(goertzel_power(&windowed, coeff));
+            f += 20;
+        }
+        best
+    };
+
+    let f0_f1_peak = peak_band(80, 560);
+    // Scale F2 search band gently for shorter female/bright vocal tracts.
+    let len_scale = (17.5 / profile.anatomy.tract_length_cm.clamp(12.0, 24.0)).clamp(0.8, 1.35);
+    let f2_lo = ((1800.0 * len_scale).round() as usize).clamp(1500, 2600);
+    let f2_hi = ((2650.0 * len_scale).round() as usize).clamp(2200, 3600);
+    let f2_peak = peak_band(f2_lo, f2_hi);
+    (10.0 * (f2_peak / f0_f1_peak).log10()) as f32
+}
+
 /// Evaluates sentence intelligibility & LTAS conformance for a single [`SpeakerProfile`].
 #[must_use]
 pub fn evaluate_profile_intelligibility(profile: &SpeakerProfile) -> ProfileIntelligibility {
@@ -510,15 +638,21 @@ pub fn evaluate_profile_intelligibility(profile: &SpeakerProfile) -> ProfileInte
 
     let ltas = measure_13band_ltas_db(&samples, sample_rate_hz);
     let byrne = byrne_zero_mean_db();
-    let ltas_mse = ltas
+    // High-pitched speakers (`F0 >= 175 Hz`, e.g. female voices) have no sub-fundamental energy in
+    // the 100 Hz band; evaluate Byrne (1994) conformance across their active 160–8000 Hz bands.
+    let start_band = usize::from(profile.habits.base_f0_hz >= 175.0);
+    let band_count = (BYRNE_BANDS_HZ.len() - start_band) as f32;
+    let meas_mean = ltas[start_band..].iter().sum::<f32>() / band_count;
+    let byrne_mean = byrne[start_band..].iter().sum::<f32>() / band_count;
+    let ltas_mse = ltas[start_band..]
         .iter()
-        .zip(byrne.iter())
+        .zip(byrne[start_band..].iter())
         .map(|(&measured, &target)| {
-            let diff = measured - target;
+            let diff = (measured - meas_mean) - (target - byrne_mean);
             diff * diff
         })
         .sum::<f32>()
-        / (BYRNE_BANDS_HZ.len() as f32);
+        / band_count;
     let ltas_rmse_db = ltas_mse.sqrt();
 
     // Average of 2500–3150 Hz (bands 7, 8) minus average of 400–630 Hz (bands 3, 4).
@@ -527,6 +661,9 @@ pub fn evaluate_profile_intelligibility(profile: &SpeakerProfile) -> ProfileInte
         measure_duty_cycle_and_crest(&samples, sample_rate_hz);
     let consonant_vowel_ratio_db =
         measure_consonant_vowel_ratio_db(&samples, &scheduled, sample_rate_hz);
+    let (clarity_band_ratio_db, syllable_mod_depth) =
+        measure_sii_clarity_and_syllable_mod(&samples, sample_rate_hz);
+    let vowel_i_f2_prominence_db = measure_vowel_i_f2_prominence_db(profile, config);
 
     ProfileIntelligibility {
         name: profile.name.clone(),
@@ -535,6 +672,9 @@ pub fn evaluate_profile_intelligibility(profile: &SpeakerProfile) -> ProfileInte
         active_duty_cycle,
         crest_factor_db,
         consonant_vowel_ratio_db,
+        clarity_band_ratio_db,
+        vowel_i_f2_prominence_db,
+        syllable_mod_depth,
     }
 }
 
@@ -715,6 +855,24 @@ mod tests {
                 "profile `{}` CVR out of intelligible range: {:+.2} dB",
                 p.name,
                 p.consonant_vowel_ratio_db
+            );
+            assert!(
+                p.clarity_band_ratio_db > -22.0,
+                "profile `{}` SII 1–3.5 kHz clarity band too muffled: {:+.2} dB",
+                p.name,
+                p.clarity_band_ratio_db
+            );
+            assert!(
+                p.vowel_i_f2_prominence_db > -24.0,
+                "profile `{}` sustained /i/ F2 too muffled: {:+.2} dB",
+                p.name,
+                p.vowel_i_f2_prominence_db
+            );
+            assert!(
+                p.syllable_mod_depth >= 0.35,
+                "profile `{}` syllable modulation too flat/robotic: {:.3}",
+                p.name,
+                p.syllable_mod_depth
             );
         }
     }

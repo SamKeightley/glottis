@@ -469,26 +469,26 @@ impl Phoneme {
     pub const fn noise_spec(self, phase: ArticulationPhase) -> Option<(f32, f32, f32)> {
         match (self, phase) {
             // Plosive release bursts
-            (Self::P | Self::B, ArticulationPhase::Burst) => Some((900.0, 1.4, 0.55)),
-            (Self::T | Self::D, ArticulationPhase::Burst) => Some((3600.0, 2.2, 0.65)),
-            (Self::K | Self::G, ArticulationPhase::Burst) => Some((2100.0, 1.8, 0.60)),
+            (Self::P | Self::B, ArticulationPhase::Burst) => Some((850.0, 1.3, 0.82)),
+            (Self::T | Self::D, ArticulationPhase::Burst) => Some((3700.0, 2.0, 0.92)),
+            (Self::K | Self::G, ArticulationPhase::Burst) => Some((2100.0, 1.8, 0.88)),
             // Plosive aspiration (VOT)
             (Self::P | Self::T | Self::K, ArticulationPhase::Aspiration) => {
-                Some((1800.0, 0.9, 0.28))
+                Some((1850.0, 0.85, 0.36))
             }
             (Self::B | Self::D | Self::G, ArticulationPhase::Aspiration) => {
-                Some((1400.0, 0.9, 0.10))
+                Some((1400.0, 0.9, 0.12))
             }
             // Fricatives
-            (Self::S, ArticulationPhase::Normal) => Some((6200.0, 3.2, 0.52)),
-            (Self::Z, ArticulationPhase::Normal) => Some((6000.0, 3.0, 0.32)),
-            (Self::Sh, ArticulationPhase::Normal) => Some((3400.0, 2.2, 0.52)),
-            (Self::Zh, ArticulationPhase::Normal) => Some((3200.0, 2.0, 0.30)),
-            (Self::F, ArticulationPhase::Normal) => Some((4500.0, 0.75, 0.28)),
-            (Self::V, ArticulationPhase::Normal) => Some((4200.0, 0.75, 0.18)),
-            (Self::Th, ArticulationPhase::Normal) => Some((4800.0, 0.7, 0.26)),
-            (Self::Dh, ArticulationPhase::Normal) => Some((4400.0, 0.7, 0.16)),
-            (Self::H, ArticulationPhase::Normal) => Some((1600.0, 0.85, 0.24)),
+            (Self::S, ArticulationPhase::Normal) => Some((6300.0, 3.0, 0.72)),
+            (Self::Z, ArticulationPhase::Normal) => Some((6000.0, 2.8, 0.44)),
+            (Self::Sh, ArticulationPhase::Normal) => Some((3300.0, 2.1, 0.72)),
+            (Self::Zh, ArticulationPhase::Normal) => Some((3100.0, 2.0, 0.42)),
+            (Self::F, ArticulationPhase::Normal) => Some((4600.0, 0.70, 0.44)),
+            (Self::V, ArticulationPhase::Normal) => Some((4200.0, 0.75, 0.28)),
+            (Self::Th, ArticulationPhase::Normal) => Some((5000.0, 0.65, 0.42)),
+            (Self::Dh, ArticulationPhase::Normal) => Some((4400.0, 0.70, 0.24)),
+            (Self::H, ArticulationPhase::Normal) => Some((1600.0, 0.85, 0.30)),
             _ => None,
         }
     }
@@ -1748,19 +1748,19 @@ mod tests {
     fn noise_spec_matches_consonant_classes() {
         assert_eq!(
             Phoneme::P.noise_spec(ArticulationPhase::Burst),
-            Some((900.0, 1.4, 0.55))
+            Some((850.0, 1.3, 0.82))
         );
         assert_eq!(
             Phoneme::T.noise_spec(ArticulationPhase::Aspiration),
-            Some((1800.0, 0.9, 0.28))
+            Some((1850.0, 0.85, 0.36))
         );
         assert_eq!(
             Phoneme::D.noise_spec(ArticulationPhase::Aspiration),
-            Some((1400.0, 0.9, 0.10))
+            Some((1400.0, 0.9, 0.12))
         );
         assert_eq!(
             Phoneme::S.noise_spec(ArticulationPhase::Normal),
-            Some((6200.0, 3.2, 0.52))
+            Some((6300.0, 3.0, 0.72))
         );
         assert_eq!(Phoneme::P.noise_spec(ArticulationPhase::Closure), None);
         assert_eq!(Phoneme::Ah.noise_spec(ArticulationPhase::Normal), None);

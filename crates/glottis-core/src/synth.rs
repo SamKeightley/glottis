@@ -603,20 +603,26 @@ impl Synthesizer {
                             target.lung_pressure_pa = 680.0;
                         } else {
                             // Subtle voiced pre-voicing / voice bar during b, d, g closure.
-                            target.voicing = 0.35;
-                            target.lung_pressure_pa = 420.0;
+                            target.voicing = 0.25;
+                            target.lung_pressure_pa = 240.0;
                         }
                         stiffness *= 1.5;
                     }
                     ArticulationPhase::Burst => {
-                        // Rapidly open closure toward upcoming phoneme for a crisp release transient.
+                        // Hold the releasing stop place constriction superimposed on the upcoming
+                        // vowel so the burst resonates in the exact front cavity AND launches crisp
+                        // F2/F3 locus transitions into the vowel.
                         area_phoneme = scheduled
                             .get(event_idx + 2)
                             .or_else(|| scheduled.get(event_idx + 1))
                             .map_or(Phoneme::Schwa, |s| s.phoneme);
-                        target.voicing = 0.0;
+                        target.voicing = if active.phoneme.is_voiceless() {
+                            0.0
+                        } else {
+                            0.35
+                        };
                         target.lung_pressure_pa = 880.0;
-                        stiffness *= 2.0;
+                        stiffness *= 2.2;
                     }
                     ArticulationPhase::Aspiration => {
                         area_phoneme = scheduled
@@ -677,11 +683,41 @@ impl Synthesizer {
 
                 if active.whisper {
                     target.voicing = 0.0;
-                    target.lung_pressure_pa = target.lung_pressure_pa.max(620.0);
+                    target.lung_pressure_pa = target.lung_pressure_pa.max(1050.0);
                 } else if active.phoneme == Phoneme::Breath {
                     // Soft raised-sine inhalation swell prevents an abrupt gasp at phrase start.
                     let env = (event_u * std::f32::consts::PI).sin();
                     target.lung_pressure_pa = 18.0 * env * env;
+                } else if active.phoneme.is_vowel() {
+                    // Syllable-internal natural glottal & pressure arc: smooth onset after silence
+                    // or voiceless consonants, crisp firm stressed core, gentle breathy release
+                    // before silence or voiceless consonants (eliminates flat robotic buzz edges).
+                    let prev_voiceless_or_sil = event_idx == 0
+                        || scheduled.get(event_idx - 1).is_some_and(|p| {
+                            p.phoneme.is_voiceless()
+                                || matches!(p.phoneme, Phoneme::Silence | Phoneme::Breath)
+                        });
+                    let next_voiceless_or_sil = scheduled.get(event_idx + 1).is_none_or(|n| {
+                        n.phoneme.is_voiceless()
+                            || matches!(n.phoneme, Phoneme::Silence | Phoneme::Breath)
+                    });
+                    let since_start = (t_s - active.start_s).max(0.0);
+                    let until_end = (active.end_s - t_s).max(0.0);
+                    let mut rd_delta = -0.04 * active.stress;
+                    let mut p_env = 1.0_f32;
+                    if prev_voiceless_or_sil && since_start < 0.016 {
+                        let u_on = (since_start / 0.016).clamp(0.0, 1.0);
+                        rd_delta += 0.16 * (1.0 - u_on);
+                        p_env *= 0.74 + 0.26 * u_on;
+                    }
+                    if next_voiceless_or_sil && until_end < 0.018 {
+                        let u_off = (until_end / 0.018).clamp(0.0, 1.0);
+                        rd_delta += 0.20 * (1.0 - u_off);
+                        p_env *= 0.78 + 0.22 * u_off;
+                    }
+                    sample_profile.habits.glottal_rd =
+                        (sample_profile.habits.glottal_rd + rd_delta).clamp(0.32, 2.5);
+                    target.lung_pressure_pa *= p_env;
                 }
             }
 
@@ -732,6 +768,34 @@ impl Synthesizer {
                     &closure_areas,
                     &vowel_preview_areas,
                     place_region,
+                    &mut target_areas,
+                );
+            } else if active.phase == ArticulationPhase::Burst
+                && active.phoneme.is_plosive()
+                && non_speech_frame.is_none()
+            {
+                // Superimpose the releasing plosive constriction onto the upcoming vowel substrate
+                // so the release burst excites the true front cavity and launches unmistakable
+                // place-of-articulation F2/F3 formant transitions (/b,p/ vs /d,t/ vs /g,k/).
+                let next_v_mri = *mri_area_table(area_phoneme);
+                if let Some(burst_gesture) =
+                    consonant_gesture(active.phoneme, active.allophone, ArticulationPhase::Burst)
+                {
+                    crate::area_tables::superimpose_consonant_on_vowel(
+                        &next_v_mri,
+                        burst_gesture,
+                        &mut mri_areas,
+                    );
+                } else {
+                    mri_areas = next_v_mri;
+                }
+                apply_articulatory_setting(&mut mri_areas, area_phoneme, &active_accent);
+                apply_jaw_clench(&mut mri_areas, active_bio.jaw_clench);
+                resample_custom_mri_area_with_anatomy(
+                    &mri_areas,
+                    area_phoneme,
+                    &sample_profile.anatomy,
+                    false,
                     &mut target_areas,
                 );
             } else {
@@ -870,11 +934,20 @@ impl Synthesizer {
                 dt,
             );
 
-            // Suppress glottal airflow during sealed voiceless closures while letting oral chamber
-            // pressurize behind the closure for a physical burst transient on release.
-            let glottal_lung_pa = if active.phase == ArticulationPhase::Closure
-                && active.phoneme.is_voiceless()
-            {
+            // During voiceless stop closures, stop bursts, and voiceless oral fricatives
+            // (/s, sh, f, th/), the abducted glottis is laminar and silent — turbulence comes
+            // strictly from the oral constriction rather than broadband glottal roar.
+            let suppress_glottal_roar = !active.whisper
+                && non_speech_frame.is_none()
+                && (matches!(
+                    active.phoneme,
+                    Phoneme::S | Phoneme::Sh | Phoneme::F | Phoneme::Th
+                ) || (active.phoneme.is_voiceless()
+                    && matches!(
+                        active.phase,
+                        ArticulationPhase::Closure | ArticulationPhase::Burst
+                    )));
+            let glottal_lung_pa = if suppress_glottal_roar {
                 0.0
             } else {
                 lung_out.subglottal_pressure_pa
@@ -942,12 +1015,12 @@ impl Synthesizer {
 
                         if active.phase == ArticulationPhase::Burst {
                             let voiced_scale = if active.phoneme.is_voiceless() {
-                                0.72
+                                0.65
                             } else {
-                                0.34
+                                0.32
                             };
-                            let phys_burst_boost = (oral_aero.burst_impulse * 0.22).min(0.40);
-                            gain = gain * voiced_scale * (-3.0 * event_u).exp() + phys_burst_boost;
+                            let phys_burst_boost = (oral_aero.burst_impulse * 0.12).min(0.22);
+                            gain = gain * voiced_scale * (-3.2 * event_u).exp() + phys_burst_boost;
                         } else if active.phase == ArticulationPhase::Aspiration {
                             gain *= 0.25;
                         } else if active.phoneme == Phoneme::H {
@@ -1086,7 +1159,7 @@ fn normalize_mono_loudness(output: &mut [f32]) {
     }
     if active_count > 0 && peak > 1e-6 {
         let active_rms = (active_sq_sum / (active_count as f64)).sqrt() as f32;
-        let rms_gain = (0.24 / active_rms.max(1e-5)).min(3.0 / peak);
+        let rms_gain = (0.28 / active_rms.max(1e-5)).min(3.8 / peak);
         for sample in output.iter_mut() {
             let scaled = if sample.is_finite() {
                 *sample * rms_gain
