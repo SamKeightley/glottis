@@ -234,16 +234,16 @@ pub fn measure_ltas_db(samples: &[f32], sample_rate_hz: f32) -> [f32; 8] {
     out
 }
 
-/// Estimates Fant's LF glottal waveshape parameter `Rd` in `[0.55, 2.1]` from LTAS tilt and harmonicity.
+/// Estimates Fant's LF glottal waveshape parameter `Rd` in `[0.65, 2.1]` from LTAS tilt and harmonicity.
 ///
 /// Steeper low-to-high spectral tilt `(band[0] + band[1]) - (band[4] + band[5])` and lower
 /// `harmonicity` (`0.0..=1.0`) map to higher (softer/breathier) `Rd` values.
 #[must_use]
 pub fn estimate_glottal_rd_from_tilt(ltas_db: [f32; 8], harmonicity: f32) -> f32 {
     let tilt_db = (ltas_db[0] + ltas_db[1]) - (ltas_db[4] + ltas_db[5]);
-    let rd_from_tilt = 0.65 + (tilt_db - 4.0) * 0.024;
-    let harmonicity_offset = (0.70 - harmonicity.clamp(0.0, 1.0)) * 0.45;
-    (rd_from_tilt + harmonicity_offset).clamp(0.55, 2.1)
+    let rd_from_tilt = 0.88 + (tilt_db - 4.0) * 0.024;
+    let harmonicity_offset = (0.72 - harmonicity.clamp(0.0, 1.0)) * 0.45;
+    (rd_from_tilt + harmonicity_offset).clamp(0.65, 2.1)
 }
 
 #[cfg(test)]

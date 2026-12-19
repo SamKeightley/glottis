@@ -16,6 +16,9 @@ use crate::synth::{SynthConfig, Synthesizer};
 const SOUND_SPEED_CM_S: f32 = 35_000.0;
 /// Internal analysis sample rate (Hz) for clean LPC formant separation (Nyquist = 5.5 kHz).
 pub(crate) const LPC_TARGET_SR: f32 = 11_025.0;
+/// Zero-mean canonical international LTAS baseline (Byrne et al. 1994) at `TIMBRE_BANDS_HZ`
+/// (`250, 500, 800, 1250, 2000, 3150, 4500, 6300 Hz`) used for differential timbre EQ fitting.
+const CANONICAL_SPEECH_LTAS_DB: [f32; 8] = [6.0, 9.5, 6.5, 2.5, -1.0, -4.5, -8.5, -10.5];
 
 /// Diagnostic summary returned alongside a cloned [`SpeakerProfile`].
 #[derive(Debug, Clone)]
@@ -167,12 +170,13 @@ pub fn clone_voice_from_samples(
     let breathiness = ((1.0 - mean_harm) * 0.45).clamp(0.03, 0.36);
     let glottal_rest_area_cm2 = (0.008 + breathiness * 0.11).clamp(0.006, 0.055);
 
-    // Formants -> vocal tract length (F3 is the strongest anatomical length cue: L ≈ 5c / 4F3).
+    // Formants -> vocal tract length (F3 is the strongest anatomical length cue; real MRI
+    // epilarynx narrowing elevates F3 ~8% above a uniform tube's 5c/4L, so L ≈ 5.45c / 4F3).
     let med_f1 = median(&mut f1_vals).unwrap_or(520.0);
     let med_f2 = median(&mut f2_vals).unwrap_or(1550.0);
     let med_f3 = median(&mut f3_vals).unwrap_or(2550.0);
 
-    let tract_from_f3 = (5.0 * SOUND_SPEED_CM_S) / (4.0 * med_f3.max(1800.0));
+    let tract_from_f3 = (5.45 * SOUND_SPEED_CM_S) / (4.0 * med_f3.max(1800.0));
     // Blend mildly with pitch-correlated anatomical prior for robustness on noisy clips.
     let pitch_prior_tract = (17.5 * (120.0 / median_f0.clamp(75.0, 280.0)).powf(0.24)).clamp(13.5, 19.2);
     let tract_length_cm = if f3_vals.len() >= 4 {
@@ -200,14 +204,16 @@ pub fn clone_voice_from_samples(
     let wall_damping = (0.010 + breathiness * 0.035).clamp(0.008, 0.032);
     let fry_tendency = if median_f0 < 140.0 { 0.14 } else { 0.08 };
 
-    // Estimate 8-band LTAS spectral tilt -> Fant's Rd voice quality & gentle timbre EQ.
+    // Estimate 8-band LTAS spectral tilt -> Fant's Rd voice quality & differential timbre EQ
+    // relative to canonical speech LTAS (avoids double-applying natural speech spectral tilt).
     let ltas_db = crate::timbre::measure_ltas_db(samples, sr);
     let glottal_rd = crate::timbre::estimate_glottal_rd_from_tilt(ltas_db, mean_harm);
     let mut timbre_eq_db = [0.0_f32; 8];
-    for (idx, (dst, &val)) in timbre_eq_db.iter_mut().zip(ltas_db.iter()).enumerate() {
-        let clamped = (val * 0.18).clamp(-2.8, 2.8);
+    for idx in 0..8 {
+        let diff = ltas_db[idx] - CANONICAL_SPEECH_LTAS_DB[idx];
+        let clamped = (diff * 0.30).clamp(-3.5, 3.5);
         // Avoid stacking extra sub-bass boost on 250 Hz when cloning deep voices.
-        *dst = if idx == 0 { clamped.min(0.8) } else { clamped };
+        timbre_eq_db[idx] = if idx == 0 { clamped.min(1.2) } else { clamped };
     }
 
     // Nonlinear vocal-fold roughness (sub-harmonic diplophonia & gravel) and v2 anatomy cues.
@@ -274,10 +280,12 @@ pub fn clone_voice_from_samples(
 /// Refines a cloned [`SpeakerProfile`] via deterministic synthesis-by-analysis optimization.
 ///
 /// Perturbs vocal-tract anatomy (`tract_length_cm`, `pharynx_ratio`, `wall_damping`,
-/// `glottal_rest_area_cm2`) and speaking habits (`base_f0_hz`, `breathiness`), synthesizes
-/// a short `/a/-/i/-/u/` vowel probe for each candidate, and keeps parameter updates that
-/// reduce the acoustic mismatch against `initial`'s measured `(F0, F1, F2, F3, harmonicity)`.
+/// `glottal_rest_area_cm2`, `chest_resonance`) and speaking habits (`base_f0_hz`, `breathiness`,
+/// `glottal_rd`, `gravel`, `subharmonic`), synthesizes a short `/a/-/i/-/u/` vowel probe for
+/// each candidate, keeps updates reducing acoustic mismatch against `initial`, and finishes with
+/// a closed-loop differential LTAS timbre EQ calibration when `reference_samples` are provided.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn optimize_cloned_profile(
     initial: CloneReport,
     reference_samples: &[f32],
@@ -304,9 +312,9 @@ pub fn optimize_cloned_profile(
         let scale = 1.0 - 0.65 * ((iter as f32) / (iterations as f32));
         let mut candidate = best_profile.clone();
 
-        // Coordinate-descent cycle across the 6 primary acoustic parameters, with occasional
-        // coupled evolutionary mutations to escape local valleys.
-        let mode = iter % 7;
+        // Coordinate-descent cycle across primary anatomical & glottal voice-quality parameters,
+        // with coupled evolutionary mutations to escape local valleys.
+        let mode = iter % 10;
         match mode {
             0 => {
                 candidate.anatomy.tract_length_cm = (candidate.anatomy.tract_length_cm
@@ -314,6 +322,9 @@ pub fn optimize_cloned_profile(
                     .clamp(13.2, 19.5);
                 candidate.anatomy.nasal_length_cm =
                     (candidate.anatomy.tract_length_cm * 0.70).clamp(9.8, 13.8);
+                candidate.anatomy.piriform_length_cm =
+                    (1.4 + ((candidate.anatomy.tract_length_cm - 13.5) / 5.5) * 1.1)
+                        .clamp(1.4, 2.8);
             }
             1 => {
                 candidate.anatomy.pharynx_ratio = (candidate.anatomy.pharynx_ratio
@@ -340,6 +351,24 @@ pub fn optimize_cloned_profile(
                     + rng.next_bipolar() * 0.06 * scale)
                     .clamp(0.03, 0.36);
             }
+            6 => {
+                candidate.habits.glottal_rd = (candidate.habits.glottal_rd
+                    + rng.next_bipolar() * 0.22 * scale)
+                    .clamp(0.65, 2.1);
+            }
+            7 => {
+                candidate.habits.gravel = (candidate.habits.gravel
+                    + rng.next_bipolar() * 0.14 * scale)
+                    .clamp(0.0, 0.85);
+                candidate.habits.subharmonic = (candidate.habits.subharmonic
+                    + rng.next_bipolar() * 0.10 * scale)
+                    .clamp(0.0, 0.85);
+            }
+            8 => {
+                candidate.anatomy.chest_resonance = (candidate.anatomy.chest_resonance
+                    + rng.next_bipolar() * 0.18 * scale)
+                    .clamp(0.05, 0.90);
+            }
             _ => {
                 candidate.anatomy.tract_length_cm = (candidate.anatomy.tract_length_cm
                     + rng.next_bipolar() * 0.55 * scale)
@@ -352,15 +381,15 @@ pub fn optimize_cloned_profile(
                 candidate.anatomy.wall_damping = (candidate.anatomy.wall_damping
                     + rng.next_bipolar() * 0.004 * scale)
                     .clamp(0.008, 0.032);
-                candidate.anatomy.glottal_rest_area_cm2 = (candidate.anatomy.glottal_rest_area_cm2
-                    + rng.next_bipolar() * 0.006 * scale)
-                    .clamp(0.006, 0.055);
                 candidate.habits.base_f0_hz = (candidate.habits.base_f0_hz
                     + rng.next_bipolar() * 8.0 * scale)
                     .clamp(70.0, 320.0);
                 candidate.habits.breathiness = (candidate.habits.breathiness
                     + rng.next_bipolar() * 0.04 * scale)
                     .clamp(0.03, 0.36);
+                candidate.habits.glottal_rd = (candidate.habits.glottal_rd
+                    + rng.next_bipolar() * 0.14 * scale)
+                    .clamp(0.65, 2.1);
             }
         }
 
@@ -368,6 +397,33 @@ pub fn optimize_cloned_profile(
         if cand_loss < best_loss {
             best_profile = candidate;
             best_loss = cand_loss;
+        }
+    }
+
+    // Closed-loop differential LTAS timbre EQ calibration: compare the reference recording's
+    // 8-band LTAS against the flat-EQ probe synthesis of `best_profile`, applying the damped
+    // residual only if it does not degrade acoustic loss.
+    if reference_samples.len() >= (sr as usize) / 4 {
+        let mut flat_probe_profile = best_profile.clone();
+        flat_probe_profile.anatomy.timbre_eq_db = [0.0; 8];
+        let config = SynthConfig {
+            sample_rate: sr,
+            ..SynthConfig::default()
+        };
+        let synth_probe = Synthesizer::new(flat_probe_profile.clone(), config).synthesize(&probe);
+        let ref_ltas = crate::timbre::measure_ltas_db(reference_samples, sr as f32);
+        let synth_ltas = crate::timbre::measure_ltas_db(&synth_probe, sr as f32);
+        for idx in 0..8 {
+            let delta = ((ref_ltas[idx] - synth_ltas[idx]) * 0.40).clamp(-4.2, 4.2);
+            flat_probe_profile.anatomy.timbre_eq_db[idx] = if idx == 0 {
+                delta.min(1.5)
+            } else {
+                delta
+            };
+        }
+        let eq_loss = evaluate_profile_loss(&flat_probe_profile, &target, &probe, sr);
+        if eq_loss <= best_loss {
+            best_profile = flat_probe_profile;
         }
     }
 
@@ -405,7 +461,7 @@ fn evaluate_profile_loss(
     acoustic_loss(&measured, target)
 }
 
-/// Weighted relative acoustic distance across `(F0, F1, F2, F3, harmonicity)`.
+/// Weighted relative acoustic distance across `(F0, F1, F2, F3, harmonicity, Rd, gravel, SHR)`.
 fn acoustic_loss(measured: &CloneReport, target: &CloneReport) -> f32 {
     if measured.voiced_frames == 0 {
         return 1e6;
@@ -422,8 +478,20 @@ fn acoustic_loss(measured: &CloneReport, target: &CloneReport) -> f32 {
         ((measured.formants_hz[2] - target.formants_hz[2]) / target.formants_hz[2].max(1500.0))
             .abs();
     let harm_err = (measured.harmonicity - target.harmonicity).abs();
+    let rd_err =
+        (measured.profile.habits.glottal_rd - target.profile.habits.glottal_rd).abs() / 1.5;
+    let gravel_err = (measured.profile.habits.gravel - target.profile.habits.gravel).abs();
+    let sub_err =
+        (measured.profile.habits.subharmonic - target.profile.habits.subharmonic).abs();
 
-    2.5 * f0_err + 1.2 * f1_err + 1.4 * f2_err + 1.8 * f3_err + 1.5 * harm_err
+    2.5 * f0_err
+        + 1.2 * f1_err
+        + 1.4 * f2_err
+        + 1.8 * f3_err
+        + 1.5 * harm_err
+        + 0.7 * rd_err
+        + 0.6 * gravel_err
+        + 0.6 * sub_err
 }
 
 /// Estimates the sub-harmonic amplitude ratio (`F0/2` relative to `F0`) in `[0.0, 1.0]` using
@@ -481,10 +549,10 @@ pub fn estimate_subharmonic_ratio(samples: &[f32], sample_rate_hz: f32, median_f
             }
 
             if energy > 1e-12 {
-                // Allow modest local pitch drift around `median_f0_hz`.
+                // Track expressive local pitch drift (±25%) around `median_f0_hz`.
                 let mut best_f0 = base_f0;
                 let mut best_p_f0 = 0.0_f64;
-                for &scale in &[0.92_f64, 1.0, 1.08] {
+                for &scale in &[0.78_f64, 0.86, 0.93, 1.0, 1.07, 1.15, 1.24] {
                     let cand_f0 = (base_f0 * scale).clamp(40.0, 0.45 * sr_f64);
                     let p = goertzel_power(&windowed, sr_f64, cand_f0);
                     if p > best_p_f0 {
@@ -618,11 +686,13 @@ pub fn extract_glottal_wavetable(
             }
         }
 
-        // Leaky-integrate residual to obtain glottal volume-velocity flow.
+        // Sample-rate-calibrated leaky integration (~18 Hz corner) preserves low-frequency
+        // glottal open-phase wave shape even on deep 80 Hz voices without DC drift.
+        let leak = (-TAU * 18.0 / f64::from(sr)).exp().clamp(0.94, 0.995);
         let mut flow = vec![0.0_f64; frame_len];
         let mut state = 0.0_f64;
         for i in LPC_ORDER..frame_len {
-            state = 0.94 * state + residual[i];
+            state = leak * state + residual[i];
             flow[i] = state;
         }
 

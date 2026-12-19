@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::prosody::{Phoneme, PhonemeEvent, Utterance};
+use crate::prosody::{ClauseKind, Phoneme, PhonemeEvent, Utterance};
 
 /// High-frequency function words that are naturally compressed and de-accented in running speech.
 const FUNCTION_WORDS: &[&str] = &[
@@ -10,6 +10,12 @@ const FUNCTION_WORDS: &[&str] = &[
     "has", "have", "he", "her", "him", "his", "i", "if", "in", "is", "it", "its", "me", "my", "of",
     "on", "or", "our", "she", "so", "that", "the", "their", "them", "they", "this", "to", "us",
     "was", "we", "were", "with", "you", "your",
+];
+
+/// WH-interrogative words whose questions follow a focused falling/dramatic contour rather than
+/// a polar yes/no final pitch rise.
+const WH_WORDS: &[&str] = &[
+    "who", "what", "what's", "where", "where's", "wheres", "when", "why", "how", "which",
 ];
 
 /// Converts arbitrary English text into a timed, prosodically stressed [`Utterance`].
@@ -36,6 +42,12 @@ pub fn text_to_utterance(text: &str) -> Utterance {
     let mut whisper_mode = false;
     let mut force_stress_next = false;
     let mut emitted_word = false;
+    let mut clause_has_wh = false;
+    let mut final_clause_kind = if is_question {
+        ClauseKind::YesNoQuestion
+    } else {
+        ClauseKind::Statement
+    };
 
     // Subtle pre-phrase inhalation breath at the start of a sentence.
     events.push(PhonemeEvent::with_duration(Phoneme::Breath, 0.0, 0.11));
@@ -80,6 +92,9 @@ pub fn text_to_utterance(text: &str) -> Utterance {
         }
 
         if !word_clean.is_empty() {
+            if WH_WORDS.contains(&word_clean.as_str()) {
+                clause_has_wh = true;
+            }
             let is_function = FUNCTION_WORDS.contains(&word_clean.as_str());
             let is_repeated = !is_function && !seen_content_words.insert(word_clean.clone());
             let is_emphatic = force_stress_next
@@ -101,20 +116,17 @@ pub fn text_to_utterance(text: &str) -> Utterance {
             };
 
             let (phonemes, primary_vowel_idx) = word_to_phonemes_with_stress(&word_clean);
+            // Connected speech flows across word boundaries without artificial silent gaps;
+            // insert a brief hiatus micro-gap only before vowel-initial words so adjacent
+            // vowels ("hello again", "you actually") stay distinct without telegraph choppiness.
             if emitted_word
+                && phonemes.first().copied().is_some_and(Phoneme::is_vowel)
                 && !matches!(
                     events.last().map(|e| e.phoneme),
                     Some(Phoneme::Silence | Phoneme::Breath)
                 )
             {
-                let gap = if phonemes.first().copied().is_some_and(Phoneme::is_vowel) {
-                    0.024
-                } else if !is_function {
-                    0.026
-                } else {
-                    0.014
-                };
-                events.push(PhonemeEvent::with_duration(Phoneme::Silence, 0.0, gap));
+                events.push(PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.024));
             }
 
             let mut vowel_idx = 0usize;
@@ -139,20 +151,45 @@ pub fn text_to_utterance(text: &str) -> Utterance {
 
         if let Some(punct) = trailing_punct {
             let is_last = idx + 1 == tokens.len();
-            match punct {
-                ',' | ';' | ':' if !is_last => {
-                    events.push(PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.14));
+            let clause_kind = match punct {
+                ',' | ';' | ':' => ClauseKind::Continuation,
+                '?' => {
+                    if clause_has_wh {
+                        ClauseKind::WhQuestion
+                    } else {
+                        ClauseKind::YesNoQuestion
+                    }
                 }
-                '.' | '!' | '?' if !is_last => {
-                    events.push(PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.22));
-                    events.push(PhonemeEvent::with_duration(Phoneme::Breath, 0.0, 0.11));
+                _ => ClauseKind::Statement,
+            };
+            if is_last {
+                final_clause_kind = clause_kind;
+            } else {
+                match punct {
+                    ',' | ';' | ':' => {
+                        events.push(
+                            PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.14)
+                                .with_clause_kind(clause_kind),
+                        );
+                    }
+                    '.' | '!' | '?' => {
+                        events.push(
+                            PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.24)
+                                .with_clause_kind(clause_kind),
+                        );
+                        events.push(PhonemeEvent::with_duration(Phoneme::Breath, 0.0, 0.10));
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
+            clause_has_wh = false;
         }
     }
 
-    events.push(PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.16));
+    events.push(
+        PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.16)
+            .with_clause_kind(final_clause_kind),
+    );
 
     Utterance {
         events,
@@ -1066,5 +1103,26 @@ mod tests {
             .expect("missing /eh/ in men");
         assert!(vowel.nasal_anticipate > 0.0);
         assert!((vowel.nasal_anticipate - 0.38).abs() < 1e-5);
+    }
+
+    #[test]
+    fn assigns_distinct_clause_intonation_for_statements_wh_and_yes_no_questions() {
+        use crate::profile::SpeakerProfile;
+        use crate::prosody::{ClauseKind, schedule_utterance};
+
+        let utt = text_to_utterance(
+            "I'd pay. But where's the guarantee you actually let my men go?",
+        );
+        let sched = schedule_utterance(&utt, &SpeakerProfile::gravelly_veteran().habits);
+        let has_stmt = sched.iter().any(|s| s.clause_kind == ClauseKind::Statement);
+        let has_wh = sched.iter().any(|s| s.clause_kind == ClauseKind::WhQuestion);
+        assert!(has_stmt, "expected statement clause on `I'd pay.`");
+        assert!(has_wh, "expected WH-question clause on `But where's ...?`");
+
+        let multi = text_to_utterance("Hello! How does my voice sound today? Is it clear?");
+        let m_sched = schedule_utterance(&multi, &SpeakerProfile::neutral_female().habits);
+        assert!(m_sched.iter().any(|s| s.clause_kind == ClauseKind::Statement));
+        assert!(m_sched.iter().any(|s| s.clause_kind == ClauseKind::WhQuestion));
+        assert!(m_sched.iter().any(|s| s.clause_kind == ClauseKind::YesNoQuestion));
     }
 }
