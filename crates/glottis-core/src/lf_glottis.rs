@@ -208,6 +208,22 @@ impl LfCycleCoeffs {
         };
         (u * self.inv_peak).clamp(0.0, 1.0)
     }
+
+    /// Evaluates the exact analytical Fant LF glottal flow derivative `E(phase) = dU_g/dphi`
+    /// normalized so peak negative excitation at closure (`phase == te`) equals `-1.0`, with
+    /// exact zero DC mean over `[0, 1)`.
+    #[inline]
+    fn eval_derivative(&self, phase: f32) -> f32 {
+        let e = if phase < self.te {
+            let e_shift = (self.alpha * (phase - self.te)).exp();
+            (e_shift * (self.omega_g * phase).sin()) / self.neg_sin_te
+        } else {
+            let dt = phase - self.te;
+            let e_cur = (-self.epsilon * dt).exp();
+            -((e_cur - self.exp_neg_eps_tb) * self.inv_one_minus_exp_tb)
+        };
+        e.clamp(-1.5, 1.5)
+    }
 }
 
 /// Optional single-cycle inverse-filtered glottal flow wavetable blended with the LF pulse.
@@ -358,6 +374,13 @@ pub struct LfGlottis {
     wavetable: Option<Box<GlottalWavetable>>,
     /// Optional multi-effort wavetable bank (`soft`/`modal`/`pressed`) crossfaded by vocal effort.
     wavetable_bank: Option<Box<GlottalWavetableBank>>,
+    /// Most recent analytical radiated glottal flow derivative `dU_g/dt` (including aspiration
+    /// and ventricular rasp) for driving cascade-parallel formant vocal tracts directly.
+    last_flow_deriv: f32,
+    /// Previous wavetable sample for finite-difference derivative when a custom wavetable is active.
+    prev_wt_pulse: f32,
+    /// One-pole low-pass smoother (`~2.8 kHz`) preventing 128-bin wavetable step-derivative spikes.
+    wt_deriv_lpf: f32,
 }
 
 impl Default for LfGlottis {
@@ -399,7 +422,18 @@ impl LfGlottis {
             register_chaos_state: 0.43,
             wavetable: None,
             wavetable_bank: None,
+            last_flow_deriv: 0.0,
+            prev_wt_pulse: 0.0,
+            wt_deriv_lpf: 0.0,
         }
+    }
+
+    /// Returns the most recent normalized analytical glottal flow derivative `E(t) = dU_g/dt`
+    /// (plus voiced/unvoiced aspiration and false-fold rasp), suitable for driving a
+    /// Klatt–Fant cascade–parallel formant vocal tract with exact zero DC offset.
+    #[must_use]
+    pub const fn last_flow_derivative(&self) -> f32 {
+        self.last_flow_deriv
     }
 
     /// Sets the estimated vocal-tract first formant frequency `F1` in Hz (`180.0..=1400.0`)
@@ -780,10 +814,14 @@ impl LfGlottis {
 
         // Dual-source avian syrinx: secondary phase accumulator at `effective_f0 * syrinx_ratio`.
         let syrinx_active = anatomy.syrinx_ratio.is_finite() && anatomy.syrinx_ratio > 0.05;
-        let syrinx_pulse = if syrinx_active {
+        let syrinx_phase_eff = if syrinx_active {
             let sp = self.syrinx_phase;
-            let sp_eff = (sp - inertive_beta * sp * (1.0 - sp)).clamp(0.0, 1.0);
-            self.lf_coeffs.eval(sp_eff)
+            (sp - inertive_beta * sp * (1.0 - sp)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let syrinx_pulse = if syrinx_active {
+            self.lf_coeffs.eval(syrinx_phase_eff)
         } else {
             0.0
         };
@@ -909,6 +947,37 @@ impl LfGlottis {
 
         let voiced_flow_norm = (voiced_flow / 500.0).clamp(0.0, 2.5);
         let excitation = (voiced_flow_norm * 1.5 + aspiration + throat_rasp).clamp(-2.5, 2.5);
+
+        // Compute exact analytical voiced glottal flow derivative `E(t) = dU_g/dt` (incorporating
+        // LF closure sharpness, two-way inertive skewing, syrinx chord, wavetable blend, shimmer,
+        // fry/diplophonia, pitch-synchronous voiced breathiness, and false-fold rasp) for Klatt
+        // cascade synthesis. Strictly voiced so unvoiced closures and fricatives stay crystal clean.
+        let lf_deriv = self.lf_coeffs.eval_derivative(phase_eff);
+        let primary_deriv = if self.wavetable.is_some() || self.wavetable_bank.is_some() {
+            let raw_wt_diff = ((pulse - self.prev_wt_pulse) / (effective_f0 * dt).max(1e-4) * 0.14)
+                .clamp(-1.3, 1.3);
+            let wt_lpf_alpha = if dt > 0.0 {
+                let rc = 1.0 / (TAU * 2_800.0);
+                (dt / (rc + dt)).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            self.wt_deriv_lpf += (raw_wt_diff - self.wt_deriv_lpf) * wt_lpf_alpha;
+            0.70 * lf_deriv + 0.30 * self.wt_deriv_lpf
+        } else {
+            self.wt_deriv_lpf = 0.0;
+            lf_deriv
+        };
+        self.prev_wt_pulse = pulse;
+        let combined_deriv = if syrinx_active {
+            0.62 * primary_deriv + 0.38 * self.lf_coeffs.eval_derivative(syrinx_phase_eff)
+        } else {
+            primary_deriv
+        };
+        let amp_scale = (peak_flow / 420.0).clamp(0.0, 1.6) * self.smooth_voicing;
+        let voiced_asp = hp_asp * self.smooth_voicing;
+        self.last_flow_deriv =
+            (combined_deriv * amp_scale + voiced_asp * 1.25 + throat_rasp * 1.15).clamp(-2.5, 2.5);
 
         let abduction_area = (1.0 - self.smooth_voicing) * 0.28;
         let glottal_area_cm2 = anatomy.glottal_rest_area_cm2

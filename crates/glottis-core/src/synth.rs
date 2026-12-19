@@ -13,6 +13,7 @@ use crate::biometrics::{
     apply_articulatory_setting, apply_jaw_clench, cardiac_modulation, hydration_effects,
 };
 use crate::director::{DirectorState, DirectorTrack};
+use crate::formant::{FormantTrack, FormantTract};
 use crate::glottis::{GlottalControl, GlottalOutput, TwoMassGlottis};
 use crate::lf_glottis::{GlottalWavetable, GlottalWavetableBank, LfGlottis};
 use crate::lungs::{LungModel, NonSpeechKind, evaluate_non_speech};
@@ -30,6 +31,19 @@ use crate::timbre::TimbreEq;
 use crate::tract::{
     DEFAULT_NASAL_SEGMENTS, DEFAULT_TRACT_SEGMENTS, TractNoiseInjection, VocalTract,
 };
+
+/// Selects which vocal-tract acoustic solver renders the output speech.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TractModel {
+    /// Klatt (1980 / KLSYN88) + Holmes–Mattingly–Shearme cascade–parallel physical formant
+    /// synthesizer driven by exact analytical Fant LF / two-mass glottal flow derivatives
+    /// (default for maximum human speech clarity and zero waveguide burst ringing).
+    #[default]
+    Formant,
+    /// 1D branched Kelly–Lochbaum transmission-line waveguide with Sondhi–Schroeter yielding
+    /// metamaterial walls and 42-segment subglottal trachea (exact parity with `glottis-gpu`).
+    Waveguide,
+}
 
 /// Selects which vocal-fold excitation model drives the vocal tract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -74,6 +88,14 @@ impl GlottisSource {
     }
 
     #[inline]
+    pub(crate) fn last_flow_derivative(&self) -> f32 {
+        match self {
+            Self::Lf(g) => g.last_flow_derivative(),
+            Self::TwoMass(g) => g.last_flow_derivative(),
+        }
+    }
+
+    #[inline]
     pub(crate) fn step(
         &mut self,
         control: GlottalControl,
@@ -98,6 +120,9 @@ pub struct SynthConfig {
     pub seed: u64,
     /// Glottal excitation model (`Lf` by default for crisp intelligibility & exact `F0`).
     pub glottis: GlottisKind,
+    /// Physical vocal-tract solver (`Formant` by default for crisp human speech intelligibility;
+    /// `Waveguide` for 1D Kelly–Lochbaum transmission-line acoustics).
+    pub tract_model: TractModel,
 }
 
 impl Default for SynthConfig {
@@ -106,6 +131,7 @@ impl Default for SynthConfig {
             sample_rate: 44_100,
             seed: 0x676C_6F74_7469_7301,
             glottis: GlottisKind::Lf,
+            tract_model: TractModel::Formant,
         }
     }
 }
@@ -338,6 +364,13 @@ impl Synthesizer {
         let mut binaural_spatializer = BinauralSpatializer::new();
         let mut oral_micro = OralMicroAcoustics::new();
         let mut tract = VocalTract::new(tract_segments, nasal_segments);
+        let use_formant_tract = self.config.tract_model == TractModel::Formant;
+        let formant_plan = if use_formant_tract {
+            Some(FormantTrack::from_scheduled(&scheduled))
+        } else {
+            None
+        };
+        let mut formant_engine = FormantTract::new();
         tract.set_fractional_delay(frac);
         tract.set_gas_sound_speed(initial_gas_c);
         tract.set_wall_material(self.profile.anatomy.wall_material);
@@ -908,178 +941,253 @@ impl Synthesizer {
                     .clamp(0.0, 1.0);
             }
 
-            // Titze (2008) epilarynx acoustic inertance & dynamic F0-F1 crossing register physics.
-            let est_f1 = estimate_phoneme_f1_hz(
-                area_phoneme,
-                sample_profile.anatomy.tract_length_cm,
-                sample_profile.anatomy.gas_sound_speed_cm_s,
-            );
-            glottis.set_tract_f1_hz(est_f1);
-            glottis.set_epilarynx_inertance(
-                (1.0 + 1.4 * sample_profile.anatomy.epilarynx_twang).clamp(0.5, 3.0),
-            );
+            let rad = if let Some(ref f_plan) = formant_plan {
+                // Klatt (1980 / KLSYN88) + Holmes–Mattingly–Shearme cascade–parallel formant tract.
+                let mut f_frame = f_plan.evaluate(event_idx, t_s, active, non_speech_frame);
+                let accent_velum = accent_velum_bias(f_frame.velum_open, &active_accent);
+                if accent_velum > f_frame.velum_open + 0.02 && active.phoneme.is_vowel() {
+                    let extra = (accent_velum - f_frame.velum_open).clamp(0.0, 0.5);
+                    f_frame.velum_open = accent_velum;
+                    f_frame.fnz = (f_frame.fnz + 240.0 * extra).clamp(f_frame.fnp, 1200.0);
+                    f_frame.bnz = (f_frame.bnz + 55.0 * extra).clamp(f_frame.bnp, 260.0);
+                }
 
-            // Physical oral air-pressure buildup chamber (stop-closure pressure + self-timed burst).
-            let oral_start = tract_segments / 2;
-            let min_oral_area = tract.areas_mut()[oral_start..]
-                .iter()
-                .copied()
-                .fold(14.0_f32, f32::min);
-            let oral_aero = oral_chamber.step(
-                lung_out.subglottal_pressure_pa,
-                last_glottal_flow,
-                min_oral_area,
-                current_state.velum_open,
-                sample_profile.anatomy.gas_density_g_cm3,
-                dt,
-            );
+                let (resolved_f, _, _) = FormantTract::resolve_formants(
+                    &f_frame,
+                    &sample_profile.anatomy,
+                    &active_bio,
+                    &active_accent,
+                    sample_rate_hz,
+                );
+                glottis.set_tract_f1_hz(resolved_f[0]);
+                glottis.set_epilarynx_inertance(
+                    (1.0 + 1.4 * sample_profile.anatomy.epilarynx_twang).clamp(0.5, 3.0),
+                );
 
-            // During voiceless stop closures, stop bursts, and voiceless oral fricatives
-            // (/s, sh, f, th/), the abducted glottis is laminar and silent — turbulence comes
-            // strictly from the oral constriction rather than broadband glottal roar.
-            let suppress_glottal_roar = !active.whisper
-                && non_speech_frame.is_none()
-                && (matches!(
-                    active.phoneme,
-                    Phoneme::S | Phoneme::Sh | Phoneme::F | Phoneme::Th
-                ) || (active.phoneme.is_voiceless()
-                    && matches!(
-                        active.phase,
-                        ArticulationPhase::Closure | ArticulationPhase::Burst
-                    )));
-            let glottal_lung_pa = if suppress_glottal_roar {
-                0.0
+                // Drive the physical glottis whenever the Klatt frame has voiced excitation (`av > 0`).
+                let formant_voicing = (f_frame.av * 2.5).clamp(0.0, 1.0);
+                let formant_lung_pa = if formant_voicing > 0.01 {
+                    lung_out.subglottal_pressure_pa.max(380.0)
+                } else {
+                    0.0
+                };
+                let glottal = glottis.step(
+                    GlottalControl {
+                        target_f0_hz: target_f0,
+                        lung_pressure_pa: formant_lung_pa,
+                        voicing: formant_voicing,
+                        phrase_end_factor,
+                        supraglottal_pressure_pa: (last_supraglottal_bwd * 340.0)
+                            .clamp(-420.0, 420.0),
+                    },
+                    &sample_profile.anatomy,
+                    &sample_profile.habits,
+                    &mut rng,
+                    dt,
+                );
+                last_glottal_flow = glottal.volume_velocity_cm3_s;
+                let voiced_deriv = glottis.last_flow_derivative();
+
+                let effort_scale = (0.78 + 0.44 * sample_profile.habits.vocal_effort).clamp(0.55, 1.35);
+                f_frame.ah *= effort_scale;
+                f_frame.af *= effort_scale;
+
+                let rad_out = formant_engine.step(
+                    &f_frame,
+                    voiced_deriv,
+                    glottal.volume_velocity_cm3_s,
+                    &sample_profile.anatomy,
+                    &active_bio,
+                    &active_accent,
+                    sample_rate_hz,
+                    &mut rng,
+                );
+                last_supraglottal_bwd = rad_out.supraglottal_bwd;
+                rad_out
             } else {
-                lung_out.subglottal_pressure_pa
-            };
+                // Titze (2008) epilarynx acoustic inertance & dynamic F0-F1 crossing register physics.
+                let est_f1 = estimate_phoneme_f1_hz(
+                    area_phoneme,
+                    sample_profile.anatomy.tract_length_cm,
+                    sample_profile.anatomy.gas_sound_speed_cm_s,
+                );
+                glottis.set_tract_f1_hz(est_f1);
+                glottis.set_epilarynx_inertance(
+                    (1.0 + 1.4 * sample_profile.anatomy.epilarynx_twang).clamp(0.5, 3.0),
+                );
 
-            // Two-way coupled vocal-fold step with supraglottal acoustic back-pressure feedback.
-            let glottal = glottis.step(
-                GlottalControl {
-                    target_f0_hz: target_f0,
-                    lung_pressure_pa: glottal_lung_pa,
-                    voicing: current_state.voicing,
-                    phrase_end_factor,
-                    supraglottal_pressure_pa: (last_supraglottal_bwd * 380.0).clamp(-450.0, 450.0),
-                },
-                &sample_profile.anatomy,
-                &sample_profile.habits,
-                &mut rng,
-                dt,
-            );
-            last_glottal_flow = glottal.volume_velocity_cm3_s;
+                // Physical oral air-pressure buildup chamber (stop-closure pressure + self-timed burst).
+                let oral_start = tract_segments / 2;
+                let min_oral_area = tract.areas_mut()[oral_start..]
+                    .iter()
+                    .copied()
+                    .fold(14.0_f32, f32::min);
+                let oral_aero = oral_chamber.step(
+                    lung_out.subglottal_pressure_pa,
+                    last_glottal_flow,
+                    min_oral_area,
+                    current_state.velum_open,
+                    sample_profile.anatomy.gas_density_g_cm3,
+                    dt,
+                );
 
-            // Dynamically couple 42-segment subglottal trachea through instantaneous glottal area.
-            let glottal_area_cm2 = (glottal.volume_velocity_cm3_s / 1800.0).clamp(0.0, 0.45);
-            tract.set_glottal_area_cm2(glottal_area_cm2);
+                // During voiceless stop closures, stop bursts, and voiceless oral fricatives
+                // (/s, sh, f, th/), the abducted glottis is laminar and silent — turbulence comes
+                // strictly from the oral constriction rather than broadband glottal roar.
+                let suppress_glottal_roar = !active.whisper
+                    && non_speech_frame.is_none()
+                    && (matches!(
+                        active.phoneme,
+                        Phoneme::S | Phoneme::Sh | Phoneme::F | Phoneme::Th
+                    ) || (active.phoneme.is_voiceless()
+                        && matches!(
+                            active.phase,
+                            ArticulationPhase::Closure | ArticulationPhase::Burst
+                        )));
+                let glottal_lung_pa = if suppress_glottal_roar {
+                    0.0
+                } else {
+                    lung_out.subglottal_pressure_pa
+                };
 
-            // In-tract aeroacoustic dipole noise injection + physical oral burst & jet-incisor sibilance.
-            let mut jet_sibilance = 0.0_f32;
-            let noise = if non_speech_frame.is_some()
-                || matches!(
-                    active.allophone,
-                    Allophone::Unreleased | Allophone::Flapped
-                ) {
-                None
-            } else {
-                active
-                    .phoneme
-                    .noise_spec(active.phase)
-                    .map(|(mut center_hz, q, mut gain)| {
-                        let (seg_norm, in_tract_mix) = active
-                            .phoneme
-                            .constriction_segment_norm()
-                            .unwrap_or((0.84, 0.55));
-                        // Coarticulate burst & sibilant spectra with upcoming vowel.
-                        if matches!(active.phoneme, Phoneme::K | Phoneme::G)
-                            && active.phase == ArticulationPhase::Burst
-                        {
-                            center_hz = match upcoming_vowel {
-                                Some(Phoneme::Ee | Phoneme::Ih | Phoneme::Eh | Phoneme::Ae) => {
-                                    2950.0
-                                }
-                                Some(Phoneme::Oo | Phoneme::Uu | Phoneme::Oh | Phoneme::Aw) => {
-                                    1350.0
-                                }
-                                _ => center_hz,
-                            };
-                        } else if matches!(
-                            active.phoneme,
-                            Phoneme::S | Phoneme::Z | Phoneme::Sh | Phoneme::Zh
-                        ) && matches!(
-                            upcoming_vowel,
-                            Some(Phoneme::Oo | Phoneme::Uu | Phoneme::Oh | Phoneme::Aw)
-                        ) {
-                            center_hz *= 0.88;
-                        }
+                // Two-way coupled vocal-fold step with supraglottal acoustic back-pressure feedback.
+                let glottal = glottis.step(
+                    GlottalControl {
+                        target_f0_hz: target_f0,
+                        lung_pressure_pa: glottal_lung_pa,
+                        voicing: current_state.voicing,
+                        phrase_end_factor,
+                        supraglottal_pressure_pa: (last_supraglottal_bwd * 380.0)
+                            .clamp(-450.0, 450.0),
+                    },
+                    &sample_profile.anatomy,
+                    &sample_profile.habits,
+                    &mut rng,
+                    dt,
+                );
+                last_glottal_flow = glottal.volume_velocity_cm3_s;
 
-                        if active.phase == ArticulationPhase::Burst {
-                            let voiced_scale = if active.phoneme.is_voiceless() {
-                                0.65
+                // Dynamically couple 42-segment subglottal trachea through instantaneous glottal area.
+                let glottal_area_cm2 = (glottal.volume_velocity_cm3_s / 1800.0).clamp(0.0, 0.45);
+                tract.set_glottal_area_cm2(glottal_area_cm2);
+
+                // In-tract aeroacoustic dipole noise injection + physical oral burst & jet-incisor sibilance.
+                let mut jet_sibilance = 0.0_f32;
+                let noise = if non_speech_frame.is_some()
+                    || matches!(
+                        active.allophone,
+                        Allophone::Unreleased | Allophone::Flapped
+                    ) {
+                    None
+                } else {
+                    active
+                        .phoneme
+                        .noise_spec(active.phase)
+                        .map(|(mut center_hz, q, mut gain)| {
+                            let (seg_norm, in_tract_mix) = active
+                                .phoneme
+                                .constriction_segment_norm()
+                                .unwrap_or((0.84, 0.55));
+                            // Coarticulate burst & sibilant spectra with upcoming vowel.
+                            if matches!(active.phoneme, Phoneme::K | Phoneme::G)
+                                && active.phase == ArticulationPhase::Burst
+                            {
+                                center_hz = match upcoming_vowel {
+                                    Some(Phoneme::Ee | Phoneme::Ih | Phoneme::Eh | Phoneme::Ae) => {
+                                        2950.0
+                                    }
+                                    Some(Phoneme::Oo | Phoneme::Uu | Phoneme::Oh | Phoneme::Aw) => {
+                                        1350.0
+                                    }
+                                    _ => center_hz,
+                                };
+                            } else if matches!(
+                                active.phoneme,
+                                Phoneme::S | Phoneme::Z | Phoneme::Sh | Phoneme::Zh
+                            ) && matches!(
+                                upcoming_vowel,
+                                Some(Phoneme::Oo | Phoneme::Uu | Phoneme::Oh | Phoneme::Aw)
+                            ) {
+                                center_hz *= 0.88;
+                            }
+
+                            if active.phase == ArticulationPhase::Burst {
+                                let voiced_scale = if active.phoneme.is_voiceless() {
+                                    0.65
+                                } else {
+                                    0.32
+                                };
+                                let phys_burst_boost = (oral_aero.burst_impulse * 0.12).min(0.22);
+                                gain =
+                                    gain * voiced_scale * (-3.2 * event_u).exp() + phys_burst_boost;
+                            } else if active.phase == ArticulationPhase::Aspiration {
+                                gain *= 0.25;
+                            } else if active.phoneme == Phoneme::H {
+                                gain *= 0.22;
+                            } else if matches!(
+                                active.phoneme,
+                                Phoneme::Z | Phoneme::V | Phoneme::Dh | Phoneme::Zh
+                            ) {
+                                let flow_mod =
+                                    (glottal.volume_velocity_cm3_s / 320.0).clamp(0.0, 1.3);
+                                gain *= 0.48 + 0.52 * flow_mod;
+                            }
+
+                            // Howe & McGowan (2005) jet-impingement-on-incisors sibilant enrichment,
+                            // radiated with lip-edge acoustic differentiation (+6 dB/oct) directly
+                            // through the directional lip radiator.
+                            if matches!(
+                                active.phoneme,
+                                Phoneme::S
+                                    | Phoneme::Z
+                                    | Phoneme::Sh
+                                    | Phoneme::Zh
+                                    | Phoneme::F
+                                    | Phoneme::V
+                                    | Phoneme::Th
+                                    | Phoneme::Dh
+                            ) && oral_aero.reynolds_number > 1_200.0
+                            {
+                                let raw_jet = jet_incisor.step(
+                                    oral_aero.reynolds_number,
+                                    oral_aero.jet_velocity_cm_s,
+                                    seg_norm,
+                                    center_hz,
+                                    q,
+                                    sample_profile.anatomy.gas_sound_speed_cm_s,
+                                    sample_rate_hz,
+                                    &mut rng,
+                                );
+                                let hp_jet = raw_jet - 0.88 * prev_jet_sibilance;
+                                prev_jet_sibilance = raw_jet;
+                                jet_sibilance = hp_jet * 0.0022 * gain.clamp(0.0, 1.5);
                             } else {
-                                0.32
-                            };
-                            let phys_burst_boost = (oral_aero.burst_impulse * 0.12).min(0.22);
-                            gain = gain * voiced_scale * (-3.2 * event_u).exp() + phys_burst_boost;
-                        } else if active.phase == ArticulationPhase::Aspiration {
-                            gain *= 0.25;
-                        } else if active.phoneme == Phoneme::H {
-                            gain *= 0.22;
-                        } else if matches!(
-                            active.phoneme,
-                            Phoneme::Z | Phoneme::V | Phoneme::Dh | Phoneme::Zh
-                        ) {
-                            let flow_mod = (glottal.volume_velocity_cm3_s / 320.0).clamp(0.0, 1.3);
-                            gain *= 0.48 + 0.52 * flow_mod;
-                        }
+                                prev_jet_sibilance *= 0.85;
+                            }
 
-                        // Howe & McGowan (2005) jet-impingement-on-incisors sibilant enrichment,
-                        // radiated with lip-edge acoustic differentiation (+6 dB/oct) directly
-                        // through the directional lip radiator.
-                        if matches!(
-                            active.phoneme,
-                            Phoneme::S | Phoneme::Z | Phoneme::Sh | Phoneme::Zh
-                                | Phoneme::F | Phoneme::V | Phoneme::Th | Phoneme::Dh
-                        ) && oral_aero.reynolds_number > 1_200.0
-                        {
-                            let raw_jet = jet_incisor.step(
-                                oral_aero.reynolds_number,
-                                oral_aero.jet_velocity_cm_s,
-                                seg_norm,
+                            TractNoiseInjection {
                                 center_hz,
                                 q,
-                                sample_profile.anatomy.gas_sound_speed_cm_s,
-                                sample_rate_hz,
-                                &mut rng,
-                            );
-                            let hp_jet = raw_jet - 0.88 * prev_jet_sibilance;
-                            prev_jet_sibilance = raw_jet;
-                            jet_sibilance = hp_jet * 0.0022 * gain.clamp(0.0, 1.5);
-                        } else {
-                            prev_jet_sibilance *= 0.85;
-                        }
+                                gain,
+                                segment_norm: seg_norm,
+                                in_tract_mix,
+                            }
+                        })
+                };
 
-                        TractNoiseInjection {
-                            center_hz,
-                            q,
-                            gain,
-                            segment_norm: seg_norm,
-                            in_tract_mix,
-                        }
-                    })
+                let mut rad_out = tract.step_audio_coupled(
+                    glottal.excitation,
+                    glottal.volume_velocity_cm3_s,
+                    current_state.velum_open,
+                    sample_profile.anatomy.wall_damping,
+                    noise,
+                    sample_rate_hz,
+                    &mut rng,
+                );
+                last_supraglottal_bwd = rad_out.supraglottal_bwd;
+                rad_out.lip += jet_sibilance;
+                rad_out
             };
-
-            let mut rad = tract.step_audio_coupled(
-                glottal.excitation,
-                glottal.volume_velocity_cm3_s,
-                current_state.velum_open,
-                sample_profile.anatomy.wall_damping,
-                noise,
-                sample_rate_hz,
-                &mut rng,
-            );
-            last_supraglottal_bwd = rad.supraglottal_bwd;
-            rad.lip += jet_sibilance;
 
             // Close-mic oral micro-transients scaled by throat hydration (drier = stickier clicks).
             let is_pause = active.phoneme == Phoneme::Silence;
@@ -1463,6 +1571,45 @@ mod tests {
         assert!(
             rms_l > rms_r * 1.15,
             "binaural -75 deg should make left ear distinctly louder than right: L={rms_l:.4}, R={rms_r:.4}"
+        );
+    }
+
+    #[test]
+    fn formant_and_waveguide_tracts_both_render_cleanly_without_burst_glitches() {
+        let utt = crate::text::text_to_utterance(
+            "Hello world! Pay the time and take the key.",
+        );
+        let male = SpeakerProfile::neutral_male();
+
+        let formant_audio = Synthesizer::new(
+            male.clone(),
+            SynthConfig {
+                tract_model: TractModel::Formant,
+                ..SynthConfig::default()
+            },
+        )
+        .synthesize(&utt);
+        let waveguide_audio = Synthesizer::new(
+            male,
+            SynthConfig {
+                tract_model: TractModel::Waveguide,
+                ..SynthConfig::default()
+            },
+        )
+        .synthesize(&utt);
+
+        assert_eq!(formant_audio.len(), waveguide_audio.len());
+        assert!(formant_audio.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+        assert!(waveguide_audio.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+
+        // Verify the Klatt–Fant formant engine has zero 4.5 kHz laser-zap sample discontinuities.
+        let max_diff = formant_audio
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 0.42,
+            "formant tract had unexpected discontinuity glitch: max_diff={max_diff:.4}"
         );
     }
 }

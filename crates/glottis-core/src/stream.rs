@@ -16,12 +16,13 @@ use crate::biometrics::{
     apply_articulatory_setting, apply_jaw_clench, cardiac_modulation, hydration_effects,
 };
 use crate::director::DirectorState;
+use crate::formant::{FormantFrame, FormantTract};
 use crate::glottis::GlottalControl;
 use crate::profile::{Anatomy, GasMedium, SpeakerProfile, SpeakingHabits, WallMaterial};
 use crate::prosody::{ArticulationPhase, Phoneme};
 use crate::rng::Rng;
 use crate::spatial::{BinauralConfig, BinauralSpatializer, SpatialConfig, SpatialRadiator};
-use crate::synth::{GlottisSource, SynthConfig};
+use crate::synth::{GlottisSource, SynthConfig, TractModel};
 use crate::timbre::TimbreEq;
 use crate::tract::{
     DEFAULT_NASAL_SEGMENTS, DEFAULT_TRACT_SEGMENTS, TractNoiseInjection, VocalTract,
@@ -48,6 +49,7 @@ pub struct StreamingSynthesizer {
     target_areas: Vec<f32>,
     glottis: GlottisSource,
     tract: VocalTract,
+    formant_tract: FormantTract,
     timbre_eq: TimbreEq,
     timbre_eq_r: TimbreEq,
     rng: Rng,
@@ -125,6 +127,7 @@ impl StreamingSynthesizer {
             target_areas,
             glottis: GlottisSource::new(config.glottis),
             tract,
+            formant_tract: FormantTract::new(),
             timbre_eq,
             timbre_eq_r,
             rng: Rng::new(config.seed),
@@ -240,6 +243,10 @@ impl StreamingSynthesizer {
 
     /// Renders mono floating-point audio in `[-1.0, 1.0]` directly into `out` without allocating.
     pub fn render_chunk(&mut self, out: &mut [f32]) {
+        let drive = match self.config.tract_model {
+            TractModel::Formant => 2.6_f32,
+            TractModel::Waveguide => 14.0_f32,
+        };
         for slot in out.iter_mut() {
             let rad = self.step_sample_radiation();
             let spatial_out = self.spatial_radiator.process_with_self_voice(
@@ -250,7 +257,7 @@ impl StreamingSynthesizer {
             );
             let shaped = self.timbre_eq.process_sample(spatial_out);
             *slot = if shaped.is_finite() {
-                (shaped * 14.0).tanh()
+                (shaped * drive).tanh() * 0.90
             } else {
                 0.0
             };
@@ -260,6 +267,10 @@ impl StreamingSynthesizer {
     /// Renders stereo 3D binaural `[left, right]` floating-point frames in `[-1.0, 1.0]` directly
     /// into `out` without allocating.
     pub fn render_chunk_binaural(&mut self, out: &mut [[f32; 2]]) {
+        let drive = match self.config.tract_model {
+            TractModel::Formant => 2.6_f32,
+            TractModel::Waveguide => 14.0_f32,
+        };
         for slot in out.iter_mut() {
             let rad = self.step_sample_radiation();
             let [l, r] = self.binaural_spatializer.process(
@@ -270,8 +281,8 @@ impl StreamingSynthesizer {
             let sl = self.timbre_eq.process_sample(l);
             let sr = self.timbre_eq_r.process_sample(r);
             *slot = [
-                if sl.is_finite() { (sl * 14.0).tanh() } else { 0.0 },
-                if sr.is_finite() { (sr * 14.0).tanh() } else { 0.0 },
+                if sl.is_finite() { (sl * drive).tanh() * 0.90 } else { 0.0 },
+                if sr.is_finite() { (sr * drive).tanh() * 0.90 } else { 0.0 },
             ];
         }
     }
@@ -388,34 +399,65 @@ impl StreamingSynthesizer {
             &mut self.rng,
             self.dt,
         );
-        self.tract
-            .set_glottal_area_cm2((glottal.volume_velocity_cm3_s / 1800.0).clamp(0.0, 0.45));
-
-        let noise = self
-            .target_phoneme
-            .noise_spec(ArticulationPhase::Normal)
-            .map(|(center_hz, q, gain)| {
-                let (seg_norm, in_tract_mix) = self
-                    .target_phoneme
-                    .constriction_segment_norm()
-                    .unwrap_or((0.84, 0.55));
-                TractNoiseInjection {
-                    center_hz,
-                    q,
-                    gain,
-                    segment_norm: seg_norm,
-                    in_tract_mix,
+        let rad = if self.config.tract_model == TractModel::Formant {
+            let mut f_frame = FormantFrame::canonical_for_phoneme(self.target_phoneme, false);
+            if self.whisper && self.target_phoneme != Phoneme::Silence {
+                if f_frame.av > 0.0 {
+                    f_frame.ah = f_frame.ah.max(0.75 * f_frame.av);
+                    f_frame.av = 0.0;
                 }
-            });
-        let rad = self.tract.step_audio_coupled(
-            glottal.excitation,
-            glottal.volume_velocity_cm3_s,
-            self.current_state.velum_open,
-            active_profile.anatomy.wall_damping,
-            noise,
-            self.sample_rate_hz,
-            &mut self.rng,
-        );
+                f_frame.voice_mod_fric = 0.0;
+            }
+            if let Some(ref rig) = self.facial_rig {
+                let jaw_delta = (rig.jaw_open.clamp(0.0, 1.0) - 0.35) * 0.45;
+                f_frame.f[0] = (f_frame.f[0] * (1.0 + jaw_delta)).clamp(160.0, 1050.0);
+                let len_mod = (1.0 - 0.08 * rig.mouth_smile.clamp(0.0, 1.0)
+                    + 0.10 * rig.lip_pucker.clamp(0.0, 1.0))
+                .clamp(0.84, 1.18);
+                active_profile.anatomy.tract_length_cm =
+                    (active_profile.anatomy.tract_length_cm * len_mod).clamp(8.0, 45.0);
+            }
+            self.formant_tract.step_streaming(
+                &f_frame,
+                active_profile.habits.articulator_stiffness_hz,
+                self.glottis.last_flow_derivative(),
+                glottal.volume_velocity_cm3_s,
+                &active_profile.anatomy,
+                &self.biometrics,
+                &self.accent,
+                self.sample_rate_hz,
+                &mut self.rng,
+            )
+        } else {
+            self.tract
+                .set_glottal_area_cm2((glottal.volume_velocity_cm3_s / 1800.0).clamp(0.0, 0.45));
+
+            let noise = self
+                .target_phoneme
+                .noise_spec(ArticulationPhase::Normal)
+                .map(|(center_hz, q, gain)| {
+                    let (seg_norm, in_tract_mix) = self
+                        .target_phoneme
+                        .constriction_segment_norm()
+                        .unwrap_or((0.84, 0.55));
+                    TractNoiseInjection {
+                        center_hz,
+                        q,
+                        gain,
+                        segment_norm: seg_norm,
+                        in_tract_mix,
+                    }
+                });
+            self.tract.step_audio_coupled(
+                glottal.excitation,
+                glottal.volume_velocity_cm3_s,
+                self.current_state.velum_open,
+                active_profile.anatomy.wall_damping,
+                noise,
+                self.sample_rate_hz,
+                &mut self.rng,
+            )
+        };
         self.last_supraglottal_bwd = rad.supraglottal_bwd;
         self.sample_counter = self.sample_counter.wrapping_add(1);
         rad

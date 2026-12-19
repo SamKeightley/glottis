@@ -169,6 +169,11 @@ pub struct TwoMassGlottis {
     register_chaos_state: f32,
     /// Cached per-cycle register-break perturbation in `[-1.0, 1.0]`.
     register_bif: f32,
+    /// Previous glottal volume velocity (cm³/s) for sample-rate-invariant flow derivative.
+    prev_flow_cm3_s: f32,
+    /// Most recent normalized voiced glottal flow derivative `dU_g/dt` (plus voiced aspiration
+    /// and ventricular rasp) for driving cascade–parallel formant vocal tracts.
+    last_flow_deriv: f32,
 }
 
 /// Instantaneous control inputs to the vocal-fold solver.
@@ -227,7 +232,17 @@ impl TwoMassGlottis {
             cycle_phase_est: 0.0,
             register_chaos_state: 0.43,
             register_bif: 0.0,
+            prev_flow_cm3_s: 0.0,
+            last_flow_deriv: 0.0,
         }
+    }
+
+    /// Returns the most recent normalized voiced glottal flow derivative `dU_g/dt` (plus
+    /// pitch-synchronous voiced aspiration and ventricular rasp), suitable for driving a
+    /// Klatt cascade–parallel formant vocal tract with zero DC offset.
+    #[must_use]
+    pub const fn last_flow_derivative(&self) -> f32 {
+        self.last_flow_deriv
     }
 
     /// Sets the estimated vocal-tract first formant frequency `F1` in Hz (`180.0..=1400.0`)
@@ -665,12 +680,26 @@ impl TwoMassGlottis {
 
         // Pitch-synchronous aspiration noise + ventricular false-fold collision rasp.
         let flow_norm = (flow / 500.0).clamp(0.0, 2.5);
-        let aspiration_gain = habits.breathiness
+        let voiced_asp_gain = habits.breathiness
             + self.fatigue_level * 0.08
-            + elder_bow * 0.05
-            + (1.0 - voicing_clamped) * 0.35;
-        let aspiration = rng.next_bipolar() * aspiration_gain * flow_norm * 0.45;
+            + elder_bow * 0.05;
+        let aspiration_gain = voiced_asp_gain + (1.0 - voicing_clamped) * 0.35;
+        let asp_rand = rng.next_bipolar();
+        let aspiration = asp_rand * aspiration_gain * flow_norm * 0.45;
+        let voiced_aspiration = asp_rand * voiced_asp_gain * flow_norm * 0.45 * voicing_clamped;
         let vent_rasp = self.compute_ventricular_rasp(vent_engage, vent_a, vent_a0, flow_norm, rng, dt);
+
+        // Sample-rate-invariant voiced glottal flow derivative `dU_g/dt` normalized so modal
+        // closure peaks near `-1.0` with exact zero DC mean over each glottal period.
+        let flow_deriv = if dt > 1e-6 {
+            ((flow - self.prev_flow_cm3_s) / (dt * 450_000.0)).clamp(-1.8, 1.8)
+        } else {
+            0.0
+        };
+        self.prev_flow_cm3_s = flow;
+        self.last_flow_deriv =
+            (flow_deriv * voicing_clamped + voiced_aspiration * 0.75 + vent_rasp * 1.15)
+                .clamp(-2.5, 2.5);
 
         // Inject normalized glottal volume velocity plus pitch-synchronous aspiration directly;
         // the vocal tract's lip-radiation filter supplies the single +6 dB/octave differentiation.
