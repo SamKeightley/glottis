@@ -11,6 +11,45 @@ use crate::rng::{PinkNoise, Rng};
 
 /// Reference warm humid air density (g/cm³) for gas-density aerodynamic flow scaling.
 const RHO_AIR: f32 = 0.001_14;
+/// Default estimated vocal-tract first formant frequency `F1` in Hz for Titze (2008) coupling.
+const DEFAULT_TRACT_F1_HZ: f32 = 550.0;
+
+/// Normalized damped-resonator supraglottal acoustic reactance `X(F0/F1)` (Titze 2008 Fig. 2).
+///
+/// Positive (inertive) when `F0 < F1`, crosses zero at `F0 == F1`, and negative (compliant)
+/// above `F1`.
+#[inline]
+fn supraglottal_reactance(ratio: f32) -> f32 {
+    let r2 = ratio * ratio;
+    let num = 1.0 - r2;
+    let denom = num * num + (0.28 * ratio) * (0.28 * ratio);
+    (num / denom.max(1e-4)).clamp(-1.0, 1.4)
+}
+
+/// Computes Titze (2008) Fig. 6 `F0`–`F1` register-crossing destabilization strength in `[0, 1]`.
+///
+/// Strictly `0.0` for normal modal speech (`F0 <= 240 Hz` against `F1 >= 300 Hz`), activating as
+/// `F0` crosses `0.85..=1.15 * F1` (and gently at `2*F0 ≈ F1` for high pitches above `245 Hz`),
+/// stabilized by strong epilaryngeal twang or low vocal effort.
+#[inline]
+fn register_break_intensity(f0_hz: f32, f1_hz: f32, twang: f32, effort: f32) -> f32 {
+    let f1 = f1_hz.max(180.0);
+    let ratio = f0_hz / f1;
+    let primary = (1.0 - ((ratio - 1.0).abs() / 0.15)).clamp(0.0, 1.0);
+    let harmonic2 = if f0_hz > 245.0 {
+        let r2 = (2.0 * f0_hz) / f1;
+        (1.0 - ((r2 - 1.0).abs() / 0.12)).clamp(0.0, 1.0) * 0.30
+    } else {
+        0.0
+    };
+    let proximity = primary.max(harmonic2);
+    if proximity <= 1e-6 {
+        return 0.0;
+    }
+    let twang_stab = (1.0 - 0.72 * twang.clamp(0.0, 1.0)).clamp(0.20, 1.0);
+    let effort_drive = ((effort.clamp(0.0, 1.0) - 0.25) / 0.75).clamp(0.0, 1.0);
+    (proximity * twang_stab * effort_drive).clamp(0.0, 1.0)
+}
 
 /// Precomputed exact analytical Fant LF glottal-cycle coefficients cached per pitch period.
 ///
@@ -305,6 +344,12 @@ pub struct LfGlottis {
     chaos_state: f32,
     /// Dedicated bifurcation chaos state driven by left/right vocal-fold `anatomy.asymmetry`.
     asym_chaos_state: f32,
+    /// Estimated vocal-tract first formant `F1` in Hz for Titze (2008) source–filter coupling.
+    tract_f1_hz: f32,
+    /// Epilaryngeal acoustic inertance multiplier (`1.0` = neutral baseline).
+    epilarynx_inertance: f32,
+    /// Deterministic logistic-map bifurcation state active during `F0`–`F1` register crossing.
+    register_chaos_state: f32,
     /// Optional single inverse-filtered glottal pulse wavetable blended with the LF pulse.
     /// Boxed to keep `LfGlottis` compact when no wavetable is attached.
     wavetable: Option<Box<GlottalWavetable>>,
@@ -345,9 +390,46 @@ impl LfGlottis {
             cycle_skew_mod: 0.0,
             chaos_state: 0.37,
             asym_chaos_state: 0.41,
+            tract_f1_hz: DEFAULT_TRACT_F1_HZ,
+            epilarynx_inertance: 1.0,
+            register_chaos_state: 0.43,
             wavetable: None,
             wavetable_bank: None,
         }
+    }
+
+    /// Sets the estimated vocal-tract first formant frequency `F1` in Hz (`180.0..=1400.0`)
+    /// driving Titze (2008) nonlinear source–filter reactance and `F0`–`F1` register interaction.
+    pub fn set_tract_f1_hz(&mut self, f1_hz: f32) {
+        self.tract_f1_hz = if f1_hz.is_finite() {
+            f1_hz.clamp(180.0, 1_400.0)
+        } else {
+            DEFAULT_TRACT_F1_HZ
+        };
+    }
+
+    /// Returns the currently configured vocal-tract first formant estimate `F1` in Hz.
+    #[must_use]
+    pub const fn tract_f1_hz(&self) -> f32 {
+        self.tract_f1_hz
+    }
+
+    /// Sets the epilarynx acoustic inertance multiplier (`0.1..=4.0`, default `1.0`).
+    ///
+    /// Combined internally with `anatomy.epilarynx_twang` and `anatomy.gas_density_g_cm3`
+    /// to strengthen rightward glottal flow skewing and upper-harmonic excitation when `F0 < F1`.
+    pub fn set_epilarynx_inertance(&mut self, inertance_scale: f32) {
+        self.epilarynx_inertance = if inertance_scale.is_finite() {
+            inertance_scale.clamp(0.1, 4.0)
+        } else {
+            1.0
+        };
+    }
+
+    /// Returns the currently configured epilarynx acoustic inertance multiplier.
+    #[must_use]
+    pub const fn epilarynx_inertance(&self) -> f32 {
+        self.epilarynx_inertance
     }
 
     /// Returns the current accumulated vocal-fold fatigue level in `[0.0, 1.0]`.
@@ -395,21 +477,24 @@ impl LfGlottis {
     }
 
     /// Updates cycle-level diplophonia (`F0/2`, `F0/3`), left/right vocal-fold asymmetry
-    /// bifurcations, ventricular collision occlusion, and chaotic gravel modulation on phase wrap.
+    /// bifurcations, `F0`–`F1` register-crossing bifurcations, ventricular collision occlusion,
+    /// and chaotic gravel modulation on phase wrap.
     fn update_cycle_modulation(
         &mut self,
         anatomy: &Anatomy,
         habits: &SpeakingHabits,
         eff_gravel: f32,
         vent_engage: f32,
+        reg_break: f32,
         rng: &mut Rng,
     ) {
         self.cycle_index = self.cycle_index.wrapping_add(1);
         let gravel = eff_gravel.clamp(0.0, 1.0);
         let sub = habits.subharmonic.clamp(0.0, 1.0);
         let asym = anatomy.asymmetry.clamp(0.0, 0.5);
+        let reg = reg_break.clamp(0.0, 1.0);
 
-        if gravel <= 1e-6 && sub <= 1e-6 && asym <= 1e-6 && vent_engage <= 1e-6 {
+        if gravel <= 1e-6 && sub <= 1e-6 && asym <= 1e-6 && vent_engage <= 1e-6 && reg <= 1e-6 {
             self.cycle_amp_mod = 1.0;
             self.cycle_rd_mod = 0.0;
             self.cycle_f0_mod = 1.0;
@@ -471,18 +556,42 @@ impl LfGlottis {
             0.0
         };
 
+        // Titze (2008) Fig. 6 F0–F1 register-crossing perturbation (voice crack / yodel transition).
+        let (reg_amp, reg_f0, reg_rd, reg_skew) = if reg > 1e-6 {
+            let bif_r = (3.55 + 0.38 * reg).clamp(3.55, 3.95);
+            self.register_chaos_state =
+                (bif_r * self.register_chaos_state * (1.0 - self.register_chaos_state))
+                    .clamp(0.02, 0.98);
+            let reg_bif = ((self.register_chaos_state - 0.58) * 2.0).clamp(-1.0, 1.0);
+            (
+                reg * (0.14 * sub2 + 0.12 * reg_bif),
+                reg * (0.045 * sub2 + 0.055 * reg_bif),
+                reg * (0.28 + 0.20 * reg_bif),
+                -reg * 0.07,
+            )
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
+
         self.cycle_amp_mod = (1.0
             + sub * 0.14 * sub_signal
             + gravel * 0.13 * rough
             + asym_amp
-            + vent_occlude)
+            + vent_occlude
+            + reg_amp)
             .clamp(0.62, 1.32);
-        self.cycle_f0_mod =
-            (1.0 + sub * 0.016 * sub_signal + gravel * 0.014 * rough + asym_f0).clamp(0.88, 1.14);
+        self.cycle_f0_mod = (1.0
+            + sub * 0.016 * sub_signal
+            + gravel * 0.014 * rough
+            + asym_f0
+            + reg_f0)
+            .clamp(0.86, 1.16);
         self.cycle_rd_mod =
-            (sub * 0.11 * (-sub_signal) + gravel * 0.18 * rough + asym_rd).clamp(-0.35, 0.55);
+            (sub * 0.11 * (-sub_signal) + gravel * 0.18 * rough + asym_rd + reg_rd)
+                .clamp(-0.35, 0.70);
         self.cycle_skew_mod =
-            (sub * 0.05 * sub_signal + gravel * 0.07 * rough + asym_skew).clamp(-0.14, 0.14);
+            (sub * 0.05 * sub_signal + gravel * 0.07 * rough + asym_skew + reg_skew)
+                .clamp(-0.14, 0.14);
     }
 
     /// Evaluates the primary glottal pulse (exact LF blended with wavetable bank or single table)
@@ -577,13 +686,53 @@ impl LfGlottis {
             (1.0, 1.0)
         };
 
-        let effective_f0 = (target_f0_hz
-            * jitter
-            * fry_f0_mod
-            * self.cycle_f0_mod
-            * tremor_f0_mod
-            * vib_f0_mod)
-            .clamp(45.0, 600.0);
+        let base_f0 = (target_f0_hz * jitter * fry_f0_mod * tremor_f0_mod * vib_f0_mod)
+            .clamp(45.0, 880.0);
+        let effective_f0 = (base_f0 * self.cycle_f0_mod).clamp(45.0, 880.0);
+
+        // Gas-density aerodynamic flow scaling (`1.0` for warm air; higher in helium, lower in SF₆).
+        let rho = if anatomy.gas_density_g_cm3.is_finite() {
+            anatomy.gas_density_g_cm3.clamp(0.000_05, 0.02)
+        } else {
+            RHO_AIR
+        };
+        let gas_flow_scale = (RHO_AIR / rho).sqrt().clamp(0.45, 2.2);
+        let aero_flow_factor = 0.75 + 0.25 * gas_flow_scale;
+        let aero_asp_factor = 0.70 + 0.30 * gas_flow_scale;
+
+        // Titze (2008) nonlinear source–filter coupling: epilaryngeal acoustic inertance
+        // `I_e ∝ ρ (1 + 1.8 * twang)`, supraglottal reactance sign flip across `F0 ≈ F1`,
+        // register-break destabilization, and above-F1 falsetto sinusoidal thinning.
+        let twang = anatomy.epilarynx_twang.clamp(0.0, 1.0);
+        let rho_rel = (rho / RHO_AIR).clamp(0.15, 5.5);
+        let inertance = (self.epilarynx_inertance * rho_rel * (1.0 + 1.8 * twang)).clamp(0.05, 8.0);
+        let ratio_f1 = base_f0 / self.tract_f1_hz.max(180.0);
+        let reactance = supraglottal_reactance(ratio_f1);
+        let reg_break = register_break_intensity(
+            base_f0,
+            self.tract_f1_hz,
+            twang,
+            habits.vocal_effort,
+        );
+        let above_f1 = ((ratio_f1 - 1.05) / 0.25).clamp(0.0, 1.0);
+
+        let (epi_rd_offset, epi_skew_mod, epi_beta, inert_energy_scale) = if reactance > 0.0 {
+            let inert_x = inertance * reactance;
+            let inert_delta = inert_x - 1.35;
+            (
+                -(0.11 * inert_delta).clamp(-0.18, 0.34),
+                -(0.032 * inert_delta).clamp(-0.07, 0.09),
+                (0.028 * (inert_x - 1.0).max(0.0)).clamp(0.0, 0.15),
+                (1.0 + 0.035 * inert_delta).clamp(0.92, 1.18),
+            )
+        } else {
+            (
+                0.55 * above_f1,
+                0.08 * above_f1,
+                (0.06 * reactance).clamp(-0.12, 0.0),
+                (1.0 - 0.12 * above_f1).clamp(0.84, 1.0),
+            )
+        };
 
         // Effective fatigue-augmented Rd, breathiness, gravel, and ventricular false-fold engagement.
         let eff_gravel = (habits.gravel + self.fatigue_level * 0.25).clamp(0.0, 1.0);
@@ -591,12 +740,15 @@ impl LfGlottis {
         let vent_engage = (((eff_gravel - 0.15).max(0.0) / 0.85)
             .max((effort - 0.70).max(0.0) / 0.30))
         .clamp(0.0, 1.0);
-        let rd = (habits.glottal_rd + self.cycle_rd_mod + self.fatigue_level * 0.45).clamp(0.3, 2.7);
-        self.lf_coeffs.update(rd, self.cycle_skew_mod);
+        let rd = (habits.glottal_rd + self.cycle_rd_mod + self.fatigue_level * 0.45 + epi_rd_offset)
+            .clamp(0.3, 2.7);
+        let total_skew = (self.cycle_skew_mod + epi_skew_mod).clamp(-0.14, 0.14);
+        self.lf_coeffs.update(rd, total_skew);
 
         // Two-way inertive source–tract coupling:
-        // Positive supraglottal back-pressure impedes early opening and skews/sharpens closing
-        // via a strictly monotonic C∞ diffeomorphism `phi_eff = phi - beta * phi * (1 - phi)`.
+        // Positive supraglottal back-pressure + epilarynx acoustic inertance impede early opening
+        // and skew/sharpen closing via the strictly monotonic diffeomorphism
+        // `phi_eff = phi - beta * phi * (1 - phi)` (monotonic for `|beta| < 1`).
         let pressure_pos = lung_pressure_pa.max(0.0);
         let p_supra = if supraglottal_pressure_pa.is_finite() {
             supraglottal_pressure_pa.clamp(-1_200.0, 1_200.0)
@@ -604,7 +756,7 @@ impl LfGlottis {
             0.0
         };
         let supra_ratio = (p_supra / pressure_pos.max(400.0)).clamp(-0.65, 0.65);
-        let inertive_beta = (supra_ratio * 0.35).clamp(-0.35, 0.35);
+        let inertive_beta = (supra_ratio * 0.35 + epi_beta).clamp(-0.45, 0.62);
 
         let phase_now = self.phase;
         let phase_eff = (phase_now - inertive_beta * phase_now * (1.0 - phase_now)).clamp(0.0, 1.0);
@@ -612,7 +764,15 @@ impl LfGlottis {
         // Dynamic effort combining habitual effort and instantaneous lung pressure for wavetable bank.
         let pressure_effort = ((pressure_pos - 350.0) / 1_100.0).clamp(0.0, 1.0);
         let dynamic_effort = (0.65 * effort + 0.35 * pressure_effort).clamp(0.0, 1.0);
-        let pulse = self.eval_primary_pulse(phase_eff, dynamic_effort);
+        let raw_pulse = self.eval_primary_pulse(phase_eff, dynamic_effort);
+        let pulse = if above_f1 > 1e-4 {
+            // Compliant supraglottal reactance above F1 thins the pulse toward head/falsetto sinusoid.
+            let sinus = 0.5 - 0.5 * (phase_eff * TAU).cos();
+            let thin = 0.36 * above_f1;
+            (raw_pulse * (1.0 - thin) + sinus * thin).clamp(0.0, 1.0)
+        } else {
+            raw_pulse
+        };
 
         // Dual-source avian syrinx: secondary phase accumulator at `effective_f0 * syrinx_ratio`.
         let syrinx_active = anatomy.syrinx_ratio.is_finite() && anatomy.syrinx_ratio > 0.05;
@@ -628,7 +788,14 @@ impl LfGlottis {
         self.phase += effective_f0 * dt;
         if self.phase >= 1.0 {
             self.phase -= self.phase.floor();
-            self.update_cycle_modulation(anatomy, habits, eff_gravel, vent_engage, rng);
+            self.update_cycle_modulation(
+                anatomy,
+                habits,
+                eff_gravel,
+                vent_engage,
+                reg_break,
+                rng,
+            );
         }
         if syrinx_active {
             let syrinx_f0 = (effective_f0 * anatomy.syrinx_ratio.clamp(0.05, 4.0)).clamp(35.0, 1_600.0);
@@ -638,16 +805,6 @@ impl LfGlottis {
         }
         self.fry_phase = (self.fry_phase + (target_f0_hz.max(0.0) * 0.5) * dt).fract();
 
-        // Gas-density aerodynamic flow scaling (`1.0` for warm air; higher in helium, lower in SF₆).
-        let rho = if anatomy.gas_density_g_cm3.is_finite() {
-            anatomy.gas_density_g_cm3.clamp(0.000_05, 0.02)
-        } else {
-            RHO_AIR
-        };
-        let gas_flow_scale = (RHO_AIR / rho).sqrt().clamp(0.45, 2.2);
-        let aero_flow_factor = 0.75 + 0.25 * gas_flow_scale;
-        let aero_asp_factor = 0.70 + 0.30 * gas_flow_scale;
-
         // Effective transglottal pressure modulated by supraglottal back-pressure / rarefaction.
         let effective_delta_p =
             (pressure_pos - p_supra * 0.45).clamp(pressure_pos * 0.25, pressure_pos * 1.45);
@@ -655,6 +812,7 @@ impl LfGlottis {
         let peak_flow = (420.0
             * pressure_norm
             * aero_flow_factor
+            * inert_energy_scale
             * shimmer
             * fry_amp_mod
             * self.cycle_amp_mod
@@ -1365,6 +1523,138 @@ mod tests {
             g_asym.fatigue_level() > 0.04,
             "sustained loud phonation should build fatigue: {:.4}",
             g_asym.fatigue_level()
+        );
+    }
+
+    #[test]
+    fn titze_epilarynx_inertance_increases_negative_flow_derivative_and_hf_energy() {
+        let mut base = SpeakerProfile::neutral_male();
+        base.habits.jitter_amount = 0.0;
+        base.habits.shimmer_amount = 0.0;
+        base.habits.gravel = 0.0;
+        base.habits.subharmonic = 0.0;
+        base.habits.breathiness = 0.0;
+        base.habits.fry_tendency = 0.0;
+
+        let mut low_prof = base.clone();
+        low_prof.anatomy.epilarynx_twang = 0.0;
+        let mut high_prof = base;
+        high_prof.anatomy.epilarynx_twang = 0.9;
+
+        let dt = 1.0 / 44_100.0;
+        let ctrl = GlottalControl {
+            target_f0_hz: 120.0,
+            lung_pressure_pa: 950.0,
+            voicing: 1.0,
+            phrase_end_factor: 0.0,
+            supraglottal_pressure_pa: 0.0,
+        };
+
+        let measure = |prof: &SpeakerProfile, inert_scale: f32| -> (f32, f32) {
+            let mut g = LfGlottis::new();
+            g.set_tract_f1_hz(550.0);
+            g.set_epilarynx_inertance(inert_scale);
+            let mut rng = Rng::new(73);
+            let mut prev = 0.0_f32;
+            let mut max_neg_du = 0.0_f32;
+            let mut du_sq_sum = 0.0_f64;
+            let warmup = 2_205;
+            let count = 8_820;
+            for i in 0..(warmup + count) {
+                let out = g.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
+                assert!(out.excitation.is_finite());
+                if i > warmup {
+                    let du = (out.volume_velocity_cm3_s - prev) / dt;
+                    if du < 0.0 {
+                        max_neg_du = max_neg_du.max(-du);
+                    }
+                    du_sq_sum += f64::from(du) * f64::from(du);
+                }
+                prev = out.volume_velocity_cm3_s;
+            }
+            let rms_du = (du_sq_sum / f64::from(count as u32)).sqrt() as f32;
+            (max_neg_du, rms_du)
+        };
+
+        let (low_mfdr, low_hf) = measure(&low_prof, 0.3);
+        let (high_mfdr, high_hf) = measure(&high_prof, 2.5);
+        assert!(
+            high_mfdr > low_mfdr * 1.20,
+            "higher epilarynx inertance should sharpen negative flow derivative (MFDR): low={low_mfdr:.1}, high={high_mfdr:.1}"
+        );
+        assert!(
+            high_hf > low_hf * 1.15,
+            "higher epilarynx inertance should boost high-frequency excitation energy: low={low_hf:.1}, high={high_hf:.1}"
+        );
+    }
+
+    #[test]
+    fn titze_f0_f1_crossing_triggers_register_break_and_above_f1_thinning() {
+        let mut profile = SpeakerProfile::neutral_female();
+        profile.habits.jitter_amount = 0.0;
+        profile.habits.shimmer_amount = 0.0;
+        profile.habits.gravel = 0.0;
+        profile.habits.subharmonic = 0.0;
+        profile.habits.breathiness = 0.0;
+        profile.habits.fry_tendency = 0.0;
+        profile.habits.vocal_effort = 0.65;
+        profile.anatomy.epilarynx_twang = 0.10;
+
+        let sample_rate = 44_100.0_f32;
+        let dt = 1.0 / sample_rate;
+        let f1_hz = 380.0_f32;
+
+        let run_at_f0 = |f0_hz: f32| -> (f32, f32) {
+            let mut g = LfGlottis::new();
+            g.set_tract_f1_hz(f1_hz);
+            let mut rng = Rng::new(91);
+            let ctrl = GlottalControl {
+                target_f0_hz: f0_hz,
+                lung_pressure_pa: 950.0,
+                voicing: 1.0,
+                phrase_end_factor: 0.0,
+                supraglottal_pressure_pa: 0.0,
+            };
+            let warmup = 2_205;
+            let len = 13_230;
+            let mut flows = Vec::with_capacity(len);
+            let mut amp_mods = Vec::new();
+            let mut last_c = 0;
+            for i in 0..(warmup + len) {
+                let out = g.step(ctrl, &profile.anatomy, &profile.habits, &mut rng, dt);
+                assert!(out.excitation.is_finite());
+                assert!(out.volume_velocity_cm3_s.is_finite());
+                assert!(out.excitation.abs() <= 2.5 + 1e-5);
+                if i >= warmup {
+                    flows.push(out.volume_velocity_cm3_s);
+                    if g.cycle_index != last_c {
+                        last_c = g.cycle_index;
+                        amp_mods.push(g.cycle_amp_mod);
+                    }
+                }
+            }
+            let lo = amp_mods.iter().copied().fold(f32::INFINITY, f32::min);
+            let hi = amp_mods.iter().copied().fold(0.0_f32, f32::max);
+            let h1 = dft_magnitude(&flows, f0_hz, sample_rate).max(1e-4);
+            let h3 = dft_magnitude(&flows, f0_hz * 3.0, sample_rate);
+            (hi - lo, h3 / h1)
+        };
+
+        let (spread_below, h3_h1_below) = run_at_f0(210.0);
+        let (spread_cross, _) = run_at_f0(380.0);
+        let (_, h3_h1_above) = run_at_f0(490.0);
+
+        assert!(
+            spread_below < 1e-4,
+            "normal modal speech below F1 must remain completely clean: spread={spread_below}"
+        );
+        assert!(
+            spread_cross > 0.08,
+            "crossing F0 == F1 should induce measurable register-break bifurcation: spread={spread_cross:.4}"
+        );
+        assert!(
+            h3_h1_above < h3_h1_below * 0.70,
+            "above-F1 compliant load should sinusoidally thin upper harmonics (H3/H1): below={h3_h1_below:.4}, above={h3_h1_above:.4}"
         );
     }
 }

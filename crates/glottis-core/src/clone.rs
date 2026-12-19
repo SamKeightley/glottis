@@ -826,9 +826,407 @@ fn extract_wavetable_from_voiced_slice(
     finalize_glottal_wavetable(&mut accum, cycle_count)
 }
 
-/// Runs 12th-order LPC inverse filtering and 18 Hz leaky integration on a voiced frame,
-/// returning `(residual, integrated_flow)` with negative-going GCI polarity.
-fn inverse_filter_glottal_frame(frame: &[f32], sr: f32) -> Option<(Vec<f64>, Vec<f64>)> {
+/// Constructs the Attenuated Main Excitation (AME) weighting function `w(n)` for
+/// Quasi-Closed-Phase Weighted Linear Prediction (QCP-WLP; Airaksinen et al., IEEE/ACM TASLP 2014).
+///
+/// Around each glottal closure instant (`gci_positions`), the main excitation interval spanning
+/// `[gci - pq_ratio * period, gci + (dq_ratio - pq_ratio) * period]` is attenuated down to
+/// `d_min` (typically `0.001`), while the quasi-closed phase retains full weight `1.0`. Smooth
+/// 3-sample raised-cosine ramps transition cleanly at interval boundaries to suppress Gibbs ringing.
+#[must_use]
+pub fn build_ame_weights(
+    frame_len: usize,
+    gci_positions: &[usize],
+    period_samples: f32,
+    dq_ratio: f32,
+    pq_ratio: f32,
+    d_min: f32,
+) -> Vec<f32> {
+    let mut weights = vec![1.0_f32; frame_len];
+    if frame_len == 0
+        || gci_positions.is_empty()
+        || !period_samples.is_finite()
+        || period_samples < 4.0
+    {
+        return weights;
+    }
+
+    let dq = if dq_ratio.is_finite() {
+        dq_ratio.clamp(0.05, 0.90)
+    } else {
+        0.40
+    };
+    let pq = if pq_ratio.is_finite() {
+        pq_ratio.clamp(0.0, 0.45)
+    } else {
+        0.08
+    };
+    let floor_w = if d_min.is_finite() {
+        d_min.clamp(1e-6, 1.0)
+    } else {
+        0.001
+    };
+
+    let dq_len = (dq * period_samples).max(1.0);
+    let pq_len = pq * period_samples;
+    let ramp = 3.0_f32.min((dq_len * 0.45).max(1.0));
+    let pi_f32 = std::f32::consts::PI;
+
+    for &gci in gci_positions {
+        let g = gci as f32;
+        let t_start = g - pq_len;
+        let t_end = t_start + dq_len;
+        let lo_bound = (t_start - ramp).floor().max(0.0) as usize;
+        let hi_bound = ((t_end + ramp).ceil().max(0.0) as usize).min(frame_len - 1);
+        if lo_bound > hi_bound {
+            continue;
+        }
+
+        for (idx, slot) in weights
+            .iter_mut()
+            .enumerate()
+            .take(hi_bound + 1)
+            .skip(lo_bound)
+        {
+            let pos = idx as f32;
+            let w_val = if pos >= t_start && pos <= t_end {
+                floor_w
+            } else if pos < t_start {
+                let u = ((t_start - pos) / ramp).clamp(0.0, 1.0);
+                let cosine = f32::midpoint(1.0, -(pi_f32 * u).cos());
+                floor_w + (1.0 - floor_w) * cosine
+            } else {
+                let u = ((pos - t_end) / ramp).clamp(0.0, 1.0);
+                let cosine = f32::midpoint(1.0, -(pi_f32 * u).cos());
+                floor_w + (1.0 - floor_w) * cosine
+            };
+            *slot = slot.min(w_val);
+        }
+    }
+
+    weights
+}
+
+/// Solves the Weighted Linear Prediction (QCP-WLP) normal equations for an all-pole vocal-tract
+/// inverse filter `A(z) = 1 + sum_{k=1..=order} a[k] z^{-k}`, returning `a` of length `order + 1`
+/// with `a[0] = 1.0`.
+///
+/// Uses safe `f64` Cholesky factorization with tiny Tikhonov ridge regularization
+/// (`1e-6 * diag_mean`) for guaranteed positive definiteness, followed by a Schur–Cohn step-down
+/// reflection-coefficient stability check (`|k_m| < 0.995`). Returns `None` if the input is
+/// degenerate, ill-conditioned, or yields poles too close to (or outside) the unit circle.
+#[must_use]
+pub fn compute_qcp_lpc_coeffs(
+    windowed: &[f32],
+    weights: &[f32],
+    order: usize,
+) -> Option<Vec<f32>> {
+    let n = windowed.len();
+    if order == 0 || order > 32 || n <= order + 2 || weights.len() != n {
+        return None;
+    }
+    if !windowed.iter().all(|s| s.is_finite()) || !weights.iter().all(|w| w.is_finite()) {
+        return None;
+    }
+
+    // Build symmetric positive semi-definite weighted covariance matrix R (order x order)
+    // and right-hand side vector r (order).
+    let mut mat = vec![0.0_f64; order * order];
+    let mut rhs = vec![0.0_f64; order];
+
+    for idx in order..n {
+        let w = f64::from(weights[idx]).max(0.0);
+        if w <= 0.0 {
+            continue;
+        }
+        let s_n = f64::from(windowed[idx]);
+        for row in 0..order {
+            let s_j = f64::from(windowed[idx - (row + 1)]);
+            let ws_j = w * s_j;
+            rhs[row] -= ws_j * s_n;
+            let row_off = row * order;
+            for col in row..order {
+                let s_k = f64::from(windowed[idx - (col + 1)]);
+                mat[row_off + col] += ws_j * s_k;
+            }
+        }
+    }
+
+    // Mirror upper triangle to lower triangle and compute diagonal mean energy.
+    let mut diag_sum = 0.0_f64;
+    for row in 0..order {
+        diag_sum += mat[row * order + row];
+        for col in (row + 1)..order {
+            mat[col * order + row] = mat[row * order + col];
+        }
+    }
+    let diag_mean = diag_sum / (order as f64);
+    if !diag_mean.is_finite() || diag_mean <= 1e-12 {
+        return None;
+    }
+
+    // Tiny Tikhonov ridge regularization ensures strict positive definiteness.
+    let ridge = 1e-6 * diag_mean;
+    for diag in 0..order {
+        mat[diag * order + diag] += ridge;
+    }
+
+    // Cholesky factorization: mat = L * L^T.
+    let mut lower = vec![0.0_f64; order * order];
+    let min_pivot = 1e-15 * diag_mean;
+    for row in 0..order {
+        let row_off = row * order;
+        for col in 0..=row {
+            let col_off = col * order;
+            let mut sum = mat[row_off + col];
+            for k in 0..col {
+                sum -= lower[row_off + k] * lower[col_off + k];
+            }
+            if row == col {
+                if !sum.is_finite() || sum <= min_pivot {
+                    return None;
+                }
+                lower[row_off + row] = sum.sqrt();
+            } else {
+                lower[row_off + col] = sum / lower[col_off + col];
+            }
+        }
+    }
+
+    // Forward substitution: L * y = rhs.
+    let mut y = vec![0.0_f64; order];
+    for row in 0..order {
+        let row_off = row * order;
+        let mut sum = rhs[row];
+        for col in 0..row {
+            sum -= lower[row_off + col] * y[col];
+        }
+        y[row] = sum / lower[row_off + row];
+    }
+
+    // Backward substitution: L^T * a = y.
+    let mut a = vec![0.0_f64; order];
+    for row in (0..order).rev() {
+        let mut sum = y[row];
+        for col in (row + 1)..order {
+            sum -= lower[col * order + row] * a[col];
+        }
+        let val = sum / lower[row * order + row];
+        if !val.is_finite() {
+            return None;
+        }
+        a[row] = val;
+    }
+
+    if !is_lpc_polynomial_stable(&a, 0.995) {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(order + 1);
+    out.push(1.0_f32);
+    for coeff in a {
+        out.push(coeff as f32);
+    }
+    Some(out)
+}
+
+/// Checks pole stability of `A(z) = 1 + sum_{k=1..=p} a[k-1] z^{-k}` via Schur–Cohn step-down
+/// recursion, returning `true` iff every reflection coefficient satisfies `|k_m| < max_refl`.
+fn is_lpc_polynomial_stable(a: &[f64], max_refl: f64) -> bool {
+    let order = a.len();
+    let mut cur = a.to_vec();
+    let mut next = vec![0.0_f64; order];
+    for deg in (1..=order).rev() {
+        let refl = cur[deg - 1];
+        if !refl.is_finite() || refl.abs() >= max_refl {
+            return false;
+        }
+        let denom = 1.0 - refl * refl;
+        if denom <= 1e-6 {
+            return false;
+        }
+        for j in 0..(deg - 1) {
+            next[j] = (cur[j] - refl * cur[deg - 2 - j]) / denom;
+        }
+        cur[..(deg - 1)].copy_from_slice(&next[..(deg - 1)]);
+    }
+    true
+}
+
+/// Detects pitch-spaced negative glottal closure instant (GCI) peaks in `residual[start_idx..]`.
+fn detect_frame_gci_positions(
+    residual: &[f64],
+    start_idx: usize,
+    period_samples: f32,
+) -> Vec<usize> {
+    let n = residual.len();
+    if n <= start_idx + 2 || !period_samples.is_finite() || period_samples < 8.0 {
+        return Vec::new();
+    }
+
+    // Anchor on the strongest negative excitation peak in the valid interior.
+    let mut anchor = start_idx;
+    let mut min_val = residual[start_idx];
+    for (idx, &val) in residual.iter().enumerate().skip(start_idx + 1) {
+        if val < min_val {
+            min_val = val;
+            anchor = idx;
+        }
+    }
+
+    let period = f64::from(period_samples);
+    let search_rad = ((0.22 * period).round() as usize).max(2);
+    let mut gcis = vec![anchor];
+
+    // Walk backward by integer pitch periods.
+    let mut pred = (anchor as f64) - period;
+    while pred >= (start_idx as f64) {
+        let center = pred.round() as usize;
+        let lo = center.saturating_sub(search_rad).max(start_idx);
+        let hi = (center + search_rad).min(n - 1);
+        let mut best_i = lo;
+        let mut best_v = residual[lo];
+        for (idx, &val) in residual.iter().enumerate().take(hi + 1).skip(lo + 1) {
+            if val < best_v {
+                best_v = val;
+                best_i = idx;
+            }
+        }
+        gcis.push(best_i);
+        pred = (best_i as f64) - period;
+    }
+
+    // Walk forward by integer pitch periods.
+    let mut pred_fwd = (anchor as f64) + period;
+    while pred_fwd < (n as f64) {
+        let center = pred_fwd.round() as usize;
+        let lo = center.saturating_sub(search_rad).max(start_idx);
+        let hi = (center + search_rad).min(n - 1);
+        let mut best_i = lo;
+        let mut best_v = residual[lo];
+        for (idx, &val) in residual.iter().enumerate().take(hi + 1).skip(lo + 1) {
+            if val < best_v {
+                best_v = val;
+                best_i = idx;
+            }
+        }
+        gcis.push(best_i);
+        pred_fwd = (best_i as f64) + period;
+    }
+
+    gcis.sort_unstable();
+    let min_gap = ((0.45 * period).round() as usize).max(2);
+    let mut deduped: Vec<usize> = Vec::with_capacity(gcis.len());
+    for g in gcis {
+        if let Some(&prev) = deduped.last()
+            && g.saturating_sub(prev) < min_gap
+        {
+            if residual[g] < residual[prev]
+                && let Some(last) = deduped.last_mut()
+            {
+                *last = g;
+            }
+            continue;
+        }
+        deduped.push(g);
+    }
+    deduped
+}
+
+/// Applies FIR inverse filter `A(z)` to `centered`, normalizes negative GCI polarity,
+/// and applies an 18 Hz leaky integrator to recover glottal volume velocity.
+fn run_inverse_filter_and_integrate(
+    centered: &[f64],
+    a: &[f64],
+    sr: f32,
+) -> (Vec<f64>, Vec<f64>) {
+    let frame_len = centered.len();
+    let order = a.len().saturating_sub(1);
+    let mut residual = vec![0.0_f64; frame_len];
+    for i in order..frame_len {
+        let mut acc = centered[i];
+        for k in 1..=order {
+            acc += a[k] * centered[i - k];
+        }
+        residual[i] = acc;
+    }
+
+    // Normalize polarity so the sharpest glottal closure instant (GCI) is negative.
+    let mut res_min = 0.0_f64;
+    let mut res_max = 0.0_f64;
+    for &r in &residual[order..] {
+        res_min = res_min.min(r);
+        res_max = res_max.max(r);
+    }
+    if res_max > res_min.abs() * 1.2 {
+        for r in &mut residual[order..] {
+            *r = -*r;
+        }
+    }
+
+    // Sample-rate-calibrated leaky integration (~18 Hz corner) preserves open-phase shape.
+    let leak = (-TAU * 18.0 / f64::from(sr)).exp().clamp(0.94, 0.995);
+    let mut flow = vec![0.0_f64; frame_len];
+    let mut state = 0.0_f64;
+    for i in order..frame_len {
+        state = leak * state + residual[i];
+        flow[i] = state;
+    }
+
+    (residual, flow)
+}
+
+/// Evaluates normalized closed-phase formant ripple energy of an inverse-filtered glottal flow
+/// over quasi-closed-phase samples (`weights[i] > 0.85`). Lower values indicate cleaner vocal-tract
+/// pole cancellation.
+fn closed_phase_ripple_score(flow: &[f64], weights: &[f32], start_idx: usize) -> f64 {
+    let n = flow.len();
+    if n <= start_idx + 4 || weights.len() != n {
+        return f64::INFINITY;
+    }
+
+    let valid = &flow[start_idx..];
+    let mean = valid.iter().sum::<f64>() / (valid.len() as f64);
+    let var = valid
+        .iter()
+        .map(|&x| {
+            let d = x - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / (valid.len() as f64);
+    if !var.is_finite() || var <= 1e-18 {
+        return f64::INFINITY;
+    }
+
+    let mut d1_sum = 0.0_f64;
+    let mut d2_sum = 0.0_f64;
+    let mut count = 0_usize;
+    for i in (start_idx + 2)..n {
+        if weights[i] > 0.85 {
+            let d1 = flow[i] - flow[i - 1];
+            let d2 = flow[i] - 2.0 * flow[i - 1] + flow[i - 2];
+            d1_sum += d1 * d1;
+            d2_sum += d2 * d2;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return f64::INFINITY;
+    }
+
+    let inv_c = 1.0 / (count as f64);
+    (0.5 * d1_sum * inv_c + 0.5 * d2_sum * inv_c) / var
+}
+
+/// Runs 12th-order QCP-WLP inverse filtering (with graceful autocorrelation LPC fallback) and
+/// 18 Hz leaky integration on a voiced frame, returning `(residual, integrated_flow)` with
+/// negative-going GCI polarity.
+fn inverse_filter_glottal_frame(
+    frame: &[f32],
+    sr: f32,
+    local_f0: f32,
+) -> Option<(Vec<f64>, Vec<f64>)> {
     const LPC_ORDER: usize = 12;
 
     let frame_len = frame.len();
@@ -839,6 +1237,7 @@ fn inverse_filter_glottal_frame(frame: &[f32], sr: f32) -> Option<(Vec<f64>, Vec
     let mean = frame.iter().map(|&s| f64::from(s)).sum::<f64>() / (frame_len as f64);
     let centered: Vec<f64> = frame.iter().map(|&s| f64::from(s) - mean).collect();
     let n_minus_1 = ((frame_len - 1).max(1)) as f64;
+    let mut pre_f32 = vec![0.0_f32; frame_len];
     let mut windowed = vec![0.0_f64; frame_len];
     for i in 0..frame_len {
         let pre = if i == 0 {
@@ -846,43 +1245,34 @@ fn inverse_filter_glottal_frame(frame: &[f32], sr: f32) -> Option<(Vec<f64>, Vec
         } else {
             centered[i] - 0.97 * centered[i - 1]
         };
+        pre_f32[i] = pre as f32;
         let win = 0.54 - 0.46 * (TAU * (i as f64) / n_minus_1).cos();
         windowed[i] = pre * win;
     }
-    let a = compute_lpc_coeffs(&windowed, LPC_ORDER)?;
+    let a_std = compute_lpc_coeffs(&windowed, LPC_ORDER)?;
+    let (std_residual, std_flow) =
+        run_inverse_filter_and_integrate(&centered, &a_std[..=LPC_ORDER], sr);
 
-    let mut residual = vec![0.0_f64; frame_len];
-    for i in LPC_ORDER..frame_len {
-        let mut acc = centered[i];
-        for k in 1..=LPC_ORDER {
-            acc += a[k] * centered[i - k];
+    // Attempt QCP-WLP vocal-tract estimation using AME weights centered on local GCIs.
+    if local_f0.is_finite() && local_f0 > 40.0 {
+        let period = sr / local_f0;
+        let gcis = detect_frame_gci_positions(&std_residual, LPC_ORDER, period);
+        if !gcis.is_empty() {
+            let weights = build_ame_weights(frame_len, &gcis, period, 0.40, 0.08, 0.001);
+            if let Some(a_qcp_f32) = compute_qcp_lpc_coeffs(&pre_f32, &weights, LPC_ORDER) {
+                let a_qcp: Vec<f64> = a_qcp_f32.iter().map(|&v| f64::from(v)).collect();
+                let (qcp_residual, qcp_flow) =
+                    run_inverse_filter_and_integrate(&centered, &a_qcp, sr);
+                let std_ripple = closed_phase_ripple_score(&std_flow, &weights, LPC_ORDER);
+                let qcp_ripple = closed_phase_ripple_score(&qcp_flow, &weights, LPC_ORDER);
+                if qcp_ripple.is_finite() && qcp_ripple <= std_ripple {
+                    return Some((qcp_residual, qcp_flow));
+                }
+            }
         }
-        residual[i] = acc;
     }
 
-    // Normalize polarity so the sharpest glottal closure instant (GCI) is negative.
-    let mut res_min = 0.0_f64;
-    let mut res_max = 0.0_f64;
-    for &r in &residual[LPC_ORDER..] {
-        res_min = res_min.min(r);
-        res_max = res_max.max(r);
-    }
-    if res_max > res_min.abs() * 1.2 {
-        for r in &mut residual[LPC_ORDER..] {
-            *r = -*r;
-        }
-    }
-
-    // Sample-rate-calibrated leaky integration (~18 Hz corner) preserves open-phase shape.
-    let leak = (-TAU * 18.0 / f64::from(sr)).exp().clamp(0.94, 0.995);
-    let mut flow = vec![0.0_f64; frame_len];
-    let mut state = 0.0_f64;
-    for i in LPC_ORDER..frame_len {
-        state = leak * state + residual[i];
-        flow[i] = state;
-    }
-
-    Some((residual, flow))
+    Some((std_residual, std_flow))
 }
 
 /// Inverse-filters a single voiced frame via 12th-order LPC, integrates the residual, and
@@ -904,7 +1294,7 @@ fn accumulate_frame_glottal_cycles(
         return 0;
     }
 
-    let Some((residual, flow)) = inverse_filter_glottal_frame(frame, sr) else {
+    let Some((residual, flow)) = inverse_filter_glottal_frame(frame, sr, local_f0) else {
         return 0;
     };
 
@@ -1313,6 +1703,87 @@ pub(crate) fn estimate_pitch_yin(frame: &[f32], sr: f32, min_f0: f32, max_f0: f3
 /// (such as `F1`/`F2` in `/a/` and `/u/`) are resolved cleanly without merging.
 pub(crate) fn estimate_formants_lpc(frame: &[f32], sr: f32) -> Option<[f32; 3]> {
     estimate_formants_lpc_with_order(frame, sr, 14, 220.0)
+}
+
+/// Estimates `[F1, F2, F3]` in Hz using Quasi-Closed-Phase Weighted Linear Prediction
+/// (`QCP-WLP`) when a valid fundamental frequency `f0_hz` is available, automatically falling back
+/// to stabilized autocorrelation LPC if QCP fails stability checks or yields incomplete formants.
+pub(crate) fn estimate_formants_qcp(
+    frame: &[f32],
+    sr: f32,
+    f0_hz: Option<f32>,
+    order: usize,
+    min_f1_hz: f32,
+) -> Option<[f32; 3]> {
+    const MAX_ORDER: usize = 16;
+    let order = order.clamp(6, MAX_ORDER);
+    let n = frame.len();
+    if n <= order + 4 {
+        return None;
+    }
+
+    if let Some(f0) = f0_hz
+        && f0.is_finite()
+        && (50.0..=500.0).contains(&f0)
+    {
+        let mean = frame.iter().map(|&s| f64::from(s)).sum::<f64>() / (n as f64);
+        let centered: Vec<f64> = frame.iter().map(|&s| f64::from(s) - mean).collect();
+        let n_minus_1 = (n - 1) as f64;
+        let pre_emphasis = 0.97_f64;
+        let shelf_pole = (-TAU * 1050.0 / f64::from(sr)).exp().clamp(0.0, 0.85);
+
+        let mut pre_flat = vec![0.0_f32; n];
+        let mut windowed = vec![0.0_f64; n];
+        let mut prev_cur = 0.0_f64;
+        let mut prev_shelf = 0.0_f64;
+        let mut prev_pre_in = 0.0_f64;
+        for i in 0..n {
+            let cur = centered[i];
+            let shelf = if i == 0 {
+                cur
+            } else {
+                cur - 0.98 * prev_cur + shelf_pole * prev_shelf
+            };
+            let pre = if i == 0 {
+                shelf
+            } else {
+                shelf - pre_emphasis * prev_pre_in
+            };
+            prev_cur = cur;
+            prev_shelf = shelf;
+            prev_pre_in = shelf;
+            pre_flat[i] = pre as f32;
+            let win = 0.54 - 0.46 * (TAU * (i as f64) / n_minus_1).cos();
+            windowed[i] = pre * win;
+        }
+
+        if let Some(a_init) = compute_lpc_coeffs(&windowed, order) {
+            let (init_res, _) =
+                run_inverse_filter_and_integrate(&centered, &a_init[..=order], sr);
+            let period = sr / f0;
+            let gcis = detect_frame_gci_positions(&init_res, order, period);
+            if !gcis.is_empty() {
+                let weights = build_ame_weights(n, &gcis, period, 0.38, 0.08, 0.002);
+                if let Some(a_qcp) = compute_qcp_lpc_coeffs(&pre_flat, &weights, order) {
+                    let coeffs_f64: Vec<f64> =
+                        a_qcp[1..=order].iter().map(|&c| f64::from(c)).collect();
+                    let mut roots = [(0.0_f64, 0.0_f64); MAX_ORDER];
+                    find_monic_roots(&coeffs_f64, &mut roots[..order]);
+                    if let Some(formants) =
+                        select_formants_from_roots(&roots[..order], sr, min_f1_hz)
+                    {
+                        return Some(formants);
+                    }
+                }
+            }
+        }
+    }
+
+    if order == 14 && (min_f1_hz - 220.0).abs() < 1e-3 {
+        estimate_formants_lpc(frame, sr)
+    } else {
+        estimate_formants_lpc_with_order(frame, sr, order, min_f1_hz)
+    }
 }
 
 /// Estimates `[F1, F2, F3]` in Hz via `order`-th-order autocorrelation LPC (`order <= 16`),
@@ -1746,5 +2217,183 @@ mod tests {
                 "expected non-flat pulse in effort tier {tier_idx}"
             );
         }
+    }
+
+    #[test]
+    fn build_ame_weights_attenuates_gci_and_preserves_quasi_closed_phase() {
+        let period = 80.0_f32;
+        let gcis = [60_usize, 140, 220];
+        let d_min = 0.001_f32;
+        let weights = build_ame_weights(300, &gcis, period, 0.40, 0.08, d_min);
+        assert_eq!(weights.len(), 300);
+        assert!(weights.iter().all(|w| w.is_finite() && (d_min..=1.0).contains(w)));
+
+        // Every GCI sample must be attenuated right down to `d_min`.
+        for &g in &gcis {
+            assert!(
+                (weights[g] - d_min).abs() < 1e-5,
+                "expected weight ~{d_min} at GCI {g}, got {}",
+                weights[g]
+            );
+        }
+
+        // Midpoint of quasi-closed phase (~0.68 * period after GCI) must be 1.0.
+        for &g in &[60_usize, 140] {
+            let closed_idx = g + 54;
+            assert!(
+                (weights[closed_idx] - 1.0).abs() < 1e-5,
+                "expected weight 1.0 in quasi-closed phase at {closed_idx}, got {}",
+                weights[closed_idx]
+            );
+        }
+
+        // Smooth boundary ramps avoid single-sample hard jumps.
+        let ramp_sample = weights[52]; // Just before 60 - 0.08*80 = 53.6
+        assert!(
+            ramp_sample > d_min && ramp_sample < 1.0,
+            "expected smooth cosine ramp sample in ({d_min}, 1.0), got {ramp_sample}"
+        );
+
+        // Edge cases: empty GCIs or degenerate period yield uniform 1.0 weights.
+        assert_eq!(build_ame_weights(16, &[], period, 0.4, 0.08, d_min), vec![1.0; 16]);
+        assert_eq!(build_ame_weights(0, &gcis, period, 0.4, 0.08, d_min), Vec::<f32>::new());
+    }
+
+    /// Synthesizes a clean deterministic `LfGlottis` flow-derivative pulse train of length `n`
+    /// at `f0_hz` / `sr_hz`.
+    fn synthesize_clean_lf_derivative(n: usize, f0_hz: f64, sr_hz: f64) -> Vec<f64> {
+        use crate::glottis::GlottalControl;
+        use crate::lf_glottis::LfGlottis;
+
+        let mut profile = SpeakerProfile::neutral_male();
+        profile.habits.jitter_amount = 0.0;
+        profile.habits.shimmer_amount = 0.0;
+        profile.habits.breathiness = 0.0;
+        profile.habits.fry_tendency = 0.0;
+        profile.habits.gravel = 0.0;
+        profile.habits.subharmonic = 0.0;
+        profile.habits.glottal_rd = 0.85;
+        profile.anatomy.glottal_rest_area_cm2 = 0.0;
+
+        let mut lf = LfGlottis::new();
+        let mut rng = Rng::new(42);
+        let dt = (1.0 / sr_hz) as f32;
+        let mut flow = vec![0.0_f64; n];
+        for slot in &mut flow {
+            let out = lf.step(
+                GlottalControl {
+                    target_f0_hz: f0_hz as f32,
+                    lung_pressure_pa: 900.0,
+                    voicing: 1.0,
+                    phrase_end_factor: 0.0,
+                    supraglottal_pressure_pa: 0.0,
+                },
+                &profile.anatomy,
+                &profile.habits,
+                &mut rng,
+                dt,
+            );
+            *slot = f64::from(out.volume_velocity_cm3_s);
+        }
+        let mut exc = vec![0.0_f64; n];
+        for i in 1..n {
+            exc[i] = flow[i] - flow[i - 1];
+        }
+        exc
+    }
+
+    #[test]
+    fn qcp_lpc_recovers_synthetic_formants_accurately_and_handles_degenerate_input() {
+        // High-F0 (185 Hz) LF glottal derivative exciting a 4-pole vocal-tract resonator
+        // (F1 = 580 Hz, B1 = 75 Hz; F2 = 1720 Hz, B2 = 105 Hz).
+        let sr = 11_025.0_f64;
+        let f0 = 185.0_f64;
+        let period = sr / f0;
+        let n = 640_usize;
+
+        let (f1_true, b1_true) = (580.0_f64, 75.0_f64);
+        let (f2_true, b2_true) = (1720.0_f64, 105.0_f64);
+        let r1 = (-PI * b1_true / sr).exp();
+        let r2 = (-PI * b2_true / sr).exp();
+        let c1 = -2.0 * r1 * (TAU * f1_true / sr).cos();
+        let c2 = r1 * r1;
+        let d1 = -2.0 * r2 * (TAU * f2_true / sr).cos();
+        let d2 = r2 * r2;
+        let a_true = [1.0, c1 + d1, c2 + c1 * d1 + d2, c1 * d2 + c2 * d1, c2 * d2];
+
+        let exc = synthesize_clean_lf_derivative(n, f0, sr);
+        let mut speech = vec![0.0_f64; n];
+        for i in 0..n {
+            let mut y = exc[i];
+            for lag in 1..=4 {
+                if i >= lag {
+                    y -= a_true[lag] * speech[i - lag];
+                }
+            }
+            speech[i] = y;
+        }
+        let mut pre = vec![0.0_f64; n];
+        for i in 1..n {
+            pre[i] = speech[i] - 0.97 * speech[i - 1];
+        }
+
+        let skip = 140_usize;
+        let seg_f64 = &pre[skip..];
+        let seg_f32: Vec<f32> = seg_f64.iter().map(|&v| v as f32).collect();
+        let seg_gcis = detect_frame_gci_positions(&exc[skip..], 4, period as f32);
+        assert!(seg_gcis.len() >= 4, "expected multiple GCIs in synthetic LF train");
+
+        let weights = build_ame_weights(seg_f32.len(), &seg_gcis, period as f32, 0.40, 0.08, 0.001);
+        let qcp_a = compute_qcp_lpc_coeffs(&seg_f32, &weights, 4)
+            .expect("expected stable 4th-order QCP-WLP solution");
+        assert_eq!(qcp_a.len(), 5);
+        assert!((qcp_a[0] - 1.0).abs() < 1e-6);
+
+        let m = seg_f64.len();
+        let windowed: Vec<f64> = (0..m)
+            .map(|i| {
+                let w = 0.54 - 0.46 * (TAU * (i as f64) / ((m - 1) as f64)).cos();
+                seg_f64[i] * w
+            })
+            .collect();
+        let std_a = compute_lpc_coeffs(&windowed, 4).expect("expected standard LPC solution");
+
+        let extract_two_formants = |coeffs: &[f64]| -> (f64, f64) {
+            let mut roots = [(0.0_f64, 0.0_f64); 4];
+            find_monic_roots(coeffs, &mut roots);
+            let mut freqs: Vec<f64> = roots
+                .iter()
+                .filter(|&&(_, zi)| zi > 1e-6)
+                .map(|&(zr, zi)| zi.atan2(zr) * sr / TAU)
+                .collect();
+            freqs.sort_by(f64::total_cmp);
+            (freqs[0], freqs[1])
+        };
+
+        let qcp_c: Vec<f64> = qcp_a[1..=4].iter().map(|&c| f64::from(c)).collect();
+        let (qcp_f1, qcp_f2) = extract_two_formants(&qcp_c);
+        let (std_f1, std_f2) = extract_two_formants(&std_a[1..=4]);
+
+        let qcp_err = (qcp_f1 - f1_true).abs() + (qcp_f2 - f2_true).abs();
+        let std_err = (std_f1 - f1_true).abs() + (std_f2 - f2_true).abs();
+        assert!(
+            qcp_err < 70.0 && (qcp_f1 - f1_true).abs() < 20.0,
+            "QCP-WLP formant error too large: est=({qcp_f1:.1}, {qcp_f2:.1}) vs true=({f1_true}, {f2_true})"
+        );
+        assert!(
+            qcp_err < std_err,
+            "expected QCP-WLP error ({qcp_err:.2} Hz) < unweighted LPC error ({std_err:.2} Hz)"
+        );
+
+        // Degenerate / silent / invalid inputs never panic or produce NaN.
+        let silent = vec![0.0_f32; 128];
+        let ones = vec![1.0_f32; 128];
+        assert!(compute_qcp_lpc_coeffs(&silent, &ones, 8).is_none());
+        assert!(compute_qcp_lpc_coeffs(&seg_f32, &vec![0.0; seg_f32.len()], 4).is_none());
+        assert!(compute_qcp_lpc_coeffs(&seg_f32, &ones, 4).is_none());
+        assert!(compute_qcp_lpc_coeffs(&seg_f32, &weights, 0).is_none());
+        let mut with_nan = seg_f32;
+        with_nan[10] = f32::NAN;
+        assert!(compute_qcp_lpc_coeffs(&with_nan, &weights, 4).is_none());
     }
 }

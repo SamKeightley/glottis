@@ -11,12 +11,18 @@
 //! - [`build_sagittal_mask`] and [`build_anatomical_sagittal_mask`]: Procedural 2D vocal-tract
 //!   geometry builders with piriform fossa side-branch recess, dental incisor diffraction baffle,
 //!   cheek-pouch cavities, giant scaling, and open PML radiation region beyond the lips.
+//! - [`multimodal`] (re-exported as [`Multimodal3dSolver`] and [`MultimodalConfig`]): Blandin et
+//!   al. (2022) 3-mode 3D cross-mode vocal-tract waveguide solver and exact 3×3 frequency-domain
+//!   multimodal scattering-matrix transfer evaluator.
 //! - When compiled with `--features wgpu-backend`, provides `wgpu` device/pipeline/buffer setup in
 //!   [`backend`].
 
 #![forbid(unsafe_code)]
 
 pub mod fitter;
+pub mod multimodal;
+
+pub use multimodal::{Multimodal3dSolver, MultimodalConfig};
 
 use core::f32::consts::{PI, SQRT_2};
 

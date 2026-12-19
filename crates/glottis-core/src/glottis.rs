@@ -13,6 +13,45 @@ const RHO_AIR: f32 = 0.001_14;
 const MIN_GAS_DENSITY: f32 = 0.000_05;
 /// Maximum clamped gas density (g/cm³) for Bernoulli stability.
 const MAX_GAS_DENSITY: f32 = 0.02;
+/// Default estimated vocal-tract first formant frequency `F1` in Hz for Titze (2008) coupling.
+const DEFAULT_TRACT_F1_HZ: f32 = 550.0;
+
+/// Normalized damped-resonator supraglottal acoustic reactance `X(F0/F1)` (Titze 2008 Fig. 2).
+///
+/// Positive (inertive) when `F0 < F1`, crosses zero at `F0 == F1`, and negative (compliant)
+/// above `F1`.
+#[inline]
+fn supraglottal_reactance(ratio: f32) -> f32 {
+    let r2 = ratio * ratio;
+    let num = 1.0 - r2;
+    let denom = num * num + (0.28 * ratio) * (0.28 * ratio);
+    (num / denom.max(1e-4)).clamp(-1.0, 1.4)
+}
+
+/// Computes Titze (2008) Fig. 6 `F0`–`F1` register-crossing destabilization strength in `[0, 1]`.
+///
+/// Strictly `0.0` for normal modal speech (`F0 <= 240 Hz` against `F1 >= 300 Hz`), engaging as
+/// `F0` crosses `0.85..=1.15 * F1` (and gently at `2*F0 ≈ F1` for high pitches above `245 Hz`),
+/// stabilized by strong epilaryngeal twang or low vocal effort.
+#[inline]
+fn register_break_intensity(f0_hz: f32, f1_hz: f32, twang: f32, effort: f32) -> f32 {
+    let f1 = f1_hz.max(180.0);
+    let ratio = f0_hz / f1;
+    let primary = (1.0 - ((ratio - 1.0).abs() / 0.15)).clamp(0.0, 1.0);
+    let harmonic2 = if f0_hz > 245.0 {
+        let r2 = (2.0 * f0_hz) / f1;
+        (1.0 - ((r2 - 1.0).abs() / 0.12)).clamp(0.0, 1.0) * 0.30
+    } else {
+        0.0
+    };
+    let proximity = primary.max(harmonic2);
+    if proximity <= 1e-6 {
+        return 0.0;
+    }
+    let twang_stab = (1.0 - 0.72 * twang.clamp(0.0, 1.0)).clamp(0.20, 1.0);
+    let effort_drive = ((effort.clamp(0.0, 1.0) - 0.25) / 0.75).clamp(0.0, 1.0);
+    (proximity * twang_stab * effort_drive).clamp(0.0, 1.0)
+}
 
 /// Mechanical state of one side (left or right) of the coupled two-mass vocal fold.
 #[derive(Debug, Clone, Copy)]
@@ -116,6 +155,20 @@ pub struct TwoMassGlottis {
     shimmer_noise: PinkNoise,
     /// Low-frequency vocal-fry modulation phase.
     fry_phase: f32,
+    /// Estimated vocal-tract first formant `F1` (Hz) for Titze (2008) source–filter coupling.
+    tract_f1_hz: f32,
+    /// Epilaryngeal acoustic inertance multiplier (`1.0` = neutral baseline).
+    epilarynx_inertance: f32,
+    /// Inertance-skewed glottal volume velocity state (cm³/s) solving `I_e dU/dt + R_g U = ΔP`.
+    inertive_flow: f32,
+    /// Subharmonic `F0/2` phase accumulator active during `F0`–`F1` register crossing.
+    register_phase: f32,
+    /// Pitch-cycle phase tracker updating register-break bifurcation state once per period.
+    cycle_phase_est: f32,
+    /// Deterministic logistic-map bifurcation state active near `F0 ≈ F1`.
+    register_chaos_state: f32,
+    /// Cached per-cycle register-break perturbation in `[-1.0, 1.0]`.
+    register_bif: f32,
 }
 
 /// Instantaneous control inputs to the vocal-fold solver.
@@ -167,7 +220,48 @@ impl TwoMassGlottis {
             jitter_noise: PinkNoise::new(),
             shimmer_noise: PinkNoise::new(),
             fry_phase: 0.0,
+            tract_f1_hz: DEFAULT_TRACT_F1_HZ,
+            epilarynx_inertance: 1.0,
+            inertive_flow: 0.0,
+            register_phase: 0.0,
+            cycle_phase_est: 0.0,
+            register_chaos_state: 0.43,
+            register_bif: 0.0,
         }
+    }
+
+    /// Sets the estimated vocal-tract first formant frequency `F1` in Hz (`180.0..=1400.0`)
+    /// driving Titze (2008) nonlinear source–filter reactance and `F0`–`F1` register interaction.
+    pub fn set_tract_f1_hz(&mut self, f1_hz: f32) {
+        self.tract_f1_hz = if f1_hz.is_finite() {
+            f1_hz.clamp(180.0, 1_400.0)
+        } else {
+            DEFAULT_TRACT_F1_HZ
+        };
+    }
+
+    /// Returns the currently configured vocal-tract first formant estimate `F1` in Hz.
+    #[must_use]
+    pub const fn tract_f1_hz(&self) -> f32 {
+        self.tract_f1_hz
+    }
+
+    /// Sets the epilarynx acoustic inertance multiplier (`0.1..=4.0`, default `1.0`).
+    ///
+    /// Combined internally with `anatomy.epilarynx_twang` and `anatomy.gas_density_g_cm3`
+    /// to govern inertive pulse skewing and aerodynamic energy transfer when `F0 < F1`.
+    pub fn set_epilarynx_inertance(&mut self, inertance_scale: f32) {
+        self.epilarynx_inertance = if inertance_scale.is_finite() {
+            inertance_scale.clamp(0.1, 4.0)
+        } else {
+            1.0
+        };
+    }
+
+    /// Returns the currently configured epilarynx acoustic inertance multiplier.
+    #[must_use]
+    pub const fn epilarynx_inertance(&self) -> f32 {
+        self.epilarynx_inertance
     }
 
     /// Returns the accumulated dynamic vocal-fold fatigue level in `[0.0, 1.0]`.
@@ -325,10 +419,59 @@ impl TwoMassGlottis {
         let elder_bow = ((anatomy.age_years - 55.0).max(0.0) / 40.0).clamp(0.0, 1.0);
         let bow_chink = elder_bow * 0.012;
         let fatigue_chink = self.fatigue_level * 0.016;
-        let visc_scale = (1.0 + self.fatigue_level * 0.55) * (1.0 + elder_bow * 0.18);
+
+        let rho = if anatomy.gas_density_g_cm3.is_finite() {
+            anatomy
+                .gas_density_g_cm3
+                .clamp(MIN_GAS_DENSITY, MAX_GAS_DENSITY)
+        } else {
+            RHO_AIR
+        };
+
+        // Titze (2008) nonlinear source–filter coupling: epilaryngeal acoustic inertance
+        // `I_e ∝ ρ (1 + 1.8 * twang)`, supraglottal reactance sign flip across `F0 ≈ F1`,
+        // register-break bifurcation, and above-F1 compliant head-register thinning.
+        let base_f0 = (target_f0_hz * jitter * fry_mod).clamp(45.0, 750.0);
+        let twang = anatomy.epilarynx_twang.clamp(0.0, 1.0);
+        let rho_rel = (rho / RHO_AIR).clamp(0.15, 5.5);
+        let inertance = (self.epilarynx_inertance * rho_rel * (1.0 + 1.8 * twang)).clamp(0.05, 8.0);
+        let ratio_f1 = base_f0 / self.tract_f1_hz.max(180.0);
+        let reactance = supraglottal_reactance(ratio_f1);
+        let reg_break = register_break_intensity(
+            base_f0,
+            self.tract_f1_hz,
+            twang,
+            habits.vocal_effort,
+        );
+        let above_f1 = ((ratio_f1 - 1.05) / 0.25).clamp(0.0, 1.0);
+
+        if reg_break > 1e-4 {
+            self.register_phase = (self.register_phase + (base_f0 * 0.5) * dt).fract();
+            self.cycle_phase_est += base_f0 * dt;
+            if self.cycle_phase_est >= 1.0 {
+                self.cycle_phase_est -= self.cycle_phase_est.floor();
+                let bif_r = (3.55 + 0.38 * reg_break).clamp(3.55, 3.95);
+                self.register_chaos_state =
+                    (bif_r * self.register_chaos_state * (1.0 - self.register_chaos_state))
+                        .clamp(0.02, 0.98);
+                self.register_bif = ((self.register_chaos_state - 0.58) * 2.0).clamp(-1.0, 1.0);
+            }
+        } else {
+            self.register_bif = 0.0;
+        }
+
+        let reg_f0_mod = if reg_break > 1e-4 {
+            1.0 + reg_break
+                * (0.075 * (self.register_phase * TAU).sin() + 0.065 * self.register_bif)
+        } else {
+            1.0
+        };
+        let visc_scale = (1.0 + self.fatigue_level * 0.55)
+            * (1.0 + elder_bow * 0.18)
+            * (1.0 + 0.42 * above_f1);
 
         // Effective pitch-scaling factor Q relative to a 120 Hz reference two-mass model.
-        let effective_f0 = (target_f0_hz * jitter * fry_mod).clamp(45.0, 600.0);
+        let effective_f0 = (base_f0 * reg_f0_mod).clamp(45.0, 750.0);
         let q = (effective_f0 / 120.0) * anatomy.fold_stiffness_scale;
 
         // Canonical Ishizaka–Flanagan parameters (CGS units: cm, g, s, dyn/cm²).
@@ -343,14 +486,6 @@ impl TwoMassGlottis {
         let delta_p = (p_sub - p_supra).clamp(0.0, p_sub * 2.2 + 5_000.0);
         let p_supra_eff = p_supra.clamp(-(0.6 * p_sub + 1_000.0), 0.6 * p_sub + 1_000.0);
 
-        let rho = if anatomy.gas_density_g_cm3.is_finite() {
-            anatomy
-                .gas_density_g_cm3
-                .clamp(MIN_GAS_DENSITY, MAX_GAS_DENSITY)
-        } else {
-            RHO_AIR
-        };
-
         let fold_len = 1.4_f32; // cm
         let d1 = 0.25_f32; // lower thickness (cm)
         let d2 = 0.05_f32; // upper thickness (cm)
@@ -364,9 +499,10 @@ impl TwoMassGlottis {
         // Left/right vocal-fold asymmetry (Steinecke–Herzel): right fold detunes in mass and
         // stiffness by `q_asym = (1 - 1.10 * asym)` so moderate asymmetry produces subtle phase
         // lag and strong asymmetry (`>= 0.35`, `Q <= 0.62`) crosses the physical period-doubling
-        // and biphonation bifurcation boundary. When `asymmetry == 0.0`, both folds stay symmetric.
+        // and biphonation bifurcation boundary. When `asymmetry == 0.0` and `reg_break == 0.0`,
+        // both folds stay strictly symmetric.
         let asym = anatomy.asymmetry.clamp(0.0, 0.5);
-        let q_asym = (1.0 - asym * 1.10).clamp(0.42, 1.0);
+        let q_asym = ((1.0 - asym * 1.10) * (1.0 - 0.14 * reg_break)).clamp(0.42, 1.0);
         let left_params = FoldParams {
             m1: mass_lower,
             m2: mass_upper,
@@ -396,6 +532,15 @@ impl TwoMassGlottis {
         let vent_m = (0.32 * anatomy.fold_mass_scale) / q.max(0.35);
         let vent_k = 0.25 * stiff_lower;
 
+        // Inertive aerodynamic energy-transfer gain below F1 vs. compliant thinning above F1.
+        let inert_pos = (inertance * reactance.max(0.0)).clamp(0.0, 6.0);
+        let energy_transfer = if reactance > 0.0 {
+            (0.95 + 0.065 * inert_pos).clamp(0.92, 1.32)
+        } else {
+            (1.0 - 0.22 * above_f1).clamp(0.75, 1.0)
+        };
+        let col_scale = (1.0 - 0.42 * above_f1).clamp(0.55, 1.0);
+
         // Sub-step twice for rock-solid ODE stability at 44.1 / 48 kHz.
         let sub_dt = dt * 0.5;
         let mut a_min = 0.0_f32;
@@ -418,10 +563,46 @@ impl TwoMassGlottis {
             };
 
             // Bernoulli + viscous resistance flow estimate using transglottal pressure & actual gas density.
-            if a_eff > 1e-5 && delta_p > 1.0 {
-                flow = a_eff * (2.0 * delta_p / (1.37 * rho)).sqrt();
+            let flow_raw = if a_eff > 1e-5 && delta_p > 1.0 {
+                a_eff * (2.0 * delta_p / (1.37 * rho)).sqrt()
             } else {
-                flow = 0.0;
+                0.0
+            };
+
+            // Titze (2008) / Rothenberg (1981) nonlinear epilarynx acoustic inertance `τ_L = I_e / R_g`:
+            // When `F0 < F1` (inertive reactance), wide-open glottal resistance is low so `τ_L ∝ I_e * a_eff²`
+            // delays initial flow rise and sustains flow momentum until rapid pinch-off (`a_eff -> 0`,
+            // `τ_L -> 0`), producing authentic rightward skewing and heightened negative `dU/dt`.
+            // Above `F1` (compliant reactance), inertive skewing vanishes and smooths toward head-register thinning.
+            if inert_pos > 1e-4 && a_eff > 1e-5 && voicing_clamped > 0.05 {
+                let open_weight = ((a_eff * a_eff) / (a_eff * a_eff + 0.0012)).clamp(0.0, 1.0);
+                let tau_l = if flow_raw >= self.inertive_flow {
+                    // Modest opening lag shifts the flow peak rightward without starving peak amplitude.
+                    (0.000_22 * inert_pos * open_weight).clamp(0.0, 0.0012)
+                } else {
+                    // Momentum carryover while open, collapsing abruptly to τ → 0 at glottal closure!
+                    (0.000_58 * inert_pos * open_weight).clamp(0.0, 0.0024)
+                };
+                let alpha = if sub_dt > 0.0 {
+                    (sub_dt / (tau_l + sub_dt)).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                self.inertive_flow += (flow_raw - self.inertive_flow) * alpha;
+                flow = self.inertive_flow;
+            } else if above_f1 > 1e-4 && voicing_clamped > 0.05 {
+                // Compliant supraglottal load above F1 softens edges (falsetto/head-register thinning).
+                let tau_comp = 0.000_32 * above_f1;
+                let alpha = if sub_dt > 0.0 {
+                    (sub_dt / (tau_comp + sub_dt)).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                self.inertive_flow += (flow_raw - self.inertive_flow) * alpha;
+                flow = self.inertive_flow;
+            } else {
+                self.inertive_flow = flow_raw;
+                flow = flow_raw;
             }
 
             // Two-way source–tract aerodynamic driving pressures on lower (m1) and upper (m2) masses:
@@ -430,8 +611,8 @@ impl TwoMassGlottis {
             let p1 = if a1 <= 1e-5 {
                 p_sub
             } else if a1 > a2 {
-                let bernoulli = 0.5 * rho * (flow / a1) * (flow / a1);
-                (p_sub - bernoulli).clamp(p_supra_eff.min(0.0), p_sub)
+                let bernoulli = 0.5 * rho * (flow_raw / a1) * (flow_raw / a1);
+                ((p_sub - bernoulli) * energy_transfer).clamp(p_supra_eff.min(0.0), p_sub * 1.35)
             } else {
                 (p_supra_eff * 0.35).clamp(-0.4 * p_sub, 0.4 * p_sub)
             };
@@ -450,8 +631,8 @@ impl TwoMassGlottis {
             let left_forces = FoldForces {
                 f1,
                 f2,
-                col1: 3.0 * left_params.k1 * pen1,
-                col2: 3.0 * left_params.k2 * pen2,
+                col1: 3.0 * col_scale * left_params.k1 * pen1,
+                col2: 3.0 * col_scale * left_params.k2 * pen2,
                 closed1,
                 closed2,
                 visc_scale,
@@ -459,8 +640,8 @@ impl TwoMassGlottis {
             let right_forces = FoldForces {
                 f1,
                 f2,
-                col1: 3.0 * right_params.k1 * pen1,
-                col2: 3.0 * right_params.k2 * pen2,
+                col1: 3.0 * col_scale * right_params.k1 * pen1,
+                col2: 3.0 * col_scale * right_params.k2 * pen2,
                 closed1,
                 closed2,
                 visc_scale,
@@ -790,6 +971,133 @@ mod tests {
         assert!(
             recovered < fatigued,
             "expected silence to partially recover fatigue: before={fatigued:.4}, after={recovered:.4}"
+        );
+    }
+
+    #[test]
+    fn titze_epilarynx_inertance_increases_negative_flow_derivative_and_hf_energy() {
+        let mut profile = SpeakerProfile::neutral_male();
+        profile.habits.jitter_amount = 0.0;
+        profile.habits.shimmer_amount = 0.0;
+        profile.habits.fry_tendency = 0.0;
+        profile.habits.breathiness = 0.0;
+
+        let mut low_profile = profile.clone();
+        low_profile.anatomy.epilarynx_twang = 0.0;
+        let mut high_profile = profile;
+        high_profile.anatomy.epilarynx_twang = 0.9;
+
+        let dt = 1.0 / 44_100.0;
+        let ctrl = GlottalControl {
+            target_f0_hz: 120.0,
+            lung_pressure_pa: 950.0,
+            voicing: 1.0,
+            phrase_end_factor: 0.0,
+            supraglottal_pressure_pa: 0.0,
+        };
+
+        let measure = |prof: &SpeakerProfile, inert_scale: f32| -> (f32, f32) {
+            let mut g = TwoMassGlottis::new();
+            g.set_tract_f1_hz(550.0);
+            g.set_epilarynx_inertance(inert_scale);
+            let mut rng = Rng::new(71);
+            let mut prev = 0.0_f32;
+            let mut max_neg_du = 0.0_f32;
+            let mut du_sq_sum = 0.0_f64;
+            let warmup = 4_410;
+            let count = 8_820;
+            for i in 0..(warmup + count) {
+                let out = g.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
+                assert!(out.excitation.is_finite());
+                if i > warmup {
+                    let du = (out.volume_velocity_cm3_s - prev) / dt;
+                    if du < 0.0 {
+                        max_neg_du = max_neg_du.max(-du);
+                    }
+                    du_sq_sum += f64::from(du) * f64::from(du);
+                }
+                prev = out.volume_velocity_cm3_s;
+            }
+            let rms_du = (du_sq_sum / f64::from(count as u32)).sqrt() as f32;
+            (max_neg_du, rms_du)
+        };
+
+        let (low_mfdr, low_hf) = measure(&low_profile, 0.3);
+        let (high_mfdr, high_hf) = measure(&high_profile, 2.5);
+        assert!(
+            high_mfdr > low_mfdr * 1.15,
+            "higher epilarynx inertance should sharpen negative flow derivative (MFDR): low={low_mfdr:.1}, high={high_mfdr:.1}"
+        );
+        assert!(
+            high_hf > low_hf * 1.10,
+            "higher epilarynx inertance should boost high-frequency excitation energy: low={low_hf:.1}, high={high_hf:.1}"
+        );
+    }
+
+    #[test]
+    fn titze_f0_f1_crossing_triggers_register_shift_while_staying_bounded() {
+        let mut profile = SpeakerProfile::neutral_female();
+        profile.habits.jitter_amount = 0.0;
+        profile.habits.shimmer_amount = 0.0;
+        profile.habits.fry_tendency = 0.0;
+        profile.habits.breathiness = 0.0;
+        profile.habits.vocal_effort = 0.85;
+        profile.anatomy.epilarynx_twang = 0.1;
+
+        let dt = 1.0 / 44_100.0;
+        let f1_hz = 380.0_f32;
+
+        // Sweep F0 across F1 (from below F1 -> crossing F1 -> above F1) and verify boundedness + shift.
+        let run_at_f0 = |f0_hz: f32| -> (f32, f32, f32) {
+            let mut g = TwoMassGlottis::new();
+            g.set_tract_f1_hz(f1_hz);
+            let mut rng = Rng::new(88);
+            let ctrl = GlottalControl {
+                target_f0_hz: f0_hz,
+                lung_pressure_pa: 1_050.0,
+                voicing: 1.0,
+                phrase_end_factor: 0.0,
+                supraglottal_pressure_pa: 0.0,
+            };
+            let warmup = 4_410;
+            let count = 13_230;
+            let mut prev = 0.0_f32;
+            let mut max_flow = 0.0_f32;
+            let mut du_sq_sum = 0.0_f64;
+            let mut max_fold_diff = 0.0_f32;
+            for i in 0..(warmup + count) {
+                let out = g.step(ctrl, &profile.anatomy, &profile.habits, &mut rng, dt);
+                assert!(out.excitation.is_finite());
+                assert!(out.volume_velocity_cm3_s.is_finite());
+                assert!(out.excitation.abs() <= 2.5 + 1e-5);
+                if i > warmup {
+                    max_flow = max_flow.max(out.volume_velocity_cm3_s);
+                    let du = (out.volume_velocity_cm3_s - prev) / dt;
+                    du_sq_sum += f64::from(du) * f64::from(du);
+                    max_fold_diff = max_fold_diff.max((g.left.x1 - g.right.x1).abs());
+                }
+                prev = out.volume_velocity_cm3_s;
+            }
+            let rms_du = (du_sq_sum / f64::from(count as u32)).sqrt() as f32;
+            let norm_hf = rms_du / (max_flow.max(1.0) * f0_hz);
+            (max_flow, norm_hf, max_fold_diff)
+        };
+
+        let (_, hf_below, diff_below) = run_at_f0(210.0);
+        let (_, _, diff_cross) = run_at_f0(380.0);
+        let (_, hf_above, _) = run_at_f0(480.0);
+
+        assert!(
+            diff_below < 1e-6,
+            "normal modal speech below F1 must remain completely clean: diff={diff_below}"
+        );
+        assert!(
+            diff_cross > 1e-4,
+            "crossing F0 == F1 should induce physical register-break perturbation: diff_cross={diff_cross}"
+        );
+        assert!(
+            hf_above < hf_below * 0.90,
+            "above-F1 compliant load should thin high-frequency excitation (head register): below={hf_below:.4}, above={hf_above:.4}"
         );
     }
 }

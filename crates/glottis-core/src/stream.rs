@@ -6,14 +6,21 @@
 //! callback suitable for live audio output, interactive formant/pitch control, facial mocap
 //! rigging, and smooth mid-utterance voice morphing via [`StreamingSynthesizer::set_profile`].
 
-use crate::area_tables::{AreaSpringBank, resample_mri_area_with_anatomy};
+use crate::area_tables::{
+    AreaSpringBank, mri_area_table, resample_custom_mri_area_with_anatomy,
+    resample_mri_area_with_anatomy,
+};
 use crate::articulator::{ArticulatorBank, ArticulatorTarget, FacialRig, apply_facial_rig_to_areas};
+use crate::biometrics::{
+    AccentPreset, ArticulatorySetting, BiometricState, accent_velum_bias,
+    apply_articulatory_setting, apply_jaw_clench, cardiac_modulation, hydration_effects,
+};
 use crate::director::DirectorState;
 use crate::glottis::GlottalControl;
-use crate::profile::{Anatomy, GasMedium, SpeakerProfile, SpeakingHabits};
+use crate::profile::{Anatomy, GasMedium, SpeakerProfile, SpeakingHabits, WallMaterial};
 use crate::prosody::{ArticulationPhase, Phoneme};
 use crate::rng::Rng;
-use crate::spatial::{SpatialConfig, SpatialRadiator};
+use crate::spatial::{BinauralConfig, BinauralSpatializer, SpatialConfig, SpatialRadiator};
 use crate::synth::{GlottisSource, SynthConfig};
 use crate::timbre::TimbreEq;
 use crate::tract::{
@@ -28,8 +35,13 @@ pub struct StreamingSynthesizer {
     profile: SpeakerProfile,
     target_profile: SpeakerProfile,
     director: DirectorState,
+    biometrics: BiometricState,
+    accent: ArticulatorySetting,
+    self_voice_mix: f32,
     spatial_cfg: SpatialConfig,
+    binaural_cfg: BinauralConfig,
     spatial_radiator: SpatialRadiator,
+    binaural_spatializer: BinauralSpatializer,
     facial_rig: Option<FacialRig>,
     articulators: ArticulatorBank,
     area_springs: AreaSpringBank,
@@ -37,6 +49,7 @@ pub struct StreamingSynthesizer {
     glottis: GlottisSource,
     tract: VocalTract,
     timbre_eq: TimbreEq,
+    timbre_eq_r: TimbreEq,
     rng: Rng,
     current_state: ArticulatorTarget,
     target_phoneme: Phoneme,
@@ -78,6 +91,7 @@ impl StreamingSynthesizer {
         let mut tract = VocalTract::new(tract_segments, nasal_segments);
         tract.set_fractional_delay(frac);
         tract.set_gas_sound_speed(gas_c);
+        tract.set_wall_material(profile.anatomy.wall_material);
         tract.set_acoustic_env(
             profile.anatomy.piriform_length_cm,
             profile.anatomy.chest_resonance,
@@ -90,6 +104,7 @@ impl StreamingSynthesizer {
         area_springs.reset(&target_areas);
 
         let timbre_eq = TimbreEq::from_gains_db(profile.anatomy.timbre_eq_db, sample_rate_hz);
+        let timbre_eq_r = TimbreEq::from_gains_db(profile.anatomy.timbre_eq_db, sample_rate_hz);
         let base_f0 = profile.habits.base_f0_hz.clamp(45.0, 600.0);
 
         Self {
@@ -97,8 +112,13 @@ impl StreamingSynthesizer {
             target_profile: profile.clone(),
             profile,
             director: DirectorState::neutral(),
+            biometrics: BiometricState::healthy(),
+            accent: ArticulatorySetting::neutral(),
+            self_voice_mix: 0.0,
             spatial_cfg: SpatialConfig::default(),
+            binaural_cfg: BinauralConfig::default(),
             spatial_radiator: SpatialRadiator::new(),
+            binaural_spatializer: BinauralSpatializer::new(),
             facial_rig: None,
             articulators: ArticulatorBank::new(initial_state),
             area_springs,
@@ -106,6 +126,7 @@ impl StreamingSynthesizer {
             glottis: GlottisSource::new(config.glottis),
             tract,
             timbre_eq,
+            timbre_eq_r,
             rng: Rng::new(config.seed),
             current_state: initial_state,
             target_phoneme: Phoneme::Schwa,
@@ -137,7 +158,52 @@ impl StreamingSynthesizer {
     pub fn set_profile(&mut self, profile: SpeakerProfile) {
         self.timbre_eq =
             TimbreEq::from_gains_db(profile.anatomy.timbre_eq_db, self.sample_rate_hz);
+        self.timbre_eq_r =
+            TimbreEq::from_gains_db(profile.anatomy.timbre_eq_db, self.sample_rate_hz);
         self.target_profile = profile;
+    }
+
+    /// Updates the physical vocal-tract [`WallMaterial`] (mucosa, cello, brass, stone, glass,
+    /// chitin) live without resetting waveguide state.
+    pub fn set_wall_material(&mut self, material: WallMaterial) {
+        self.target_profile.anatomy.wall_material = material;
+        self.profile.anatomy.wall_material = material;
+        self.tract.set_wall_material(material);
+    }
+
+    /// Updates live physiological [`BiometricState`] (sinus congestion, jaw clench, hydration,
+    /// heart rate, adrenaline, shiver).
+    pub fn set_biometrics(&mut self, biometrics: BiometricState) {
+        self.biometrics = biometrics.clamped();
+        self.tract.set_nasal_congestion(self.biometrics.sinus_congestion);
+    }
+
+    /// Updates the live biomechanical [`ArticulatorySetting`] accent posture.
+    pub fn set_accent(&mut self, accent: ArticulatorySetting) {
+        self.accent = accent.clamped();
+    }
+
+    /// Updates the live biomechanical accent posture from an [`AccentPreset`].
+    pub fn set_accent_preset(&mut self, preset: AccentPreset) {
+        self.accent = preset.setting();
+    }
+
+    /// Updates the cranial bone-conduction self-voice blend (`0.0..=1.0`).
+    pub fn set_self_voice(&mut self, mix: f32) {
+        let clamped = if mix.is_finite() {
+            mix.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.self_voice_mix = clamped;
+        self.binaural_cfg.self_voice_mix = clamped;
+    }
+
+    /// Updates live 3D [`BinauralConfig`] (azimuth, elevation, distance, speaker head turn,
+    /// self-voice mix).
+    pub fn set_binaural(&mut self, config: BinauralConfig) {
+        self.binaural_cfg = config;
+        self.self_voice_mix = config.self_voice_mix.clamp(0.0, 1.0);
     }
 
     /// Updates the live `ARKit`-compatible [`FacialRig`] `BlendShape` overlay (`None` disables).
@@ -173,123 +239,186 @@ impl StreamingSynthesizer {
     }
 
     /// Renders mono floating-point audio in `[-1.0, 1.0]` directly into `out` without allocating.
-    #[allow(clippy::too_many_lines)]
     pub fn render_chunk(&mut self, out: &mut [f32]) {
-        let control_dt = self.dt * (self.control_stride as f32);
-        let profile_alpha = 1.0 - (-control_dt / 0.040).exp();
-        let f0_alpha = 1.0 - (-self.dt / 0.015).exp();
-        let stride_u64 = self.control_stride as u64;
-
         for slot in out.iter_mut() {
-            if self.sample_counter.is_multiple_of(stride_u64) {
-                morph_anatomy(
-                    &mut self.profile.anatomy,
-                    &self.target_profile.anatomy,
-                    profile_alpha,
-                );
-                morph_habits(
-                    &mut self.profile.habits,
-                    &self.target_profile.habits,
-                    profile_alpha,
-                );
-                let active_profile = self.director.apply_to_profile(&self.profile);
-                self.tract.set_gas_sound_speed(active_profile.anatomy.gas_sound_speed_cm_s);
-                self.tract.set_acoustic_env(
-                    active_profile.anatomy.piriform_length_cm,
-                    active_profile.anatomy.chest_resonance,
-                    active_profile.anatomy.room_mix,
-                );
-                resample_mri_area_with_anatomy(
-                    self.target_phoneme,
-                    &active_profile.anatomy,
-                    false,
-                    &mut self.target_areas,
-                );
-                if let Some(ref rig) = self.facial_rig {
-                    let length_factor = apply_facial_rig_to_areas(rig, &mut self.target_areas);
-                    // Apply continuous fractional delay shift from live smiling / lip rounding.
-                    let base_frac = ((active_profile.anatomy.tract_length_cm * length_factor
-                        / 17.5)
-                        * (DEFAULT_TRACT_SEGMENTS as f32))
-                        .fract();
-                    self.tract.set_fractional_delay(base_frac);
-                }
-            }
-
-            let active_profile = self.director.apply_to_profile(&self.profile);
-            let desired_f0 = self.director.sing_f0_hz.unwrap_or(self.target_f0_hz);
-            self.current_f0_hz += (desired_f0 - self.current_f0_hz) * f0_alpha;
-            let mut target = self.target_phoneme.target();
-            if self.whisper {
-                target.voicing = 0.0;
-                target.lung_pressure_pa = target.lung_pressure_pa.max(620.0);
-            }
-            self.current_state = self.articulators.step(
-                target,
-                active_profile.habits.articulator_stiffness_hz,
-                self.dt,
-            );
-            self.area_springs.step_toward_gestural(
-                &self.target_areas,
-                active_profile.habits.articulator_stiffness_hz,
-                self.dt,
-                self.tract.areas_mut(),
-            );
-
-            let glottal = self.glottis.step(
-                GlottalControl {
-                    target_f0_hz: self.current_f0_hz,
-                    lung_pressure_pa: self.current_state.lung_pressure_pa,
-                    voicing: self.current_state.voicing,
-                    phrase_end_factor: 0.0,
-                    supraglottal_pressure_pa: (self.last_supraglottal_bwd * 380.0)
-                        .clamp(-450.0, 450.0),
-                },
-                &active_profile.anatomy,
-                &active_profile.habits,
-                &mut self.rng,
-                self.dt,
-            );
-
-            let noise = self
-                .target_phoneme
-                .noise_spec(ArticulationPhase::Normal)
-                .map(|(center_hz, q, gain)| {
-                    let (seg_norm, in_tract_mix) = self
-                        .target_phoneme
-                        .constriction_segment_norm()
-                        .unwrap_or((0.84, 0.55));
-                    TractNoiseInjection {
-                        center_hz,
-                        q,
-                        gain,
-                        segment_norm: seg_norm,
-                        in_tract_mix,
-                    }
-                });
-            let rad = self.tract.step_audio_coupled(
-                glottal.excitation,
-                glottal.volume_velocity_cm3_s,
-                self.current_state.velum_open,
-                active_profile.anatomy.wall_damping,
-                noise,
+            let rad = self.step_sample_radiation();
+            let spatial_out = self.spatial_radiator.process_with_self_voice(
+                rad,
+                self.spatial_cfg,
+                self.self_voice_mix,
                 self.sample_rate_hz,
-                &mut self.rng,
             );
-            self.last_supraglottal_bwd = rad.supraglottal_bwd;
-
-            let spatial_out =
-                self.spatial_radiator
-                    .process(rad, self.spatial_cfg, self.sample_rate_hz);
             let shaped = self.timbre_eq.process_sample(spatial_out);
-
             *slot = if shaped.is_finite() {
                 (shaped * 14.0).tanh()
             } else {
                 0.0
             };
-            self.sample_counter = self.sample_counter.wrapping_add(1);
         }
+    }
+
+    /// Renders stereo 3D binaural `[left, right]` floating-point frames in `[-1.0, 1.0]` directly
+    /// into `out` without allocating.
+    pub fn render_chunk_binaural(&mut self, out: &mut [[f32; 2]]) {
+        for slot in out.iter_mut() {
+            let rad = self.step_sample_radiation();
+            let [l, r] = self.binaural_spatializer.process(
+                rad,
+                self.binaural_cfg,
+                self.sample_rate_hz,
+            );
+            let sl = self.timbre_eq.process_sample(l);
+            let sr = self.timbre_eq_r.process_sample(r);
+            *slot = [
+                if sl.is_finite() { (sl * 14.0).tanh() } else { 0.0 },
+                if sr.is_finite() { (sr * 14.0).tanh() } else { 0.0 },
+            ];
+        }
+    }
+
+    /// Advances the physical streaming vocal-tract engine by one sample, returning its 4-radiator
+    /// acoustic output.
+    #[allow(clippy::too_many_lines)]
+    fn step_sample_radiation(&mut self) -> crate::tract::TractRadiation {
+        let control_dt = self.dt * (self.control_stride as f32);
+        let profile_alpha = 1.0 - (-control_dt / 0.040).exp();
+        let f0_alpha = 1.0 - (-self.dt / 0.015).exp();
+        let stride_u64 = self.control_stride as u64;
+        let t_s = (self.sample_counter as f32) * self.dt;
+
+        if self.sample_counter.is_multiple_of(stride_u64) {
+            morph_anatomy(
+                &mut self.profile.anatomy,
+                &self.target_profile.anatomy,
+                profile_alpha,
+            );
+            morph_habits(
+                &mut self.profile.habits,
+                &self.target_profile.habits,
+                profile_alpha,
+            );
+            let mut active_profile = self.director.apply_to_profile(&self.profile);
+            active_profile.anatomy.larynx_height =
+                (active_profile.anatomy.larynx_height + self.accent.larynx_bias * 0.45)
+                    .clamp(-1.0, 1.0);
+            self.tract
+                .set_gas_sound_speed(active_profile.anatomy.gas_sound_speed_cm_s);
+            self.tract
+                .set_wall_material(active_profile.anatomy.wall_material);
+            self.tract
+                .set_nasal_congestion(self.biometrics.sinus_congestion);
+            self.tract.set_acoustic_env(
+                active_profile.anatomy.piriform_length_cm,
+                active_profile.anatomy.chest_resonance,
+                active_profile.anatomy.room_mix,
+            );
+            let mut mri_areas = *mri_area_table(self.target_phoneme);
+            apply_articulatory_setting(&mut mri_areas, self.target_phoneme, &self.accent);
+            apply_jaw_clench(&mut mri_areas, self.biometrics.jaw_clench);
+            resample_custom_mri_area_with_anatomy(
+                &mri_areas,
+                self.target_phoneme,
+                &active_profile.anatomy,
+                false,
+                &mut self.target_areas,
+            );
+            if let Some(ref rig) = self.facial_rig {
+                let length_factor = apply_facial_rig_to_areas(rig, &mut self.target_areas);
+                // Apply continuous fractional delay shift from live smiling / lip rounding.
+                let base_frac = ((active_profile.anatomy.tract_length_cm * length_factor / 17.5)
+                    * (DEFAULT_TRACT_SEGMENTS as f32))
+                    .fract();
+                self.tract.set_fractional_delay(base_frac);
+            }
+        }
+
+        let mut active_profile = self.director.apply_to_profile(&self.profile);
+        let hyd_fx = hydration_effects(self.biometrics.hydration);
+        let cardiac_fx = cardiac_modulation(
+            t_s,
+            self.biometrics.heart_rate_bpm,
+            self.biometrics.adrenaline,
+            self.biometrics.shiver,
+        );
+        active_profile.habits.breathiness =
+            (active_profile.habits.breathiness + hyd_fx.aspiration_boost).clamp(0.0, 0.75);
+        active_profile.habits.tremor_amount = active_profile
+            .habits
+            .tremor_amount
+            .max(cardiac_fx.tremor_depth)
+            .clamp(0.0, 1.0);
+
+        let desired_f0 = (self.director.sing_f0_hz.unwrap_or(self.target_f0_hz)
+            * cardiac_fx.f0_ratio)
+            .clamp(30.0, 1100.0);
+        self.current_f0_hz += (desired_f0 - self.current_f0_hz) * f0_alpha;
+        let mut target = self.target_phoneme.target();
+        target.velum_open = accent_velum_bias(target.velum_open, &self.accent);
+        target.lung_pressure_pa = (target.lung_pressure_pa * cardiac_fx.pressure_ratio).clamp(0.0, 2400.0);
+        if self.whisper {
+            target.voicing = 0.0;
+            target.lung_pressure_pa = target.lung_pressure_pa.max(620.0);
+        }
+        self.current_state = self.articulators.step(
+            target,
+            active_profile.habits.articulator_stiffness_hz,
+            self.dt,
+        );
+        self.area_springs.step_toward_gestural(
+            &self.target_areas,
+            active_profile.habits.articulator_stiffness_hz,
+            self.dt,
+            self.tract.areas_mut(),
+        );
+
+        self.glottis.set_epilarynx_inertance(
+            (1.0 + 1.4 * active_profile.anatomy.epilarynx_twang).clamp(0.5, 3.0),
+        );
+        let glottal = self.glottis.step(
+            GlottalControl {
+                target_f0_hz: self.current_f0_hz,
+                lung_pressure_pa: self.current_state.lung_pressure_pa,
+                voicing: self.current_state.voicing,
+                phrase_end_factor: 0.0,
+                supraglottal_pressure_pa: (self.last_supraglottal_bwd * 380.0)
+                    .clamp(-450.0, 450.0),
+            },
+            &active_profile.anatomy,
+            &active_profile.habits,
+            &mut self.rng,
+            self.dt,
+        );
+        self.tract
+            .set_glottal_area_cm2((glottal.volume_velocity_cm3_s / 1800.0).clamp(0.0, 0.45));
+
+        let noise = self
+            .target_phoneme
+            .noise_spec(ArticulationPhase::Normal)
+            .map(|(center_hz, q, gain)| {
+                let (seg_norm, in_tract_mix) = self
+                    .target_phoneme
+                    .constriction_segment_norm()
+                    .unwrap_or((0.84, 0.55));
+                TractNoiseInjection {
+                    center_hz,
+                    q,
+                    gain,
+                    segment_norm: seg_norm,
+                    in_tract_mix,
+                }
+            });
+        let rad = self.tract.step_audio_coupled(
+            glottal.excitation,
+            glottal.volume_velocity_cm3_s,
+            self.current_state.velum_open,
+            active_profile.anatomy.wall_damping,
+            noise,
+            self.sample_rate_hz,
+            &mut self.rng,
+        );
+        self.last_supraglottal_bwd = rad.supraglottal_bwd;
+        self.sample_counter = self.sample_counter.wrapping_add(1);
+        rad
     }
 }
 
@@ -313,6 +442,7 @@ pub(crate) fn morph_anatomy(cur: &mut Anatomy, target: &Anatomy, alpha: f32) {
     cur.gas_sound_speed_cm_s += (target.gas_sound_speed_cm_s - cur.gas_sound_speed_cm_s) * alpha;
     cur.gas_density_g_cm3 += (target.gas_density_g_cm3 - cur.gas_density_g_cm3) * alpha;
     cur.syrinx_ratio += (target.syrinx_ratio - cur.syrinx_ratio) * alpha;
+    cur.wall_material = target.wall_material;
     for (c, &t) in cur
         .tract_eigenmodes
         .iter_mut()
@@ -462,6 +592,31 @@ mod tests {
         assert!(
             diff_rms > 0.01,
             "expected facial rig & spatial angle to audibly alter live stream, diff_rms={diff_rms}"
+        );
+    }
+
+    #[test]
+    fn streaming_binaural_wall_material_and_biometrics_render_cleanly() {
+        let mut synth = StreamingSynthesizer::new(SpeakerProfile::neutral_male(), SynthConfig::default());
+        synth.set_target(Phoneme::Ah, 125.0, false);
+        synth.set_wall_material(WallMaterial::SpruceCello);
+        synth.set_biometrics(BiometricState::head_cold());
+        synth.set_accent_preset(AccentPreset::ReceivedPronunciation);
+        synth.set_binaural(BinauralConfig {
+            azimuth_deg: 75.0,
+            self_voice_mix: 0.25,
+            ..BinauralConfig::default()
+        });
+        let mut stereo = vec![[0.0_f32; 2]; 4_410];
+        synth.render_chunk_binaural(&mut stereo);
+        assert!(stereo
+            .iter()
+            .all(|&[l, r]| l.is_finite() && r.is_finite() && (-1.0..=1.0).contains(&l) && (-1.0..=1.0).contains(&r)));
+        let rms_l = (stereo.iter().map(|&[l, _]| l * l).sum::<f32>() / (stereo.len() as f32)).sqrt();
+        let rms_r = (stereo.iter().map(|&[_, r]| r * r).sum::<f32>() / (stereo.len() as f32)).sqrt();
+        assert!(
+            rms_r > rms_l * 1.10,
+            "streaming binaural +75 deg should favor right ear: L={rms_l:.4}, R={rms_r:.4}"
         );
     }
 }

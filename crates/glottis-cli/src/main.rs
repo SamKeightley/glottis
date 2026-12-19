@@ -4,18 +4,20 @@
 #![forbid(unsafe_code)]
 
 use std::env;
+use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use glottis_core::wav::{read_wav, write_wav_f32, write_wav_i16};
+use glottis_core::performance::{MuscleScore, capture_muscle_score, reperform_muscle_score};
+use glottis_core::wav::{read_wav, write_wav_f32, write_wav_i16, write_wav_stereo_i16};
 use glottis_core::{
-    DirectorState, DirectorTrack, EmotionPreset, GasMedium, GlottalWavetable,
-    GlottalWavetableBank, GlottisKind, Phoneme, PhonemeEvent, SpatialConfig, SpeakerProfile,
-    StreamingConverter, StreamingSynthesizer, SynthConfig, Synthesizer, Utterance,
-    clone_voice_from_samples, convert_voice, optimize_cloned_profile,
-    run_intelligibility_benchmark, text_to_utterance,
+    AccentPreset, ArticulatorySetting, BinauralConfig, BiometricState, DirectorState,
+    DirectorTrack, EmotionPreset, GasMedium, GlottalWavetable, GlottalWavetableBank, GlottisKind,
+    Phoneme, PhonemeEvent, SpatialConfig, SpeakerProfile, StreamingConverter, StreamingSynthesizer,
+    SynthConfig, Synthesizer, Utterance, WallMaterial, clone_voice_from_samples, convert_voice,
+    optimize_cloned_profile, run_intelligibility_benchmark, text_to_utterance,
 };
 
 const STREAM_CHUNK_SIZE: usize = 512;
@@ -35,6 +37,17 @@ impl WavFormat {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DirectRegionSpec {
+    start_s: f32,
+    end_s: f32,
+    f0_shift_st: f32,
+    larynx_delta: f32,
+    gravel_delta: f32,
+    pressure_scale: f32,
+    rate_scale: f32,
+}
+
 #[derive(Debug, Clone)]
 enum RunMode {
     Synthesize,
@@ -44,8 +57,17 @@ enum RunMode {
     Benchmark,
     Intelligibility,
     Fdtd2d,
+    CaptureScore { in_wav: String, out_score: String },
+    Reperform(String),
+    Multimodal3d,
 }
 
+enum RenderedAudio {
+    Mono(Vec<f32>),
+    Stereo(Vec<[f32; 2]>),
+}
+
+#[allow(clippy::struct_excessive_bools)]
 struct CliArgs {
     profile_name: String,
     graft_spec: Option<String>,
@@ -56,15 +78,29 @@ struct CliArgs {
     save_profile: Option<String>,
     text_input: Option<String>,
     gas: Option<GasMedium>,
+    material: Option<WallMaterial>,
     age_years: Option<f32>,
     emotion: Option<EmotionPreset>,
+    accent: Option<AccentPreset>,
+    congestion: Option<f32>,
+    clench: Option<f32>,
+    hydration: Option<f32>,
+    bpm: Option<f32>,
+    adrenaline: Option<f32>,
+    shiver: Option<f32>,
+    self_voice: f32,
+    binaural: bool,
+    azimuth_deg: Option<f32>,
+    elevation_deg: Option<f32>,
     distance_m: Option<f32>,
     angle_deg: Option<f32>,
     syrinx_ratio: Option<f32>,
+    direct_regions: Vec<DirectRegionSpec>,
     mode: RunMode,
     glottis: GlottisKind,
     wav_format: WavFormat,
     out_path: String,
+    out_path_explicit: bool,
     show_help: bool,
 }
 
@@ -83,19 +119,44 @@ fn print_usage() {
     eprintln!("  --profile <name>            Preset: male, female, narrator, veteran, giant, syrinx, morph (default: male)");
     eprintln!("  --save-profile <file>       Save the resolved/cloned speaker profile to disk");
     eprintln!();
-    eprintln!("PHYSICS, ACTING & SPATIAL CONTROLS:");
+    eprintln!("PHYSICS, BIOMETRICS, ACCENTS & 3D SPATIAL CONTROLS:");
     eprintln!("  --gas <name>                Atmosphere: air, helium, sf6, trimix, alpine (1D & 2D FDTD)");
+    eprintln!("  --material <name>           Wall metamaterial: mucosa, cello, brass, stone, glass, chitin");
     eprintln!("  --age <5..95>               Physiological age modeling (pediatric growth to presbyphonia)");
     eprintln!("  --emotion <preset>          Acting preset: neutral, authority, whisper, shout, exhausted, terrified, singing");
-    eprintln!("  --distance <meters>         Mic distance in meters (close-mic proximity <0.3m vs far-field Lombard >1.5m)");
-    eprintln!("  --angle <degrees>           Head azimuth in degrees (-180..180, 0 = on-axis)");
+    eprintln!("  --accent <preset>           Articulatory setting: neutral, american, rp, slavic, twang, french, tough");
+    eprintln!("  --congestion <0..1>         Sinus mucosal congestion (hyponasal head-cold turbinate occlusion)");
+    eprintln!("  --clench <0..1>             Mandibular jaw clenching (gritted-teeth oral compression)");
+    eprintln!("  --hydration <0..1>          Vocal-fold & mucosal hydration (0 = parched, 0.8 = healthy, 1 = lubricated)");
+    eprintln!("  --bpm <50..190>             Cardiac pulse rate in BPM (systolic/diastolic F0 & pressure modulation)");
+    eprintln!("  --adrenaline <0..1>         Sympathetic arousal drive (6-9 Hz tremor, pitch & breath tension)");
+    eprintln!("  --shiver <0..1>             Thermoregulatory cold shivering (7-10 Hz respiratory/laryngeal bursts)");
+    eprintln!("  --self-voice <0..1>         Cranial bone-conduction self-voice blend (185/520 Hz skull resonance)");
+    eprintln!("  --binaural                  Render 2-channel 3D stereo binaural WAV (Woodworth ITD + head shadow + pinna)");
+    eprintln!("  --azimuth <deg>             Binaural horizontal azimuth in degrees (-180..180, default: 0)");
+    eprintln!("  --elevation <deg>           Binaural vertical elevation in degrees (-90..90, default: 0)");
+    eprintln!("  --distance <meters>         Mic/listener distance in meters (close-mic <0.3m vs Lombard >1.5m)");
+    eprintln!("  --angle <degrees>           Speaker head turn in degrees (-180..180, 0 = on-axis)");
     eprintln!("  --syrinx <ratio>            Avian dual-source secondary pitch ratio (e.g. 1.5; 1D & 2D FDTD)");
     eprintln!();
     eprintln!("MODE:");
-    eprintln!("  --text <sentence>           Synthesize English text (supports [stress], [whisper], [breath], [pause:200ms])");
+    eprintln!("  --text <sentence>           Synthesize English text with inline physics/acting tags:");
+    eprintln!("                              [stress], [whisper]..[/whisper], [breath], [pause:200ms], [sigh], [laugh],");
+    eprintln!("                              [grunt], [gasp], [throat-clear], [sing:a3]..[/sing], [emotion:<name>],");
+    eprintln!("                              [gas:<name>]..[/gas], [material:<name>]..[/material], [accent:<name>]..[/accent],");
+    eprintln!("                              [cold]..[/cold], [clenched]..[/clenched], [dry]..[/dry], [congestion:0.8],");
+    eprintln!("                              [clench:0.7], [hydration:0.2], [bpm:140], [adrenaline:0.8], [self-voice:0.4],");
+    eprintln!("                              [azimuth:45], [pitch:+2st]");
     eprintln!("  --convert <source.wav>      Speech-to-speech: preserve source acting/prosody with target anatomy");
     eprintln!("  --pipe-convert              Real-time streaming voice conversion: raw LE f32 mono PCM stdin -> stdout (44.1 kHz)");
     eprintln!("  --stream-morph <target>     Stream 512-sample chunks morphing live to a preset across /a e i o u/");
+    eprintln!("  --capture-score <in.wav> <out.mscore>");
+    eprintln!("                              Invert a mono WAV recording into an editable physical .mscore muscle score");
+    eprintln!("  --reperform <score.mscore>  Re-perform a .mscore muscle score through the active speaker profile");
+    eprintln!("  --direct-region <s:e:f0:lar:grav:p:r>");
+    eprintln!("                              Edit a region of --reperform (start_s:end_s:f0_st:larynx:gravel:pressure:rate)");
+    eprintln!("  --multimodal-3d             Inspect 3D multimodal (1,0)/(0,1) cutoffs & 500 Hz vs 6.5 kHz cross-mode energy");
+    eprintln!("                              (requires --features gpu; optionally pass --out <path.wav> to render probe WAV)");
     eprintln!("  --benchmark                 Run CPU (and GPU when built with --features gpu) synthesis benchmarks");
     eprintln!("  --intelligibility           Run 12-vowel Peterson-Barney, /r/, /l/, and 13-band LTAS conformance benchmark");
     eprintln!("  --fdtd-2d                   Synthesize a 0.6s /a/ vowel via 2D GPU Yee FDTD (requires --features gpu)");
@@ -103,7 +164,7 @@ fn print_usage() {
     eprintln!("OUTPUT OPTIONS:");
     eprintln!("  --out <path.wav>            Output WAV path (default: glottis_demo.wav)");
     eprintln!("  --glottis <lf|two-mass>     Vocal-fold excitation model (default: lf)");
-    eprintln!("  --wav-f32                   Write 32-bit IEEE float WAV instead of 16-bit PCM");
+    eprintln!("  --wav-f32                   Write 32-bit IEEE float WAV instead of 16-bit PCM (mono modes)");
     eprintln!("  --help                      Show this help message");
 }
 
@@ -119,8 +180,46 @@ fn parse_f32_range(flag: &str, raw: &str, min: f32, max: f32) -> Result<f32, Str
     Ok(val)
 }
 
-#[allow(clippy::too_many_lines)]
+fn parse_direct_region(spec: &str) -> Result<DirectRegionSpec, String> {
+    let parts: Vec<&str> = spec.split(':').map(str::trim).collect();
+    if parts.len() != 7 || parts.iter().any(|p| p.is_empty()) {
+        return Err(format!(
+            "error: --direct-region expects `<start_s:end_s:f0_st:larynx:gravel:pressure:rate>`, got `{spec}`"
+        ));
+    }
+    let start_s = parse_f32_range("--direct-region start_s", parts[0], 0.0, 3600.0)?;
+    let end_s = parse_f32_range("--direct-region end_s", parts[1], 0.0, 3600.0)?;
+    if end_s <= start_s {
+        return Err(format!(
+            "error: --direct-region end_s ({end_s}) must be greater than start_s ({start_s})"
+        ));
+    }
+    let f0_shift_st = parse_f32_range("--direct-region f0_st", parts[2], -24.0, 24.0)?;
+    let larynx_delta = parse_f32_range("--direct-region larynx", parts[3], -2.0, 2.0)?;
+    let gravel_delta = parse_f32_range("--direct-region gravel", parts[4], -1.0, 1.0)?;
+    let pressure_scale = parse_f32_range("--direct-region pressure", parts[5], 0.0, 4.0)?;
+    let rate_scale = parse_f32_range("--direct-region rate", parts[6], 0.25, 4.0)?;
+    Ok(DirectRegionSpec {
+        start_s,
+        end_s,
+        f0_shift_st,
+        larynx_delta,
+        gravel_delta,
+        pressure_scale,
+        rate_scale,
+    })
+}
+
 fn parse_args() -> Result<CliArgs, String> {
+    parse_args_from(env::args().skip(1))
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_args_from<I, S>(iter: I) -> Result<CliArgs, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
     let mut cli = CliArgs {
         profile_name: String::from("male"),
         graft_spec: None,
@@ -131,19 +230,33 @@ fn parse_args() -> Result<CliArgs, String> {
         save_profile: None,
         text_input: None,
         gas: None,
+        material: None,
         age_years: None,
         emotion: None,
+        accent: None,
+        congestion: None,
+        clench: None,
+        hydration: None,
+        bpm: None,
+        adrenaline: None,
+        shiver: None,
+        self_voice: 0.0,
+        binaural: false,
+        azimuth_deg: None,
+        elevation_deg: None,
         distance_m: None,
         angle_deg: None,
         syrinx_ratio: None,
+        direct_regions: Vec::new(),
         mode: RunMode::Synthesize,
         glottis: GlottisKind::Lf,
         wav_format: WavFormat::Pcm16,
         out_path: String::from("glottis_demo.wav"),
+        out_path_explicit: false,
         show_help: false,
     };
 
-    let mut args = env::args().skip(1);
+    let mut args = iter.into_iter().map(Into::into);
     while let Some(arg) = args.next() {
         let mut next_val = |flag: &str| {
             args.next()
@@ -175,6 +288,15 @@ fn parse_args() -> Result<CliArgs, String> {
                 })?;
                 cli.gas = Some(parsed);
             }
+            "--material" => {
+                let raw = next_val("--material")?;
+                let parsed = WallMaterial::from_name(&raw).ok_or_else(|| {
+                    format!(
+                        "error: unknown --material `{raw}` (expected: mucosa, cello, brass, stone, glass, chitin)"
+                    )
+                })?;
+                cli.material = Some(parsed);
+            }
             "--age" => {
                 let raw = next_val("--age")?;
                 cli.age_years = Some(parse_f32_range("--age", &raw, 5.0, 95.0)?);
@@ -188,6 +310,52 @@ fn parse_args() -> Result<CliArgs, String> {
                 })?;
                 cli.emotion = Some(parsed);
             }
+            "--accent" => {
+                let raw = next_val("--accent")?;
+                let parsed = AccentPreset::from_name(&raw).ok_or_else(|| {
+                    format!(
+                        "error: unknown --accent `{raw}` (expected: neutral, american, rp, slavic, twang, french, tough)"
+                    )
+                })?;
+                cli.accent = Some(parsed);
+            }
+            "--congestion" => {
+                let raw = next_val("--congestion")?;
+                cli.congestion = Some(parse_f32_range("--congestion", &raw, 0.0, 1.0)?);
+            }
+            "--clench" => {
+                let raw = next_val("--clench")?;
+                cli.clench = Some(parse_f32_range("--clench", &raw, 0.0, 1.0)?);
+            }
+            "--hydration" => {
+                let raw = next_val("--hydration")?;
+                cli.hydration = Some(parse_f32_range("--hydration", &raw, 0.0, 1.0)?);
+            }
+            "--bpm" => {
+                let raw = next_val("--bpm")?;
+                cli.bpm = Some(parse_f32_range("--bpm", &raw, 50.0, 190.0)?);
+            }
+            "--adrenaline" => {
+                let raw = next_val("--adrenaline")?;
+                cli.adrenaline = Some(parse_f32_range("--adrenaline", &raw, 0.0, 1.0)?);
+            }
+            "--shiver" => {
+                let raw = next_val("--shiver")?;
+                cli.shiver = Some(parse_f32_range("--shiver", &raw, 0.0, 1.0)?);
+            }
+            "--self-voice" => {
+                let raw = next_val("--self-voice")?;
+                cli.self_voice = parse_f32_range("--self-voice", &raw, 0.0, 1.0)?;
+            }
+            "--binaural" => cli.binaural = true,
+            "--azimuth" => {
+                let raw = next_val("--azimuth")?;
+                cli.azimuth_deg = Some(parse_f32_range("--azimuth", &raw, -180.0, 180.0)?);
+            }
+            "--elevation" => {
+                let raw = next_val("--elevation")?;
+                cli.elevation_deg = Some(parse_f32_range("--elevation", &raw, -90.0, 90.0)?);
+            }
             "--distance" => {
                 let raw = next_val("--distance")?;
                 cli.distance_m = Some(parse_f32_range("--distance", &raw, 0.03, 25.0)?);
@@ -200,6 +368,17 @@ fn parse_args() -> Result<CliArgs, String> {
                 let raw = next_val("--syrinx")?;
                 cli.syrinx_ratio = Some(parse_f32_range("--syrinx", &raw, 0.0, 4.0)?);
             }
+            "--capture-score" => {
+                let in_wav = next_val("--capture-score <in.wav>")?;
+                let out_score = next_val("--capture-score <out.mscore>")?;
+                cli.mode = RunMode::CaptureScore { in_wav, out_score };
+            }
+            "--reperform" => cli.mode = RunMode::Reperform(next_val("--reperform")?),
+            "--direct-region" => {
+                let raw = next_val("--direct-region")?;
+                cli.direct_regions.push(parse_direct_region(&raw)?);
+            }
+            "--multimodal-3d" => cli.mode = RunMode::Multimodal3d,
             "--convert" => cli.mode = RunMode::Convert(next_val("--convert")?),
             "--pipe-convert" => cli.mode = RunMode::PipeConvert,
             "--stream-morph" => cli.mode = RunMode::StreamMorph(next_val("--stream-morph")?),
@@ -220,7 +399,10 @@ fn parse_args() -> Result<CliArgs, String> {
                 };
             }
             "--wav-f32" => cli.wav_format = WavFormat::Float32,
-            "--out" => cli.out_path = next_val("--out")?,
+            "--out" => {
+                cli.out_path = next_val("--out")?;
+                cli.out_path_explicit = true;
+            }
             other => return Err(format!("error: unknown argument `{other}`")),
         }
     }
@@ -403,11 +585,248 @@ fn resolve_profile(
     if let Some(gas) = cli.gas {
         profile = profile.with_gas(gas);
     }
+    if let Some(material) = cli.material {
+        profile = profile.with_wall_material(material);
+    }
     if let Some(ratio) = cli.syrinx_ratio {
         profile.anatomy.syrinx_ratio = ratio;
     }
 
     Ok((profile, bank))
+}
+
+fn build_biometrics(cli: &CliArgs) -> BiometricState {
+    let base = BiometricState::healthy();
+    BiometricState {
+        sinus_congestion: cli.congestion.unwrap_or(base.sinus_congestion),
+        jaw_clench: cli.clench.unwrap_or(base.jaw_clench),
+        hydration: cli.hydration.unwrap_or(base.hydration),
+        heart_rate_bpm: cli.bpm.unwrap_or(base.heart_rate_bpm),
+        adrenaline: cli.adrenaline.unwrap_or(base.adrenaline),
+        shiver: cli.shiver.unwrap_or(base.shiver),
+    }
+    .clamped()
+}
+
+fn build_accent(cli: &CliArgs) -> ArticulatorySetting {
+    cli.accent
+        .map_or_else(ArticulatorySetting::neutral, AccentPreset::setting)
+}
+
+fn build_binaural_config(cli: &CliArgs) -> BinauralConfig {
+    let def = BinauralConfig::default();
+    BinauralConfig {
+        azimuth_deg: cli.azimuth_deg.unwrap_or(def.azimuth_deg),
+        elevation_deg: cli.elevation_deg.unwrap_or(def.elevation_deg),
+        distance_m: cli.distance_m.unwrap_or(def.distance_m),
+        head_turn_deg: cli.angle_deg.unwrap_or(def.head_turn_deg).abs().min(180.0),
+        self_voice_mix: cli.self_voice,
+        proximity_enable: def.proximity_enable,
+    }
+}
+
+fn run_capture_score(in_wav: &str, out_score: &str) -> Result<(), String> {
+    let wav = read_wav(in_wav)
+        .map_err(|err| format!("error reading source audio `{in_wav}`: {err}"))?;
+    let score = capture_muscle_score(&wav.samples, wav.sample_rate);
+    let score_text = score.to_score_text();
+    fs::write(out_score, score_text)
+        .map_err(|err| format!("error writing muscle score `{out_score}`: {err}"))?;
+    println!(
+        "Captured muscle score `{in_wav}` -> `{out_score}` ({:.2}s, {} frames @ {:.0} ms hop, mean F0={:.1} Hz)",
+        score.duration_s(),
+        score.frames.len(),
+        score.frame_hop_s * 1000.0,
+        score.source_f0_mean_hz,
+    );
+    Ok(())
+}
+
+fn run_reperform(
+    score_path: &str,
+    regions: &[DirectRegionSpec],
+    profile: &SpeakerProfile,
+    config: SynthConfig,
+) -> Result<Vec<f32>, String> {
+    let text = fs::read_to_string(score_path)
+        .map_err(|err| format!("error reading muscle score `{score_path}`: {err}"))?;
+    let mut score = MuscleScore::from_score_text(&text)
+        .map_err(|err| format!("error parsing muscle score `{score_path}`: {err}"))?;
+    for region in regions {
+        score.direct_region(
+            region.start_s,
+            region.end_s,
+            region.f0_shift_st,
+            region.larynx_delta,
+            region.gravel_delta,
+            region.pressure_scale,
+            region.rate_scale,
+        );
+    }
+    println!(
+        "Re-performing `{score_path}` ({:.2}s, {} frames, {} directed region(s)) on `{}` (material={}, F0={:.1} Hz)...",
+        score.duration_s(),
+        score.frames.len(),
+        regions.len(),
+        profile.name,
+        profile.anatomy.wall_material.as_str(),
+        profile.habits.base_f0_hz,
+    );
+    Ok(reperform_muscle_score(&score, profile, config))
+}
+
+#[cfg(feature = "gpu")]
+#[allow(clippy::too_many_lines, clippy::unnecessary_wraps)]
+fn run_multimodal_3d(
+    profile: &SpeakerProfile,
+    config: SynthConfig,
+    render_probe_wav: bool,
+) -> Result<Option<Vec<f32>>, String> {
+    use std::f32::consts::TAU;
+
+    use glottis_core::area_tables::resample_mri_area_with_anatomy;
+    use glottis_core::glottis::GlottalControl;
+    use glottis_core::lf_glottis::LfGlottis;
+    use glottis_core::rng::Rng;
+    use glottis_core::tract::DEFAULT_TRACT_SEGMENTS;
+    use glottis_gpu::{Multimodal3dSolver, MultimodalConfig};
+
+    let sample_rate = config.sample_rate.max(8_000);
+    let sr_f = sample_rate as f32;
+    let mm_cfg = MultimodalConfig {
+        sample_rate_hz: sr_f,
+        tract_length_cm: profile.anatomy.tract_length_cm,
+        gas_sound_speed_cm_s: profile.anatomy.gas_sound_speed_cm_s,
+        wall_damping: profile.anatomy.wall_damping,
+        ..MultimodalConfig::default()
+    };
+    let plane_cfg = MultimodalConfig {
+        eccentricity: 0.0,
+        cross_mode_coupling: 0.0,
+        ..mm_cfg
+    };
+
+    let mut ah_areas = vec![2.0_f32; DEFAULT_TRACT_SEGMENTS];
+    let mut s_areas = vec![2.0_f32; DEFAULT_TRACT_SEGMENTS];
+    resample_mri_area_with_anatomy(Phoneme::Ah, &profile.anatomy, false, &mut ah_areas);
+    resample_mri_area_with_anatomy(Phoneme::S, &profile.anatomy, false, &mut s_areas);
+
+    let probe_freqs = [500.0_f32, 2500.0, 4500.0, 6500.0];
+    let drive_sine = |solver: &mut Multimodal3dSolver, freq_hz: f32| -> f32 {
+        solver.reset();
+        let n = 1024_usize;
+        let exc: Vec<f32> = (0..n)
+            .map(|i| (TAU * freq_hz * (i as f32) / sr_f).sin())
+            .collect();
+        let _ = solver.render_block(&exc);
+        solver.last_cross_mode_energy()
+    };
+
+    println!(
+        "=== 3D Multimodal Cross-Mode Inspection (`{}`, L={:.2} cm, c={:.0} cm/s, fs={} Hz) ===",
+        profile.name,
+        mm_cfg.tract_length_cm,
+        mm_cfg.gas_sound_speed_cm_s,
+        sample_rate,
+    );
+
+    for (label, areas) in [("/a/ (vowel)", &ah_areas), ("/s/ (sibilant)", &s_areas)] {
+        let mut solver = Multimodal3dSolver::new(mm_cfg, areas);
+        let plane = Multimodal3dSolver::new(plane_cfg, areas);
+
+        // Identify the widest oral cavity segment (24..43) where transverse modes propagate first.
+        let mut oral_seg = 30_usize.min(areas.len().saturating_sub(1));
+        let mut max_oral_area = 0.0_f32;
+        for (idx, &a) in areas.iter().enumerate().skip(24).take(19) {
+            if a > max_oral_area {
+                max_oral_area = a;
+                oral_seg = idx;
+            }
+        }
+        let (fc_10, fc_01) = solver.mode_cutoffs_hz(oral_seg);
+        let resp_3d = solver.compute_transfer_response(areas, &probe_freqs);
+        let resp_1d = plane.compute_transfer_response(areas, &probe_freqs);
+
+        let energy_low = drive_sine(&mut solver, 500.0);
+        let energy_high = drive_sine(&mut solver, 6500.0);
+        let ratio_db = 10.0 * ((energy_high.max(1e-12)) / (energy_low.max(1e-12))).log10();
+
+        println!(
+            "  {label}: oral peak seg {oral_seg} (A={max_oral_area:.2} cm^2) -> f_c(1,0)={fc_10:.0} Hz, f_c(0,1)={fc_01:.0} Hz"
+        );
+        println!(
+            "    Transfer |H| 3D vs 1D: 500 Hz = {:.2} dB (delta {:+.2} dB) | 6.5 kHz = {:.2} dB (delta {:+.2} dB)",
+            resp_3d[0],
+            resp_3d[0] - resp_1d[0],
+            resp_3d[3],
+            resp_3d[3] - resp_1d[3],
+        );
+        println!(
+            "    Cross-mode energy: E(500 Hz) = {energy_low:.3e} | E(6.5 kHz) = {energy_high:.3e} ({ratio_db:+.1} dB HF gain)"
+        );
+    }
+
+    if !render_probe_wav {
+        return Ok(None);
+    }
+
+    // Render a 0.6s 3D multimodal probe WAV: 0.35s /a/ glottal vowel + 0.25s /s/ alveolar fricative.
+    let ah_samples = ((sr_f * 0.35).round() as usize).max(1);
+    let s_samples = ((sr_f * 0.25).round() as usize).max(1);
+    let dt = 1.0 / sr_f;
+
+    let mut solver = Multimodal3dSolver::new(mm_cfg, &ah_areas);
+    let mut glottis = LfGlottis::new();
+    let mut rng = Rng::new(config.seed);
+    let ah_target = Phoneme::Ah.target();
+    let control = GlottalControl {
+        target_f0_hz: profile.habits.base_f0_hz,
+        lung_pressure_pa: ah_target.lung_pressure_pa,
+        voicing: ah_target.voicing,
+        phrase_end_factor: 0.0,
+        supraglottal_pressure_pa: 0.0,
+    };
+
+    let mut ah_exc = Vec::with_capacity(ah_samples);
+    for i in 0..ah_samples {
+        let fade = ((i as f32) / (sr_f * 0.015)).min(1.0);
+        let out = glottis.step(control, &profile.anatomy, &profile.habits, &mut rng, dt);
+        ah_exc.push(out.excitation * fade);
+    }
+    let mut samples = solver.render_block(&ah_exc);
+
+    solver.set_areas(&s_areas);
+    let mut prev_noise = 0.0_f32;
+    for i in 0..s_samples {
+        let env = ((i as f32) / (sr_f * 0.015)).min(1.0)
+            * (((s_samples - i) as f32) / (sr_f * 0.020)).min(1.0);
+        let white = rng.next_bipolar();
+        let hp = white - 0.72 * prev_noise;
+        prev_noise = white;
+        let fric_amp = hp * 0.12 * env;
+        samples.push(solver.step_sample(0.0, Some((36, fric_amp))));
+    }
+
+    let peak = samples.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+    if peak > 1e-6 {
+        let gain = 0.9 / peak;
+        for sample in &mut samples {
+            *sample *= gain;
+        }
+    }
+
+    Ok(Some(samples))
+}
+
+#[cfg(not(feature = "gpu"))]
+fn run_multimodal_3d(
+    _profile: &SpeakerProfile,
+    _config: SynthConfig,
+    _render_probe_wav: bool,
+) -> Result<Option<Vec<f32>>, String> {
+    Err(String::from(
+        "--multimodal-3d requires building glottis-cli with `--features gpu`",
+    ))
 }
 
 fn build_director_and_spatial(cli: &CliArgs) -> (Option<DirectorTrack>, SpatialConfig) {
@@ -507,13 +926,18 @@ fn run_gpu_fit(report: &glottis_core::CloneReport) -> SpeakerProfile {
     fitted
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_stream_morph(
     initial: &SpeakerProfile,
     target_name: &str,
     config: SynthConfig,
     director_state: Option<DirectorState>,
     spatial_cfg: SpatialConfig,
-) -> Result<(Vec<f32>, SpeakerProfile), String> {
+    biometrics: BiometricState,
+    accent: ArticulatorySetting,
+    self_voice_mix: f32,
+    binaural_cfg: Option<BinauralConfig>,
+) -> Result<(RenderedAudio, SpeakerProfile), String> {
     let target = parse_named_preset(target_name, false)?;
     let vowels = [
         Phoneme::Ah,
@@ -530,27 +954,52 @@ fn run_stream_morph(
         synth.set_director(state);
     }
     synth.set_spatial(spatial_cfg);
-
-    let mut samples = Vec::with_capacity(total_chunks * STREAM_CHUNK_SIZE);
-    let mut chunk = [0.0_f32; STREAM_CHUNK_SIZE];
-
-    for chunk_idx in 0..total_chunks {
-        let t = (chunk_idx as f32) / ((total_chunks - 1) as f32);
-        let vowel = vowels[(chunk_idx / chunks_per_vowel).min(vowels.len() - 1)];
-        let f0 = initial.habits.base_f0_hz
-            + (target.habits.base_f0_hz - initial.habits.base_f0_hz) * t;
-
-        synth.set_profile(initial.lerp(&target, t));
-        synth.set_target(vowel, f0, false);
-        synth.render_chunk(&mut chunk);
-        samples.extend_from_slice(&chunk);
+    synth.set_biometrics(biometrics);
+    synth.set_accent(accent);
+    synth.set_self_voice(self_voice_mix);
+    if let Some(b_cfg) = binaural_cfg {
+        synth.set_binaural(b_cfg);
     }
+
+    let rendered = if binaural_cfg.is_some() {
+        let mut frames = Vec::with_capacity(total_chunks * STREAM_CHUNK_SIZE);
+        let mut chunk = [[0.0_f32; 2]; STREAM_CHUNK_SIZE];
+
+        for chunk_idx in 0..total_chunks {
+            let t = (chunk_idx as f32) / ((total_chunks - 1) as f32);
+            let vowel = vowels[(chunk_idx / chunks_per_vowel).min(vowels.len() - 1)];
+            let f0 = initial.habits.base_f0_hz
+                + (target.habits.base_f0_hz - initial.habits.base_f0_hz) * t;
+
+            synth.set_profile(initial.lerp(&target, t));
+            synth.set_target(vowel, f0, false);
+            synth.render_chunk_binaural(&mut chunk);
+            frames.extend_from_slice(&chunk);
+        }
+        RenderedAudio::Stereo(frames)
+    } else {
+        let mut samples = Vec::with_capacity(total_chunks * STREAM_CHUNK_SIZE);
+        let mut chunk = [0.0_f32; STREAM_CHUNK_SIZE];
+
+        for chunk_idx in 0..total_chunks {
+            let t = (chunk_idx as f32) / ((total_chunks - 1) as f32);
+            let vowel = vowels[(chunk_idx / chunks_per_vowel).min(vowels.len() - 1)];
+            let f0 = initial.habits.base_f0_hz
+                + (target.habits.base_f0_hz - initial.habits.base_f0_hz) * t;
+
+            synth.set_profile(initial.lerp(&target, t));
+            synth.set_target(vowel, f0, false);
+            synth.render_chunk(&mut chunk);
+            samples.extend_from_slice(&chunk);
+        }
+        RenderedAudio::Mono(samples)
+    };
 
     println!(
         "Stream-morphed `{}` -> `{}` across /a/ -> /e/ -> /i/ -> /o/ -> /u/ ({total_chunks} x {STREAM_CHUNK_SIZE}-sample chunks)",
         initial.name, target.name
     );
-    Ok((samples, target))
+    Ok((rendered, target))
 }
 
 fn build_benchmark_utterance() -> Utterance {
@@ -963,6 +1412,17 @@ fn main() -> ExitCode {
         run_intelligibility();
         return ExitCode::SUCCESS;
     }
+    if let RunMode::CaptureScore {
+        ref in_wav,
+        ref out_score,
+    } = cli.mode
+    {
+        if let Err(msg) = run_capture_score(in_wav, out_score) {
+            eprintln!("{msg}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
 
     let (profile, wavetable_bank) = match resolve_profile(&cli) {
         Ok(p) => p,
@@ -981,16 +1441,19 @@ fn main() -> ExitCode {
     }
 
     let (director, spatial_cfg) = build_director_and_spatial(&cli);
+    let biometrics = build_biometrics(&cli);
+    let accent = build_accent(&cli);
+    let binaural_cfg = build_binaural_config(&cli);
     let config = SynthConfig {
         glottis: cli.glottis,
         ..SynthConfig::default()
     };
-    let (samples, label) = match cli.mode {
+    let (rendered, label) = match cli.mode {
         RunMode::Benchmark => {
             run_benchmark(&profile, config);
             return ExitCode::SUCCESS;
         }
-        RunMode::Intelligibility => unreachable!("handled above"),
+        RunMode::Intelligibility | RunMode::CaptureScore { .. } => unreachable!("handled above"),
         RunMode::PipeConvert => {
             if let Err(err) = run_pipe_convert(profile, config) {
                 eprintln!("error in --pipe-convert: {err}");
@@ -1011,13 +1474,53 @@ fn main() -> ExitCode {
                 src_wav.sample_rate, profile.name
             );
             (
-                convert_voice(&src_wav.samples, src_wav.sample_rate, &profile, config),
+                RenderedAudio::Mono(convert_voice(
+                    &src_wav.samples,
+                    src_wav.sample_rate,
+                    &profile,
+                    config,
+                )),
                 profile.name.clone(),
             )
         }
+        RunMode::Reperform(ref score_path) => {
+            match run_reperform(score_path, &cli.direct_regions, &profile, config) {
+                Ok(audio) => (
+                    RenderedAudio::Mono(audio),
+                    format!("{} (reperform)", profile.name),
+                ),
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        RunMode::Multimodal3d => {
+            match run_multimodal_3d(&profile, config, cli.out_path_explicit) {
+                Ok(Some(audio)) => (
+                    RenderedAudio::Mono(audio),
+                    format!("{} (3D multimodal probe)", profile.name),
+                ),
+                Ok(None) => return ExitCode::SUCCESS,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
         RunMode::StreamMorph(ref target_name) => {
             let dir_state = director.as_ref().map(|track| track.evaluate(0.0));
-            match run_stream_morph(&profile, target_name, config, dir_state, spatial_cfg) {
+            match run_stream_morph(
+                &profile,
+                target_name,
+                config,
+                dir_state,
+                spatial_cfg,
+                biometrics,
+                accent,
+                cli.self_voice,
+                cli.binaural.then_some(binaural_cfg),
+            ) {
                 Ok((audio, target)) => (audio, format!("{} -> {}", profile.name, target.name)),
                 Err(msg) => {
                     eprintln!("{msg}");
@@ -1026,7 +1529,10 @@ fn main() -> ExitCode {
             }
         }
         RunMode::Fdtd2d => match run_fdtd_2d(&profile, config) {
-            Ok(audio) => (audio, format!("{} (2D FDTD /a/)", profile.name)),
+            Ok(audio) => (
+                RenderedAudio::Mono(audio),
+                format!("{} (2D FDTD /a/)", profile.name),
+            ),
             Err(msg) => {
                 eprintln!("{msg}");
                 return ExitCode::FAILURE;
@@ -1038,31 +1544,207 @@ fn main() -> ExitCode {
                 .as_deref()
                 .map_or_else(Utterance::demo_phrase, text_to_utterance);
             let synth = Synthesizer::new(profile.clone(), config);
-            (
-                synth.synthesize_directed(
+            if cli.binaural {
+                let stereo = synth.synthesize_binaural(
+                    &utterance,
+                    director.as_ref(),
+                    binaural_cfg,
+                    biometrics,
+                    accent,
+                    wavetable_bank,
+                );
+                (
+                    RenderedAudio::Stereo(stereo),
+                    format!(
+                        "{} (binaural az={:+.0}deg el={:+.0}deg)",
+                        profile.name, binaural_cfg.azimuth_deg, binaural_cfg.elevation_deg
+                    ),
+                )
+            } else {
+                let mono = synth.synthesize_full(
                     &utterance,
                     director.as_ref(),
                     spatial_cfg,
+                    biometrics,
+                    accent,
+                    cli.self_voice,
                     wavetable_bank,
-                ),
-                profile.name.clone(),
-            )
+                );
+                (RenderedAudio::Mono(mono), profile.name.clone())
+            }
         }
     };
 
-    if let Err(err) = write_output_wav(&cli.out_path, config.sample_rate, &samples, cli.wav_format)
-    {
-        eprintln!("{err}");
-        return ExitCode::FAILURE;
+    match rendered {
+        RenderedAudio::Mono(samples) => {
+            if let Err(err) =
+                write_output_wav(&cli.out_path, config.sample_rate, &samples, cli.wav_format)
+            {
+                eprintln!("{err}");
+                return ExitCode::FAILURE;
+            }
+            let dur_s = (samples.len() as f32) / (config.sample_rate as f32);
+            println!(
+                "Synthesized {} samples ({dur_s:.2}s @ {} Hz, {}) for `{label}` -> {}",
+                samples.len(),
+                config.sample_rate,
+                cli.wav_format.label(),
+                cli.out_path,
+            );
+        }
+        RenderedAudio::Stereo(frames) => {
+            if let Err(err) = write_wav_stereo_i16(&cli.out_path, config.sample_rate, &frames) {
+                eprintln!("error writing stereo WAV `{}`: {err}", cli.out_path);
+                return ExitCode::FAILURE;
+            }
+            let dur_s = (frames.len() as f32) / (config.sample_rate as f32);
+            println!(
+                "Synthesized {} stereo frames ({dur_s:.2}s @ {} Hz, 16-bit PCM stereo) for `{label}` -> {}",
+                frames.len(),
+                config.sample_rate,
+                cli.out_path,
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_phase_cd_flags_and_build_configs() {
+        let cli = parse_args_from([
+            "--profile",
+            "female",
+            "--material",
+            "cello",
+            "--accent",
+            "rp",
+            "--congestion",
+            "0.75",
+            "--clench",
+            "0.4",
+            "--hydration",
+            "0.25",
+            "--bpm",
+            "132",
+            "--adrenaline",
+            "0.6",
+            "--shiver",
+            "0.3",
+            "--self-voice",
+            "0.35",
+            "--binaural",
+            "--azimuth",
+            "-60",
+            "--elevation",
+            "25",
+            "--distance",
+            "0.8",
+            "--angle",
+            "30",
+            "--text",
+            "Hello world",
+            "--out",
+            "stereo.wav",
+        ])
+        .expect("parse phase C/D flags");
+
+        assert_eq!(cli.material, Some(WallMaterial::SpruceCello));
+        assert_eq!(cli.accent, Some(AccentPreset::ReceivedPronunciation));
+        assert!(cli.binaural);
+        assert!(cli.out_path_explicit);
+
+        let (profile, _) = resolve_profile(&cli).expect("resolve profile");
+        assert_eq!(profile.anatomy.wall_material, WallMaterial::SpruceCello);
+
+        let bio = build_biometrics(&cli);
+        assert!((bio.sinus_congestion - 0.75).abs() < 1e-5);
+        assert!((bio.jaw_clench - 0.4).abs() < 1e-5);
+        assert!((bio.hydration - 0.25).abs() < 1e-5);
+        assert!((bio.heart_rate_bpm - 132.0).abs() < 1e-5);
+        assert!((bio.adrenaline - 0.6).abs() < 1e-5);
+        assert!((bio.shiver - 0.3).abs() < 1e-5);
+
+        let accent = build_accent(&cli);
+        assert_eq!(accent, AccentPreset::ReceivedPronunciation.setting());
+
+        let b_cfg = build_binaural_config(&cli);
+        assert!((b_cfg.azimuth_deg + 60.0).abs() < 1e-5);
+        assert!((b_cfg.elevation_deg - 25.0).abs() < 1e-5);
+        assert!((b_cfg.distance_m - 0.8).abs() < 1e-5);
+        assert!((b_cfg.head_turn_deg - 30.0).abs() < 1e-5);
+        assert!((b_cfg.self_voice_mix - 0.35).abs() < 1e-5);
     }
 
-    let dur_s = (samples.len() as f32) / (config.sample_rate as f32);
-    println!(
-        "Synthesized {} samples ({dur_s:.2}s @ {} Hz, {}) for `{label}` -> {}",
-        samples.len(),
-        config.sample_rate,
-        cli.wav_format.label(),
-        cli.out_path,
-    );
-    ExitCode::SUCCESS
+    #[test]
+    fn parse_score_modes_and_direct_region() {
+        let cap = parse_args_from(["--capture-score", "in.wav", "out.mscore"])
+            .expect("parse capture-score");
+        assert!(matches!(
+            cap.mode,
+            RunMode::CaptureScore { ref in_wav, ref out_score }
+            if in_wav == "in.wav" && out_score == "out.mscore"
+        ));
+
+        let rep = parse_args_from([
+            "--reperform",
+            "perf.mscore",
+            "--direct-region",
+            "0.2:0.8:+3.5:-0.4:0.25:1.2:0.85",
+            "--material",
+            "brass",
+        ])
+        .expect("parse reperform + direct-region");
+        assert!(matches!(rep.mode, RunMode::Reperform(ref p) if p == "perf.mscore"));
+        assert_eq!(rep.direct_regions.len(), 1);
+        let r = rep.direct_regions[0];
+        assert!((r.start_s - 0.2).abs() < 1e-5);
+        assert!((r.end_s - 0.8).abs() < 1e-5);
+        assert!((r.f0_shift_st - 3.5).abs() < 1e-5);
+        assert!((r.larynx_delta + 0.4).abs() < 1e-5);
+        assert!((r.gravel_delta - 0.25).abs() < 1e-5);
+        assert!((r.pressure_scale - 1.2).abs() < 1e-5);
+        assert!((r.rate_scale - 0.85).abs() < 1e-5);
+
+        assert!(parse_direct_region("0.8:0.2:0:0:0:1:1").is_err());
+        assert!(parse_direct_region("0.2:0.8:0:0").is_err());
+
+        let mm = parse_args_from(["--multimodal-3d"]).expect("parse multimodal-3d");
+        assert!(matches!(mm.mode, RunMode::Multimodal3d));
+        assert!(!mm.out_path_explicit);
+    }
+
+    #[test]
+    fn parse_rejects_invalid_material_accent_and_ranges() {
+        assert!(parse_args_from(["--material", "plutonium"]).is_err());
+        assert!(parse_args_from(["--accent", "martian"]).is_err());
+        assert!(parse_args_from(["--bpm", "240"]).is_err());
+        assert!(parse_args_from(["--congestion", "1.5"]).is_err());
+        assert!(parse_args_from(["--elevation", "120"]).is_err());
+        assert!(parse_args_from(["--self-voice", "-0.1"]).is_err());
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn multimodal_3d_inspection_and_probe_render_cleanly() {
+        let profile = SpeakerProfile::neutral_male();
+        let config = SynthConfig::default();
+        assert!(
+            run_multimodal_3d(&profile, config, false)
+                .expect("multimodal inspection")
+                .is_none()
+        );
+        let probe = run_multimodal_3d(&profile, config, true)
+            .expect("multimodal probe")
+            .expect("probe samples");
+        assert!(probe.len() > 1_000, "expected multimodal probe samples");
+        assert!(
+            probe
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
+    }
 }

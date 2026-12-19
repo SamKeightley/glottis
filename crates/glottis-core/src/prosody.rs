@@ -2,7 +2,7 @@
 //! and automatic pre-phrase inhalation breath scheduling.
 
 use crate::articulator::ArticulatorTarget;
-use crate::profile::{GasMedium, SpeakingHabits};
+use crate::profile::{GasMedium, SpeakingHabits, WallMaterial};
 
 /// English phoneme inventory covering vowels, nasals, liquids, glides, fricatives, and stops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +166,52 @@ pub struct EventDirectorMod {
     pub vocal_kind: VocalEventKind,
     /// Optional vocal-tract gas-medium override (`[gas:helium]`, `[gas:sf6]`, etc.).
     pub gas_override: Option<GasMedium>,
+    /// Semitone pitch shift offset applied to spoken prosody (`-24.0..=24.0`, `0.0` = neutral).
+    pub f0_shift_st: f32,
+    /// Optional physical vocal-tract wall impedance material override (`[material:cello]`, etc.).
+    pub wall_material: Option<WallMaterial>,
+    /// Nasal/sinus congestion level (`0.0..=1.0`, `0.0` = clear, `1.0` = heavily congested).
+    pub congestion: f32,
+    /// Jaw clenching / teeth-gritting constriction (`0.0..=1.0`, `0.0` = relaxed).
+    pub jaw_clench: f32,
+    /// Vocal-fold mucosal hydration level (`0.0..=1.0`, `0.8` = hydrated baseline, `0.0` = dry).
+    pub hydration: f32,
+    /// Instantaneous physiological heart rate in beats per minute (`45.0..=200.0`, `72.0` = rest).
+    pub heart_rate_bpm: f32,
+    /// Sympathetic adrenaline drive (`0.0..=1.0`, `0.0` = calm).
+    pub adrenaline: f32,
+    /// Bone-conduction self-voice monitoring mix (`0.0..=1.0`, `0.0` = external listener).
+    pub self_voice_mix: f32,
+    /// Binaural horizontal listener azimuth in degrees (`-180.0..=180.0`, `0.0` = front center).
+    pub azimuth_deg: f32,
+    /// Optional regional/character accent code (`0` = `Neutral`, `1` = `GeneralAmerican`,
+    /// `2` = `ReceivedPronunciation`, `3` = `DarkSlavic`, `4` = `NasalTwang`, `5` = `CrispFrench`,
+    /// `6` = `GrittedTough`).
+    pub accent_code: Option<u8>,
+}
+
+/// Parses a regional or character accent name into its numeric [`EventDirectorMod::accent_code`].
+///
+/// Mapping:
+/// - `0`: `"neutral"`
+/// - `1`: `"american"` / `"ga"`
+/// - `2`: `"rp"` / `"british"`
+/// - `3`: `"slavic"`
+/// - `4`: `"twang"`
+/// - `5`: `"french"`
+/// - `6`: `"tough"` / `"gritted"`
+#[must_use]
+pub fn accent_code_from_name(name: &str) -> Option<u8> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "neutral" | "default" | "none" => Some(0),
+        "american" | "ga" | "general-american" | "general_american" | "us" => Some(1),
+        "rp" | "british" | "uk" | "received-pronunciation" | "received_pronunciation" => Some(2),
+        "slavic" | "dark-slavic" | "dark_slavic" | "russian" => Some(3),
+        "twang" | "nasal-twang" | "nasal_twang" | "southern" => Some(4),
+        "french" | "crisp-french" | "crisp_french" => Some(5),
+        "tough" | "gritted" | "gritted-tough" | "gritted_tough" => Some(6),
+        _ => None,
+    }
 }
 
 impl Default for EventDirectorMod {
@@ -193,6 +239,16 @@ impl EventDirectorMod {
             sing_f0_hz: None,
             vocal_kind: VocalEventKind::Speech,
             gas_override: None,
+            f0_shift_st: 0.0,
+            wall_material: None,
+            congestion: 0.0,
+            jaw_clench: 0.0,
+            hydration: 0.8,
+            heart_rate_bpm: 72.0,
+            adrenaline: 0.0,
+            self_voice_mix: 0.0,
+            azimuth_deg: 0.0,
+            accent_code: None,
         }
     }
 
@@ -214,6 +270,16 @@ impl EventDirectorMod {
             sing_f0_hz: self.sing_f0_hz.map(|hz| hz.clamp(45.0, 1200.0)),
             vocal_kind: self.vocal_kind,
             gas_override: self.gas_override,
+            f0_shift_st: self.f0_shift_st.clamp(-24.0, 24.0),
+            wall_material: self.wall_material,
+            congestion: self.congestion.clamp(0.0, 1.0),
+            jaw_clench: self.jaw_clench.clamp(0.0, 1.0),
+            hydration: self.hydration.clamp(0.0, 1.0),
+            heart_rate_bpm: self.heart_rate_bpm.clamp(45.0, 200.0),
+            adrenaline: self.adrenaline.clamp(0.0, 1.0),
+            self_voice_mix: self.self_voice_mix.clamp(0.0, 1.0),
+            azimuth_deg: self.azimuth_deg.clamp(-180.0, 180.0),
+            accent_code: self.accent_code.map(|c| c.min(6)),
         }
     }
 
@@ -335,6 +401,24 @@ impl EventDirectorMod {
                 self.gas_override
             } else {
                 other.gas_override
+            },
+            f0_shift_st: mix(self.f0_shift_st, other.f0_shift_st),
+            wall_material: if t < 0.5 {
+                self.wall_material
+            } else {
+                other.wall_material
+            },
+            congestion: mix(self.congestion, other.congestion),
+            jaw_clench: mix(self.jaw_clench, other.jaw_clench),
+            hydration: mix(self.hydration, other.hydration),
+            heart_rate_bpm: mix(self.heart_rate_bpm, other.heart_rate_bpm),
+            adrenaline: mix(self.adrenaline, other.adrenaline),
+            self_voice_mix: mix(self.self_voice_mix, other.self_voice_mix),
+            azimuth_deg: mix(self.azimuth_deg, other.azimuth_deg),
+            accent_code: if t < 0.5 {
+                self.accent_code
+            } else {
+                other.accent_code
             },
         }
     }
@@ -806,7 +890,7 @@ impl Phoneme {
 /// Intonational phrase / clause contour type driving phrase-level `F0` shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ClauseKind {
-    /// Declarative statement (`.`, `!`): expressive onset arch with firm final fall.
+    /// Declarative statement (`.`): expressive onset arch with firm final fall.
     #[default]
     Statement,
     /// Non-final clause (`,`, `;`, `:`): moderate declination with a slight continuation lift.
@@ -816,6 +900,8 @@ pub enum ClauseKind {
     /// WH-question (`who/what/where/when/why/how ...?`): elevated focus onset with firm fall
     /// and subtle dramatic tail hook.
     WhQuestion,
+    /// Exclamatory clause (`!`): expanded dynamic pitch range with energetic high onset.
+    Exclamation,
 }
 
 /// A single timed phoneme event with prosodic stress weight, whisper flag, and director modifiers.
@@ -1600,6 +1686,11 @@ pub fn evaluate_f0_hz(
             let arch = (progress * std::f32::consts::PI).sin() * 0.9;
             1.6 + arch - 5.4 * progress
         }
+        ClauseKind::Exclamation => {
+            // Exclamation: energetic high onset (+2.6 st), expanded arch, and decisive fall.
+            let arch = (progress * std::f32::consts::PI).sin() * 1.4;
+            2.6 + arch - 5.2 * progress
+        }
     };
 
     // Syllable-aligned H* pitch accent peaking smoothly across stressed vowels, with extra
@@ -1614,7 +1705,7 @@ pub fn evaluate_f0_hz(
         0.0
     };
 
-    let total_semitones = phrase_semitones + accent_semitones;
+    let total_semitones = phrase_semitones + accent_semitones + active.director.f0_shift_st;
     habits.base_f0_hz * 2.0_f32.powf(total_semitones / 12.0)
 }
 
@@ -2007,5 +2098,88 @@ mod tests {
             &profile.habits,
         );
         assert!((f0 - 220.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn accent_codes_and_extended_director_mod_defaults_clamp_and_lerp() {
+        assert_eq!(accent_code_from_name("neutral"), Some(0));
+        assert_eq!(accent_code_from_name("american"), Some(1));
+        assert_eq!(accent_code_from_name("GA"), Some(1));
+        assert_eq!(accent_code_from_name("rp"), Some(2));
+        assert_eq!(accent_code_from_name("british"), Some(2));
+        assert_eq!(accent_code_from_name("slavic"), Some(3));
+        assert_eq!(accent_code_from_name("twang"), Some(4));
+        assert_eq!(accent_code_from_name("french"), Some(5));
+        assert_eq!(accent_code_from_name("tough"), Some(6));
+        assert_eq!(accent_code_from_name("gritted"), Some(6));
+        assert_eq!(accent_code_from_name("martian"), None);
+
+        let a = EventDirectorMod::neutral();
+        assert_eq!(a.wall_material, None);
+        assert!((a.congestion - 0.0).abs() < 1e-6);
+        assert!((a.jaw_clench - 0.0).abs() < 1e-6);
+        assert!((a.hydration - 0.8).abs() < 1e-6);
+        assert!((a.heart_rate_bpm - 72.0).abs() < 1e-6);
+        assert!((a.adrenaline - 0.0).abs() < 1e-6);
+        assert!((a.self_voice_mix - 0.0).abs() < 1e-6);
+        assert!((a.azimuth_deg - 0.0).abs() < 1e-6);
+        assert_eq!(a.accent_code, None);
+
+        let mut b = EventDirectorMod::neutral();
+        b.wall_material = Some(WallMaterial::BrassHorn);
+        b.congestion = 1.4;
+        b.jaw_clench = 0.8;
+        b.hydration = -0.2;
+        b.heart_rate_bpm = 260.0;
+        b.adrenaline = 0.9;
+        b.self_voice_mix = 0.6;
+        b.azimuth_deg = -210.0;
+        b.accent_code = Some(9);
+        let b = b.clamped();
+        assert!((b.congestion - 1.0).abs() < 1e-6);
+        assert!((b.hydration - 0.0).abs() < 1e-6);
+        assert!((b.heart_rate_bpm - 200.0).abs() < 1e-6);
+        assert!((b.azimuth_deg - (-180.0)).abs() < 1e-6);
+        assert_eq!(b.accent_code, Some(6));
+
+        let mid = a.lerp(&b, 0.5);
+        assert_eq!(mid.wall_material, Some(WallMaterial::BrassHorn));
+        assert_eq!(mid.accent_code, Some(6));
+        assert!((mid.congestion - 0.5).abs() < 1e-5);
+        assert!((mid.jaw_clench - 0.4).abs() < 1e-5);
+        assert!((mid.hydration - 0.4).abs() < 1e-5);
+        assert!((mid.heart_rate_bpm - 136.0).abs() < 1e-4);
+        assert!((mid.azimuth_deg - (-90.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn exclamation_clause_has_higher_onset_than_statement() {
+        let habits = SpeakerProfile::neutral_male().habits;
+        let stmt = ScheduledPhoneme {
+            phoneme: Phoneme::Ah,
+            phase: ArticulationPhase::Normal,
+            allophone: Allophone::Default,
+            start_s: 0.0,
+            end_s: 1.0,
+            stress: 0.5,
+            is_nuclear_accent: false,
+            whisper: false,
+            nasal_anticipate: 0.0,
+            gravel_boost: 0.0,
+            clause_start_s: 0.0,
+            clause_end_s: 1.0,
+            clause_kind: ClauseKind::Statement,
+            director: EventDirectorMod::neutral(),
+        };
+        let excl = ScheduledPhoneme {
+            clause_kind: ClauseKind::Exclamation,
+            ..stmt
+        };
+        let f0_stmt = evaluate_f0_hz(0.1, 1.0, &stmt, false, &habits);
+        let f0_excl = evaluate_f0_hz(0.1, 1.0, &excl, false, &habits);
+        assert!(
+            f0_excl > f0_stmt + 4.0,
+            "exclamation should have a higher energetic onset than statement: excl={f0_excl:.1}, stmt={f0_stmt:.1}"
+        );
     }
 }

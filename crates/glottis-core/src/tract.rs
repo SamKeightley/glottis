@@ -4,6 +4,7 @@
 
 use std::f32::consts::TAU;
 
+use crate::profile::WallMaterial;
 use crate::rng::Rng;
 
 /// Default number of oral+pharynx waveguide segments (44 segments ≈ 17.5 cm at 44.1 kHz).
@@ -99,6 +100,128 @@ const BOOTH_DAMP_HZ: f32 = 3200.0;
 /// Cutoff frequency (Hz) of the final 1-pole DC-blocking high-pass filter (preserves deep
 /// 56–86 Hz chest/giant fundamentals while stripping DC drift).
 const DC_BLOCK_HZ: f32 = 35.0;
+/// Number of segments in the branching subglottal trachea and bronchi waveguide
+/// (42 segments ≈ 16.7 cm at 2× 44.1 kHz oversampling).
+const SUBGLOTTAL_SEGMENTS: usize = 42;
+/// Per-hop acoustic damping factor along the subglottal trachea and bronchi.
+const SUBGLOTTAL_DAMP: f32 = 0.985;
+/// Spongy bronchial termination reflection coefficient at the lower end of the subglottal tube.
+const SUBGLOTTAL_BRONCHI_REFLECTION: f32 = -0.45;
+/// Low-pass cutoff frequency (Hz) for external subglottal tracheal chest radiation.
+const SUBGLOTTAL_CHEST_LPF_HZ: f32 = 450.0;
+/// Default instantaneous glottal open area (cm²) used for dynamic subglottal coupling.
+const DEFAULT_GLOTTAL_AREA_CM2: f32 = 0.08;
+/// Normalization scale mapping [`WallMaterial`] coupling into per-segment discrete shunt
+/// admittance at nominal 2× 44.1 kHz oversampling (`88.2 kHz`).
+const WALL_COUPLE_NORM: f32 = 0.08;
+/// Nominal 2× oversampled waveguide rate (Hz) used to keep yielding-wall inductance invariant
+/// across sample rates.
+const NOMINAL_SUB_SR_HZ: f32 = NOMINAL_SAMPLE_RATE_HZ * 2.0;
+
+/// Physical 2nd-order yielding-wall and acoustic metamaterial parameters derived from
+/// [`WallMaterial`].
+#[derive(Debug, Clone, Copy)]
+struct WallMaterialParams {
+    wall_freq_hz: f32,
+    wall_q: f32,
+    wall_coupling: f32,
+    hf_reflect_scale: f32,
+    resonance_mix: f32,
+    throat_wall_mix: f32,
+    secondary_ratio: f32,
+    secondary_mix: f32,
+    damping_scale: f32,
+}
+
+const fn wall_material_params(material: WallMaterial) -> WallMaterialParams {
+    match material {
+        WallMaterial::LivingMucosa => WallMaterialParams {
+            wall_freq_hz: 185.0,
+            wall_q: 1.4,
+            wall_coupling: 0.018,
+            hf_reflect_scale: 1.0,
+            resonance_mix: 0.0,
+            throat_wall_mix: 0.025,
+            secondary_ratio: 0.0,
+            secondary_mix: 0.0,
+            damping_scale: 1.0,
+        },
+        WallMaterial::SpruceCello => WallMaterialParams {
+            wall_freq_hz: 265.0,
+            wall_q: 9.5,
+            wall_coupling: 0.085,
+            hf_reflect_scale: 1.05,
+            resonance_mix: 0.24,
+            throat_wall_mix: 0.30,
+            secondary_ratio: 2.0,
+            secondary_mix: 0.035,
+            damping_scale: 0.82,
+        },
+        WallMaterial::BrassHorn => WallMaterialParams {
+            wall_freq_hz: 820.0,
+            wall_q: 7.5,
+            wall_coupling: 0.095,
+            hf_reflect_scale: 1.25,
+            resonance_mix: 0.28,
+            throat_wall_mix: 0.22,
+            secondary_ratio: 2.15,
+            secondary_mix: 0.045,
+            damping_scale: 0.65,
+        },
+        WallMaterial::WetStone => WallMaterialParams {
+            wall_freq_hz: 145.0,
+            wall_q: 11.0,
+            wall_coupling: 0.070,
+            hf_reflect_scale: 1.15,
+            resonance_mix: 0.26,
+            throat_wall_mix: 0.34,
+            secondary_ratio: 2.55,
+            secondary_mix: 0.040,
+            damping_scale: 0.68,
+        },
+        WallMaterial::CrystalGlass => WallMaterialParams {
+            wall_freq_hz: 1480.0,
+            wall_q: 14.0,
+            wall_coupling: 0.085,
+            hf_reflect_scale: 1.30,
+            resonance_mix: 0.30,
+            throat_wall_mix: 0.26,
+            secondary_ratio: 2.32,
+            secondary_mix: 0.050,
+            damping_scale: 0.60,
+        },
+        WallMaterial::InsectChitin => WallMaterialParams {
+            wall_freq_hz: 640.0,
+            wall_q: 6.5,
+            wall_coupling: 0.080,
+            hf_reflect_scale: 1.20,
+            resonance_mix: 0.26,
+            throat_wall_mix: 0.24,
+            secondary_ratio: 2.25,
+            secondary_mix: 0.042,
+            damping_scale: 0.78,
+        },
+    }
+}
+
+/// Builds the anatomical 42-segment subglottal trachea and carina/bronchi area profile (cm²):
+/// starts at `2.4 cm²` immediately below the vocal folds, gently tapers along the trachea,
+/// and widens across the mainstem carina bifurcation into the damped bronchi.
+const fn subglottal_trachea_areas() -> [f32; SUBGLOTTAL_SEGMENTS] {
+    let mut areas = [2.4_f32; SUBGLOTTAL_SEGMENTS];
+    let mut i = 0;
+    while i < SUBGLOTTAL_SEGMENTS {
+        areas[i] = if i < 28 {
+            2.40 + 0.15 * ((i as f32) / 27.0)
+        } else if i < 35 {
+            2.55 + 0.90 * (((i - 28) as f32) / 6.0)
+        } else {
+            3.45 + 1.15 * (((i - 35) as f32) / 6.0)
+        };
+        i += 1;
+    }
+    areas
+}
 
 /// Spectral shaping specification for injected fricative or plosive-burst noise.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -727,6 +850,30 @@ pub struct VocalTract {
     dc_block: BiquadDcBlock,
     /// Smoothed consonant noise envelope gain (~4 ms time constant) to prevent clicks.
     smooth_noise_gain: f32,
+    /// Per-segment 2nd-order yielding-wall oscillator velocity states (pressure-normalized).
+    wall_vel: Vec<f32>,
+    /// Per-segment 2nd-order yielding-wall oscillator displacement states (pressure-normalized).
+    wall_disp: Vec<f32>,
+    /// Secondary harmonic body modal filter for resonant acoustic metamaterial walls.
+    wall_secondary_modal: BiquadBandpass,
+    /// Active acoustic wall material lining the vocal tract.
+    wall_material: WallMaterial,
+    /// Nasal mucosal congestion amount in `0.0..=1.0` (`0.0` = clear, `1.0` = severe head cold).
+    nasal_congestion: f32,
+    /// Instantaneous glottal open area in cm² (`0.0..=1.2`) for dynamic subglottal coupling.
+    glottal_area_cm2: f32,
+    /// Forward-traveling pressure waves along the 42-segment subglottal trachea & bronchi.
+    sub_fwd: [f32; SUBGLOTTAL_SEGMENTS],
+    /// Backward-traveling pressure waves along the 42-segment subglottal trachea & bronchi.
+    sub_bwd: [f32; SUBGLOTTAL_SEGMENTS],
+    /// Scratch buffer for subglottal forward wave update.
+    next_sub_fwd: [f32; SUBGLOTTAL_SEGMENTS],
+    /// Scratch buffer for subglottal backward wave update.
+    next_sub_bwd: [f32; SUBGLOTTAL_SEGMENTS],
+    /// Anatomical subglottal trachea and carina/bronchi cross-sectional areas (cm²).
+    sub_areas: [f32; SUBGLOTTAL_SEGMENTS],
+    /// Low-pass filter (`450 Hz`) shaping external subglottal tracheal chest radiation.
+    sub_chest_lpf: OnePoleLowpass,
 }
 
 impl VocalTract {
@@ -791,6 +938,18 @@ impl VocalTract {
             vocal_booth: VocalBooth::new(),
             dc_block: BiquadDcBlock::new(),
             smooth_noise_gain: 0.0,
+            wall_vel: vec![0.0; tract_len],
+            wall_disp: vec![0.0; tract_len],
+            wall_secondary_modal: BiquadBandpass::new(),
+            wall_material: WallMaterial::LivingMucosa,
+            nasal_congestion: 0.0,
+            glottal_area_cm2: DEFAULT_GLOTTAL_AREA_CM2,
+            sub_fwd: [0.0; SUBGLOTTAL_SEGMENTS],
+            sub_bwd: [0.0; SUBGLOTTAL_SEGMENTS],
+            next_sub_fwd: [0.0; SUBGLOTTAL_SEGMENTS],
+            next_sub_bwd: [0.0; SUBGLOTTAL_SEGMENTS],
+            sub_areas: subglottal_trachea_areas(),
+            sub_chest_lpf: OnePoleLowpass::new(),
         }
     }
 
@@ -829,6 +988,67 @@ impl VocalTract {
     #[must_use]
     pub const fn gas_sound_speed(&self) -> f32 {
         self.gas_sound_speed_cm_s
+    }
+
+    /// Sets the acoustic [`WallMaterial`] lining the vocal tract for per-segment 2nd-order
+    /// yielding-wall impedance and resonant metamaterial body coloration.
+    pub fn set_wall_material(&mut self, material: WallMaterial) {
+        self.wall_material = material;
+    }
+
+    /// Returns the currently configured vocal-tract [`WallMaterial`].
+    #[must_use]
+    pub const fn wall_material(&self) -> WallMaterial {
+        self.wall_material
+    }
+
+    /// Sets nasal mucosal congestion in `0.0..=1.0` (`0.0` = clear nasal passages, `1.0` = severe
+    /// head-cold swelling), dynamically narrowing effective nasal cavity areas during synthesis
+    /// so hyponasality emerges physically.
+    pub fn set_nasal_congestion(&mut self, congestion: f32) {
+        self.nasal_congestion = if congestion.is_finite() {
+            congestion.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Returns the currently configured nasal mucosal congestion in `0.0..=1.0`.
+    #[must_use]
+    pub const fn nasal_congestion(&self) -> f32 {
+        self.nasal_congestion
+    }
+
+    /// Sets the instantaneous glottal open area in cm² (clamped to `0.0..=1.2`) governing
+    /// dynamic acoustic coupling with the branching subglottal trachea and bronchi waveguide.
+    pub fn set_glottal_area_cm2(&mut self, area_cm2: f32) {
+        self.glottal_area_cm2 = if area_cm2.is_finite() {
+            area_cm2.clamp(0.0, 1.2)
+        } else {
+            DEFAULT_GLOTTAL_AREA_CM2
+        };
+    }
+
+    /// Returns the currently configured instantaneous glottal open area in cm².
+    #[must_use]
+    pub const fn glottal_area_cm2(&self) -> f32 {
+        self.glottal_area_cm2
+    }
+
+    /// Returns the most recent backward-traveling subglottal pressure wave (`sub_bwd[0]`)
+    /// returning from the trachea and bronchi to the underside of the vocal folds.
+    #[must_use]
+    pub const fn last_subglottal_bwd(&self) -> f32 {
+        self.sub_bwd[0]
+    }
+
+    /// Clears all wave and filter states in the branching subglottal trachea/bronchi waveguide.
+    pub fn reset_subglottal(&mut self) {
+        self.sub_fwd = [0.0; SUBGLOTTAL_SEGMENTS];
+        self.sub_bwd = [0.0; SUBGLOTTAL_SEGMENTS];
+        self.next_sub_fwd = [0.0; SUBGLOTTAL_SEGMENTS];
+        self.next_sub_bwd = [0.0; SUBGLOTTAL_SEGMENTS];
+        self.sub_chest_lpf = OnePoleLowpass::new();
     }
 
     /// Sets the lateral side-branch coupling amount in `0.0..=1.0`, engaging a gentle
@@ -1027,6 +1247,226 @@ impl VocalTract {
         radiated
     }
 
+    /// Oversampled physical waveguide step used by [`Self::step_audio_coupled`], combining
+    /// Sondhi–Schroeter viscous boundary-layer & Bernoulli kinetic constriction losses,
+    /// dynamic nasal mucosal congestion, branching 42-segment subglottal trachea/bronchi
+    /// coupling, and unconditionally passive 2nd-order yielding/metamaterial vocal-tract walls.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn step_audio_waveguide(
+        &mut self,
+        glottal_excitation: f32,
+        volume_velocity_cm3_s: f32,
+        velum_gain: f32,
+        base_hop_loss: f32,
+        glottal_reflection: f32,
+        lip_reflection: f32,
+        dipole_injection: Option<(usize, f32)>,
+        wall_params: WallMaterialParams,
+        sub_sr: f32,
+        lip_lpf_alpha: f32,
+        frac: f32,
+    ) -> (f32, f32, f32) {
+        let tract_len = self.areas.len();
+        let nasal_len = self.nasal_areas.len();
+        let last = tract_len - 1;
+        let exc = if glottal_excitation.is_finite() {
+            glottal_excitation
+        } else {
+            0.0
+        };
+        let bulk_u = if volume_velocity_cm3_s.is_finite() {
+            volume_velocity_cm3_s.abs() * 0.0015
+        } else {
+            0.0
+        };
+
+        // Dynamic glottal-to-subglottal acoustic coupling across instantaneous glottal area.
+        let k_g = if self.glottal_area_cm2 > 0.005 {
+            (self.glottal_area_cm2 / (self.areas[0].max(0.1) + 2.4)).clamp(0.0, 0.35)
+        } else {
+            0.0
+        };
+        let sub_bwd_at_glottis = self.sub_bwd[0];
+        let sub_return = sub_bwd_at_glottis * k_g * 0.35;
+
+        // Glottal boundary reflection + coupled returning subglottal wave.
+        self.next_fwd[0] = exc + self.bwd[0] * glottal_reflection + sub_return;
+
+        // Branching 42-segment subglottal trachea & bronchi Kelly–Lochbaum waveguide.
+        let sub_glottal_refl = (0.85 * (1.0 - k_g)).clamp(0.45, 0.85);
+        self.next_sub_fwd[0] =
+            -exc * 0.45 + sub_bwd_at_glottis * sub_glottal_refl + self.bwd[0] * k_g * 0.25;
+        for seg in 0..(SUBGLOTTAL_SEGMENTS - 1) {
+            let area_left = self.sub_areas[seg];
+            let area_right = self.sub_areas[seg + 1];
+            let refl = (area_left - area_right) / (area_left + area_right);
+            let fw = self.sub_fwd[seg];
+            let bw = self.sub_bwd[seg + 1];
+            let scatter = refl * (fw - bw);
+            self.next_sub_fwd[seg + 1] = (fw + scatter) * SUBGLOTTAL_DAMP;
+            self.next_sub_bwd[seg] = (bw + scatter) * SUBGLOTTAL_DAMP;
+        }
+        self.next_sub_bwd[SUBGLOTTAL_SEGMENTS - 1] =
+            self.sub_fwd[SUBGLOTTAL_SEGMENTS - 1] * SUBGLOTTAL_BRONCHI_REFLECTION;
+
+        // 2-port Kelly–Lochbaum scattering along main tract with viscous boundary-layer loss
+        // (∝ 1/sqrt(area)) and bounded kinetic Bernoulli constriction loss (area < 0.25 cm²).
+        let damp_scale = wall_params.damping_scale;
+        for seg in 0..(tract_len - 1) {
+            if seg == self.velum_index {
+                continue;
+            }
+            let area_left = self.areas[seg].max(1e-4);
+            let area_right = self.areas[seg + 1].max(1e-4);
+            let refl = (area_left - area_right) / (area_left + area_right);
+
+            let fwd_wave = self.fwd[seg];
+            let bwd_wave = self.bwd[seg + 1];
+            let scatter = refl * (fwd_wave - bwd_wave);
+
+            let min_area = area_left.min(area_right);
+            let mean_area = f32::midpoint(area_left, area_right);
+            let visc_loss = 0.000_52 / mean_area.max(0.05).sqrt();
+            let base_seg_loss = (base_hop_loss * 0.75 + visc_loss) * damp_scale;
+            let kin_loss = if min_area < 0.25 {
+                let u_over_a = ((fwd_wave - bwd_wave).abs() + bulk_u) / min_area.max(0.05);
+                (0.002 * u_over_a * u_over_a).clamp(0.0, 0.12)
+            } else {
+                0.0
+            };
+            let seg_damp = (1.0 - base_seg_loss).clamp(0.85, 0.9995) * (1.0 - kin_loss);
+
+            self.next_fwd[seg + 1] = (fwd_wave + scatter) * seg_damp;
+            self.next_bwd[seg] = (bwd_wave + scatter) * seg_damp;
+        }
+
+        // Dynamic nasal mucosal congestion scales effective nasal cavity cross-sectional areas.
+        let congestion = self.nasal_congestion;
+        let inv_nasal_span = 1.0 / ((nasal_len - 1).max(1) as f32);
+        let eff_nasal_area = |idx: usize| -> f32 {
+            let base = self.nasal_areas[idx].max(1e-4);
+            if congestion <= 1e-4 {
+                base
+            } else {
+                let x = (idx as f32) * inv_nasal_span;
+                let swelling = (1.0 - congestion * (0.65 + 0.30 * x)).clamp(0.04, 1.0);
+                (base * swelling).max(0.015)
+            }
+        };
+
+        // 3-port velopharyngeal junction connecting pharynx (velum), oral (velum+1), and nasal (0).
+        let velum = self.velum_index;
+        let a_pharynx = self.areas[velum].max(1e-4);
+        let a_oral = self.areas[velum + 1].max(1e-4);
+        let a_nasal_port = (velum_gain * eff_nasal_area(0)).max(1e-4);
+        let a_sum = a_pharynx + a_oral + a_nasal_port;
+
+        let alpha_p = (2.0 * a_pharynx) / a_sum;
+        let alpha_o = (2.0 * a_oral) / a_sum;
+        let alpha_n = (2.0 * a_nasal_port) / a_sum;
+
+        let fwd_pharynx = self.fwd[velum];
+        let bwd_oral = self.bwd[velum + 1];
+        let bwd_nasal = self.nasal_bwd[0];
+        let junction_p = alpha_p * fwd_pharynx + alpha_o * bwd_oral + alpha_n * bwd_nasal;
+        let velum_damp = (1.0 - base_hop_loss * damp_scale).clamp(0.85, 0.9995);
+
+        self.next_bwd[velum] = (junction_p - fwd_pharynx) * velum_damp;
+        self.next_fwd[velum + 1] = (junction_p - bwd_oral) * velum_damp;
+        self.next_nasal_fwd[0] = (junction_p - bwd_nasal) * velum_damp;
+
+        // Optional in-tract aeroacoustic dipole injection at place of articulation.
+        if let Some((dip_seg, dipole)) = dipole_injection {
+            let idx = dip_seg.min(tract_len - 2);
+            self.next_fwd[idx + 1] += dipole;
+            self.next_bwd[idx] -= dipole;
+        }
+
+        // 2-port scattering along the branching nasal cavity with viscous & congestion losses.
+        for nasal_seg in 0..(nasal_len - 1) {
+            let area_left = eff_nasal_area(nasal_seg);
+            let area_right = eff_nasal_area(nasal_seg + 1);
+            let refl = (area_left - area_right) / (area_left + area_right);
+            let fwd_wave = self.nasal_fwd[nasal_seg];
+            let bwd_wave = self.nasal_bwd[nasal_seg + 1];
+            let scatter = refl * (fwd_wave - bwd_wave);
+            let nasal_visc = 0.000_52 / f32::midpoint(area_left, area_right).max(0.05).sqrt();
+            let nasal_damp =
+                (1.0 - (base_hop_loss * 0.75 + nasal_visc) - 0.018 * congestion).clamp(0.82, 0.9995);
+            self.next_nasal_fwd[nasal_seg + 1] = (fwd_wave + scatter) * nasal_damp;
+            self.next_nasal_bwd[nasal_seg] = (bwd_wave + scatter) * nasal_damp;
+        }
+
+        // Lip & nostril open-end reflections.
+        let nostril_reflection = -0.85_f32;
+        self.next_bwd[last] = self.fwd[last] * lip_reflection;
+        self.next_nasal_bwd[nasal_len - 1] = self.nasal_fwd[nasal_len - 1] * nostril_reflection;
+
+        // Swap ping-pong buffers.
+        std::mem::swap(&mut self.fwd, &mut self.next_fwd);
+        std::mem::swap(&mut self.bwd, &mut self.next_bwd);
+        std::mem::swap(&mut self.nasal_fwd, &mut self.next_nasal_fwd);
+        std::mem::swap(&mut self.nasal_bwd, &mut self.next_nasal_bwd);
+        std::mem::swap(&mut self.sub_fwd, &mut self.next_sub_fwd);
+        std::mem::swap(&mut self.sub_bwd, &mut self.next_sub_bwd);
+
+        // Frequency-dependent lip reflection removes harsh metallic pipe ringing above ~4 kHz.
+        let raw_bwd = self.bwd[last];
+        self.lip_refl_lpf += (raw_bwd - self.lip_refl_lpf) * lip_lpf_alpha;
+        self.bwd[last] = self.lip_refl_lpf;
+
+        // 1st-order Thiran allpass fractional delay on forward & reflected lip waves extends
+        // tract length continuously by up to 1.0 segment with exact 0 dB gain at all freqs.
+        if frac > 0.005 {
+            let ap_coeff = ((1.0 - frac) / (1.0 + frac)).clamp(0.0, 0.99);
+            self.fwd[last] = self.lip_fwd_ap.process(self.fwd[last], ap_coeff);
+            self.bwd[last] = self.lip_bwd_ap.process(self.bwd[last], ap_coeff);
+        }
+
+        // Gate closed-velum nasal injection so oral vowels are not colored by the nasal branch.
+        self.nasal_fwd[0] *= velum_gain;
+
+        // Per-segment unconditionally passive 2nd-order yielding-wall shunt impedance
+        // (trapezoidal / wave-digital discretization of Sondhi & Schroeter 1987 + metamaterial walls).
+        let w_wall = (TAU * wall_params.wall_freq_hz).min(0.45 * sub_sr);
+        let tau = 0.5 * w_wall / sub_sr;
+        let d_wall = 1.0 / wall_params.wall_q.max(0.25);
+        let sr_scale = NOMINAL_SUB_SR_HZ / sub_sr;
+        let freq_scale = (185.0 / wall_params.wall_freq_hz.max(40.0)).sqrt();
+        let c_base = wall_params.wall_coupling * WALL_COUPLE_NORM * freq_scale * sr_scale;
+
+        let mut wall_rad_sum = 0.0_f32;
+        let mut pressure_sum = 0.0_f32;
+        for seg in 0..tract_len {
+            let p_in = self.fwd[seg] + self.bwd[seg];
+            pressure_sum += p_in;
+            let seg_area = self.areas[seg].max(0.05);
+            let area_factor = (2.0 / seg_area).sqrt().clamp(0.45, 2.2);
+            let c_seg = c_base * area_factor;
+            let denom = 1.0 + tau * (c_seg + d_wall + tau);
+            let v_prev = self.wall_vel[seg];
+            let q_prev = self.wall_disp[seg];
+            let v_mid = (v_prev + tau * (c_seg * p_in - q_prev)) / denom;
+            let v_next = (2.0 * v_mid - v_prev).clamp(-8.0, 8.0);
+            let q_next = (q_prev + 2.0 * tau * v_mid).clamp(-8.0, 8.0);
+            self.wall_vel[seg] = if v_next.is_finite() && v_next.abs() >= 1e-20 {
+                v_next
+            } else {
+                0.0
+            };
+            self.wall_disp[seg] = if q_next.is_finite() && q_next.abs() >= 1e-20 {
+                q_next
+            } else {
+                0.0
+            };
+            self.fwd[seg] -= v_mid;
+            self.bwd[seg] -= v_mid;
+            wall_rad_sum += v_mid * seg_area.sqrt();
+        }
+        let inv_n = 1.0 / (tract_len as f32);
+        (wall_rad_sum * inv_n, pressure_sum * inv_n, self.sub_bwd[0])
+    }
+
     /// Advances the waveguide by one audio sample using 2× internal oversampling.
     ///
     /// Delegates to [`Self::step_audio_shaped`] with `noise = None` at `44.1 kHz`.
@@ -1104,7 +1544,7 @@ impl VocalTract {
         // round-trip propagation (~86 hops/ms), yielding realistic human formant bandwidths
         // (B1 ≈ 75–95 Hz, B2 ≈ 95–125 Hz, B3 ≈ 135–180 Hz) with zero hollow-pipe ringing.
         let hop_loss = (wall_damping.clamp(0.002, 0.08) * 0.115).clamp(0.0003, 0.015);
-        let audio_damp = 1.0 - hop_loss;
+        let wall_params = wall_material_params(self.wall_material);
         let glottal_reflection = 0.87_f32;
         let dc_lip_reflection = -0.95_f32;
 
@@ -1121,8 +1561,6 @@ impl VocalTract {
             NOMINAL_SAMPLE_RATE_HZ
         };
         let sub_sr = sr * 2.0;
-
-        let _ = volume_velocity_cm3_s; // Shaped consonant turbulence is handled via `noise` below.
 
         // Smooth consonant noise envelope (~4 ms) to avoid hard clicks on fricative/burst edges.
         let noise_alpha = {
@@ -1170,11 +1608,13 @@ impl VocalTract {
             (None, 0.0)
         };
 
-        // Frequency-dependent Flanagan lip reflection scaled with gas sound speed `c`
-        // (`ka = ωa/c` shifts radiation impedance upward in light gases like Helium/Trimix).
+        // Frequency-dependent Flanagan lip reflection scaled with gas sound speed `c` and
+        // wall material sheen (`ka = ωa/c` shifts radiation impedance upward in light gases
+        // and rigid metallic/crystalline horns).
         let gas_ratio = self.gas_sound_speed_cm_s / SPEED_OF_SOUND_CM_S;
         let gas_freq_scale = gas_ratio.clamp(0.65, 2.6);
-        let lip_refl_hz = (LIP_REFL_LPF_HZ * gas_freq_scale).min(sub_sr * 0.42);
+        let lip_refl_hz =
+            (LIP_REFL_LPF_HZ * gas_freq_scale * wall_params.hf_reflect_scale).min(sub_sr * 0.42);
         let lip_lpf_alpha = {
             let rc = 1.0 / (TAU * lip_refl_hz);
             let sub_dt = 1.0 / sub_sr;
@@ -1195,39 +1635,39 @@ impl VocalTract {
         } else {
             lip_area.sqrt() * (lip_area / 2.0).powf(0.25)
         };
-        let nostril_scale = nostril_area.max(0.08).sqrt() * velum_gain;
+        let nostril_area_eff = if self.nasal_congestion <= 1e-4 {
+            nostril_area
+        } else {
+            (nostril_area * (1.0 - 0.95 * self.nasal_congestion).clamp(0.04, 1.0)).max(0.015)
+        };
+        let nostril_scale = nostril_area_eff.max(0.015).sqrt()
+            * velum_gain
+            * (1.0 - 0.65 * self.nasal_congestion).clamp(0.08, 1.0);
 
         let mut lip_sub = [0.0_f32; 2];
         let mut nostril_sub = [0.0_f32; 2];
+        let mut wall_vel_sub = [0.0_f32; 2];
+        let mut pressure_avg_sub = [0.0_f32; 2];
+        let mut sub_bwd_sub = [0.0_f32; 2];
         for k in 0..2 {
             let lip_p = self.fwd[last];
             let nostril_p = self.nasal_fwd[nasal_last];
-            let _ = self.step_internal(
+            let (wall_v, p_avg, sub_bwd_0) = self.step_audio_waveguide(
                 glottal_excitation,
-                0.0,
-                velum_open,
-                audio_damp,
+                volume_velocity_cm3_s,
+                velum_gain,
+                hop_loss,
                 glottal_reflection,
                 dc_lip_reflection,
                 dipole_injection,
-                rng,
+                wall_params,
+                sub_sr,
+                lip_lpf_alpha,
+                frac,
             );
-
-            // Frequency-dependent lip reflection removes harsh metallic pipe ringing above ~4 kHz.
-            let raw_bwd = self.bwd[last];
-            self.lip_refl_lpf += (raw_bwd - self.lip_refl_lpf) * lip_lpf_alpha;
-            self.bwd[last] = self.lip_refl_lpf;
-
-            // 1st-order Thiran allpass fractional delay on forward & reflected lip waves extends
-            // tract length continuously by up to 1.0 segment with exact 0 dB gain at all freqs.
-            if frac > 0.005 {
-                let ap_coeff = ((1.0 - frac) / (1.0 + frac)).clamp(0.0, 0.99);
-                self.fwd[last] = self.lip_fwd_ap.process(self.fwd[last], ap_coeff);
-                self.bwd[last] = self.lip_bwd_ap.process(self.bwd[last], ap_coeff);
-            }
-
-            // Gate closed-velum nasal injection so oral vowels are not colored by the nasal branch.
-            self.nasal_fwd[0] *= velum_gain;
+            wall_vel_sub[k] = wall_v;
+            pressure_avg_sub[k] = p_avg;
+            sub_bwd_sub[k] = sub_bwd_0;
 
             let lip_raw = lip_p * lip_scale * 0.85;
             let nostril_raw = nostril_p * nostril_scale * 0.62;
@@ -1239,10 +1679,25 @@ impl VocalTract {
 
         let lip_base = f32::midpoint(lip_sub[0], lip_sub[1]);
         let nostril_base = f32::midpoint(nostril_sub[0], nostril_sub[1]);
+        let wall_body_vel = f32::midpoint(wall_vel_sub[0], wall_vel_sub[1]);
+        let tract_p_avg = f32::midpoint(pressure_avg_sub[0], pressure_avg_sub[1]);
+        let sub_bwd_avg = f32::midpoint(sub_bwd_sub[0], sub_bwd_sub[1]);
+
+        let wall_secondary = if wall_params.secondary_mix > 0.0 {
+            let sec_hz = (wall_params.wall_freq_hz * wall_params.secondary_ratio)
+                .clamp(60.0, sr * 0.44);
+            self.wall_secondary_modal
+                .configure(sec_hz, (wall_params.wall_q * 0.85).clamp(1.0, 18.0), sr);
+            self.wall_secondary_modal.process(tract_p_avg) * wall_params.secondary_mix
+        } else {
+            self.wall_secondary_modal.reset();
+            0.0
+        };
 
         // 1. Oral lip path: piriform fossa notch -> optional `/l/` lateral side-branch notch ->
         // 4-pole soft-tissue yielding-wall LPF (4.6 kHz) -> harmonic phase dispersion ->
-        // direct lip-edge diffraction noise -> final 6.8 kHz anti-aliasing LPF.
+        // acoustic metamaterial wall coloration + direct lip-edge diffraction noise ->
+        // final anti-aliasing LPF.
         let piriformed = self.piriform_notch.process(lip_base, sr);
         let lateraled = if self.lateral_coupling > 1e-4 {
             self.lateral_notch.process(
@@ -1255,29 +1710,38 @@ impl VocalTract {
         } else {
             piriformed
         };
-        let tract_lpf_hz = (TRACT_VOICED_LPF_HZ * gas_freq_scale).min(sr * 0.44);
-        let out_lpf_hz = (6800.0 * gas_freq_scale).min(sr * 0.45);
+        let tract_lpf_hz =
+            (TRACT_VOICED_LPF_HZ * gas_freq_scale * wall_params.hf_reflect_scale).min(sr * 0.44);
+        let out_lpf_hz = (6800.0 * gas_freq_scale * wall_params.hf_reflect_scale).min(sr * 0.45);
         let warm_1 = self.tract_lpf_1.process(lateraled, tract_lpf_hz, sr);
         let warm_2 = self.tract_lpf_2.process(warm_1, tract_lpf_hz, sr);
         let disp_1 = self.allpass_1.process(warm_2, 0.45);
         let lip_voiced = self.allpass_2.process(disp_1, -0.22);
-        let lip_signal = self.out_lpf.process(lip_voiced + direct_noise, out_lpf_hz, sr);
+        let wall_lip_color = wall_body_vel * wall_params.resonance_mix + wall_secondary;
+        let lip_signal = self
+            .out_lpf
+            .process(lip_voiced + wall_lip_color + direct_noise, out_lpf_hz, sr);
 
         // 2. Nasal nostril path: soft mucosal damping above ~3.6 kHz.
         let nostril_signal = self.nasal_lpf.process(nostril_base, NASAL_LPF_HZ, sr);
 
         // 3. Omnidirectional external throat & cheek soft-tissue wall radiation (280 Hz LPF on
-        // internal pharynx pressure), preserving voiced stop murmur (`/b, d, g/`) and warmth.
+        // internal pharynx pressure + per-segment yielding-wall body radiation), preserving
+        // voiced stop murmur (`/b, d, g/`) and resonant wall-material coloration.
         let pharynx_idx = WALL_RAD_TAP_INDEX.min(last);
         let wall_raw = self.wall_rad_lpf.process(
             self.fwd[pharynx_idx] + self.bwd[pharynx_idx],
             WALL_RAD_LPF_HZ,
             sr,
         );
-        let throat_signal = self.throat_dc_block.process(wall_raw * WALL_RAD_MIX, sr);
+        let throat_raw = wall_raw * WALL_RAD_MIX
+            + wall_body_vel * wall_params.throat_wall_mix
+            + wall_secondary * 0.35;
+        let throat_signal = self.throat_dc_block.process(throat_raw, sr);
 
-        // 4. Omnidirectional low-frequency subglottal chest & tracheal radiation component
-        // extracted as the physical resonant delta above the dry oral+nasal baseline.
+        // 4. Omnidirectional low-frequency subglottal chest & tracheal radiation component:
+        // combines resonant body EQ delta with low-passed (~450 Hz) physical subglottal
+        // trachea/bronchi backward wave radiation.
         let vocal_body = lip_voiced + nostril_signal;
         let chest_eq_out = self.chest_eq.process(
             vocal_body,
@@ -1293,7 +1757,11 @@ impl VocalTract {
             self.chest_resonance * TRACHEAL_EQ_MAX_DB,
             sr,
         );
-        let chest_signal = tracheal_out - vocal_body;
+        let sub_chest_lp = self
+            .sub_chest_lpf
+            .process(sub_bwd_avg, SUBGLOTTAL_CHEST_LPF_HZ, sr);
+        let sub_chest_rad = sub_chest_lp * 0.014 * self.chest_resonance;
+        let chest_signal = (tracheal_out - vocal_body) + sub_chest_rad;
 
         let combined_mono = lip_signal + nostril_signal + throat_signal + chest_signal;
 
@@ -1785,5 +2253,204 @@ mod tests {
             twang_boost_db > 4.0,
             "expected epilarynx_twang=1.0 to create a physical 2.5-3.2 kHz singer's formant boost (>4 dB), got {twang_boost_db:+.1} dB"
         );
+    }
+
+    #[test]
+    fn wall_materials_stay_finite_for_one_second_and_produce_distinct_spectra() {
+        let sr = NOMINAL_SAMPLE_RATE_HZ;
+        let materials = [
+            WallMaterial::LivingMucosa,
+            WallMaterial::SpruceCello,
+            WallMaterial::BrassHorn,
+            WallMaterial::WetStone,
+            WallMaterial::CrystalGlass,
+            WallMaterial::InsectChitin,
+        ];
+        // Probe frequencies covering every material's primary and upper modal bands.
+        let probe_freqs = [145.0_f32, 265.0, 530.0, 640.0, 820.0, 1480.0, 3200.0];
+
+        let mut normalized_spectra: Vec<[f32; 7]> = Vec::with_capacity(materials.len());
+
+        for material in materials {
+            let mut tract = VocalTract::new(DEFAULT_TRACT_SEGMENTS, DEFAULT_NASAL_SEGMENTS);
+            tract.set_wall_material(material);
+            assert_eq!(tract.wall_material(), material);
+            tract.set_acoustic_env(2.1, 0.35, 0.0);
+            let mut rng = Rng::new(2026);
+
+            let mut ir_tail = Vec::with_capacity(4096);
+            let mut max_abs = 0.0_f32;
+            // Drive continuously for a full 1.0 s (44,100 samples) at ~120 Hz pulse excitation
+            // to guarantee long-horizon passivity even for high-Q CrystalGlass (Q = 14).
+            for n in 0..44_100 {
+                let exc = if n % 368 == 0 {
+                    0.9
+                } else if n % 368 < 12 {
+                    0.35
+                } else {
+                    0.0
+                };
+                let rad = tract.step_audio_coupled(exc, 160.0, 0.0, 0.013, None, sr, &mut rng);
+                assert!(
+                    rad.mono.is_finite()
+                        && rad.lip.is_finite()
+                        && rad.throat.is_finite()
+                        && rad.chest.is_finite(),
+                    "non-finite output for {material:?} at sample {n}"
+                );
+                max_abs = max_abs.max(rad.mono.abs());
+                assert!(
+                    rad.mono.abs() < 10.0,
+                    "wall material {material:?} grew unbounded at sample {n}: {}",
+                    rad.mono
+                );
+                if (4096..8192).contains(&n) {
+                    ir_tail.push(rad.mono);
+                }
+            }
+            assert!(
+                max_abs > 1e-4,
+                "expected audible output for {material:?}, peak={max_abs}"
+            );
+
+            let mut spec = [0.0_f32; 7];
+            let mut norm_sq = 0.0_f32;
+            for (slot, &fc) in spec.iter_mut().zip(&probe_freqs) {
+                let omega = f64::from(TAU * fc / sr);
+                let coeff = 2.0 * omega.cos();
+                let (mut s1, mut s2) = (0.0_f64, 0.0_f64);
+                for (i, &x) in ir_tail.iter().enumerate() {
+                    let w = 0.5 - 0.5 * (TAU * (i as f32) / ((ir_tail.len() - 1) as f32)).cos();
+                    let s0 = f64::from(x * w) + coeff * s1 - s2;
+                    s2 = s1;
+                    s1 = s0;
+                }
+                let mag = (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0).sqrt() as f32;
+                *slot = mag;
+                norm_sq += mag * mag;
+            }
+            let inv_norm = 1.0 / norm_sq.sqrt().max(1e-9);
+            for slot in &mut spec {
+                *slot *= inv_norm;
+            }
+            normalized_spectra.push(spec);
+        }
+
+        // Every metamaterial must produce a measurably distinct normalized spectrum vs LivingMucosa
+        // and vs every other material.
+        for i in 0..materials.len() {
+            for j in (i + 1)..materials.len() {
+                let l2_diff = normalized_spectra[i]
+                    .iter()
+                    .zip(&normalized_spectra[j])
+                    .map(|(&a, &b)| (a - b) * (a - b))
+                    .sum::<f32>()
+                    .sqrt();
+                assert!(
+                    l2_diff > 0.02,
+                    "expected distinct spectral responses between {:?} and {:?}, got L2 diff={l2_diff:.4}",
+                    materials[i],
+                    materials[j]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nasal_congestion_reduces_nostril_radiation_energy() {
+        let sr = NOMINAL_SAMPLE_RATE_HZ;
+        let measure_nostril_energy = |congestion: f32| -> f32 {
+            let mut tract = VocalTract::new(DEFAULT_TRACT_SEGMENTS, DEFAULT_NASAL_SEGMENTS);
+            tract.set_nasal_congestion(congestion);
+            assert!((tract.nasal_congestion() - congestion.clamp(0.0, 1.0)).abs() < 1e-6);
+            tract.set_acoustic_env(2.1, 0.35, 0.0);
+            // Bilabial closure `/m/` so airflow routes primarily through the nasal branch.
+            tract.areas_mut()[DEFAULT_TRACT_SEGMENTS - 1] = 0.02;
+            tract.areas_mut()[DEFAULT_TRACT_SEGMENTS - 2] = 0.04;
+            let mut rng = Rng::new(303);
+            let mut energy = 0.0_f32;
+            for n in 0..4096 {
+                let exc = if n % 360 < 20 { 0.85 } else { 0.0 };
+                let rad = tract.step_audio_coupled(exc, 140.0, 0.75, 0.014, None, sr, &mut rng);
+                assert!(rad.mono.is_finite() && rad.nostril.is_finite());
+                energy += rad.nostril * rad.nostril;
+            }
+            energy
+        };
+
+        let clear_e = measure_nostril_energy(0.0);
+        let congested_e = measure_nostril_energy(0.95);
+        assert!(clear_e > 1e-5, "expected audible clear nasal output, got {clear_e}");
+        assert!(
+            congested_e < clear_e * 0.15,
+            "expected severe congestion (0.95) to strongly reduce nostril energy: clear={clear_e}, congested={congested_e}"
+        );
+    }
+
+    #[test]
+    fn subglottal_waveguide_couples_with_glottal_area_and_stays_passive() {
+        let sr = NOMINAL_SAMPLE_RATE_HZ;
+        let run_with_area = |glottal_area: f32| -> (f32, f32, f32, Vec<f32>) {
+            let mut tract = VocalTract::new(DEFAULT_TRACT_SEGMENTS, DEFAULT_NASAL_SEGMENTS);
+            tract.set_glottal_area_cm2(glottal_area);
+            assert!((tract.glottal_area_cm2() - glottal_area.clamp(0.0, 1.2)).abs() < 1e-6);
+            tract.set_acoustic_env(2.1, 0.50, 0.0);
+            let mut rng = Rng::new(404);
+            let mut max_sub_bwd = 0.0_f32;
+            let mut chest_e = 0.0_f32;
+            let mut out = Vec::with_capacity(4096);
+            for n in 0..4096 {
+                let exc = if n % 340 < 18 { 0.9 } else { 0.0 };
+                let rad = tract.step_audio_coupled(exc, 180.0, 0.0, 0.014, None, sr, &mut rng);
+                let sub_bwd = tract.last_subglottal_bwd();
+                assert!(
+                    rad.mono.is_finite() && rad.chest.is_finite() && sub_bwd.is_finite(),
+                    "non-finite subglottal state at {n}"
+                );
+                assert!(
+                    sub_bwd.abs() < 5.0 && rad.mono.abs() < 10.0,
+                    "subglottal waveguide blew up at {n}: sub_bwd={sub_bwd}, mono={}",
+                    rad.mono
+                );
+                max_sub_bwd = max_sub_bwd.max(sub_bwd.abs());
+                chest_e += rad.chest * rad.chest;
+                out.push(rad.mono);
+            }
+            tract.reset_subglottal();
+            assert!((tract.last_subglottal_bwd() - 0.0).abs() < 1e-12);
+            (max_sub_bwd, chest_e, out[out.len() - 1], out)
+        };
+
+        let (sub_closed, _, _, mono_closed) = run_with_area(0.0);
+        let (sub_open, chest_open, _, mono_open) = run_with_area(0.45);
+
+        assert!(sub_closed > 1e-3, "trachea should still resonate below closed folds: {sub_closed}");
+        assert!(sub_open > 1e-3, "trachea should resonate with open glottis: {sub_open}");
+        assert!(chest_open > 1e-6, "expected audible chest radiation: {chest_open}");
+
+        let coupling_diff = mono_open
+            .iter()
+            .zip(&mono_closed)
+            .map(|(&a, &b)| (a - b) * (a - b))
+            .sum::<f32>()
+            .sqrt();
+        assert!(
+            coupling_diff > 1e-4,
+            "expected open glottal_area_cm2 to couple subglottal waves into tract output, diff={coupling_diff}"
+        );
+    }
+
+    #[test]
+    fn narrow_constriction_viscous_and_kinetic_losses_stay_passive() {
+        let sr = NOMINAL_SAMPLE_RATE_HZ;
+        let mut tract = VocalTract::new(DEFAULT_TRACT_SEGMENTS, DEFAULT_NASAL_SEGMENTS);
+        tract.areas_mut()[34] = 0.06;
+        tract.areas_mut()[35] = 0.05;
+        let mut rng = Rng::new(505);
+        for n in 0..8192 {
+            let exc = if n % 300 < 16 { 1.0 } else { 0.0 };
+            let rad = tract.step_audio_coupled(exc, 350.0, 0.0, 0.012, None, sr, &mut rng);
+            assert!(rad.mono.is_finite() && rad.mono.abs() < 10.0);
+        }
     }
 }

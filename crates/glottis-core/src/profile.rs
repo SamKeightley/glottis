@@ -59,6 +59,57 @@ impl GasMedium {
     }
 }
 
+/// Physical acoustic wall material lining the vocal tract (metaphorical & real tissue impedance).
+///
+/// Governs per-segment yielding-wall resonance frequency, mass inertia, compliance, and
+/// reflection sheen in the Sondhi–Schroeter / Birkholz transmission-line model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WallMaterial {
+    /// Living human soft mucosa (`~185 Hz` yielding cheek/throat wall resonance, warm damping).
+    #[default]
+    LivingMucosa,
+    /// Resonant tonewood cello body (`~260 Hz` & `~520 Hz` woody body resonance, warm sustain).
+    SpruceCello,
+    /// Rigid metallic brass horn (`~880 Hz` & bright upper-partial metallic flare, ultra-low wall loss).
+    BrassHorn,
+    /// Heavy wet stone cavern (`~140 Hz` deep rigid wall + resonant mineral shimmer).
+    WetStone,
+    /// Thin resonant crystal glass (`~1450 Hz` high-Q vitreous ring with glassy harmonics).
+    CrystalGlass,
+    /// Segmented insectoid chitin exoskeleton (`~640 Hz` hollow dry buzz + crisp clicky edges).
+    InsectChitin,
+}
+
+impl WallMaterial {
+    /// Canonical lowercase key name used in `.glottis` profiles and CLI flags.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LivingMucosa => "mucosa",
+            Self::SpruceCello => "cello",
+            Self::BrassHorn => "brass",
+            Self::WetStone => "stone",
+            Self::CrystalGlass => "glass",
+            Self::InsectChitin => "chitin",
+        }
+    }
+
+    /// Parses a material name (`mucosa|flesh|human`, `cello|wood|spruce`, `brass|horn|metal`,
+    /// `stone|cavern`, `glass|crystal`, `chitin|insect`).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "mucosa" | "flesh" | "human" | "living" | "default" => Some(Self::LivingMucosa),
+            "cello" | "wood" | "spruce" | "spruce-cello" => Some(Self::SpruceCello),
+            "brass" | "horn" | "metal" | "brass-horn" => Some(Self::BrassHorn),
+            "stone" | "cavern" | "wet-stone" | "rock" => Some(Self::WetStone),
+            "glass" | "crystal" | "crystal-glass" => Some(Self::CrystalGlass),
+            "chitin" | "insect" | "insect-chitin" => Some(Self::InsectChitin),
+            _ => None,
+        }
+    }
+}
+
 /// Physical dimensions and tissue properties of a speaker's vocal apparatus.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Anatomy {
@@ -106,6 +157,8 @@ pub struct Anatomy {
     /// Optional avian dual-source syrinx secondary oscillator frequency ratio (`0.0` = disabled;
     /// e.g. `1.5` = fifth, `1.25` = major third, `0.75` = eerie sub-fourth).
     pub syrinx_ratio: f32,
+    /// Physical vocal-tract wall impedance material (default [`WallMaterial::LivingMucosa`]).
+    pub wall_material: WallMaterial,
 }
 
 /// Speaker-specific motor control and prosodic habits.
@@ -180,6 +233,7 @@ impl SpeakerProfile {
                 gas_sound_speed_cm_s: 35_000.0,
                 gas_density_g_cm3: 0.001_14,
                 syrinx_ratio: 0.0,
+                wall_material: WallMaterial::LivingMucosa,
             },
             habits: SpeakingHabits {
                 base_f0_hz: 118.0,
@@ -226,6 +280,7 @@ impl SpeakerProfile {
                 gas_sound_speed_cm_s: 35_000.0,
                 gas_density_g_cm3: 0.001_14,
                 syrinx_ratio: 0.0,
+                wall_material: WallMaterial::LivingMucosa,
             },
             habits: SpeakingHabits {
                 base_f0_hz: 210.0,
@@ -272,6 +327,7 @@ impl SpeakerProfile {
                 gas_sound_speed_cm_s: 35_000.0,
                 gas_density_g_cm3: 0.001_14,
                 syrinx_ratio: 0.0,
+                wall_material: WallMaterial::LivingMucosa,
             },
             habits: SpeakingHabits {
                 base_f0_hz: 96.0,
@@ -319,6 +375,7 @@ impl SpeakerProfile {
                 gas_sound_speed_cm_s: 35_000.0,
                 gas_density_g_cm3: 0.001_14,
                 syrinx_ratio: 0.0,
+                wall_material: WallMaterial::LivingMucosa,
             },
             habits: SpeakingHabits {
                 base_f0_hz: 86.0,
@@ -365,6 +422,7 @@ impl SpeakerProfile {
                 gas_sound_speed_cm_s: 35_000.0,
                 gas_density_g_cm3: 0.001_14,
                 syrinx_ratio: 0.0,
+                wall_material: WallMaterial::LivingMucosa,
             },
             habits: SpeakingHabits {
                 base_f0_hz: 56.0,
@@ -423,6 +481,7 @@ impl SpeakerProfile {
                 larynx_height: tract_source.anatomy.larynx_height,
                 gas_sound_speed_cm_s: tract_source.anatomy.gas_sound_speed_cm_s,
                 gas_density_g_cm3: tract_source.anatomy.gas_density_g_cm3,
+                wall_material: tract_source.anatomy.wall_material,
                 // Vocal-fold source properties grafted from `glottis_source`
                 fold_mass_scale: glottis_source.anatomy.fold_mass_scale,
                 fold_stiffness_scale: glottis_source.anatomy.fold_stiffness_scale,
@@ -504,6 +563,14 @@ impl SpeakerProfile {
         out
     }
 
+    /// Returns a copy of this profile lined with the specified acoustic [`WallMaterial`].
+    #[must_use]
+    pub fn with_wall_material(&self, material: WallMaterial) -> Self {
+        let mut out = self.clone();
+        out.anatomy.wall_material = material;
+        out
+    }
+
     /// Linearly interpolates between two speaker profiles (`t` in `[0.0, 1.0]`).
     #[must_use]
     pub fn lerp(&self, other: &Self, t: f32) -> Self {
@@ -553,6 +620,11 @@ impl SpeakerProfile {
                     other.anatomy.gas_density_g_cm3,
                 ),
                 syrinx_ratio: mix(self.anatomy.syrinx_ratio, other.anatomy.syrinx_ratio),
+                wall_material: if t < 0.5 {
+                    self.anatomy.wall_material
+                } else {
+                    other.anatomy.wall_material
+                },
             },
             habits: SpeakingHabits {
                 base_f0_hz: mix(self.habits.base_f0_hz, other.habits.base_f0_hz),
@@ -603,6 +675,7 @@ impl SpeakerProfile {
              gas_sound_speed_cm_s={:.2}\n\
              gas_density_g_cm3={:.6}\n\
              syrinx_ratio={:.4}\n\
+             wall_material={}\n\
              base_f0_hz={:.2}\n\
              f0_range_semitones={:.3}\n\
              speaking_rate={:.4}\n\
@@ -638,6 +711,7 @@ impl SpeakerProfile {
             self.anatomy.gas_sound_speed_cm_s,
             self.anatomy.gas_density_g_cm3,
             self.anatomy.syrinx_ratio,
+            self.anatomy.wall_material.as_str(),
             self.habits.base_f0_hz,
             self.habits.f0_range_semitones,
             self.habits.speaking_rate,
@@ -710,6 +784,10 @@ impl SpeakerProfile {
                 "gas_sound_speed_cm_s" => profile.anatomy.gas_sound_speed_cm_s = parse_f32(val)?,
                 "gas_density_g_cm3" => profile.anatomy.gas_density_g_cm3 = parse_f32(val)?,
                 "syrinx_ratio" => profile.anatomy.syrinx_ratio = parse_f32(val)?,
+                "wall_material" => {
+                    profile.anatomy.wall_material = WallMaterial::from_name(val)
+                        .unwrap_or(WallMaterial::LivingMucosa);
+                }
                 "base_f0_hz" => profile.habits.base_f0_hz = parse_f32(val)?,
                 "f0_range_semitones" => profile.habits.f0_range_semitones = parse_f32(val)?,
                 "speaking_rate" => profile.habits.speaking_rate = parse_f32(val)?,
