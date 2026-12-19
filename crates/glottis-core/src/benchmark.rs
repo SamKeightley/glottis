@@ -13,13 +13,11 @@
 use std::f64::consts::TAU;
 use std::fmt::Write as _;
 
-use crate::area_tables::{MRI_SEGMENTS, resample_mri_area_with_anatomy};
+use crate::formant::{FormantFrame, FormantTract};
 use crate::profile::SpeakerProfile;
 use crate::prosody::{Allophone, ArticulationPhase, Phoneme, ScheduledPhoneme, schedule_utterance};
-use crate::rng::Rng;
 use crate::synth::{SynthConfig, Synthesizer};
 use crate::text::text_to_utterance;
-use crate::tract::{DEFAULT_NASAL_SEGMENTS, VocalTract};
 
 /// 13 canonical one-third-octave-spaced LTAS center frequencies (Hz) from Byrne et al. (1994).
 pub const BYRNE_BANDS_HZ: [f32; 13] = [
@@ -320,26 +318,24 @@ pub fn measure_13band_ltas_db(samples: &[f32], sample_rate_hz: f32) -> [f32; 13]
     std::array::from_fn(|b| (ltas_db[b] - mean_db) as f32)
 }
 
-/// Measures `[F1, F2, F3]` (Hz) from the dry anechoic impulse response of a 44-segment
-/// [`VocalTract`] loaded with `areas`, matching `area_tables.rs`'s formant extractor.
-fn measure_formants_for_areas(areas: &[f32; MRI_SEGMENTS]) -> [f32; 3] {
+/// Measures `[F1, F2, F3]` (Hz) from the dry anechoic impulse response of [`FormantTract`]
+/// for `phoneme` using `SpeakerProfile::neutral_male().anatomy`.
+fn measure_neutral_male_formants(phoneme: Phoneme, dark_l: bool) -> [f32; 3] {
     const SR: f64 = 44_100.0;
     const N: usize = 2048;
     const MIN_BIN: usize = 15; // 150 Hz
     const MAX_BIN: usize = 380; // 3800 Hz
     const NUM_FREQS: usize = MAX_BIN - MIN_BIN + 1;
 
-    let mut tract = VocalTract::new(MRI_SEGMENTS, DEFAULT_NASAL_SEGMENTS);
-    // Dry anechoic vocal tract without chest EQ or vocal-booth comb ripples.
-    tract.set_acoustic_env(2.1, 0.0, 0.0);
-    tract.areas_mut().copy_from_slice(areas);
-    let mut rng = Rng::new(12345);
+    let anatomy = SpeakerProfile::neutral_male().anatomy;
+    let frame = FormantFrame::canonical_for_phoneme(phoneme, dark_l);
+    let mut tract = FormantTract::new();
 
     let mut windowed_ir = [0.0_f64; N];
     let denom = (N - 1) as f64;
     for (n, slot) in windowed_ir.iter_mut().enumerate() {
         let exc = if n == 0 { 1.0 } else { 0.0 };
-        let sample = tract.step_audio(exc, 0.0, 0.0, 0.012, &mut rng);
+        let sample = tract.step_impulse(exc, &frame, &anatomy, SR as f32);
         let hann = 0.5 - 0.5 * (TAU * (n as f64) / denom).cos();
         *slot = f64::from(sample) * hann;
     }
@@ -357,9 +353,9 @@ fn measure_formants_for_areas(areas: &[f32; MRI_SEGMENTS]) -> [f32; 3] {
     for i in 1..(NUM_FREQS - 1) {
         if mag[i] > mag[i - 1] && mag[i] >= mag[i + 1] && mag[i] > max_mag * 0.005 {
             let freq = ((i + MIN_BIN) as f32) * 10.0;
-            // Enforce at least 250 Hz separation between distinct formants (keep stronger peak).
+            // Enforce at least 220 Hz separation between distinct formants (keep stronger peak).
             if let Some(&last_f) = peaks.last()
-                && freq - last_f < 250.0
+                && freq - last_f < 220.0
             {
                 let last_idx = ((last_f / 10.0).round() as usize).saturating_sub(MIN_BIN);
                 if mag[i] > mag[last_idx] {
@@ -377,14 +373,6 @@ fn measure_formants_for_areas(areas: &[f32; MRI_SEGMENTS]) -> [f32; 3] {
         peaks.get(1).copied().unwrap_or(0.0),
         peaks.get(2).copied().unwrap_or(0.0),
     ]
-}
-
-/// Evaluates `[F1, F2, F3]` (Hz) for `phoneme` using `SpeakerProfile::neutral_male().anatomy`.
-fn measure_neutral_male_formants(phoneme: Phoneme, dark_l: bool) -> [f32; 3] {
-    let anatomy = SpeakerProfile::neutral_male().anatomy;
-    let mut areas = [0.0_f32; MRI_SEGMENTS];
-    resample_mri_area_with_anatomy(phoneme, &anatomy, dark_l, &mut areas);
-    measure_formants_for_areas(&areas)
 }
 
 /// Computes active speech duty cycle (fraction of 20 ms frames with RMS >= `0.025`)

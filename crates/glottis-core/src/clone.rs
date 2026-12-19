@@ -225,8 +225,14 @@ fn clone_voice_internal(
     for idx in 0..8 {
         let diff = ltas_db[idx] - CANONICAL_SPEECH_LTAS_DB[idx];
         let clamped = (diff * 0.30).clamp(-3.5, 3.5);
-        // Avoid stacking extra sub-bass boost on 250 Hz when cloning deep voices.
-        timbre_eq_db[idx] = if idx == 0 { clamped.min(1.2) } else { clamped };
+        // Avoid stacking extra sub-bass boost on 250 Hz or sibilant boost on 4.5/6.3 kHz.
+        timbre_eq_db[idx] = if idx == 0 {
+            clamped.min(1.2)
+        } else if idx >= 6 {
+            clamped.clamp(-3.5, 0.8)
+        } else {
+            clamped
+        };
     }
 
     // Nonlinear vocal-fold roughness (sub-harmonic diplophonia & gravel) and v2 anatomy cues.
@@ -476,8 +482,12 @@ pub fn optimize_cloned_profile(
         let synth_ltas = crate::timbre::measure_ltas_db(&synth_probe, sr as f32);
         for idx in 0..8 {
             let delta = ((ref_ltas[idx] - synth_ltas[idx]) * 0.40).clamp(-4.2, 4.2);
+            // Cap lowest bass band (`250 Hz`) and upper sibilant bands (`4.5 / 6.3 kHz`) since
+            // the vowel-only probe lacks `/s, sh/` frication and would otherwise over-boost sibilance.
             flat_probe_profile.anatomy.timbre_eq_db[idx] = if idx == 0 {
                 delta.min(1.5)
+            } else if idx >= 6 {
+                delta.clamp(-3.5, 0.8)
             } else {
                 delta
             };

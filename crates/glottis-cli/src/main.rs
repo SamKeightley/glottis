@@ -16,8 +16,8 @@ use glottis_core::{
     AccentPreset, ArticulatorySetting, BinauralConfig, BiometricState, DirectorState,
     DirectorTrack, EmotionPreset, GasMedium, GlottalWavetable, GlottalWavetableBank, GlottisKind,
     Phoneme, PhonemeEvent, SpatialConfig, SpeakerProfile, StreamingConverter, StreamingSynthesizer,
-    SynthConfig, Synthesizer, Utterance, WallMaterial, clone_voice_from_samples, convert_voice,
-    optimize_cloned_profile, run_intelligibility_benchmark, text_to_utterance,
+    SynthConfig, Synthesizer, TractModel, Utterance, WallMaterial, clone_voice_from_samples,
+    convert_voice, optimize_cloned_profile, run_intelligibility_benchmark, text_to_utterance,
 };
 
 const STREAM_CHUNK_SIZE: usize = 512;
@@ -98,6 +98,7 @@ struct CliArgs {
     direct_regions: Vec<DirectRegionSpec>,
     mode: RunMode,
     glottis: GlottisKind,
+    tract_model: TractModel,
     wav_format: WavFormat,
     out_path: String,
     out_path_explicit: bool,
@@ -164,6 +165,7 @@ fn print_usage() {
     eprintln!("OUTPUT OPTIONS:");
     eprintln!("  --out <path.wav>            Output WAV path (default: glottis_demo.wav)");
     eprintln!("  --glottis <lf|two-mass>     Vocal-fold excitation model (default: lf)");
+    eprintln!("  --tract <formant|waveguide> Vocal-tract acoustic engine (default: formant)");
     eprintln!("  --wav-f32                   Write 32-bit IEEE float WAV instead of 16-bit PCM (mono modes)");
     eprintln!("  --help                      Show this help message");
 }
@@ -250,6 +252,7 @@ where
         direct_regions: Vec::new(),
         mode: RunMode::Synthesize,
         glottis: GlottisKind::Lf,
+        tract_model: TractModel::Formant,
         wav_format: WavFormat::Pcm16,
         out_path: String::from("glottis_demo.wav"),
         out_path_explicit: false,
@@ -394,6 +397,18 @@ where
                     other => {
                         return Err(format!(
                             "error: unknown --glottis `{other}` (expected: lf, two-mass)"
+                        ));
+                    }
+                };
+            }
+            "--tract" => {
+                let raw = next_val("--tract")?;
+                cli.tract_model = match raw.trim().to_ascii_lowercase().as_str() {
+                    "formant" | "klatt" => TractModel::Formant,
+                    "waveguide" | "tube" | "1d" => TractModel::Waveguide,
+                    other => {
+                        return Err(format!(
+                            "error: unknown --tract `{other}` (expected: formant, waveguide)"
                         ));
                     }
                 };
@@ -1449,6 +1464,7 @@ fn main() -> ExitCode {
     let binaural_cfg = build_binaural_config(&cli);
     let config = SynthConfig {
         glottis: cli.glottis,
+        tract_model: cli.tract_model,
         ..SynthConfig::default()
     };
     let (rendered, label) = match cli.mode {
@@ -1718,6 +1734,13 @@ mod tests {
         let mm = parse_args_from(["--multimodal-3d"]).expect("parse multimodal-3d");
         assert!(matches!(mm.mode, RunMode::Multimodal3d));
         assert!(!mm.out_path_explicit);
+        assert_eq!(mm.tract_model, TractModel::Formant);
+
+        let wg = parse_args_from(["--tract", "waveguide"]).expect("parse tract waveguide");
+        assert_eq!(wg.tract_model, TractModel::Waveguide);
+        let fm = parse_args_from(["--tract", "klatt"]).expect("parse tract klatt");
+        assert_eq!(fm.tract_model, TractModel::Formant);
+        assert!(parse_args_from(["--tract", "neural"]).is_err());
     }
 
     #[test]

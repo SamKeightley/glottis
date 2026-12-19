@@ -23,6 +23,7 @@ pub mod biometrics;
 pub mod clone;
 pub mod convert;
 pub mod director;
+pub mod formant;
 pub mod glottis;
 pub mod lf_glottis;
 pub mod lungs;
@@ -58,6 +59,7 @@ pub use clone::{
 };
 pub use convert::{StreamingConverter, convert_voice};
 pub use director::{DirectorState, DirectorTrack, EmotionPreset};
+pub use formant::{FormantFrame, FormantTrack, FormantTract};
 pub use lf_glottis::{GlottalWavetable, GlottalWavetableBank, LfGlottis};
 pub use lungs::{LungModel, LungOutput, NonSpeechFrame, NonSpeechKind, evaluate_non_speech};
 pub use performance::{
@@ -77,7 +79,7 @@ pub use spatial::{
     SpatialRadiator, lombard_effort_offsets,
 };
 pub use stream::StreamingSynthesizer;
-pub use synth::{GlottisKind, SynthConfig, Synthesizer};
+pub use synth::{GlottisKind, SynthConfig, Synthesizer, TractModel};
 pub use text::{parse_pitch_spec_hz, text_to_utterance};
 pub use timbre::TimbreEq;
 pub use tract::{NoiseSpec, TractNoiseInjection, TractRadiation};
