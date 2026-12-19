@@ -32,7 +32,7 @@ const DEFAULT_PIRIFORM_LENGTH_CM: f32 = 2.1;
 /// Quality factor of the twin piriform fossa anti-resonance notch.
 const PIRIFORM_NOTCH_Q: f32 = 3.8;
 /// Depth (dB) of the twin piriform fossa anti-resonance notch.
-const PIRIFORM_NOTCH_DB: f32 = -6.5;
+const PIRIFORM_NOTCH_DB: f32 = -6.0;
 /// Nominal lateral side-branch anti-resonance center frequency (Hz) for `/l/` in warm air.
 const LATERAL_NOTCH_HZ: f32 = 2150.0;
 /// Quality factor of the `/l/` lateral side-branch anti-resonance notch.
@@ -56,30 +56,30 @@ const TRACHEAL_EQ_MAX_DB: f32 = 1.0;
 /// Cutoff frequency (Hz) for external throat and cheek wall radiation low-pass filtering.
 const WALL_RAD_LPF_HZ: f32 = 280.0;
 /// Mix gain applied to low-passed internal pharynx pressure for throat/cheek wall radiation.
-const WALL_RAD_MIX: f32 = 0.0018;
+const WALL_RAD_MIX: f32 = 0.000_45;
 /// Pharynx waveguide segment index tapped for external neck/cheek wall radiation.
 const WALL_RAD_TAP_INDEX: usize = 8;
 /// Normalization gain on the Flanagan baffled-piston radiation filter output so internal levels
 /// match downstream wall radiation, consonant turbulence, and RMS leveling cleanly.
-const FLANAGAN_RAD_GAIN: f32 = 0.20;
-/// Flanagan radiation zero frequency (Hz): pure +6 dB/oct acoustic radiation lift from ~25 Hz
-/// (prevents deep F0 sub-bass boom while keeping warm 60–120 Hz chest fundamentals).
-const FLANAGAN_ZERO_HZ: f32 = 25.0;
-/// Flanagan radiation saturation pole frequency (Hz): shelves the +6 dB/oct lift gently above
-/// ~980 Hz as baffled-piston lip radiation resistance approaches saturation (`ka -> 1`).
-const FLANAGAN_POLE_HZ: f32 = 980.0;
+const FLANAGAN_RAD_GAIN: f32 = 0.48;
+/// Flanagan radiation zero frequency (Hz): pure +6 dB/oct acoustic radiation lift from ~20 Hz
+/// (eliminates unnatural F0 sub-bass boom while preserving warm chest fundamentals).
+const FLANAGAN_ZERO_HZ: f32 = 20.0;
+/// Flanagan radiation saturation pole frequency (Hz): physical baffled-piston lip radiation
+/// (`ka ≈ 1` for a ~1.1–1.4 cm mouth aperture), lifting F1/F2/F3 at +6 dB/oct up to ~3.8 kHz.
+const FLANAGAN_POLE_HZ: f32 = 3800.0;
 /// Frequency-dependent Flanagan lip reflection low-pass cutoff (Hz) inside the waveguide loop:
-/// models physical soft-tissue + lip radiation resistance damping that keeps F1/F2 crisp while
-/// naturally broadening F3/F4/F5 to human Byrne (1994) spectral tilt.
-const LIP_REFL_LPF_HZ: f32 = 2300.0;
+/// models physical lip radiation resistance (`R_r ∝ (ka)^2`) so F1/F2/F3 stay crisp and sharp
+/// (`B1≈75 Hz, B2≈95 Hz, B3≈135 Hz`) while damping harsh >5 kHz digital pipe ringing.
+const LIP_REFL_LPF_HZ: f32 = 5200.0;
 /// Voiced soft-tissue yielding-wall low-pass cutoff (Hz) (4-pole Butterworth).
-const TRACT_VOICED_LPF_HZ: f32 = 4600.0;
+const TRACT_VOICED_LPF_HZ: f32 = 6800.0;
 /// Mucosal high-frequency damping cutoff (Hz) on the nasal cavity branch.
-const NASAL_LPF_HZ: f32 = 3600.0;
+const NASAL_LPF_HZ: f32 = 4200.0;
 /// Direct lip-edge consonant turbulence amplitude scaling.
-const DIRECT_NOISE_GAIN: f32 = 0.011;
+const DIRECT_NOISE_GAIN: f32 = 0.042;
 /// In-tract dipole consonant turbulence amplitude scaling (injected directly inside waveguide).
-const IN_TRACT_DIPOLE_GAIN: f32 = 0.068;
+const IN_TRACT_DIPOLE_GAIN: f32 = 0.185;
 /// Default vocal-booth early-reflection wet mix (`0.0..=0.4`).
 const DEFAULT_ROOM_MIX: f32 = 0.05;
 /// Maximum vocal-booth early-reflection wet mix.
@@ -138,10 +138,10 @@ const fn wall_material_params(material: WallMaterial) -> WallMaterialParams {
         WallMaterial::LivingMucosa => WallMaterialParams {
             wall_freq_hz: 185.0,
             wall_q: 1.4,
-            wall_coupling: 0.018,
+            wall_coupling: 0.042,
             hf_reflect_scale: 1.0,
             resonance_mix: 0.0,
-            throat_wall_mix: 0.025,
+            throat_wall_mix: 0.0035,
             secondary_ratio: 0.0,
             secondary_mix: 0.0,
             damping_scale: 1.0,
@@ -1289,8 +1289,10 @@ impl VocalTract {
         let sub_bwd_at_glottis = self.sub_bwd[0];
         let sub_return = sub_bwd_at_glottis * k_g * 0.35;
 
-        // Glottal boundary reflection + coupled returning subglottal wave.
-        self.next_fwd[0] = exc + self.bwd[0] * glottal_reflection + sub_return;
+        // Glottal boundary reflection (high rigid-wall reflection during closed phase, dynamically
+        // damped during open phase via subglottal acoustic coupling `k_g`).
+        let eff_glottal_refl = (glottal_reflection - k_g * 0.45).clamp(0.75, 0.965);
+        self.next_fwd[0] = exc + self.bwd[0] * eff_glottal_refl + sub_return;
 
         // Branching 42-segment subglottal trachea & bronchi Kelly–Lochbaum waveguide.
         let sub_glottal_refl = (0.85 * (1.0 - k_g)).clamp(0.45, 0.85);
@@ -1326,11 +1328,11 @@ impl VocalTract {
 
             let min_area = area_left.min(area_right);
             let mean_area = f32::midpoint(area_left, area_right);
-            let visc_loss = 0.000_52 / mean_area.max(0.05).sqrt();
-            let base_seg_loss = (base_hop_loss * 0.75 + visc_loss) * damp_scale;
-            let kin_loss = if min_area < 0.25 {
+            let visc_loss = 0.000_22 / mean_area.max(0.05).sqrt();
+            let base_seg_loss = (base_hop_loss * 0.72 + visc_loss) * damp_scale;
+            let kin_loss = if min_area < 0.14 {
                 let u_over_a = ((fwd_wave - bwd_wave).abs() + bulk_u) / min_area.max(0.05);
-                (0.002 * u_over_a * u_over_a).clamp(0.0, 0.12)
+                (0.0018 * u_over_a * u_over_a).clamp(0.0, 0.12)
             } else {
                 0.0
             };
@@ -1541,12 +1543,12 @@ impl VocalTract {
         rng: &mut Rng,
     ) -> TractRadiation {
         // Calibrated per-segment soft-tissue wall damping for 44-segment 2× oversampled
-        // round-trip propagation (~86 hops/ms), yielding realistic human formant bandwidths
-        // (B1 ≈ 75–95 Hz, B2 ≈ 95–125 Hz, B3 ≈ 135–180 Hz) with zero hollow-pipe ringing.
-        let hop_loss = (wall_damping.clamp(0.002, 0.08) * 0.115).clamp(0.0003, 0.015);
+        // round-trip propagation (~86 hops/ms), yielding crisp human formant bandwidths
+        // (B1 ≈ 65–85 Hz, B2 ≈ 85–115 Hz, B3 ≈ 115–155 Hz) with strong F1–F3 prominence.
+        let hop_loss = (wall_damping.clamp(0.002, 0.08) * 0.072).clamp(0.0002, 0.012);
         let wall_params = wall_material_params(self.wall_material);
-        let glottal_reflection = 0.87_f32;
-        let dc_lip_reflection = -0.95_f32;
+        let glottal_reflection = 0.955_f32;
+        let dc_lip_reflection = -0.955_f32;
 
         let velum_gain = velum_open.clamp(0.0, 1.0);
         let tract_len = self.areas.len();
@@ -1712,7 +1714,7 @@ impl VocalTract {
         };
         let tract_lpf_hz =
             (TRACT_VOICED_LPF_HZ * gas_freq_scale * wall_params.hf_reflect_scale).min(sr * 0.44);
-        let out_lpf_hz = (6800.0 * gas_freq_scale * wall_params.hf_reflect_scale).min(sr * 0.45);
+        let out_lpf_hz = (9200.0 * gas_freq_scale * wall_params.hf_reflect_scale).min(sr * 0.46);
         let warm_1 = self.tract_lpf_1.process(lateraled, tract_lpf_hz, sr);
         let warm_2 = self.tract_lpf_2.process(warm_1, tract_lpf_hz, sr);
         let disp_1 = self.allpass_1.process(warm_2, 0.45);
@@ -1760,7 +1762,7 @@ impl VocalTract {
         let sub_chest_lp = self
             .sub_chest_lpf
             .process(sub_bwd_avg, SUBGLOTTAL_CHEST_LPF_HZ, sr);
-        let sub_chest_rad = sub_chest_lp * 0.014 * self.chest_resonance;
+        let sub_chest_rad = sub_chest_lp * 0.0022 * self.chest_resonance;
         let chest_signal = (tracheal_out - vocal_body) + sub_chest_rad;
 
         let combined_mono = lip_signal + nostril_signal + throat_signal + chest_signal;

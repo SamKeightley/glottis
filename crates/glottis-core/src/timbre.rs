@@ -241,9 +241,9 @@ pub fn measure_ltas_db(samples: &[f32], sample_rate_hz: f32) -> [f32; 8] {
 #[must_use]
 pub fn estimate_glottal_rd_from_tilt(ltas_db: [f32; 8], harmonicity: f32) -> f32 {
     let tilt_db = (ltas_db[0] + ltas_db[1]) - (ltas_db[4] + ltas_db[5]);
-    let rd_from_tilt = 0.88 + (tilt_db - 4.0) * 0.024;
-    let harmonicity_offset = (0.72 - harmonicity.clamp(0.0, 1.0)) * 0.45;
-    (rd_from_tilt + harmonicity_offset).clamp(0.65, 2.1)
+    let rd_from_tilt = 0.62 + (tilt_db - 20.0) * 0.020;
+    let harmonicity_offset = (0.72 - harmonicity.clamp(0.0, 1.0)) * 0.50;
+    (rd_from_tilt + harmonicity_offset).clamp(0.55, 1.85)
 }
 
 #[cfg(test)]
