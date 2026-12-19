@@ -16,7 +16,7 @@ use crate::biometrics::{
     apply_articulatory_setting, apply_jaw_clench, cardiac_modulation, hydration_effects,
 };
 use crate::director::DirectorState;
-use crate::formant::{FormantFrame, FormantTract};
+use crate::formant::{FormantFrame, FormantTract, IntraCycleCoupling};
 use crate::glottis::GlottalControl;
 use crate::profile::{Anatomy, GasMedium, SpeakerProfile, SpeakingHabits, WallMaterial};
 use crate::prosody::{ArticulationPhase, Phoneme};
@@ -417,11 +417,17 @@ impl StreamingSynthesizer {
                 active_profile.anatomy.tract_length_cm =
                     (active_profile.anatomy.tract_length_cm * len_mod).clamp(8.0, 45.0);
             }
-            self.formant_tract.step_streaming(
+            let cyc = self.glottis.last_cycle_state();
+            self.formant_tract.step_streaming_hires(
                 &f_frame,
                 active_profile.habits.articulator_stiffness_hz,
-                self.glottis.last_flow_derivative(),
+                cyc.flow_derivative,
                 glottal.volume_velocity_cm3_s,
+                IntraCycleCoupling {
+                    open_phase_norm: cyc.open_phase_norm,
+                    aspiration_mod: cyc.aspiration_mod,
+                    breathiness: active_profile.habits.breathiness,
+                },
                 &active_profile.anatomy,
                 &self.biometrics,
                 &self.accent,

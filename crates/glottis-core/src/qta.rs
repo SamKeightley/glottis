@@ -12,7 +12,8 @@
 
 use crate::profile::SpeakingHabits;
 use crate::prosody::{
-    ClauseKind, Phoneme, ScheduledPhoneme, Utterance, VocalEventKind, schedule_utterance,
+    ArticulationPhase, ClauseKind, Phoneme, ScheduledPhoneme, Utterance, VocalEventKind,
+    schedule_utterance,
 };
 
 /// Minimum allowed QTA approach rate `λ` (s⁻¹) for numerical stability.
@@ -355,10 +356,38 @@ impl QtaDimensionFilter {
 struct SyllableSpan {
     start_s: f32,
     end_s: f32,
+    vowel_start_s: f32,
     stress: f32,
     is_nuclear: bool,
     f0_shift_st: f32,
     sing_f0_hz: Option<f32>,
+    intrinsic_f0_st: f32,
+    voiced_obstruent_onset: bool,
+}
+
+/// Whalen & Levitt (1995) intrinsic vowel `F0` perturbation in semitones relative to neutral.
+const fn intrinsic_vowel_f0_st(phoneme: Phoneme) -> f32 {
+    match phoneme {
+        Phoneme::Ee | Phoneme::Oo => 0.80,
+        Phoneme::Ih | Phoneme::Uu => 0.40,
+        Phoneme::Ah | Phoneme::Ae | Phoneme::Aw => -0.35,
+        _ => 0.0,
+    }
+}
+
+/// Returns `true` for voiced obstruents (`B, D, G, V, Dh, Z, Zh`) that cause a subtle
+/// larynx-lowering `F0` dip at syllable entry.
+const fn is_voiced_obstruent(phoneme: Phoneme) -> bool {
+    matches!(
+        phoneme,
+        Phoneme::B
+            | Phoneme::D
+            | Phoneme::G
+            | Phoneme::V
+            | Phoneme::Dh
+            | Phoneme::Z
+            | Phoneme::Zh
+    )
 }
 
 /// Positional and focus flags describing one syllable inside its prosodic clause.
@@ -423,15 +452,19 @@ fn syllabify_clause(clause: &[ScheduledPhoneme]) -> Vec<SyllableSpan> {
         return vec![SyllableSpan {
             start_s: first.start_s,
             end_s: last.end_s,
+            vowel_start_s: first.start_s,
             stress: first.stress,
             is_nuclear: false,
             f0_shift_st: first.director.f0_shift_st,
             sing_f0_hz: first.director.sing_f0_hz,
+            intrinsic_f0_st: 0.0,
+            voiced_obstruent_onset: false,
         }];
     }
 
     // Partition intervening consonants using maximal onset: final consonant before the next
-    // vowel joins the next syllable's onset; earlier cluster consonants stay in the coda.
+    // vowel joins the next syllable's onset (keeping multi-phase plosive Closure/Burst/Aspiration
+    // grouped as one onset consonant); earlier cluster consonants stay in the coda.
     let count = nuclei.len();
     let mut syl_ranges: Vec<(usize, usize)> = Vec::with_capacity(count);
     let mut cur_start = 0usize;
@@ -439,7 +472,17 @@ fn syllabify_clause(clause: &[ScheduledPhoneme]) -> Vec<SyllableSpan> {
         let cur_end = if k + 1 < count {
             let next_nuc = nuclei[k + 1].0;
             if next_nuc > coda_start {
-                next_nuc - 1
+                let mut onset_start = next_nuc - 1;
+                if clause[onset_start].phoneme.is_plosive() {
+                    let plosive = clause[onset_start].phoneme;
+                    while onset_start > coda_start
+                        && clause[onset_start].phase != ArticulationPhase::Closure
+                        && clause[onset_start - 1].phoneme == plosive
+                    {
+                        onset_start -= 1;
+                    }
+                }
+                onset_start
             } else {
                 next_nuc
             }
@@ -463,14 +506,19 @@ fn syllabify_clause(clause: &[ScheduledPhoneme]) -> Vec<SyllableSpan> {
             .fold(0.0_f32, f32::max);
         let is_nuclear = nuc_slice.iter().any(|s| s.is_nuclear_accent);
         let primary_nuc = &clause[nuc_start];
+        let voiced_obstruent_onset =
+            nuc_start > 0 && is_voiced_obstruent(clause[nuc_start - 1].phoneme);
 
         out.push(SyllableSpan {
             start_s: seg_slice[0].start_s,
             end_s: seg_slice[seg_slice.len() - 1].end_s,
+            vowel_start_s: primary_nuc.start_s,
             stress,
             is_nuclear,
             f0_shift_st: primary_nuc.director.f0_shift_st,
             sing_f0_hz: primary_nuc.director.sing_f0_hz,
+            intrinsic_f0_st: intrinsic_vowel_f0_st(primary_nuc.phoneme),
+            voiced_obstruent_onset,
         });
     }
     out
@@ -626,14 +674,43 @@ fn assign_clause_targets(
             is_post_focus: focus_idx.is_some_and(|f| idx > f),
         };
         let (slope, raw_intercept, lambda) = spoken_syllable_target(clause_kind, role, range_scale);
-        let intercept = (raw_intercept + syl.f0_shift_st).clamp(-36.0, 36.0);
-        out.push(PitchTarget {
-            start_s: syl.start_s,
-            end_s: syl.end_s,
-            slope_st_per_s: slope,
-            intercept_st: intercept,
-            lambda_hz: lambda,
-        });
+        let intercept = (raw_intercept + syl.intrinsic_f0_st + syl.f0_shift_st).clamp(-36.0, 36.0);
+        if syl.voiced_obstruent_onset {
+            let dip_end_s = (syl.vowel_start_s + 0.035).min(syl.end_s - 0.035);
+            if dip_end_s > syl.start_s + 0.015 && syl.end_s - dip_end_s > 0.015 {
+                let y_at_dip_end = intercept - slope * (syl.end_s - dip_end_s);
+                out.push(PitchTarget {
+                    start_s: syl.start_s,
+                    end_s: dip_end_s,
+                    slope_st_per_s: slope,
+                    intercept_st: (y_at_dip_end - 0.45).clamp(-36.0, 36.0),
+                    lambda_hz: lambda.max(28.0),
+                });
+                out.push(PitchTarget {
+                    start_s: dip_end_s,
+                    end_s: syl.end_s,
+                    slope_st_per_s: slope,
+                    intercept_st: intercept,
+                    lambda_hz: lambda,
+                });
+            } else {
+                out.push(PitchTarget {
+                    start_s: syl.start_s,
+                    end_s: syl.end_s,
+                    slope_st_per_s: slope,
+                    intercept_st: (intercept - 0.45).clamp(-36.0, 36.0),
+                    lambda_hz: lambda,
+                });
+            }
+        } else {
+            out.push(PitchTarget {
+                start_s: syl.start_s,
+                end_s: syl.end_s,
+                slope_st_per_s: slope,
+                intercept_st: intercept,
+                lambda_hz: lambda,
+            });
+        }
     }
 }
 
@@ -1023,6 +1100,75 @@ mod tests {
             (state.x - (-0.5)).abs() < 1e-6
                 && state.dx.abs() < 1e-6
                 && state.ddx.abs() < 1e-6
+        );
+    }
+
+    #[test]
+    fn intrinsic_vowel_f0_raises_high_vowels_and_voiced_obstruent_dips_onset() {
+        let habits = SpeakerProfile::neutral_male().habits;
+
+        // Identical carrier frame `[M, vowel, N]` with matched durations isolating Whalen & Levitt IF0.
+        let make_vowel_utt = |vowel: Phoneme| Utterance {
+            events: vec![
+                PhonemeEvent::with_duration(Phoneme::M, 0.3, 0.08),
+                PhonemeEvent::with_duration(vowel, 0.85, 0.16),
+                PhonemeEvent::with_duration(Phoneme::N, 0.3, 0.08),
+            ],
+            is_question: false,
+        };
+        let ee_utt = make_vowel_utt(Phoneme::Ee);
+        let ih_utt = make_vowel_utt(Phoneme::Ih);
+        let ah_utt = make_vowel_utt(Phoneme::Ah);
+
+        let ee_qta = build_qta_targets(&ee_utt, &habits);
+        let ih_qta = build_qta_targets(&ih_utt, &habits);
+        let ah_qta = build_qta_targets(&ah_utt, &habits);
+
+        let sample_t = 0.22_f32;
+        let ee_f0 = ee_qta.f0_hz_at(sample_t, habits.base_f0_hz);
+        let ih_f0 = ih_qta.f0_hz_at(sample_t, habits.base_f0_hz);
+        let ah_f0 = ah_qta.f0_hz_at(sample_t, habits.base_f0_hz);
+        let diff_st = 12.0 * (ee_f0 / ah_f0).log2();
+        assert!(
+            ee_f0 > ih_f0 && ih_f0 > ah_f0,
+            "intrinsic vowel F0 must order /i/ > /ih/ > /a/: ee={ee_f0:.2}, ih={ih_f0:.2}, ah={ah_f0:.2}"
+        );
+        assert!(
+            (diff_st - 1.15).abs() < 0.20,
+            "expected ~1.15 st IF0 gap between /i/ (+0.80) and /a/ (-0.35), got {diff_st:.2} st"
+        );
+
+        // Voiced obstruent onset (`/b/` before `/a/`) lowers syllable-entry F0 vs. sonorant `/m/`.
+        let sonorant_utt = Utterance {
+            events: vec![
+                PhonemeEvent::with_duration(Phoneme::M, 0.3, 0.08),
+                PhonemeEvent::with_duration(Phoneme::Ah, 0.85, 0.14),
+                PhonemeEvent::with_duration(Phoneme::M, 0.3, 0.07),
+                PhonemeEvent::with_duration(Phoneme::Ah, 0.85, 0.16),
+            ],
+            is_question: false,
+        };
+        let voiced_obs_utt = Utterance {
+            events: vec![
+                PhonemeEvent::with_duration(Phoneme::M, 0.3, 0.08),
+                PhonemeEvent::with_duration(Phoneme::Ah, 0.85, 0.14),
+                PhonemeEvent::new(Phoneme::B, 0.3),
+                PhonemeEvent::with_duration(Phoneme::Ah, 0.85, 0.16),
+            ],
+            is_question: false,
+        };
+        let son_sched = schedule_utterance(&sonorant_utt, &habits);
+        let obs_sched = schedule_utterance(&voiced_obs_utt, &habits);
+        let son_qta = build_qta_targets_from_scheduled(&son_sched, &habits);
+        let obs_qta = build_qta_targets_from_scheduled(&obs_sched, &habits);
+
+        let son_v2 = son_sched.last().expect("second vowel");
+        let obs_v2 = obs_sched.last().expect("second vowel");
+        let son_entry = son_qta.semitones_at(son_v2.start_s + 0.03);
+        let obs_entry = obs_qta.semitones_at(obs_v2.start_s + 0.03);
+        assert!(
+            obs_entry < son_entry - 0.10,
+            "voiced obstruent onset should dip syllable entry F0: obs={obs_entry:.3}, son={son_entry:.3}"
         );
     }
 }

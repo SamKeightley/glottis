@@ -188,6 +188,18 @@ pub struct EventDirectorMod {
     /// `2` = `ReceivedPronunciation`, `3` = `DarkSlavic`, `4` = `NasalTwang`, `5` = `CrispFrench`,
     /// `6` = `GrittedTough`).
     pub accent_code: Option<u8>,
+    /// Optional open quotient (`OQ`) glottal override (`0.25..=0.88`, `None` = automatic).
+    pub oq: Option<f32>,
+    /// Optional speed quotient (`SQ`) glottal asymmetry override (`1.0..=5.0`, `None` = automatic).
+    pub sq: Option<f32>,
+    /// Optional Klatt spectral tilt override in dB at 3 kHz (`0.0..=28.0`, `None` = automatic).
+    pub tilt_db: Option<f32>,
+    /// Local speaking-rate tempo multiplier (`0.45..=2.0`, `1.0` = neutral).
+    pub rate_scale: f32,
+    /// `true` on unstressed function words for natural vowel reduction and rhythm compression.
+    pub is_function_word: bool,
+    /// `true` on the first phoneme of each spoken word for onset glottalization and cluster rules.
+    pub word_initial: bool,
 }
 
 /// Parses a regional or character accent name into its numeric [`EventDirectorMod::accent_code`].
@@ -249,6 +261,12 @@ impl EventDirectorMod {
             self_voice_mix: 0.0,
             azimuth_deg: 0.0,
             accent_code: None,
+            oq: None,
+            sq: None,
+            tilt_db: None,
+            rate_scale: 1.0,
+            is_function_word: false,
+            word_initial: false,
         }
     }
 
@@ -280,7 +298,106 @@ impl EventDirectorMod {
             self_voice_mix: self.self_voice_mix.clamp(0.0, 1.0),
             azimuth_deg: self.azimuth_deg.clamp(-180.0, 180.0),
             accent_code: self.accent_code.map(|c| c.min(6)),
+            oq: self.oq.map(|v| v.clamp(0.25, 0.88)),
+            sq: self.sq.map(|v| v.clamp(1.0, 5.0)),
+            tilt_db: self.tilt_db.map(|v| v.clamp(0.0, 28.0)),
+            rate_scale: self.rate_scale.clamp(0.45, 2.0),
+            is_function_word: self.is_function_word,
+            word_initial: self.word_initial,
         }
+    }
+
+    /// Merges any non-neutral overrides from `other` into `self`.
+    ///
+    /// Fields in `other` equal to [`EventDirectorMod::neutral`] leave `self` unchanged.
+    pub fn merge_from(&mut self, other: &Self) {
+        let neutral = Self::neutral();
+        if (other.twang - neutral.twang).abs() > 1e-6 {
+            self.twang = other.twang;
+        }
+        if (other.larynx_height - neutral.larynx_height).abs() > 1e-6 {
+            self.larynx_height = other.larynx_height;
+        }
+        if (other.false_fold_engagement - neutral.false_fold_engagement).abs() > 1e-6 {
+            self.false_fold_engagement = other.false_fold_engagement;
+        }
+        if (other.effort - neutral.effort).abs() > 1e-6 {
+            self.effort = other.effort;
+        }
+        if (other.tremor - neutral.tremor).abs() > 1e-6 {
+            self.tremor = other.tremor;
+        }
+        if (other.vibrato_depth - neutral.vibrato_depth).abs() > 1e-6 {
+            self.vibrato_depth = other.vibrato_depth;
+        }
+        if (other.smile - neutral.smile).abs() > 1e-6 {
+            self.smile = other.smile;
+        }
+        if (other.precision - neutral.precision).abs() > 1e-6 {
+            self.precision = other.precision;
+        }
+        if (other.mic_distance_m - neutral.mic_distance_m).abs() > 1e-6 {
+            self.mic_distance_m = other.mic_distance_m;
+        }
+        if (other.head_angle_deg - neutral.head_angle_deg).abs() > 1e-6 {
+            self.head_angle_deg = other.head_angle_deg;
+        }
+        if (other.exertion - neutral.exertion).abs() > 1e-6 {
+            self.exertion = other.exertion;
+        }
+        if other.sing_f0_hz.is_some() {
+            self.sing_f0_hz = other.sing_f0_hz;
+        }
+        if other.vocal_kind != neutral.vocal_kind {
+            self.vocal_kind = other.vocal_kind;
+        }
+        if other.gas_override.is_some() {
+            self.gas_override = other.gas_override;
+        }
+        if (other.f0_shift_st - neutral.f0_shift_st).abs() > 1e-6 {
+            self.f0_shift_st = other.f0_shift_st;
+        }
+        if other.wall_material.is_some() {
+            self.wall_material = other.wall_material;
+        }
+        if (other.congestion - neutral.congestion).abs() > 1e-6 {
+            self.congestion = other.congestion;
+        }
+        if (other.jaw_clench - neutral.jaw_clench).abs() > 1e-6 {
+            self.jaw_clench = other.jaw_clench;
+        }
+        if (other.hydration - neutral.hydration).abs() > 1e-6 {
+            self.hydration = other.hydration;
+        }
+        if (other.heart_rate_bpm - neutral.heart_rate_bpm).abs() > 1e-6 {
+            self.heart_rate_bpm = other.heart_rate_bpm;
+        }
+        if (other.adrenaline - neutral.adrenaline).abs() > 1e-6 {
+            self.adrenaline = other.adrenaline;
+        }
+        if (other.self_voice_mix - neutral.self_voice_mix).abs() > 1e-6 {
+            self.self_voice_mix = other.self_voice_mix;
+        }
+        if (other.azimuth_deg - neutral.azimuth_deg).abs() > 1e-6 {
+            self.azimuth_deg = other.azimuth_deg;
+        }
+        if other.accent_code.is_some() {
+            self.accent_code = other.accent_code;
+        }
+        if other.oq.is_some() {
+            self.oq = other.oq;
+        }
+        if other.sq.is_some() {
+            self.sq = other.sq;
+        }
+        if other.tilt_db.is_some() {
+            self.tilt_db = other.tilt_db;
+        }
+        if (other.rate_scale - neutral.rate_scale).abs() > 1e-6 {
+            self.rate_scale = other.rate_scale;
+        }
+        self.is_function_word |= other.is_function_word;
+        self.word_initial |= other.word_initial;
     }
 
     /// Looks up canonical director physics modifiers for a named emotion preset
@@ -373,6 +490,12 @@ impl EventDirectorMod {
     pub fn lerp(&self, other: &Self, t: f32) -> Self {
         let t = t.clamp(0.0, 1.0);
         let mix = |a: f32, b: f32| a + (b - a) * t;
+        let mix_opt = |a: Option<f32>, b: Option<f32>, lo: f32, hi: f32| match (a, b) {
+            (Some(x), Some(y)) => Some(mix(x, y).clamp(lo, hi)),
+            (Some(x), None) => (t < 0.5).then_some(x.clamp(lo, hi)),
+            (None, Some(y)) => (t >= 0.5).then_some(y.clamp(lo, hi)),
+            (None, None) => None,
+        };
         let sing_f0_hz = match (self.sing_f0_hz, other.sing_f0_hz) {
             (Some(a), Some(b)) => Some((a * (b / a).powf(t)).clamp(45.0, 1200.0)),
             (Some(a), None) => (t < 0.5).then_some(a),
@@ -419,6 +542,20 @@ impl EventDirectorMod {
                 self.accent_code
             } else {
                 other.accent_code
+            },
+            oq: mix_opt(self.oq, other.oq, 0.25, 0.88),
+            sq: mix_opt(self.sq, other.sq, 1.0, 5.0),
+            tilt_db: mix_opt(self.tilt_db, other.tilt_db, 0.0, 28.0),
+            rate_scale: mix(self.rate_scale, other.rate_scale),
+            is_function_word: if t < 0.5 {
+                self.is_function_word
+            } else {
+                other.is_function_word
+            },
+            word_initial: if t < 0.5 {
+                self.word_initial
+            } else {
+                other.word_initial
             },
         }
     }
@@ -1256,6 +1393,7 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
     let mut last_speech_end_s = 0.0_f32;
 
     for (idx, ev) in utterance.events.iter().enumerate() {
+        let local_rate = rate * ev.director.rate_scale.clamp(0.45, 2.0);
         let stress = ev.stress.clamp(0.0, 1.0);
         let is_non_speech = ev.director.vocal_kind != VocalEventKind::Speech;
         let is_speech = !is_non_speech && !matches!(ev.phoneme, Phoneme::Silence | Phoneme::Breath);
@@ -1273,7 +1411,7 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             let dur = ev
                 .duration_s
                 .unwrap_or_else(|| ev.phoneme.intrinsic_duration_s())
-                / rate;
+                / local_rate;
             out.push(ScheduledPhoneme {
                 phoneme: ev.phoneme,
                 phase: ArticulationPhase::Normal,
@@ -1314,8 +1452,8 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             // Rule 2: True single-closure affricates `/tʃ, dʒ/` (38 ms Closure + 8 ms Burst,
             // zero 42 ms aspiration gap before the fused 58 ms `Sh`/`Zh`).
             if next_speech.is_some_and(|n| is_affricate_pair(ev.phoneme, n.phoneme)) {
-                let closure_dur = 0.038 / rate;
-                let burst_dur = 0.008 / rate;
+                let closure_dur = 0.038 / local_rate;
+                let burst_dur = 0.008 / local_rate;
                 for (phase, dur) in [
                     (ArticulationPhase::Closure, closure_dur),
                     (ArticulationPhase::Burst, burst_dur),
@@ -1345,7 +1483,7 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             // Rule 3: Intervocalic alveolar flapping (`T`/`D` between stressed and unstressed
             // vowels -> single ultra-fast 24 ms voiced alveolar tap `/ɾ/`).
             if is_flapped_alveolar(&utterance.events, idx) {
-                let flap_dur = 0.024 / rate;
+                let flap_dur = 0.024 / local_rate;
                 out.push(ScheduledPhoneme {
                     phoneme: ev.phoneme,
                     phase: ArticulationPhase::Normal,
@@ -1377,8 +1515,8 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             // Rule 1: Unreleased pre-consonantal stops (`p̚, t̚, k̚, b̚, d̚, g̚`) before another
             // stop, nasal, or obstruent -> shortened 0.85× Closure + 6 ms gentle release (no burst/VOT).
             if next_speech.is_some_and(|n| is_obstruent_or_nasal(n.phoneme)) {
-                let closure_dur = base_closure * closure_scale * 0.85 / rate;
-                let release_dur = 0.006 / rate;
+                let closure_dur = base_closure * closure_scale * 0.85 / local_rate;
+                let release_dur = 0.006 / local_rate;
                 for (phase, dur) in [
                     (ArticulationPhase::Closure, closure_dur),
                     (ArticulationPhase::Normal, release_dur),
@@ -1406,14 +1544,14 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             }
 
             // Standard released 3-phase plosive (before vowels, approximants, or phrase boundary).
-            let closure_dur = base_closure * closure_scale / rate;
-            let burst_dur = 0.011 / rate;
+            let closure_dur = base_closure * closure_scale / local_rate;
+            let burst_dur = 0.011 / local_rate;
             // English voiceless stops after /s/ ("speak", "stress", "stop") are unaspirated.
             let aspiration_dur = if voiceless {
                 if preceded_by_s { 0.012 } else { 0.042 }
             } else {
                 0.008
-            } / rate;
+            } / local_rate;
 
             for (phase, dur) in [
                 (ArticulationPhase::Closure, closure_dur),
@@ -1474,7 +1612,7 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
         // Klatt-style lengthening: crisp unstressed syllables, fluid diphthong glides,
         // pre-voiceless vowel shortening, crisp 58 ms affricate fricatives, and clause-final lengthening.
         let dur = if is_affricate_fric {
-            ev.duration_s.unwrap_or(0.058) / rate
+            ev.duration_s.unwrap_or(0.058) / local_rate
         } else {
             let stress_scale = if ev.phoneme.is_vowel() {
                 0.66 + 0.56 * stress
@@ -1514,7 +1652,19 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             } else {
                 1.0
             };
-            (base * stress_scale * diphthong_scale * coda_scale * final_scale) / rate
+            let unscaled = base * stress_scale * diphthong_scale * coda_scale * final_scale;
+            // Gentle natural English rhythm compression on unstressed function-word vowels/schwas
+            // while preserving a realistic 34 ms minimum vowel floor.
+            let rhythmic = if ev.director.is_function_word
+                && stress < 0.35
+                && ev.phoneme.is_vowel()
+                && ev.duration_s.is_none()
+            {
+                (unscaled * 0.88).max(0.034_f32.min(unscaled))
+            } else {
+                unscaled
+            };
+            rhythmic / local_rate
         };
 
         // Keep diphthong offglides smoothly energized instead of dropping abruptly.
@@ -2180,6 +2330,89 @@ mod tests {
         assert!(
             f0_excl > f0_stmt + 4.0,
             "exclamation should have a higher energetic onset than statement: excl={f0_excl:.1}, stmt={f0_stmt:.1}"
+        );
+    }
+
+    #[test]
+    fn fine_grained_director_mod_fields_clamp_merge_and_scale_durations() {
+        let neutral = EventDirectorMod::neutral();
+        assert_eq!(neutral.oq, None);
+        assert_eq!(neutral.sq, None);
+        assert_eq!(neutral.tilt_db, None);
+        assert!((neutral.rate_scale - 1.0).abs() < 1e-6);
+        assert!(!neutral.is_function_word);
+        assert!(!neutral.word_initial);
+
+        let mut custom = EventDirectorMod::neutral();
+        custom.oq = Some(0.95);
+        custom.sq = Some(0.5);
+        custom.tilt_db = Some(35.0);
+        custom.rate_scale = 3.0;
+        custom.is_function_word = true;
+        custom.word_initial = true;
+        let clamped = custom.clamped();
+        assert_eq!(clamped.oq, Some(0.88));
+        assert_eq!(clamped.sq, Some(1.0));
+        assert_eq!(clamped.tilt_db, Some(28.0));
+        assert!((clamped.rate_scale - 2.0).abs() < 1e-6);
+        assert!(clamped.is_function_word);
+        assert!(clamped.word_initial);
+
+        // `merge_from` overlays non-neutral fields and ignores neutral ones.
+        let mut target = EventDirectorMod::neutral();
+        target.twang = 0.4;
+        target.merge_from(&clamped);
+        assert!((target.twang - 0.4).abs() < 1e-6);
+        assert_eq!(target.oq, Some(0.88));
+        assert_eq!(target.sq, Some(1.0));
+        assert_eq!(target.tilt_db, Some(28.0));
+        assert!((target.rate_scale - 2.0).abs() < 1e-6);
+        assert!(target.is_function_word);
+        assert!(target.word_initial);
+        target.merge_from(&EventDirectorMod::neutral());
+        assert_eq!(target.oq, Some(0.88));
+
+        // Local `rate_scale` slows/accelerates individual scheduled segments cleanly.
+        let habits = SpeakerProfile::neutral_male().habits;
+        let mut slow_dir = EventDirectorMod::neutral();
+        slow_dir.rate_scale = 0.5;
+        let utt_normal = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::Ah, 0.8),
+                PhonemeEvent::new(Phoneme::T, 0.3),
+                PhonemeEvent::new(Phoneme::Ee, 0.8),
+            ],
+            is_question: false,
+        };
+        let mut utt_slow = utt_normal.clone();
+        utt_slow.events[0].director = slow_dir;
+        let sched_norm = schedule_utterance(&utt_normal, &habits);
+        let sched_slow = schedule_utterance(&utt_slow, &habits);
+        let dur_norm = sched_norm[0].end_s - sched_norm[0].start_s;
+        let dur_slow = sched_slow[0].end_s - sched_slow[0].start_s;
+        assert!(
+            (dur_slow - dur_norm * 2.0).abs() < 1e-5,
+            "rate_scale=0.5 should double segment duration: norm={dur_norm}, slow={dur_slow}"
+        );
+
+        // Unstressed function-word vowel receives gentle 0.88x compression while respecting floor.
+        let mut fn_dir = EventDirectorMod::neutral();
+        fn_dir.is_function_word = true;
+        let utt_fn = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::Ih, 0.15),
+                PhonemeEvent::new(Phoneme::Ih, 0.15).with_director(fn_dir),
+                PhonemeEvent::new(Phoneme::M, 0.3),
+                PhonemeEvent::new(Phoneme::Ah, 0.85),
+            ],
+            is_question: false,
+        };
+        let sched_fn = schedule_utterance(&utt_fn, &habits);
+        let content_ih = sched_fn[0].end_s - sched_fn[0].start_s;
+        let func_ih = sched_fn[1].end_s - sched_fn[1].start_s;
+        assert!(
+            (func_ih - content_ih * 0.88).abs() < 1e-5,
+            "unstressed function vowel should compress by 0.88x: content={content_ih}, func={func_ih}"
         );
     }
 }

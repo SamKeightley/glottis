@@ -2,5 +2,6 @@
 **/*.rs.bk
 *.wav
 *.raw
+*.gtrack
 .DS_Store
 Thumbs.db

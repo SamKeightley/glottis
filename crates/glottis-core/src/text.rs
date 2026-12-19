@@ -71,16 +71,235 @@ pub fn parse_pitch_spec_hz(spec: &str) -> Option<f32> {
     (hz.is_finite() && (45.0..=1200.0).contains(&hz)).then_some(hz)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoKind {
+    Oq,
+    Sq,
+    TiltDb,
+    F0Hz,
+    PitchShiftSt,
+    Larynx,
+    Twang,
+    Rate,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SavedAutoValue {
+    Opt(Option<f32>),
+    Scalar(f32),
+}
+
+#[derive(Debug, Clone)]
+struct AutomationSpan {
+    start_event_idx: usize,
+    kind: AutoKind,
+    knots: Vec<f32>,
+    saved_prev: SavedAutoValue,
+}
+
 struct TagParserState {
     whisper_mode: bool,
     emotion_whisper: bool,
     force_stress_next: bool,
     director: EventDirectorMod,
+    open_spans: Vec<AutomationSpan>,
 }
 
 fn parse_finite_f32(val: &str) -> Option<f32> {
     let parsed = val.trim().parse::<f32>().ok()?;
     parsed.is_finite().then_some(parsed)
+}
+
+fn parse_knots(val: &str, parse_elem: impl Fn(&str) -> Option<f32>) -> Option<Vec<f32>> {
+    let mut knots = Vec::new();
+    for piece in val.split("->") {
+        let v = parse_elem(piece.trim())?;
+        knots.push(v);
+    }
+    (!knots.is_empty()).then_some(knots)
+}
+
+fn eval_knots(knots: &[f32], u: f32) -> f32 {
+    let Some(&first) = knots.first() else {
+        return 0.0;
+    };
+    if knots.len() == 1 {
+        return first;
+    }
+    let u = u.clamp(0.0, 1.0);
+    let scaled = u * ((knots.len() - 1) as f32);
+    let seg = (scaled.floor() as usize).min(knots.len() - 2);
+    let frac = (scaled - (seg as f32)).clamp(0.0, 1.0);
+    knots[seg] + (knots[seg + 1] - knots[seg]) * frac
+}
+
+const fn get_auto_value(director: &EventDirectorMod, kind: AutoKind) -> SavedAutoValue {
+    match kind {
+        AutoKind::Oq => SavedAutoValue::Opt(director.oq),
+        AutoKind::Sq => SavedAutoValue::Opt(director.sq),
+        AutoKind::TiltDb => SavedAutoValue::Opt(director.tilt_db),
+        AutoKind::F0Hz => SavedAutoValue::Opt(director.sing_f0_hz),
+        AutoKind::PitchShiftSt => SavedAutoValue::Scalar(director.f0_shift_st),
+        AutoKind::Larynx => SavedAutoValue::Scalar(director.larynx_height),
+        AutoKind::Twang => SavedAutoValue::Scalar(director.twang),
+        AutoKind::Rate => SavedAutoValue::Scalar(director.rate_scale),
+    }
+}
+
+const fn restore_auto_value(
+    director: &mut EventDirectorMod,
+    kind: AutoKind,
+    saved: SavedAutoValue,
+) {
+    match (kind, saved) {
+        (AutoKind::Oq, SavedAutoValue::Opt(v)) => director.oq = v,
+        (AutoKind::Sq, SavedAutoValue::Opt(v)) => director.sq = v,
+        (AutoKind::TiltDb, SavedAutoValue::Opt(v)) => director.tilt_db = v,
+        (AutoKind::F0Hz, SavedAutoValue::Opt(v)) => director.sing_f0_hz = v,
+        (AutoKind::PitchShiftSt, SavedAutoValue::Scalar(v)) => director.f0_shift_st = v,
+        (AutoKind::Larynx, SavedAutoValue::Scalar(v)) => director.larynx_height = v,
+        (AutoKind::Twang, SavedAutoValue::Scalar(v)) => director.twang = v,
+        (AutoKind::Rate, SavedAutoValue::Scalar(v)) => director.rate_scale = v,
+        _ => {}
+    }
+}
+
+const fn reset_auto_neutral(director: &mut EventDirectorMod, kind: AutoKind) {
+    match kind {
+        AutoKind::Oq => director.oq = None,
+        AutoKind::Sq => director.sq = None,
+        AutoKind::TiltDb => director.tilt_db = None,
+        AutoKind::F0Hz => director.sing_f0_hz = None,
+        AutoKind::PitchShiftSt => director.f0_shift_st = 0.0,
+        AutoKind::Larynx => director.larynx_height = 0.0,
+        AutoKind::Twang => director.twang = 0.0,
+        AutoKind::Rate => director.rate_scale = 1.0,
+    }
+}
+
+const fn apply_auto_scalar(director: &mut EventDirectorMod, kind: AutoKind, val: f32) {
+    match kind {
+        AutoKind::Oq => director.oq = Some(val),
+        AutoKind::Sq => director.sq = Some(val),
+        AutoKind::TiltDb => director.tilt_db = Some(val),
+        AutoKind::F0Hz => director.sing_f0_hz = Some(val),
+        AutoKind::PitchShiftSt => director.f0_shift_st = val,
+        AutoKind::Larynx => director.larynx_height = val,
+        AutoKind::Twang => director.twang = val,
+        AutoKind::Rate => director.rate_scale = val,
+    }
+}
+
+fn apply_automation_span(
+    span: &AutomationSpan,
+    end_event_idx: usize,
+    events: &mut [PhonemeEvent],
+) {
+    let end = end_event_idx.min(events.len());
+    if span.start_event_idx >= end {
+        return;
+    }
+    let speech_indices: Vec<usize> = (span.start_event_idx..end)
+        .filter(|&i| {
+            let ev = &events[i];
+            ev.director.vocal_kind == VocalEventKind::Speech
+                && !matches!(ev.phoneme, Phoneme::Silence | Phoneme::Breath)
+        })
+        .collect();
+    let count = speech_indices.len();
+    for (k, &ev_idx) in speech_indices.iter().enumerate() {
+        let u = if count <= 1 {
+            0.5
+        } else {
+            (k as f32) / ((count - 1) as f32)
+        };
+        let value = eval_knots(&span.knots, u);
+        apply_auto_scalar(&mut events[ev_idx].director, span.kind, value);
+    }
+}
+
+fn close_open_span(kind: AutoKind, state: &mut TagParserState, events: &mut [PhonemeEvent]) -> bool {
+    let Some(pos) = state.open_spans.iter().rposition(|s| s.kind == kind) else {
+        return false;
+    };
+    let span = state.open_spans.remove(pos);
+    apply_automation_span(&span, events.len(), events);
+    restore_auto_value(&mut state.director, kind, span.saved_prev);
+    true
+}
+
+fn handle_auto_open(
+    kind: AutoKind,
+    knots: Vec<f32>,
+    state: &mut TagParserState,
+    events: &mut [PhonemeEvent],
+) {
+    let _ = close_open_span(kind, state, events);
+    if knots.len() == 1 {
+        apply_auto_scalar(&mut state.director, kind, knots[0]);
+    } else {
+        let saved_prev = get_auto_value(&state.director, kind);
+        apply_auto_scalar(&mut state.director, kind, knots[0]);
+        state.open_spans.push(AutomationSpan {
+            start_event_idx: events.len(),
+            kind,
+            knots,
+            saved_prev,
+        });
+    }
+}
+
+fn handle_auto_close(kind: AutoKind, state: &mut TagParserState, events: &mut [PhonemeEvent]) {
+    if !close_open_span(kind, state, events) {
+        reset_auto_neutral(&mut state.director, kind);
+    }
+}
+
+fn split_tokens_with_tags(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut iter = text.char_indices().peekable();
+    while let Some(&(start, ch)) = iter.peek() {
+        if ch.is_whitespace() {
+            iter.next();
+            continue;
+        }
+        if ch == '[' {
+            let mut look = iter.clone();
+            look.next();
+            let mut close_end = None;
+            for (idx, c) in look {
+                if c == ']' {
+                    close_end = Some(idx + c.len_utf8());
+                    break;
+                }
+                if c == '[' || c == '\n' || c == '\r' {
+                    break;
+                }
+            }
+            if let Some(end) = close_end {
+                out.push(&text[start..end]);
+                while let Some(&(idx, _)) = iter.peek() {
+                    if idx >= end {
+                        break;
+                    }
+                    iter.next();
+                }
+                continue;
+            }
+        }
+        let mut end = start;
+        while let Some(&(idx, c)) = iter.peek() {
+            if c.is_whitespace() || (idx > start && c == '[') {
+                break;
+            }
+            end = idx + c.len_utf8();
+            iter.next();
+        }
+        if end > start {
+            out.push(&text[start..end]);
+        }
+    }
+    out
 }
 
 /// Attempts to parse and apply a single bracketed tag (`[...]` lowercased).
@@ -116,8 +335,36 @@ fn apply_inline_tag(tag: &str, state: &mut TagParserState, events: &mut Vec<Phon
             state.whisper_mode = false;
             return true;
         }
-        "[/sing]" => {
-            state.director.sing_f0_hz = None;
+        "[/sing]" | "[/f0]" => {
+            handle_auto_close(AutoKind::F0Hz, state, events);
+            return true;
+        }
+        "[/oq]" => {
+            handle_auto_close(AutoKind::Oq, state, events);
+            return true;
+        }
+        "[/sq]" => {
+            handle_auto_close(AutoKind::Sq, state, events);
+            return true;
+        }
+        "[/tl]" | "[/tilt]" => {
+            handle_auto_close(AutoKind::TiltDb, state, events);
+            return true;
+        }
+        "[/pitch]" | "[/f0-shift]" | "[/f0_shift]" => {
+            handle_auto_close(AutoKind::PitchShiftSt, state, events);
+            return true;
+        }
+        "[/larynx]" => {
+            handle_auto_close(AutoKind::Larynx, state, events);
+            return true;
+        }
+        "[/twang]" => {
+            handle_auto_close(AutoKind::Twang, state, events);
+            return true;
+        }
+        "[/rate]" => {
+            handle_auto_close(AutoKind::Rate, state, events);
             return true;
         }
         "[/gas]" => {
@@ -173,6 +420,8 @@ fn apply_inline_tag(tag: &str, state: &mut TagParserState, events: &mut Vec<Phon
             return true;
         }
         "[/emotion]" => {
+            let _ = close_open_span(AutoKind::Twang, state, events);
+            let _ = close_open_span(AutoKind::Larynx, state, events);
             state.director.apply_emotion(EventDirectorMod::neutral());
             state.emotion_whisper = false;
             return true;
@@ -205,6 +454,8 @@ fn apply_inline_tag(tag: &str, state: &mut TagParserState, events: &mut Vec<Phon
         }
         "emotion" => {
             if let Some(preset) = EventDirectorMod::from_emotion_name(val) {
+                let _ = close_open_span(AutoKind::Twang, state, events);
+                let _ = close_open_span(AutoKind::Larynx, state, events);
                 state.director.apply_emotion(preset);
                 state.emotion_whisper = matches!(
                     val,
@@ -213,15 +464,51 @@ fn apply_inline_tag(tag: &str, state: &mut TagParserState, events: &mut Vec<Phon
                 return true;
             }
         }
+        "oq" => {
+            if let Some(knots) = parse_knots(val, |s| parse_finite_f32(s).map(|v| v.clamp(0.25, 0.88))) {
+                handle_auto_open(AutoKind::Oq, knots, state, events);
+                return true;
+            }
+        }
+        "sq" => {
+            if let Some(knots) = parse_knots(val, |s| parse_finite_f32(s).map(|v| v.clamp(1.0, 5.0))) {
+                handle_auto_open(AutoKind::Sq, knots, state, events);
+                return true;
+            }
+        }
+        "tl" | "tilt" => {
+            if let Some(knots) = parse_knots(val, |s| {
+                let num = s.strip_suffix("db").unwrap_or(s);
+                parse_finite_f32(num).map(|v| v.clamp(0.0, 28.0))
+            }) {
+                handle_auto_open(AutoKind::TiltDb, knots, state, events);
+                return true;
+            }
+        }
+        "f0" => {
+            if let Some(knots) = parse_knots(val, parse_pitch_spec_hz) {
+                handle_auto_open(AutoKind::F0Hz, knots, state, events);
+                return true;
+            }
+        }
+        "rate" => {
+            if let Some(knots) = parse_knots(val, |s| {
+                let num = s.strip_suffix('x').unwrap_or(s);
+                parse_finite_f32(num).map(|v| v.clamp(0.45, 2.0))
+            }) {
+                handle_auto_open(AutoKind::Rate, knots, state, events);
+                return true;
+            }
+        }
         "twang" => {
-            if let Some(v) = parse_finite_f32(val) {
-                state.director.twang = v.clamp(-0.5, 1.0);
+            if let Some(knots) = parse_knots(val, |s| parse_finite_f32(s).map(|v| v.clamp(-0.5, 1.0))) {
+                handle_auto_open(AutoKind::Twang, knots, state, events);
                 return true;
             }
         }
         "larynx" => {
-            if let Some(v) = parse_finite_f32(val) {
-                state.director.larynx_height = v.clamp(-1.0, 1.0);
+            if let Some(knots) = parse_knots(val, |s| parse_finite_f32(s).map(|v| v.clamp(-1.0, 1.0))) {
+                handle_auto_open(AutoKind::Larynx, knots, state, events);
                 return true;
             }
         }
@@ -280,6 +567,7 @@ fn apply_inline_tag(tag: &str, state: &mut TagParserState, events: &mut Vec<Phon
         }
         "sing" => {
             if let Some(hz) = parse_pitch_spec_hz(val) {
+                let _ = close_open_span(AutoKind::F0Hz, state, events);
                 state.director.sing_f0_hz = Some(hz);
                 return true;
             }
@@ -350,9 +638,11 @@ fn apply_inline_tag(tag: &str, state: &mut TagParserState, events: &mut Vec<Phon
             }
         }
         "pitch" | "f0-shift" | "f0_shift" => {
-            let num = val.strip_suffix("st").unwrap_or(val);
-            if let Some(v) = parse_finite_f32(num) {
-                state.director.f0_shift_st = v.clamp(-24.0, 24.0);
+            if let Some(knots) = parse_knots(val, |s| {
+                let num = s.strip_suffix("st").unwrap_or(s);
+                parse_finite_f32(num).map(|v| v.clamp(-24.0, 24.0))
+            }) {
+                handle_auto_open(AutoKind::PitchShiftSt, knots, state, events);
                 return true;
             }
         }
@@ -367,6 +657,18 @@ fn is_closing_state_tag(token: &str) -> bool {
         token.to_ascii_lowercase().as_str(),
         "[/whisper]"
             | "[/sing]"
+            | "[/f0]"
+            | "[/oq]"
+            | "[/sq]"
+            | "[/tl]"
+            | "[/tilt]"
+            | "[/pitch]"
+            | "[/f0-shift]"
+            | "[/f0_shift]"
+            | "[/larynx]"
+            | "[/twang]"
+            | "[/rate]"
+            | "[/emotion]"
             | "[/gas]"
             | "[/material]"
             | "[/accent]"
@@ -378,12 +680,16 @@ fn is_closing_state_tag(token: &str) -> bool {
 
 /// Converts arbitrary English text into a timed, prosodically stressed [`Utterance`].
 ///
-/// Supports inline SSML-lite Director, Biometric, Material & Non-Speech tags:
+/// Supports inline SSML-lite Director, Biometric, Material, Non-Speech & Multi-Knot Automation tags:
 /// - `[breath]`, `[pause:250ms]`, `[stress]`, `[whisper]` / `[/whisper]`
-/// - `[emotion:authority|whisper|shout|exhausted|terrified|singing|neutral]`
-/// - `[twang:0.8]`, `[larynx:-0.4]`, `[effort:0.9]`, `[tremor:0.5]`, `[vibrato:0.6]`, `[smile:0.6]`
+/// - `[emotion:authority|whisper|shout|exhausted|terrified|singing|neutral]` / `[/emotion]`
+/// - `[twang:0.8]` / `[twang:0.1->0.8]` / `[/twang]`, `[larynx:-0.4]` / `[larynx:-0.5->+0.4]` / `[/larynx]`
+/// - `[oq:0.55]` / `[oq:0.42->0.78]` / `[/oq]`, `[sq:2.2]` / `[sq:1.5->3.5]` / `[/sq]`
+/// - `[tl:12]` / `[tilt:4->20]` / `[/tl]` / `[/tilt]`, `[rate:0.85]` / `[/rate]`
+/// - `[f0:130]` / `[f0:110->155->95]` / `[/f0]`
+/// - `[effort:0.9]`, `[tremor:0.5]`, `[vibrato:0.6]`, `[smile:0.6]`
 /// - `[distance:0.08m]` / `[distance:10m]`, `[angle:75deg]`, `[azimuth:-60deg]`, `[self-voice:0.6]`
-/// - `[sing:220hz]` / `[sing:a3]` / `[/sing]`, `[pitch:+2st]`
+/// - `[sing:220hz]` / `[sing:a3]` / `[/sing]`, `[pitch:+2st]` / `[pitch:-2st->+4st->-2st]` / `[/pitch]`
 /// - `[gas:helium|sf6|trimix|alpine|air]` / `[/gas]`
 /// - `[material:mucosa|cello|brass|stone|glass|chitin]` / `[/material]`
 /// - `[congestion:0.8]` / `[cold]`, `[clench:0.8]` / `[clenched]`, `[hydration:0.2]` / `[dry]`
@@ -408,6 +714,7 @@ pub fn text_to_utterance(text: &str) -> Utterance {
         emotion_whisper: false,
         force_stress_next: false,
         director: EventDirectorMod::neutral(),
+        open_spans: Vec::new(),
     };
     let mut emitted_word = false;
     let mut clause_has_wh = false;
@@ -422,7 +729,7 @@ pub fn text_to_utterance(text: &str) -> Utterance {
     // Subtle pre-phrase inhalation breath at the start of a sentence.
     events.push(PhonemeEvent::with_duration(Phoneme::Breath, 0.0, 0.11));
 
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let tokens = split_tokens_with_tags(trimmed);
     for (idx, raw_token) in tokens.iter().enumerate() {
         let mut word_clean = String::new();
         let mut trailing_punct: Option<char> = None;
@@ -467,7 +774,9 @@ pub fn text_to_utterance(text: &str) -> Utterance {
             }
             let is_function = FUNCTION_WORDS.contains(&word_clean.as_str());
             let is_repeated = !is_function && !seen_content_words.insert(word_clean.clone());
-            let is_emphatic = tag_state.force_stress_next
+            let forced_stress = tag_state.force_stress_next;
+            let is_unforced_function = is_function && !forced_stress;
+            let is_emphatic = forced_stress
                 || (raw_token.len() > 1
                     && raw_token
                         .chars()
@@ -507,7 +816,7 @@ pub fn text_to_utterance(text: &str) -> Utterance {
             speech_director.vocal_kind = VocalEventKind::Speech;
 
             let mut vowel_idx = 0usize;
-            for ph in phonemes {
+            for (ph_idx, ph) in phonemes.into_iter().enumerate() {
                 let ph_stress = if ph.is_vowel() {
                     let stress = if vowel_idx == primary_vowel_idx {
                         word_stress
@@ -519,7 +828,10 @@ pub fn text_to_utterance(text: &str) -> Utterance {
                 } else {
                     word_stress * 0.30
                 };
-                let mut ev = PhonemeEvent::new(ph, ph_stress).with_director(speech_director);
+                let mut ph_director = speech_director;
+                ph_director.word_initial = ph_idx == 0;
+                ph_director.is_function_word = is_unforced_function;
+                let mut ev = PhonemeEvent::new(ph, ph_stress).with_director(ph_director);
                 ev.whisper = effective_whisper;
                 events.push(ev);
             }
@@ -562,6 +874,11 @@ pub fn text_to_utterance(text: &str) -> Utterance {
             }
             clause_has_wh = false;
         }
+    }
+
+    // Finalize any unclosed automation spans across the remaining utterance speech events.
+    while let Some(span) = tag_state.open_spans.pop() {
+        apply_automation_span(&span, events.len(), &mut events);
     }
 
     events.push(
@@ -1998,6 +2315,210 @@ mod tests {
                 .find(|e| e.phoneme.is_vowel())
                 .expect("vowel");
             assert_eq!(v.director.accent_code, Some(expected), "tag={tag}");
+        }
+    }
+
+    #[test]
+    fn parses_and_interpolates_inline_automation_curves_without_leaking_tags() {
+        let speech_of = |utt: &Utterance| -> Vec<PhonemeEvent> {
+            utt.events
+                .iter()
+                .copied()
+                .filter(|e| {
+                    e.director.vocal_kind == VocalEventKind::Speech
+                        && !matches!(e.phoneme, Phoneme::Silence | Phoneme::Breath)
+                })
+                .collect()
+        };
+
+        // Reference plain phoneme sequence for leak-detection check.
+        let plain = speech_of(&text_to_utterance("hello world"));
+        let plain_phs: Vec<Phoneme> = plain.iter().map(|e| e.phoneme).collect();
+
+        // 1. `[oq:0.4->0.8]...[/oq]` ramps monotonically from 0.4 to 0.8 and resets afterwards.
+        let oq_utt = text_to_utterance("[oq:0.4->0.8] hello world [/oq]");
+        let oq_speech = speech_of(&oq_utt);
+        let oq_phs: Vec<Phoneme> = oq_speech.iter().map(|e| e.phoneme).collect();
+        assert_eq!(oq_phs, plain_phs, "oq tags must not leak as spoken words");
+        let oq_vals: Vec<f32> = oq_speech
+            .iter()
+            .map(|e| e.director.oq.expect("oq populated"))
+            .collect();
+        assert!((oq_vals[0] - 0.4).abs() < 1e-5);
+        assert!((*oq_vals.last().expect("last") - 0.8).abs() < 1e-5);
+        assert!(
+            oq_vals.windows(2).all(|w| w[1] > w[0]),
+            "oq curve must increase strictly monotonically: {oq_vals:?}"
+        );
+
+        // 2. `[tl:4->20]...[/tl]` ramps monotonically from 4 dB to 20 dB without leaking tags.
+        let tl_utt = text_to_utterance("[tl:4->20] hello world [/tl]");
+        let tl_speech = speech_of(&tl_utt);
+        let tl_phs: Vec<Phoneme> = tl_speech.iter().map(|e| e.phoneme).collect();
+        assert_eq!(tl_phs, plain_phs, "tl tags must not leak as spoken words");
+        let tl_vals: Vec<f32> = tl_speech
+            .iter()
+            .map(|e| e.director.tilt_db.expect("tilt_db populated"))
+            .collect();
+        assert!((tl_vals[0] - 4.0).abs() < 1e-4);
+        assert!((*tl_vals.last().expect("last") - 20.0).abs() < 1e-4);
+        assert!(
+            tl_vals.windows(2).all(|w| w[1] > w[0]),
+            "tilt curve must increase strictly monotonically: {tl_vals:?}"
+        );
+
+        // 3. `[f0:110->160->100]...[/f0]` rises to 160 Hz at midpoint then descends to 100 Hz.
+        let f0_utt = text_to_utterance("[f0:110->160->100] hello world [/f0]");
+        let f0_speech = speech_of(&f0_utt);
+        let f0_phs: Vec<Phoneme> = f0_speech.iter().map(|e| e.phoneme).collect();
+        assert_eq!(f0_phs, plain_phs, "f0 tags must not leak as spoken words");
+        let f0_vals: Vec<f32> = f0_speech
+            .iter()
+            .map(|e| e.director.sing_f0_hz.expect("sing_f0_hz populated"))
+            .collect();
+        let mid = f0_vals.len() / 2;
+        assert!((f0_vals[0] - 110.0).abs() < 1e-3);
+        assert!((f0_vals[mid] - 160.0).abs() < 1e-3);
+        assert!((*f0_vals.last().expect("last") - 100.0).abs() < 1e-3);
+        assert!(f0_vals[..=mid].windows(2).all(|w| w[1] > w[0]));
+        assert!(f0_vals[mid..].windows(2).all(|w| w[1] < w[0]));
+
+        // 4. `[rate:0.75]...[/rate]` sets rate_scale=0.75 inside span and restores 1.0 outside.
+        let rate_utt = text_to_utterance("[rate:0.75] hello [/rate] world");
+        let rate_speech = speech_of(&rate_utt);
+        let rate_phs: Vec<Phoneme> = rate_speech.iter().map(|e| e.phoneme).collect();
+        assert_eq!(rate_phs, plain_phs, "rate tags must not leak as spoken words");
+        let hello_len = word_to_phonemes("hello").len();
+        for ev in &rate_speech[..hello_len] {
+            assert!((ev.director.rate_scale - 0.75).abs() < 1e-5);
+        }
+        for ev in &rate_speech[hello_len..] {
+            assert!((ev.director.rate_scale - 1.0).abs() < 1e-5);
+        }
+
+        // 5. Additional multi-knot curves: sq, pitch, larynx, twang, and unclosed span flush.
+        let combo = text_to_utterance(
+            "[sq:1.5->3.5] [pitch:-2st->+4st->-2st] [larynx:-0.5->+0.4] [twang:0.1->0.8] hello world",
+        );
+        let combo_speech = speech_of(&combo);
+        assert_eq!(
+            combo_speech.iter().map(|e| e.phoneme).collect::<Vec<_>>(),
+            plain_phs
+        );
+        let first = combo_speech[0].director;
+        let last = combo_speech[combo_speech.len() - 1].director;
+        let mid_dir = combo_speech[combo_speech.len() / 2].director;
+        assert!((first.sq.expect("sq0") - 1.5).abs() < 1e-4);
+        assert!((last.sq.expect("sq1") - 3.5).abs() < 1e-4);
+        assert!((first.f0_shift_st - (-2.0)).abs() < 1e-4);
+        assert!((mid_dir.f0_shift_st - 4.0).abs() < 1e-4);
+        assert!((last.f0_shift_st - (-2.0)).abs() < 1e-4);
+        assert!((first.larynx_height - (-0.5)).abs() < 1e-4);
+        assert!((last.larynx_height - 0.4).abs() < 1e-4);
+        assert!((first.twang - 0.1).abs() < 1e-4);
+        assert!((last.twang - 0.8).abs() < 1e-4);
+    }
+
+    #[test]
+    fn parses_static_voice_quality_tags_and_resets_on_close() {
+        let speech_of = |utt: &Utterance| -> Vec<PhonemeEvent> {
+            utt.events
+                .iter()
+                .copied()
+                .filter(|e| {
+                    e.director.vocal_kind == VocalEventKind::Speech
+                        && !matches!(e.phoneme, Phoneme::Silence | Phoneme::Breath)
+                })
+                .collect()
+        };
+        let plain_phs: Vec<Phoneme> = speech_of(&text_to_utterance("hello world"))
+            .iter()
+            .map(|e| e.phoneme)
+            .collect();
+        let hello_len = word_to_phonemes("hello").len();
+
+        let static_utt =
+            text_to_utterance("[oq:0.55] [tilt:12] [f0:130] hello [/oq] [/tilt] [/f0] world");
+        let static_speech = speech_of(&static_utt);
+        assert_eq!(
+            static_speech.iter().map(|e| e.phoneme).collect::<Vec<_>>(),
+            plain_phs
+        );
+        for ev in &static_speech[..hello_len] {
+            assert!((ev.director.oq.expect("static oq") - 0.55).abs() < 1e-5);
+            assert!((ev.director.tilt_db.expect("static tilt") - 12.0).abs() < 1e-4);
+            assert!((ev.director.sing_f0_hz.expect("static f0") - 130.0).abs() < 1e-3);
+        }
+        for ev in &static_speech[hello_len..] {
+            assert_eq!(ev.director.oq, None);
+            assert_eq!(ev.director.tilt_db, None);
+            assert_eq!(ev.director.sing_f0_hz, None);
+        }
+    }
+
+    #[test]
+    fn marks_word_initial_and_function_word_flags_accurately() {
+        let utt = text_to_utterance("The cat sat on a mat.");
+        let speech: Vec<PhonemeEvent> = utt
+            .events
+            .iter()
+            .copied()
+            .filter(|e| {
+                e.director.vocal_kind == VocalEventKind::Speech
+                    && !matches!(e.phoneme, Phoneme::Silence | Phoneme::Breath)
+            })
+            .collect();
+
+        // Expected word breakdown:
+        // "the" (function), "cat" (content), "sat" (content),
+        // "on" (function), "a" (function), "mat" (content).
+        let expected_words = [
+            ("the", true),
+            ("cat", false),
+            ("sat", false),
+            ("on", true),
+            ("a", true),
+            ("mat", false),
+        ];
+
+        let mut cursor = 0usize;
+        for (word, is_fn) in expected_words {
+            let phs = word_to_phonemes(word);
+            for (ph_idx, expected_ph) in phs.iter().enumerate() {
+                let ev = speech[cursor];
+                assert_eq!(ev.phoneme, *expected_ph, "word `{word}` ph {ph_idx}");
+                assert_eq!(
+                    ev.director.word_initial,
+                    ph_idx == 0,
+                    "word `{word}` ph {ph_idx} word_initial mismatch"
+                );
+                assert_eq!(
+                    ev.director.is_function_word, is_fn,
+                    "word `{word}` ph {ph_idx} is_function_word mismatch"
+                );
+                cursor += 1;
+            }
+        }
+        assert_eq!(cursor, speech.len());
+
+        // `[stress]` on a function word clears `is_function_word`.
+        let stressed_fn = text_to_utterance("[stress] the cat");
+        let stressed_speech: Vec<PhonemeEvent> = stressed_fn
+            .events
+            .iter()
+            .copied()
+            .filter(|e| {
+                e.director.vocal_kind == VocalEventKind::Speech
+                    && !matches!(e.phoneme, Phoneme::Silence | Phoneme::Breath)
+            })
+            .collect();
+        let the_len = word_to_phonemes("the").len();
+        assert!(stressed_speech[0].director.word_initial);
+        for ev in &stressed_speech[..the_len] {
+            assert!(
+                !ev.director.is_function_word,
+                "[stress] before function word must clear is_function_word"
+            );
         }
     }
 }

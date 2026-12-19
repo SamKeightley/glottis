@@ -284,6 +284,148 @@ pub fn encode_wav_i16<W: Write>(
     Ok(())
 }
 
+/// Quantizes a normalized floating-point sample in `[-1.0, 1.0]` to a 24-bit signed
+/// little-endian PCM triple in `[-8_388_607, 8_388_607]`.
+#[inline]
+fn quantize_i24_le(sample: f32) -> [u8; 3] {
+    let clamped = if sample.is_finite() {
+        sample.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let quantized = ((f64::from(clamped) * 8_388_607.0).round() as i32).clamp(-8_388_607, 8_388_607);
+    let bytes = quantized.to_le_bytes();
+    [bytes[0], bytes[1], bytes[2]]
+}
+
+/// Writes a standard 44-byte uncompressed PCM RIFF/WAVE header (`AudioFormat = 1`).
+fn write_pcm_header<W: Write>(
+    writer: &mut W,
+    num_channels: u16,
+    sample_rate: u32,
+    bits_per_sample: u16,
+    data_bytes: u32,
+    pad_byte: u32,
+) -> io::Result<()> {
+    let block_align: u16 = num_channels * (bits_per_sample / 8);
+    let byte_rate: u32 = sample_rate.saturating_mul(u32::from(block_align));
+    let riff_size: u32 = 36u32
+        .checked_add(data_bytes)
+        .and_then(|n| n.checked_add(pad_byte))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "WAV size overflow"))?;
+
+    writer.write_all(b"RIFF")?;
+    writer.write_all(&riff_size.to_le_bytes())?;
+    writer.write_all(b"WAVE")?;
+
+    writer.write_all(b"fmt ")?;
+    writer.write_all(&16u32.to_le_bytes())?;
+    writer.write_all(&1u16.to_le_bytes())?;
+    writer.write_all(&num_channels.to_le_bytes())?;
+    writer.write_all(&sample_rate.to_le_bytes())?;
+    writer.write_all(&byte_rate.to_le_bytes())?;
+    writer.write_all(&block_align.to_le_bytes())?;
+    writer.write_all(&bits_per_sample.to_le_bytes())?;
+
+    writer.write_all(b"data")?;
+    writer.write_all(&data_bytes.to_le_bytes())?;
+    Ok(())
+}
+
+/// Encodes mono floating-point samples in `[-1.0, 1.0]` as a studio 24-bit signed
+/// little-endian PCM WAV byte vector (`AudioFormat = 1`, `BitsPerSample = 24`).
+#[must_use]
+pub fn encode_wav_i24(sample_rate: u32, samples: &[f32]) -> Vec<u8> {
+    let max_samples = (u32::MAX as usize - 37) / 3;
+    let clamped_samples = if samples.len() > max_samples {
+        &samples[..max_samples]
+    } else {
+        samples
+    };
+    let data_bytes = (clamped_samples.len() * 3) as u32;
+    let pad_byte = data_bytes & 1;
+    let mut buf = Vec::with_capacity(44 + (data_bytes as usize) + (pad_byte as usize));
+    let _ = write_pcm_header(&mut buf, 1, sample_rate, 24, data_bytes, pad_byte);
+    for &sample in clamped_samples {
+        buf.extend_from_slice(&quantize_i24_le(sample));
+    }
+    if pad_byte == 1 {
+        buf.push(0);
+    }
+    buf
+}
+
+/// Writes mono floating-point samples in `[-1.0, 1.0]` as a studio 24-bit signed
+/// little-endian PCM WAV file.
+///
+/// # Errors
+/// Returns an [`io::Error`] if the file cannot be created, writing fails, or the payload
+/// exceeds the 4 GiB RIFF/WAV limit.
+pub fn write_wav_i24<P: AsRef<Path>>(path: P, sample_rate: u32, samples: &[f32]) -> io::Result<()> {
+    let data_bytes: u32 = samples
+        .len()
+        .checked_mul(3)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "WAV payload exceeds 4 GiB"))?;
+    let pad_byte = data_bytes & 1;
+    let file = File::create(path)?;
+    let mut writer = BufWriter::new(file);
+    write_pcm_header(&mut writer, 1, sample_rate, 24, data_bytes, pad_byte)?;
+    for &sample in samples {
+        writer.write_all(&quantize_i24_le(sample))?;
+    }
+    if pad_byte == 1 {
+        writer.write_all(&[0u8])?;
+    }
+    writer.flush()
+}
+
+/// Encodes stereo (`[left, right]`) floating-point frames in `[-1.0, 1.0]` as a studio
+/// interleaved 2-channel 24-bit signed little-endian PCM WAV byte vector.
+#[must_use]
+pub fn encode_wav_stereo_i24(sample_rate: u32, frames: &[[f32; 2]]) -> Vec<u8> {
+    let max_frames = (u32::MAX as usize - 36) / 6;
+    let clamped_frames = if frames.len() > max_frames {
+        &frames[..max_frames]
+    } else {
+        frames
+    };
+    let data_bytes = (clamped_frames.len() * 6) as u32;
+    let mut buf = Vec::with_capacity(44 + (data_bytes as usize));
+    let _ = write_pcm_header(&mut buf, 2, sample_rate, 24, data_bytes, 0);
+    for &[left, right] in clamped_frames {
+        buf.extend_from_slice(&quantize_i24_le(left));
+        buf.extend_from_slice(&quantize_i24_le(right));
+    }
+    buf
+}
+
+/// Writes stereo (`[left, right]`) floating-point frames in `[-1.0, 1.0]` as a studio
+/// interleaved 2-channel 24-bit signed little-endian PCM WAV file.
+///
+/// # Errors
+/// Returns an [`io::Error`] if the file cannot be created, writing fails, or the payload
+/// exceeds the 4 GiB RIFF/WAV limit.
+pub fn write_wav_stereo_i24<P: AsRef<Path>>(
+    path: P,
+    sample_rate: u32,
+    frames: &[[f32; 2]],
+) -> io::Result<()> {
+    let data_bytes: u32 = frames
+        .len()
+        .checked_mul(6)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "WAV payload exceeds 4 GiB"))?;
+    let file = File::create(path)?;
+    let mut writer = BufWriter::new(file);
+    write_pcm_header(&mut writer, 2, sample_rate, 24, data_bytes, 0)?;
+    for &[left, right] in frames {
+        writer.write_all(&quantize_i24_le(left))?;
+        writer.write_all(&quantize_i24_le(right))?;
+    }
+    writer.flush()
+}
+
 /// Writes mono floating-point samples in `[-1.0, 1.0]` as a 32-bit IEEE float WAV file.
 ///
 /// # Errors
@@ -388,6 +530,127 @@ mod tests {
         assert_eq!(decoded.samples.len(), samples.len());
         for (a, b) in samples.iter().zip(decoded.samples.iter()) {
             assert!((a - b).abs() < 1e-6, "mismatch: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn encodes_and_decodes_mono_wav_i24_roundtrip_96khz() {
+        let samples = [
+            0.0_f32,
+            0.123_456_7,
+            -0.789_012_3,
+            0.5,
+            -0.5,
+            0.999_99,
+            -0.999_99,
+            1.0,
+            -1.0,
+            0.000_05,
+        ];
+        let buf = encode_wav_i24(96_000, &samples);
+        assert_eq!(&buf[0..4], b"RIFF");
+        assert_eq!(&buf[8..12], b"WAVE");
+        assert_eq!(u16::from_le_bytes([buf[20], buf[21]]), 1); // PCM
+        assert_eq!(u16::from_le_bytes([buf[22], buf[23]]), 1); // Mono
+        assert_eq!(u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]), 96_000);
+        assert_eq!(u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]), 288_000);
+        assert_eq!(u16::from_le_bytes([buf[32], buf[33]]), 3); // BlockAlign
+        assert_eq!(u16::from_le_bytes([buf[34], buf[35]]), 24); // BitsPerSample
+        assert_eq!(&buf[36..40], b"data");
+        assert_eq!(buf.len(), 44 + samples.len() * 3);
+
+        let decoded = decode_wav(&buf).expect("decode mono i24 wav");
+        assert_eq!(decoded.sample_rate, 96_000);
+        assert_eq!(decoded.samples.len(), samples.len());
+        for (&orig, &dec) in samples.iter().zip(decoded.samples.iter()) {
+            assert!(
+                (orig - dec).abs() < 1e-5,
+                "mono 24-bit round-trip error >= 1e-5: orig={orig}, dec={dec}"
+            );
+        }
+
+        // Verify odd sample count includes RIFF word-alignment pad byte and decodes exact count.
+        let odd_samples = [0.25_f32, -0.75, 0.333_333];
+        let odd_buf = encode_wav_i24(96_000, &odd_samples);
+        assert_eq!(odd_buf.len() & 1, 0);
+        let decoded_odd = decode_wav(&odd_buf).expect("decode odd-length mono i24 wav");
+        assert_eq!(decoded_odd.sample_rate, 96_000);
+        assert_eq!(decoded_odd.samples.len(), odd_samples.len());
+        for (&orig, &dec) in odd_samples.iter().zip(decoded_odd.samples.iter()) {
+            assert!((orig - dec).abs() < 1e-5);
+        }
+
+        // Verify disk write/read round-trip via `write_wav_i24`.
+        let tmp_path = std::env::temp_dir().join("glottis_test_mono_i24_96k.wav");
+        write_wav_i24(&tmp_path, 96_000, &samples).expect("write mono i24 wav");
+        let on_disk = read_wav(&tmp_path).expect("read mono i24 wav");
+        let _ = fs::remove_file(&tmp_path);
+        assert_eq!(on_disk.sample_rate, 96_000);
+        assert_eq!(on_disk.samples.len(), samples.len());
+        for (&orig, &dec) in samples.iter().zip(on_disk.samples.iter()) {
+            assert!((orig - dec).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn encodes_and_decodes_stereo_wav_i24_roundtrip_96khz() {
+        let frames: &[[f32; 2]] = &[
+            [0.0, 0.0],
+            [0.25, 0.75],
+            [-0.812_345, 0.432_109],
+            [1.0, -1.0],
+            [-0.999_95, -0.500_05],
+            [0.111_111, 0.222_222],
+        ];
+        let buf = encode_wav_stereo_i24(96_000, frames);
+        assert_eq!(&buf[0..4], b"RIFF");
+        assert_eq!(&buf[8..12], b"WAVE");
+        assert_eq!(u16::from_le_bytes([buf[20], buf[21]]), 1); // PCM
+        assert_eq!(u16::from_le_bytes([buf[22], buf[23]]), 2); // Stereo
+        assert_eq!(u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]), 96_000);
+        assert_eq!(u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]), 576_000);
+        assert_eq!(u16::from_le_bytes([buf[32], buf[33]]), 6); // BlockAlign
+        assert_eq!(u16::from_le_bytes([buf[34], buf[35]]), 24); // BitsPerSample
+        assert_eq!(&buf[36..40], b"data");
+        assert_eq!(buf.len(), 44 + frames.len() * 6);
+
+        // Verify per-channel 24-bit payloads directly.
+        for (i, &[left, right]) in frames.iter().enumerate() {
+            let base = 44 + i * 6;
+            for (ch, expected) in [(0usize, left), (1usize, right)] {
+                let b = &buf[base + ch * 3..base + ch * 3 + 3];
+                let sign = if b[2] & 0x80 != 0 { 0xFF } else { 0x00 };
+                let raw = i32::from_le_bytes([b[0], b[1], b[2], sign]);
+                let recovered = (raw as f32) / 8_388_608.0;
+                assert!(
+                    (expected - recovered).abs() < 1e-5,
+                    "stereo 24-bit channel {ch} frame {i} error >= 1e-5: expected={expected}, got={recovered}"
+                );
+            }
+        }
+
+        // Verify `decode_wav` downmix round-trip accuracy (< 1e-5) at 96 kHz.
+        let decoded = decode_wav(&buf).expect("decode stereo i24 wav");
+        assert_eq!(decoded.sample_rate, 96_000);
+        assert_eq!(decoded.samples.len(), frames.len());
+        for (&[left, right], &mono) in frames.iter().zip(decoded.samples.iter()) {
+            let expected_mono = f32::midpoint(left, right);
+            assert!(
+                (expected_mono - mono).abs() < 1e-5,
+                "stereo 24-bit decode_wav downmix error >= 1e-5: expected={expected_mono}, got={mono}"
+            );
+        }
+
+        // Verify disk write/read round-trip via `write_wav_stereo_i24`.
+        let tmp_path = std::env::temp_dir().join("glottis_test_stereo_i24_96k.wav");
+        write_wav_stereo_i24(&tmp_path, 96_000, frames).expect("write stereo i24 wav");
+        let on_disk = read_wav(&tmp_path).expect("read stereo i24 wav");
+        let _ = fs::remove_file(&tmp_path);
+        assert_eq!(on_disk.sample_rate, 96_000);
+        assert_eq!(on_disk.samples.len(), frames.len());
+        for (&[left, right], &mono) in frames.iter().zip(on_disk.samples.iter()) {
+            let expected_mono = f32::midpoint(left, right);
+            assert!((expected_mono - mono).abs() < 1e-5);
         }
     }
 }
