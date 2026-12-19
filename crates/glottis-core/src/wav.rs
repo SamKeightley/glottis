@@ -163,6 +163,76 @@ pub fn write_wav_i16<P: AsRef<Path>>(path: P, sample_rate: u32, samples: &[f32])
     writer.flush()
 }
 
+/// Writes stereo (`[left, right]`) floating-point sample pairs in `[-1.0, 1.0]` as a standard
+/// interleaved 2-channel 16-bit PCM WAV file (for 3D binaural synthesis).
+///
+/// # Errors
+/// Returns an [`io::Error`] if the file cannot be created or written.
+pub fn write_wav_stereo_i16<P: AsRef<Path>>(
+    path: P,
+    sample_rate: u32,
+    frames: &[[f32; 2]],
+) -> io::Result<()> {
+    let file = File::create(path)?;
+    let mut writer = BufWriter::new(file);
+    encode_wav_stereo_i16(&mut writer, sample_rate, frames)?;
+    writer.flush()
+}
+
+/// Encodes stereo (`[left, right]`) floating-point frames as an interleaved 2-channel 16-bit PCM
+/// WAV stream into any [`Write`] sink.
+///
+/// # Errors
+/// Returns an [`io::Error`] if writing fails or the payload exceeds 4 GiB.
+pub fn encode_wav_stereo_i16<W: Write>(
+    writer: &mut W,
+    sample_rate: u32,
+    frames: &[[f32; 2]],
+) -> io::Result<()> {
+    let num_channels: u16 = 2;
+    let bits_per_sample: u16 = 16;
+    let block_align: u16 = num_channels * (bits_per_sample / 8);
+    let byte_rate: u32 = sample_rate * u32::from(block_align);
+    let data_bytes: u32 = frames
+        .len()
+        .checked_mul(4)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "WAV payload exceeds 4 GiB"))?;
+    let riff_size: u32 = 36u32
+        .checked_add(data_bytes)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "WAV size overflow"))?;
+
+    writer.write_all(b"RIFF")?;
+    writer.write_all(&riff_size.to_le_bytes())?;
+    writer.write_all(b"WAVE")?;
+
+    writer.write_all(b"fmt ")?;
+    writer.write_all(&16u32.to_le_bytes())?;
+    writer.write_all(&1u16.to_le_bytes())?;
+    writer.write_all(&num_channels.to_le_bytes())?;
+    writer.write_all(&sample_rate.to_le_bytes())?;
+    writer.write_all(&byte_rate.to_le_bytes())?;
+    writer.write_all(&block_align.to_le_bytes())?;
+    writer.write_all(&bits_per_sample.to_le_bytes())?;
+
+    writer.write_all(b"data")?;
+    writer.write_all(&data_bytes.to_le_bytes())?;
+
+    for &[left, right] in frames {
+        for sample in [left, right] {
+            let clamped = if sample.is_finite() {
+                sample.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            let quantized = (clamped * f32::from(i16::MAX)).round() as i16;
+            writer.write_all(&quantized.to_le_bytes())?;
+        }
+    }
+
+    Ok(())
+}
+
 /// Encodes mono floating-point samples as a 16-bit PCM WAV stream into any [`Write`] sink.
 ///
 /// # Errors

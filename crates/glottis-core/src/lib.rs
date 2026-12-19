@@ -15,17 +15,21 @@
 
 #![forbid(unsafe_code)]
 
+pub mod aero;
 pub mod area_tables;
 pub mod articulator;
 pub mod benchmark;
+pub mod biometrics;
 pub mod clone;
 pub mod convert;
 pub mod director;
 pub mod glottis;
 pub mod lf_glottis;
 pub mod lungs;
+pub mod performance;
 pub mod profile;
 pub mod prosody;
+pub mod qta;
 pub mod rng;
 pub mod spatial;
 pub mod stream;
@@ -35,26 +39,43 @@ pub mod timbre;
 pub mod tract;
 pub mod wav;
 
+pub use aero::{JetIncisorAero, OralAeroOutput, OralPressureChamber};
+pub use area_tables::{ConsonantGesture, VowelSubstrate, consonant_gesture, superimpose_consonant_on_vowel};
 pub use articulator::FacialRig;
 pub use benchmark::{
     IntelligibilityReport, ProfileIntelligibility, VowelScore, evaluate_profile_intelligibility,
     run_intelligibility_benchmark,
 };
+pub use biometrics::{
+    AccentPreset, ArticulatorySetting, BiometricState, CardiacModulation, HydrationEffects,
+    accent_velum_bias, apply_articulatory_setting, apply_jaw_clench, apply_nasal_congestion,
+    cardiac_modulation, hydration_effects,
+};
 pub use clone::{
-    CloneReport, clone_voice_from_samples, estimate_epilarynx_twang, estimate_subharmonic_ratio,
-    estimate_tract_eigenmodes, extract_effort_glottal_wavetables, extract_glottal_wavetable,
-    optimize_cloned_profile,
+    CloneReport, build_ame_weights, clone_voice_from_samples, compute_qcp_lpc_coeffs,
+    estimate_epilarynx_twang, estimate_subharmonic_ratio, estimate_tract_eigenmodes,
+    extract_effort_glottal_wavetables, extract_glottal_wavetable, optimize_cloned_profile,
 };
 pub use convert::{StreamingConverter, convert_voice};
 pub use director::{DirectorState, DirectorTrack, EmotionPreset};
 pub use lf_glottis::{GlottalWavetable, GlottalWavetableBank, LfGlottis};
 pub use lungs::{LungModel, LungOutput, NonSpeechFrame, NonSpeechKind, evaluate_non_speech};
-pub use profile::{Anatomy, GasMedium, SpeakerProfile, SpeakingHabits};
+pub use performance::{
+    MuscleFrame, MuscleScore, capture_muscle_score, reperform_muscle_score,
+};
+pub use profile::{Anatomy, GasMedium, SpeakerProfile, SpeakingHabits, WallMaterial};
 pub use prosody::{
     Allophone, ArticulationPhase, ClauseKind, EventDirectorMod, Phoneme, PhonemeEvent,
-    ScheduledPhoneme, Utterance, VocalEventKind,
+    ScheduledPhoneme, Utterance, VocalEventKind, accent_code_from_name,
 };
-pub use spatial::{OralMicroAcoustics, SpatialConfig, SpatialRadiator, lombard_effort_offsets};
+pub use qta::{
+    PitchTarget, QtaContour, QtaDimensionFilter, QtaState, build_qta_targets,
+    build_qta_targets_from_scheduled,
+};
+pub use spatial::{
+    BinauralConfig, BinauralSpatializer, BoneConductionFilter, OralMicroAcoustics, SpatialConfig,
+    SpatialRadiator, lombard_effort_offsets,
+};
 pub use stream::StreamingSynthesizer;
 pub use synth::{GlottisKind, SynthConfig, Synthesizer};
 pub use text::{parse_pitch_spec_hz, text_to_utterance};

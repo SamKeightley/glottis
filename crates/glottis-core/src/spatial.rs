@@ -1,8 +1,10 @@
 //! 4-radiator physical spatial acoustics (head-angle directional beaming, cardioid near-field
-//! proximity effect, Lombard vocal-projection offsets) and tactile close-mic oral micro-acoustics
+//! proximity effect, Lombard vocal-projection offsets), cranial bone-conduction "self-voice"
+//! filtering, full 3D binaural stereo spatialization (Woodworth spherical-head ITD, near-field
+//! head-shadow ILD, pinna elevation cues), and tactile close-mic oral micro-acoustics
 //! (bilabial lip-parting clicks, alveolar moisture ticks, and warm nostril pause airflow).
 
-use std::f32::consts::{SQRT_2, TAU};
+use std::f32::consts::{FRAC_PI_2, SQRT_2, TAU};
 
 use crate::rng::Rng;
 use crate::tract::TractRadiation;
@@ -21,6 +23,31 @@ const PAUSE_AIRFLOW_MAX_DISTANCE_M: f32 = 0.35;
 const LIP_PART_DURATION_S: f32 = 0.006;
 /// Duration (seconds) of the damped alveolar tongue-release moisture tick.
 const TONGUE_RELEASE_DURATION_S: f32 = 0.004;
+/// Fixed power-of-two ring buffer length for fractional propagation delay lines
+/// (256 samples ≈ 5.8 ms at 44.1 kHz, 1.33 ms at 192 kHz).
+const DELAY_BUF_LEN: usize = 256;
+/// Bitmask for wrap-around indexing into [`DELAY_BUF_LEN`].
+const DELAY_BUF_MASK: usize = DELAY_BUF_LEN - 1;
+/// Physiological larynx -> mandible -> temporal bone -> cochlea propagation delay (seconds).
+const BONE_CONDUCTION_DELAY_S: f32 = 0.000_40;
+/// Mandibular cranial resonance center frequency (Hz).
+const BONE_MANDIBLE_HZ: f32 = 185.0;
+/// Mandibular cranial resonance quality factor.
+const BONE_MANDIBLE_Q: f32 = 1.3;
+/// Mandibular cranial resonance peak boost (dB).
+const BONE_MANDIBLE_DB: f32 = 5.5;
+/// Cranial body resonance center frequency (Hz).
+const BONE_CRANIAL_HZ: f32 = 520.0;
+/// Cranial body resonance quality factor.
+const BONE_CRANIAL_Q: f32 = 1.6;
+/// Cranial body resonance peak boost (dB).
+const BONE_CRANIAL_DB: f32 = 3.5;
+/// Skull tissue low-pass attenuation cutoff frequency (Hz, 2-pole Butterworth).
+const BONE_SKULL_LPF_HZ: f32 = 1150.0;
+/// Spherical head radius (meters) for the Woodworth ITD model.
+const WOODWORTH_HEAD_RADIUS_M: f32 = 0.0875;
+/// Speed of sound in room air (m/s) for Woodworth ITD propagation.
+const ROOM_AIR_SPEED_M_S: f32 = 343.0;
 
 /// Physical microphone geometry and close-range oral micro-acoustic settings.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -190,15 +217,309 @@ impl ProximityShelf {
     }
 }
 
+/// Fixed-size linearly interpolated fractional delay line (zero heap allocation).
+#[derive(Debug, Clone)]
+struct FracDelayLine {
+    buf: [f32; DELAY_BUF_LEN],
+    write_idx: usize,
+}
+
+impl FracDelayLine {
+    const fn new() -> Self {
+        Self {
+            buf: [0.0; DELAY_BUF_LEN],
+            write_idx: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.buf.fill(0.0);
+        self.write_idx = 0;
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32, delay_samples: f32) -> f32 {
+        let x = if input.is_finite() { input } else { 0.0 };
+        self.buf[self.write_idx] = x;
+
+        let max_delay = (DELAY_BUF_LEN - 2) as f32;
+        let d = if delay_samples.is_finite() {
+            delay_samples.clamp(0.0, max_delay)
+        } else {
+            0.0
+        };
+        let int_delay = d.floor() as usize;
+        let frac = d - (int_delay as f32);
+        let idx0 = self.write_idx.wrapping_sub(int_delay) & DELAY_BUF_MASK;
+        let idx1 = self.write_idx.wrapping_sub(int_delay + 1) & DELAY_BUF_MASK;
+        let out = self.buf[idx0] * (1.0 - frac) + self.buf[idx1] * frac;
+
+        self.write_idx = (self.write_idx + 1) & DELAY_BUF_MASK;
+        out
+    }
+}
+
+/// RBJ peaking EQ biquad (Transposed Direct Form II) supporting both positive resonances and
+/// negative spectral notches.
+#[derive(Debug, Clone, Copy)]
+struct PeakingBiquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+    cached_fc: f32,
+    cached_q: f32,
+    cached_gain_db: f32,
+    cached_sr: f32,
+}
+
+impl PeakingBiquad {
+    const fn new() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: 0.0,
+            z2: 0.0,
+            cached_fc: 0.0,
+            cached_q: 0.0,
+            cached_gain_db: 0.0,
+            cached_sr: 0.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
+    fn configure(&mut self, center_hz: f32, q: f32, gain_db: f32, sample_rate_hz: f32) {
+        let sr = sample_rate_hz.max(8000.0);
+        let fc = center_hz.clamp(25.0, sr * 0.45);
+        let q_safe = q.clamp(0.25, 20.0);
+        let db = gain_db.clamp(-18.0, 18.0);
+        if (self.cached_fc - fc).abs() < 0.2
+            && (self.cached_q - q_safe).abs() < 1e-3
+            && (self.cached_gain_db - db).abs() < 1e-3
+            && (self.cached_sr - sr).abs() < 0.5
+        {
+            return;
+        }
+        if db.abs() < 1e-3 {
+            self.b0 = 1.0;
+            self.b1 = 0.0;
+            self.b2 = 0.0;
+            self.a1 = 0.0;
+            self.a2 = 0.0;
+        } else {
+            let amp = 10.0_f32.powf(db / 40.0);
+            let w0 = TAU * fc / sr;
+            let (sin_w0, cos_w0) = w0.sin_cos();
+            let alpha = sin_w0 / (2.0 * q_safe);
+            let inv_a0 = 1.0 / (1.0 + alpha / amp);
+
+            self.b0 = (1.0 + alpha * amp) * inv_a0;
+            self.b1 = (-2.0 * cos_w0) * inv_a0;
+            self.b2 = (1.0 - alpha * amp) * inv_a0;
+            self.a1 = (-2.0 * cos_w0) * inv_a0;
+            self.a2 = (1.0 - alpha / amp) * inv_a0;
+        }
+        self.cached_fc = fc;
+        self.cached_q = q_safe;
+        self.cached_gain_db = db;
+        self.cached_sr = sr;
+    }
+
+    #[inline]
+    fn process(
+        &mut self,
+        input: f32,
+        center_hz: f32,
+        q: f32,
+        gain_db: f32,
+        sample_rate_hz: f32,
+    ) -> f32 {
+        self.configure(center_hz, q, gain_db, sample_rate_hz);
+        let out = self.b0 * input + self.z1;
+        self.z1 = self.b1 * input - self.a1 * out + self.z2;
+        self.z2 = self.b2 * input - self.a2 * out;
+        if self.z1.abs() < 1e-20 {
+            self.z1 = 0.0;
+        }
+        if self.z2.abs() < 1e-20 {
+            self.z2 = 0.0;
+        }
+        out
+    }
+}
+
+/// 2-pole Butterworth low-pass biquad (Transposed Direct Form II).
+#[derive(Debug, Clone, Copy)]
+struct ButterworthLpf2 {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+    cached_fc: f32,
+    cached_sr: f32,
+}
+
+impl ButterworthLpf2 {
+    const fn new() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: 0.0,
+            z2: 0.0,
+            cached_fc: 0.0,
+            cached_sr: 0.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
+    fn configure(&mut self, cutoff_hz: f32, sample_rate_hz: f32) {
+        let sr = sample_rate_hz.max(8000.0);
+        let fc = cutoff_hz.clamp(25.0, sr * 0.45);
+        if (self.cached_fc - fc).abs() < 0.2 && (self.cached_sr - sr).abs() < 0.5 {
+            return;
+        }
+        let w0 = TAU * fc / sr;
+        let (sin_w0, cos_w0) = w0.sin_cos();
+        let alpha = sin_w0 / SQRT_2;
+        let inv_a0 = 1.0 / (1.0 + alpha);
+
+        let one_minus_cos = 1.0 - cos_w0;
+        self.b0 = 0.5 * one_minus_cos * inv_a0;
+        self.b1 = one_minus_cos * inv_a0;
+        self.b2 = self.b0;
+        self.a1 = (-2.0 * cos_w0) * inv_a0;
+        self.a2 = (1.0 - alpha) * inv_a0;
+        self.cached_fc = fc;
+        self.cached_sr = sr;
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32, cutoff_hz: f32, sample_rate_hz: f32) -> f32 {
+        self.configure(cutoff_hz, sample_rate_hz);
+        let out = self.b0 * input + self.z1;
+        self.z1 = self.b1 * input - self.a1 * out + self.z2;
+        self.z2 = self.b2 * input - self.a2 * out;
+        if self.z1.abs() < 1e-20 {
+            self.z1 = 0.0;
+        }
+        if self.z2.abs() < 1e-20 {
+            self.z2 = 0.0;
+        }
+        out
+    }
+}
+
+/// Sanitizes an `f32` audio/parameter value, substituting `fallback` when non-finite.
+#[inline]
+fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() { value } else { fallback }
+}
+
+/// Cranial bone-conduction "self-voice" filter modeling the internal physiological
+/// larynx -> mandible -> temporal bone -> cochlea acoustic path.
+///
+/// Captures the three physical cues that make every human perceive their own voice warmer and
+/// deeper than an external microphone recording:
+/// - `~0.40 ms` bone propagation delay (linearly interpolated at arbitrary sample rates),
+/// - mandibular (`~185 Hz`, `Q = 1.3`, `+5.5 dB`) and cranial body (`~520 Hz`, `Q = 1.6`,
+///   `+3.5 dB`) peaking resonances,
+/// - skull soft-tissue and bone low-pass attenuation above `~1150 Hz` (2-pole Butterworth).
+#[derive(Debug, Clone)]
+pub struct BoneConductionFilter {
+    delay: FracDelayLine,
+    mandible_eq: PeakingBiquad,
+    cranial_eq: PeakingBiquad,
+    skull_lpf: ButterworthLpf2,
+}
+
+impl Default for BoneConductionFilter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BoneConductionFilter {
+    /// Creates a new zero-initialized cranial bone-conduction filter.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            delay: FracDelayLine::new(),
+            mandible_eq: PeakingBiquad::new(),
+            cranial_eq: PeakingBiquad::new(),
+            skull_lpf: ButterworthLpf2::new(),
+        }
+    }
+
+    /// Clears the bone-conduction delay line and all internal filter states.
+    pub fn reset(&mut self) {
+        self.delay.reset();
+        self.mandible_eq.reset();
+        self.cranial_eq.reset();
+        self.skull_lpf.reset();
+    }
+
+    /// Processes one sample of [`TractRadiation`] through the internal bone-conduction path at
+    /// `sample_rate_hz`, driven primarily by pharynx/throat, chest, and oral lip pressure.
+    pub fn process(&mut self, rad: TractRadiation, sample_rate_hz: f32) -> f32 {
+        let sr = finite_or(sample_rate_hz, NOMINAL_SAMPLE_RATE_HZ).max(8000.0);
+        let throat = finite_or(rad.throat, 0.0);
+        let chest = finite_or(rad.chest, 0.0);
+        let lip = finite_or(rad.lip, 0.0);
+        let nostril = finite_or(rad.nostril, 0.0);
+
+        // Internal pharynx/throat, chest, and oral-cavity pressures couple into the mandible
+        // and temporal bone; nasal/sinus vibration contributes gently during nasals.
+        let drive = 1.65 * throat + 1.35 * chest + 0.65 * lip + 0.35 * nostril;
+
+        let delayed = self.delay.process(drive, BONE_CONDUCTION_DELAY_S * sr);
+        let with_mandible = self.mandible_eq.process(
+            delayed,
+            BONE_MANDIBLE_HZ,
+            BONE_MANDIBLE_Q,
+            BONE_MANDIBLE_DB,
+            sr,
+        );
+        let with_cranium = self.cranial_eq.process(
+            with_mandible,
+            BONE_CRANIAL_HZ,
+            BONE_CRANIAL_Q,
+            BONE_CRANIAL_DB,
+            sr,
+        );
+        self.skull_lpf.process(with_cranium, BONE_SKULL_LPF_HZ, sr)
+    }
+}
+
 /// 4-radiator physical spatial processor combining directional lip beaming, subtle nostril
-/// directivity, omnidirectional throat/chest warmth, cardioid near-field proximity boost, and
-/// gentle far-field air damping.
+/// directivity, omnidirectional throat/chest warmth, cardioid near-field proximity boost,
+/// gentle far-field air damping, and optional cranial bone-conduction self-voice blending.
 #[derive(Debug, Clone)]
 pub struct SpatialRadiator {
     lip_dir_lpf: OnePoleLpf,
     nostril_dir_lpf: OnePoleLpf,
     proximity_shelf: ProximityShelf,
     air_abs_lpf: OnePoleLpf,
+    bone_conduction: BoneConductionFilter,
 }
 
 impl Default for SpatialRadiator {
@@ -216,15 +537,17 @@ impl SpatialRadiator {
             nostril_dir_lpf: OnePoleLpf::new(),
             proximity_shelf: ProximityShelf::new(),
             air_abs_lpf: OnePoleLpf::new(),
+            bone_conduction: BoneConductionFilter::new(),
         }
     }
 
-    /// Clears all internal spatial filter states.
+    /// Clears all internal spatial and bone-conduction filter states.
     pub fn reset(&mut self) {
         self.lip_dir_lpf.reset();
         self.nostril_dir_lpf.reset();
         self.proximity_shelf.reset();
         self.air_abs_lpf.reset();
+        self.bone_conduction.reset();
     }
 
     /// Convenience wrapper around [`lombard_effort_offsets`].
@@ -312,6 +635,317 @@ impl SpatialRadiator {
             self.air_abs_lpf.process(with_prox, air_fc, sr)
         } else {
             with_prox
+        }
+    }
+
+    /// Renders a spatially positioned audio sample blended with internal cranial bone-conduction
+    /// "self-voice" coloration.
+    ///
+    /// - `self_voice_mix = 0.0`: pure external air-conducted spatial voice (matches [`Self::process`]).
+    /// - `self_voice_mix = 1.0`: pure internal cranial bone-conducted voice.
+    pub fn process_with_self_voice(
+        &mut self,
+        rad: TractRadiation,
+        cfg: SpatialConfig,
+        self_voice_mix: f32,
+        sample_rate_hz: f32,
+    ) -> f32 {
+        let mix = finite_or(self_voice_mix, 0.0).clamp(0.0, 1.0);
+        let air = self.process(rad, cfg, sample_rate_hz);
+        let bone = self.bone_conduction.process(rad, sample_rate_hz);
+        air * (1.0 - mix) + bone * mix
+    }
+}
+
+/// 3D listener-relative spatial configuration for [`BinauralSpatializer`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BinauralConfig {
+    /// Horizontal azimuth angle in degrees (`-180.0..=180.0`; `0.0` = straight ahead,
+    /// `-90.0` = listener's left, `+90.0` = listener's right).
+    pub azimuth_deg: f32,
+    /// Vertical elevation angle in degrees (`-90.0..=90.0`; `0.0` = ear level,
+    /// `+90.0` = directly overhead).
+    pub elevation_deg: f32,
+    /// Distance from the speaker to the listener's head center in meters (`0.08..=10.0`,
+    /// default `0.45`).
+    pub distance_m: f32,
+    /// Speaker's own head orientation relative to the vector toward the listener in degrees
+    /// (`0.0..=180.0`; `0.0` = facing listener directly, `180.0` = facing away).
+    pub head_turn_deg: f32,
+    /// Diotic internal cranial bone-conduction self-voice blend (`0.0..=1.0`, default `0.0`).
+    pub self_voice_mix: f32,
+    /// Enables physical near-field proximity bass warmth when the speaker is close to the listener.
+    pub proximity_enable: bool,
+}
+
+impl Default for BinauralConfig {
+    fn default() -> Self {
+        Self {
+            azimuth_deg: 0.0,
+            elevation_deg: 0.0,
+            distance_m: 0.45,
+            head_turn_deg: 0.0,
+            self_voice_mix: 0.0,
+            proximity_enable: true,
+        }
+    }
+}
+
+/// Full 3D binaural stereo multi-radiator spatializer rendering `[left, right]` audio from
+/// [`TractRadiation`].
+///
+/// Combines five physical spatial cues:
+/// 1. **Woodworth spherical-head ITD** (`a = 0.0875 m`, `c = 343 m/s`, up to `~0.66 ms`) via
+///    fractional-delay ring buffers for Left and Right ears, with subtle vertical source-offset
+///    separation between beamed mouth/lip radiation and omnidirectional lower throat/chest warmth.
+/// 2. **Frequency-dependent head-shadow ILD**: contralateral ear receives a smooth 1-pole
+///    head-shadow low-pass (`18 kHz` ipsilateral down to `~1.6 kHz` at `90°` contralateral) plus
+///    `~6–11 dB` broadband ILD attenuation strengthened in the acoustic near field (`< 0.5 m`).
+/// 3. **Pinna elevation & torso-bounce cues**: elevation-dependent pinna notch (`6.5–10.5 kHz`
+///    rising with `elevation_deg`), gentle rear-hemisphere pinna darkening, and subtle low-mid
+///    chest-bounce warmth for negative elevation.
+/// 4. **Speaker head directivity**: high-frequency lip beaming attenuates off-axis sibilants as
+///    `head_turn_deg` increases while preserving omnidirectional throat/chest warmth.
+/// 5. **Diotic bone-conduction self-voice blend**: adds [`BoneConductionFilter`] equally to both
+///    ears with zero ITD, scaled by `cfg.self_voice_mix`.
+#[derive(Debug, Clone)]
+pub struct BinauralSpatializer {
+    lip_dir_lpf: OnePoleLpf,
+    nostril_dir_lpf: OnePoleLpf,
+    proximity_shelf: ProximityShelf,
+    air_abs_lpf: OnePoleLpf,
+    pinna_notch: PeakingBiquad,
+    chest_bounce_eq: PeakingBiquad,
+    rear_pinna_lpf: OnePoleLpf,
+    left_delay: FracDelayLine,
+    right_delay: FracDelayLine,
+    left_shadow_lpf: OnePoleLpf,
+    right_shadow_lpf: OnePoleLpf,
+    bone_conduction: BoneConductionFilter,
+}
+
+impl Default for BinauralSpatializer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BinauralSpatializer {
+    /// Creates a new zero-initialized 3D binaural stereo multi-radiator spatializer.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            lip_dir_lpf: OnePoleLpf::new(),
+            nostril_dir_lpf: OnePoleLpf::new(),
+            proximity_shelf: ProximityShelf::new(),
+            air_abs_lpf: OnePoleLpf::new(),
+            pinna_notch: PeakingBiquad::new(),
+            chest_bounce_eq: PeakingBiquad::new(),
+            rear_pinna_lpf: OnePoleLpf::new(),
+            left_delay: FracDelayLine::new(),
+            right_delay: FracDelayLine::new(),
+            left_shadow_lpf: OnePoleLpf::new(),
+            right_shadow_lpf: OnePoleLpf::new(),
+            bone_conduction: BoneConductionFilter::new(),
+        }
+    }
+
+    /// Clears all internal delay lines, head-shadow, elevation, and bone-conduction filter states.
+    pub fn reset(&mut self) {
+        self.lip_dir_lpf.reset();
+        self.nostril_dir_lpf.reset();
+        self.proximity_shelf.reset();
+        self.air_abs_lpf.reset();
+        self.pinna_notch.reset();
+        self.chest_bounce_eq.reset();
+        self.rear_pinna_lpf.reset();
+        self.left_delay.reset();
+        self.right_delay.reset();
+        self.left_shadow_lpf.reset();
+        self.right_shadow_lpf.reset();
+        self.bone_conduction.reset();
+    }
+
+    /// Computes speaker directivity (`head_turn_deg`), near-field proximity warmth, elevation
+    /// pinna notch, and torso-bounce coloration prior to inter-aural rendering.
+    fn shape_monaural_source(
+        &mut self,
+        rad: TractRadiation,
+        cfg: BinauralConfig,
+        rear_factor: f32,
+        sr: f32,
+    ) -> f32 {
+        let lip = finite_or(rad.lip, 0.0);
+        let nostril = finite_or(rad.nostril, 0.0);
+        let throat = finite_or(rad.throat, 0.0);
+        let chest = finite_or(rad.chest, 0.0);
+        let head_turn_deg = cfg.head_turn_deg;
+        let el_deg = cfg.elevation_deg;
+        let dist_m = cfg.distance_m;
+
+        // 1. Speaker head directivity: oral lip beams highs forward while throat/chest stay omni.
+        let front = f32::midpoint(1.0, head_turn_deg.to_radians().cos()).clamp(0.0, 1.0);
+        let lip_gain = 0.58 + 0.42 * front;
+        let lip_shaped = if front > 0.995 {
+            let _ = self.lip_dir_lpf.process(lip, sr * 0.48, sr);
+            lip
+        } else {
+            let lip_fc = 950.0 * (18_000.0_f32 / 950.0).powf(front.powf(1.4));
+            self.lip_dir_lpf.process(lip, lip_fc, sr)
+        };
+        let nostril_gain = 0.72 + 0.28 * front;
+        let nostril_shaped = if front > 0.995 {
+            let _ = self.nostril_dir_lpf.process(nostril, sr * 0.48, sr);
+            nostril
+        } else {
+            let nostril_fc = 1500.0 * (14_000.0_f32 / 1500.0).powf(front);
+            self.nostril_dir_lpf.process(nostril, nostril_fc, sr)
+        };
+        let face = lip_shaped * lip_gain + nostril_shaped * nostril_gain;
+
+        // 2. Pinna elevation spectral notch (6.5..10.5 kHz rising with elevation) on beamed face
+        //    energy, plus subtle negative-elevation chest/torso-bounce warmth on the lower body.
+        let el_norm = ((el_deg + 90.0) / 180.0).clamp(0.0, 1.0);
+        let pinna_hz = 6500.0 + 4000.0 * el_norm;
+        let face_pinna = self.pinna_notch.process(face, pinna_hz, 3.2, -6.5, sr);
+
+        // Lower throat/chest radiators sit ~18 cm below the lips, giving slightly lower effective
+        // elevation and warm torso diffraction below ear level.
+        let body_el_deg = (el_deg - (0.18_f32 / dist_m).atan().to_degrees()).clamp(-90.0, 90.0);
+        let below_norm = ((-body_el_deg) / 90.0).clamp(0.0, 1.0);
+        let body_warm =
+            self.chest_bounce_eq
+                .process(throat + chest, 380.0, 1.1, 2.5 * below_norm, sr);
+
+        let combined = face_pinna + body_warm;
+
+        // 3. Rear-hemisphere pinna darkening when speaker is behind the listener.
+        let rear_shaped = if rear_factor > 1e-3 {
+            let rear_fc = 18_000.0 * (6500.0_f32 / 18_000.0).powf(rear_factor);
+            self.rear_pinna_lpf.process(combined, rear_fc, sr)
+        } else {
+            let _ = self.rear_pinna_lpf.process(combined, sr * 0.48, sr);
+            combined
+        };
+
+        // 4. Near-field proximity bass warmth & far-field air absorption.
+        let prox_db = if cfg.proximity_enable && dist_m < PROXIMITY_REF_DISTANCE_M {
+            let prox_ratio = (PROXIMITY_REF_DISTANCE_M / dist_m).max(1.0);
+            (5.0 * prox_ratio.ln()).clamp(0.0, 10.5)
+        } else {
+            0.0
+        };
+        let with_prox =
+            self.proximity_shelf
+                .process(rear_shaped, PROXIMITY_SHELF_HZ, prox_db, sr);
+
+        if dist_m > 1.0 {
+            let far_norm = ((dist_m - 1.0) / 9.0).clamp(0.0, 1.0);
+            let air_fc = 16_000.0 * (5200.0_f32 / 16_000.0).powf(far_norm);
+            self.air_abs_lpf.process(with_prox, air_fc, sr)
+        } else {
+            with_prox
+        }
+    }
+
+    /// Renders a 3D binaural stereo `[left, right]` sample from [`TractRadiation`] according to
+    /// `cfg` at `sample_rate_hz`.
+    pub fn process(
+        &mut self,
+        rad: TractRadiation,
+        cfg: BinauralConfig,
+        sample_rate_hz: f32,
+    ) -> [f32; 2] {
+        let sr = finite_or(sample_rate_hz, NOMINAL_SAMPLE_RATE_HZ).max(8000.0);
+        let safe_cfg = BinauralConfig {
+            azimuth_deg: finite_or(cfg.azimuth_deg, 0.0).clamp(-180.0, 180.0),
+            elevation_deg: finite_or(cfg.elevation_deg, 0.0).clamp(-90.0, 90.0),
+            distance_m: finite_or(cfg.distance_m, 0.45).clamp(0.08, 10.0),
+            head_turn_deg: finite_or(cfg.head_turn_deg, 0.0).clamp(0.0, 180.0),
+            self_voice_mix: finite_or(cfg.self_voice_mix, 0.0).clamp(0.0, 1.0),
+            proximity_enable: cfg.proximity_enable,
+        };
+
+        let az_rad = safe_cfg.azimuth_deg.to_radians();
+        let el_rad = safe_cfg.elevation_deg.to_radians();
+        let rear_factor = (-az_rad.cos()).clamp(0.0, 1.0) * el_rad.cos();
+
+        let mono_src = self.shape_monaural_source(rad, safe_cfg, rear_factor, sr);
+        let dist_m = safe_cfg.distance_m;
+        let self_mix = safe_cfg.self_voice_mix;
+
+        // Exact 3D spherical inter-aural lateral angle: negative = listener's Left, positive = Right.
+        let lateral_sin = (el_rad.cos() * az_rad.sin()).clamp(-1.0, 1.0);
+        let theta = lateral_sin.asin();
+        let abs_theta = theta.abs();
+
+        // 1. Woodworth spherical-head ITD: (a / c) * (sin|theta| + |theta|), max ~0.656 ms.
+        let itd_s = (WOODWORTH_HEAD_RADIUS_M / ROOM_AIR_SPEED_M_S) * (abs_theta.sin() + abs_theta);
+        let itd_samples = itd_s * sr;
+        let (left_delay_smp, right_delay_smp) = if theta > 0.0 {
+            // Source on listener's right: right ear ipsilateral (0 delay), left ear delayed.
+            (itd_samples, 0.0)
+        } else {
+            // Source on listener's left (or centered): left ear ipsilateral, right ear delayed.
+            (0.0, itd_samples)
+        };
+
+        let left_delayed = self.left_delay.process(mono_src, left_delay_smp);
+        let right_delayed = self.right_delay.process(mono_src, right_delay_smp);
+
+        // 2. Frequency-dependent head-shadow ILD with near-field (< 0.5 m) acoustic parallax boost.
+        let shadow_amt = (abs_theta / FRAC_PI_2).clamp(0.0, 1.0);
+        let (left_shadow, right_shadow) = if theta > 0.0 {
+            (shadow_amt, 0.0)
+        } else {
+            (0.0, shadow_amt)
+        };
+        let near_ild_norm = ((0.50 - dist_m) / 0.42).clamp(0.0, 1.0);
+        let max_ild_db = 6.5 + 4.5 * near_ild_norm;
+
+        let left_air = Self::apply_ear_shadow(
+            left_delayed,
+            left_shadow,
+            max_ild_db,
+            &mut self.left_shadow_lpf,
+            sr,
+        );
+        let right_air = Self::apply_ear_shadow(
+            right_delayed,
+            right_shadow,
+            max_ild_db,
+            &mut self.right_shadow_lpf,
+            sr,
+        );
+
+        // 3. Diotic cranial bone-conduction self-voice blend (zero ITD/ILD — inside the skull).
+        let bone = self.bone_conduction.process(rad, sr);
+        let air_gain = 1.0 - self_mix;
+        [
+            left_air * air_gain + bone * self_mix,
+            right_air * air_gain + bone * self_mix,
+        ]
+    }
+
+    /// Applies smooth frequency-dependent contralateral head-shadow filtering (`18 kHz` ->
+    /// `1.6 kHz`) and broadband ILD attenuation (`0..max_ild_db`) to a single ear channel.
+    #[inline]
+    fn apply_ear_shadow(
+        sample: f32,
+        shadow: f32,
+        max_ild_db: f32,
+        lpf: &mut OnePoleLpf,
+        sr: f32,
+    ) -> f32 {
+        if shadow <= 1e-4 {
+            let _ = lpf.process(sample, sr * 0.48, sr);
+            sample
+        } else {
+            let shadow_fc = 18_000.0 * (1600.0_f32 / 18_000.0).powf(shadow.powf(0.85));
+            let filtered = lpf.process(sample, shadow_fc, sr);
+            let atten_db = max_ild_db * shadow;
+            let gain = 10.0_f32.powf(-atten_db / 20.0);
+            filtered * gain
         }
     }
 }
@@ -618,5 +1252,232 @@ mod tests {
         }
         assert!(close_air > 1e-7, "expected subtle close-mic nostril pause airflow, got {close_air}");
         assert!(far_air < close_air * 0.05, "expected far-field pause airflow to vanish: far={far_air}");
+    }
+
+    #[test]
+    fn bone_conduction_boosts_low_mid_warmth_relative_to_4khz_highs() {
+        let sr = NOMINAL_SAMPLE_RATE_HZ;
+        let measure_freq = |freq_hz: f32| -> f32 {
+            let mut bc = BoneConductionFilter::new();
+            let mut sum_sq = 0.0_f32;
+            for n in 0..4096 {
+                let s = (TAU * freq_hz * (n as f32) / sr).sin();
+                let y = bc.process(
+                    TractRadiation {
+                        lip: s,
+                        throat: 0.4 * s,
+                        chest: 0.3 * s,
+                        ..TractRadiation::default()
+                    },
+                    sr,
+                );
+                assert!(y.is_finite());
+                if n >= 1024 {
+                    sum_sq += y * y;
+                }
+            }
+            (sum_sq / 3072.0).sqrt()
+        };
+
+        let rms_185 = measure_freq(185.0);
+        let rms_520 = measure_freq(520.0);
+        let rms_4000 = measure_freq(4000.0);
+
+        let boost_185_vs_4k_db = 20.0 * (rms_185 / rms_4000.max(1e-9)).log10();
+        let boost_520_vs_4k_db = 20.0 * (rms_520 / rms_4000.max(1e-9)).log10();
+        assert!(
+            boost_185_vs_4k_db > 18.0,
+            "expected strong 185 Hz mandibular warmth over 4 kHz skull roll-off, got {boost_185_vs_4k_db:.2} dB"
+        );
+        assert!(
+            boost_520_vs_4k_db > 16.0,
+            "expected strong 520 Hz cranial warmth over 4 kHz skull roll-off, got {boost_520_vs_4k_db:.2} dB"
+        );
+
+        // Verify SpatialRadiator::process_with_self_voice preserves exact air output at mix=0.
+        let mut rad_plain = SpatialRadiator::new();
+        let mut rad_mix = SpatialRadiator::new();
+        let cfg = SpatialConfig::default();
+        for n in 0..512 {
+            let s = (TAU * 220.0 * (n as f32) / sr).sin();
+            let input = TractRadiation {
+                lip: s,
+                throat: 0.1 * s,
+                chest: 0.15 * s,
+                ..TractRadiation::default()
+            };
+            let a = rad_plain.process(input, cfg, sr);
+            let b = rad_mix.process_with_self_voice(input, cfg, 0.0, sr);
+            assert!((a - b).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn binaural_spatializer_produces_woodworth_itd_ild_symmetry_and_balance() {
+        let sr = NOMINAL_SAMPLE_RATE_HZ;
+        let render_stereo = |azimuth_deg: f32, distance_m: f32| -> (Vec<f32>, Vec<f32>) {
+            let mut spat = BinauralSpatializer::new();
+            let cfg = BinauralConfig {
+                azimuth_deg,
+                elevation_deg: 0.0,
+                distance_m,
+                head_turn_deg: 0.0,
+                self_voice_mix: 0.0,
+                proximity_enable: false,
+            };
+            let mut rng = Rng::new(4242);
+            let mut left = Vec::with_capacity(4096);
+            let mut right = Vec::with_capacity(4096);
+            for n in 0..4096 {
+                // Broadband voice-like impulse + noise signal for unambiguous ITD cross-correlation.
+                let pulse = if n % 320 == 120 { 1.0 } else { 0.0 };
+                let s = 0.65 * pulse + 0.35 * rng.next_bipolar();
+                let [l, r] = spat.process(
+                    TractRadiation {
+                        lip: s,
+                        throat: 0.08 * s,
+                        chest: 0.08 * s,
+                        ..TractRadiation::default()
+                    },
+                    cfg,
+                    sr,
+                );
+                assert!(l.is_finite() && r.is_finite());
+                left.push(l);
+                right.push(r);
+            }
+            (left, right)
+        };
+
+        let rms = |buf: &[f32]| -> f32 {
+            let slice = &buf[512..];
+            (slice.iter().map(|&v| v * v).sum::<f32>() / (slice.len() as f32)).sqrt()
+        };
+
+        // Positive lag means `b` arrives `lag` samples AFTER `a` (so `a` is strictly earlier).
+        let xcorr_lag = |a: &[f32], b: &[f32]| -> isize {
+            let mut best_lag = 0_isize;
+            let mut best_val = f32::NEG_INFINITY;
+            for lag in -64_isize..=64_isize {
+                let mut acc = 0.0_f32;
+                for (idx, &av) in a.iter().enumerate().take(a.len() - 64).skip(512) {
+                    let j = idx.wrapping_add_signed(lag);
+                    acc += av * b[j];
+                }
+                if acc > best_val {
+                    best_val = acc;
+                    best_lag = lag;
+                }
+            }
+            best_lag
+        };
+
+        // -90° (listener's left): Left ear strictly louder AND earlier (positive lag of R after L).
+        let (l_neg, r_neg) = render_stereo(-90.0, 0.45);
+        let left_rms_neg = rms(&l_neg);
+        let right_rms_neg = rms(&r_neg);
+        let lag_neg = xcorr_lag(&l_neg, &r_neg);
+        assert!(
+            left_rms_neg > right_rms_neg * 2.0,
+            "expected Left ear strictly louder at -90°: L={left_rms_neg}, R={right_rms_neg}"
+        );
+        assert!(
+            (22..=36).contains(&lag_neg),
+            "expected Woodworth ITD ~29 samples (Right lagging Left) at -90°, got lag={lag_neg}"
+        );
+
+        // +90° (listener's right): mirror symmetric to -90°.
+        let (l_pos, r_pos) = render_stereo(90.0, 0.45);
+        let left_rms_pos = rms(&l_pos);
+        let right_rms_pos = rms(&r_pos);
+        let lag_pos = xcorr_lag(&l_pos, &r_pos);
+        assert!(
+            right_rms_pos > left_rms_pos * 2.0,
+            "expected Right ear strictly louder at +90°: L={left_rms_pos}, R={right_rms_pos}"
+        );
+        assert_eq!(
+            lag_pos, -lag_neg,
+            "expected exact ITD symmetry between -90° ({lag_neg}) and +90° ({lag_pos})"
+        );
+        assert!(
+            (left_rms_neg - right_rms_pos).abs() < 1e-4
+                && (right_rms_neg - left_rms_pos).abs() < 1e-4,
+            "expected symmetric ILD between -90° and +90°"
+        );
+
+        // 0° (straight ahead): balanced L ≈ R and zero ITD.
+        let (l_zero, r_zero) = render_stereo(0.0, 0.45);
+        assert!(
+            (rms(&l_zero) - rms(&r_zero)).abs() < 1e-5,
+            "expected balanced L ≈ R at 0°: L={}, R={}",
+            rms(&l_zero),
+            rms(&r_zero)
+        );
+        assert_eq!(xcorr_lag(&l_zero, &r_zero), 0);
+
+        // Near-field (< 0.5 m) exhibits stronger ILD than far field (> 1.0 m).
+        let (l_near, r_near) = render_stereo(-90.0, 0.14);
+        let (l_far, r_far) = render_stereo(-90.0, 1.50);
+        let ild_near_db = 20.0 * (rms(&l_near) / rms(&r_near).max(1e-9)).log10();
+        let ild_far_db = 20.0 * (rms(&l_far) / rms(&r_far).max(1e-9)).log10();
+        assert!(
+            ild_near_db > ild_far_db + 1.5,
+            "expected stronger near-field ILD: near={ild_near_db:.2} dB vs far={ild_far_db:.2} dB"
+        );
+    }
+
+    #[test]
+    fn binaural_self_voice_mix_produces_finite_diotic_warm_low_mid_output() {
+        let sr = NOMINAL_SAMPLE_RATE_HZ;
+        let measure_diotic = |freq_hz: f32| -> (f32, f32, f32) {
+            let mut spat = BinauralSpatializer::new();
+            let cfg = BinauralConfig {
+                azimuth_deg: -75.0,
+                elevation_deg: 15.0,
+                distance_m: 0.45,
+                head_turn_deg: 0.0,
+                self_voice_mix: 1.0,
+                proximity_enable: true,
+            };
+            let mut sum_l = 0.0_f32;
+            let mut sum_r = 0.0_f32;
+            let mut max_lr_diff = 0.0_f32;
+            for n in 0..4096 {
+                let s = (TAU * freq_hz * (n as f32) / sr).sin();
+                let [l, r] = spat.process(
+                    TractRadiation {
+                        lip: s,
+                        throat: 0.35 * s,
+                        chest: 0.25 * s,
+                        ..TractRadiation::default()
+                    },
+                    cfg,
+                    sr,
+                );
+                assert!(l.is_finite() && r.is_finite());
+                max_lr_diff = max_lr_diff.max((l - r).abs());
+                if n >= 1024 {
+                    sum_l += l * l;
+                    sum_r += r * r;
+                }
+            }
+            (
+                (sum_l / 3072.0).sqrt(),
+                (sum_r / 3072.0).sqrt(),
+                max_lr_diff,
+            )
+        };
+
+        let (low_l, low_r, diff_low) = measure_diotic(220.0);
+        let (high_l, high_r, diff_high) = measure_diotic(4200.0);
+
+        assert!(
+            diff_low < 1e-6 && diff_high < 1e-6,
+            "expected strictly diotic (zero ITD/ILD) output at self_voice_mix=1.0: diff_low={diff_low}, diff_high={diff_high}"
+        );
+        assert!(
+            low_l > high_l * 6.0 && low_r > high_r * 6.0,
+            "expected warm low-mid self-voice output over 4.2 kHz highs: low={low_l}, high={high_l}"
+        );
     }
 }

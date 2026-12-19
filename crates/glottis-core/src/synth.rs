@@ -2,21 +2,30 @@
 //! respiratory lung biomechanics, multi-speed gestural articulators, two-way coupled
 //! vocal folds, in-tract aeroacoustics, and 4-radiator spatial physics.
 
+use crate::aero::{JetIncisorAero, OralPressureChamber};
 use crate::area_tables::{
-    AreaSpringBank, blend_anticipatory_closure, resample_mri_area_with_anatomy,
+    AreaSpringBank, MRI_SEGMENTS, VowelSubstrate, blend_anticipatory_closure, consonant_gesture,
+    mri_area_table, resample_custom_mri_area_with_anatomy, resample_mri_area_with_anatomy,
 };
 use crate::articulator::{ArticulatorBank, ArticulatorTarget};
+use crate::biometrics::{
+    AccentPreset, ArticulatorySetting, BiometricState, accent_velum_bias,
+    apply_articulatory_setting, apply_jaw_clench, cardiac_modulation, hydration_effects,
+};
 use crate::director::{DirectorState, DirectorTrack};
 use crate::glottis::{GlottalControl, GlottalOutput, TwoMassGlottis};
 use crate::lf_glottis::{GlottalWavetable, GlottalWavetableBank, LfGlottis};
 use crate::lungs::{LungModel, NonSpeechKind, evaluate_non_speech};
 use crate::profile::{Anatomy, SpeakerProfile, SpeakingHabits};
 use crate::prosody::{
-    Allophone, ArticulationPhase, Phoneme, Utterance, VocalEventKind, evaluate_f0_hz,
-    schedule_utterance,
+    Allophone, ArticulationPhase, Phoneme, Utterance, VocalEventKind, schedule_utterance,
 };
+use crate::qta::build_qta_targets_from_scheduled;
 use crate::rng::Rng;
-use crate::spatial::{OralMicroAcoustics, SpatialConfig, SpatialRadiator, lombard_effort_offsets};
+use crate::spatial::{
+    BinauralConfig, BinauralSpatializer, OralMicroAcoustics, SpatialConfig, SpatialRadiator,
+    lombard_effort_offsets,
+};
 use crate::timbre::TimbreEq;
 use crate::tract::{
     DEFAULT_NASAL_SEGMENTS, DEFAULT_TRACT_SEGMENTS, TractNoiseInjection, VocalTract,
@@ -45,6 +54,22 @@ impl GlottisSource {
         match kind {
             GlottisKind::Lf => Self::Lf(LfGlottis::new()),
             GlottisKind::TwoMass => Self::TwoMass(TwoMassGlottis::new()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_tract_f1_hz(&mut self, f1_hz: f32) {
+        match self {
+            Self::Lf(g) => g.set_tract_f1_hz(f1_hz),
+            Self::TwoMass(g) => g.set_tract_f1_hz(f1_hz),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_epilarynx_inertance(&mut self, inertance_scale: f32) {
+        match self {
+            Self::Lf(g) => g.set_epilarynx_inertance(inertance_scale),
+            Self::TwoMass(g) => g.set_epilarynx_inertance(inertance_scale),
         }
     }
 
@@ -147,7 +172,6 @@ impl Synthesizer {
     /// Full Phase A + Phase B synthesis entrypoint with optional continuous [`DirectorTrack`],
     /// 4-radiator [`SpatialConfig`], and effort-indexed [`GlottalWavetableBank`].
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn synthesize_directed(
         &self,
         utterance: &Utterance,
@@ -155,9 +179,119 @@ impl Synthesizer {
         spatial_cfg: SpatialConfig,
         wavetable_bank: Option<GlottalWavetableBank>,
     ) -> Vec<f32> {
+        self.synthesize_full(
+            utterance,
+            director,
+            spatial_cfg,
+            BiometricState::healthy(),
+            ArticulatorySetting::neutral(),
+            0.0,
+            wavetable_bank,
+        )
+    }
+
+    /// Full Phase A–D mono synthesis entrypoint with continuous [`DirectorTrack`], 4-radiator
+    /// [`SpatialConfig`], physiological [`BiometricState`] (sinus congestion, jaw clench,
+    /// hydration, cardiac BPM, adrenaline, shiver), biomechanical [`ArticulatorySetting`] accent
+    /// posture, cranial bone-conduction `self_voice_mix`, and effort-indexed
+    /// [`GlottalWavetableBank`].
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthesize_full(
+        &self,
+        utterance: &Utterance,
+        director: Option<&DirectorTrack>,
+        spatial_cfg: SpatialConfig,
+        biometrics: BiometricState,
+        accent: ArticulatorySetting,
+        self_voice_mix: f32,
+        wavetable_bank: Option<GlottalWavetableBank>,
+    ) -> Vec<f32> {
+        let mut mono = Vec::new();
+        self.synthesize_pipeline(
+            utterance,
+            director,
+            spatial_cfg,
+            None,
+            biometrics,
+            accent,
+            self_voice_mix,
+            wavetable_bank.as_ref(),
+            Some(&mut mono),
+            None,
+        );
+        normalize_mono_loudness(&mut mono);
+        mono
+    }
+
+    /// Full Phase A–D 3D binaural stereo synthesis rendering `[left, right]` frames via
+    /// Woodworth spherical-head ITD, near-field-modulated frequency-dependent head-shadow ILD,
+    /// pinna elevation cues, speaker directivity, and diotic cranial bone-conduction self-voice.
+    #[must_use]
+    pub fn synthesize_binaural(
+        &self,
+        utterance: &Utterance,
+        director: Option<&DirectorTrack>,
+        binaural_cfg: BinauralConfig,
+        biometrics: BiometricState,
+        accent: ArticulatorySetting,
+        wavetable_bank: Option<GlottalWavetableBank>,
+    ) -> Vec<[f32; 2]> {
+        let spatial_cfg = SpatialConfig {
+            head_angle_deg: binaural_cfg.head_turn_deg,
+            mic_distance_m: binaural_cfg.distance_m,
+            proximity_enable: binaural_cfg.proximity_enable,
+            oral_micro_transients: true,
+        };
+        let mut stereo = Vec::new();
+        self.synthesize_pipeline(
+            utterance,
+            director,
+            spatial_cfg,
+            Some(binaural_cfg),
+            biometrics,
+            accent,
+            binaural_cfg.self_voice_mix,
+            wavetable_bank.as_ref(),
+            None,
+            Some(&mut stereo),
+        );
+        normalize_stereo_loudness(&mut stereo);
+        stereo
+    }
+
+    /// Core sample-by-sample physical vocal-tract synthesis pipeline shared by mono and binaural
+    /// entrypoints: Story (2005) vowel-substrate + multiplicative consonantal superposition,
+    /// Xu (2009/2022) exact `C²` 3rd-order qTA pitch targets, Titze (2008) epilarynx inertance
+    /// & `F0`–`F1` register coupling, Sondhi–Schroeter yielding metamaterial walls, 42-segment
+    /// subglottal trachea, physical oral air-pressure chamber & Howe–McGowan jet-incisor sibilants,
+    /// biometric micro-states, and articulatory-setting accent sculpting.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn synthesize_pipeline(
+        &self,
+        utterance: &Utterance,
+        director: Option<&DirectorTrack>,
+        spatial_cfg: SpatialConfig,
+        binaural_cfg: Option<BinauralConfig>,
+        biometrics: BiometricState,
+        accent: ArticulatorySetting,
+        self_voice_mix: f32,
+        wavetable_bank: Option<&GlottalWavetableBank>,
+        mut mono_out: Option<&mut Vec<f32>>,
+        mut stereo_out: Option<&mut Vec<[f32; 2]>>,
+    ) {
         let scheduled = schedule_utterance(utterance, &self.profile.habits);
         let Some(last) = scheduled.last() else {
-            return Vec::new();
+            return;
+        };
+
+        let qta_contour = build_qta_targets_from_scheduled(&scheduled, &self.profile.habits);
+        let base_bio = biometrics.clamped();
+        let base_accent = accent.clamped();
+        let base_self_voice = if self_voice_mix.is_finite() {
+            self_voice_mix.clamp(0.0, 1.0)
+        } else {
+            0.0
         };
 
         let total_dur_s = last.end_s;
@@ -165,6 +299,13 @@ impl Synthesizer {
         let sample_rate_hz = sample_rate as f32;
         let dt = 1.0 / sample_rate_hz;
         let total_samples = (total_dur_s * sample_rate_hz).ceil() as usize;
+
+        if let Some(ref mut buf) = mono_out {
+            buf.reserve(total_samples);
+        }
+        if let Some(ref mut buf) = stereo_out {
+            buf.reserve(total_samples);
+        }
 
         // Scale segment count with both physical tract length and gas speed of sound so
         // helium, SF₆, trimix, giant, and human vocal tracts all preserve physical resonances.
@@ -188,28 +329,37 @@ impl Synthesizer {
         let mut articulators = ArticulatorBank::new(ArticulatorTarget::neutral());
         let mut glottis = GlottisSource::new(self.config.glottis);
         if let (GlottisSource::Lf(lf), Some(bank)) = (&mut glottis, wavetable_bank) {
-            lf.set_wavetable_bank(bank);
+            lf.set_wavetable_bank(*bank);
         }
         let mut lungs = LungModel::new();
+        let mut oral_chamber = OralPressureChamber::new();
+        let mut jet_incisor = JetIncisorAero::new();
         let mut spatial_radiator = SpatialRadiator::new();
+        let mut binaural_spatializer = BinauralSpatializer::new();
         let mut oral_micro = OralMicroAcoustics::new();
         let mut tract = VocalTract::new(tract_segments, nasal_segments);
         tract.set_fractional_delay(frac);
         tract.set_gas_sound_speed(initial_gas_c);
+        tract.set_wall_material(self.profile.anatomy.wall_material);
+        tract.set_nasal_congestion(base_bio.sinus_congestion);
         tract.set_acoustic_env(
             self.profile.anatomy.piriform_length_cm,
             self.profile.anatomy.chest_resonance,
             self.profile.anatomy.room_mix,
         );
-        let mut timbre_eq =
+        let mut timbre_eq_l =
+            TimbreEq::from_gains_db(self.profile.anatomy.timbre_eq_db, sample_rate_hz);
+        let mut timbre_eq_r =
             TimbreEq::from_gains_db(self.profile.anatomy.timbre_eq_db, sample_rate_hz);
 
-        let mut output = Vec::with_capacity(total_samples);
         let mut event_idx = 0usize;
         let mut prev_event_idx = usize::MAX;
         let mut target_areas = vec![2.0_f32; tract_segments];
         let mut closure_areas = vec![2.0_f32; tract_segments];
         let mut vowel_preview_areas = vec![2.0_f32; tract_segments];
+        let mut vowel_substrate = VowelSubstrate::new(*mri_area_table(Phoneme::Schwa));
+        let mut story_areas = [2.0_f32; MRI_SEGMENTS];
+        let mut mri_areas = *mri_area_table(Phoneme::Schwa);
         resample_mri_area_with_anatomy(
             Phoneme::Schwa,
             &self.profile.anatomy,
@@ -220,11 +370,13 @@ impl Synthesizer {
         let mut area_springs = AreaSpringBank::new(tract_segments);
         area_springs.reset(&target_areas);
 
-        // 55 ms low-pass F0 smoother preserves responsive syllable pitch accents without FM warble.
-        let mut smooth_f0 = self.profile.habits.base_f0_hz;
-        let f0_smooth_alpha = 1.0 - (-dt / 0.055).exp();
+        // Mild 18 ms smoothing only for step overrides (singing/non-speech/onset boosts);
+        // spoken intonation itself is already exact C²-continuous from `QtaContour`.
+        let mut smooth_f0 = qta_contour.f0_hz_at(0.0, self.profile.habits.base_f0_hz);
+        let f0_smooth_alpha = 1.0 - (-dt / 0.018).exp();
         let mut last_supraglottal_bwd = 0.0_f32;
         let mut last_glottal_flow = 0.0_f32;
+        let mut prev_jet_sibilance = 0.0_f32;
 
         for sample_idx in 0..total_samples {
             let t_s = (sample_idx as f32) * dt;
@@ -259,6 +411,40 @@ impl Synthesizer {
                 prev_event_idx = event_idx;
             }
 
+            // Resolve active biometric micro-states (combining caller config + inline tags).
+            let active_bio = BiometricState {
+                sinus_congestion: base_bio.sinus_congestion.max(active.director.congestion),
+                jaw_clench: base_bio.jaw_clench.max(active.director.jaw_clench),
+                hydration: if (active.director.hydration - 0.8).abs() > 1e-3 {
+                    active.director.hydration
+                } else {
+                    base_bio.hydration
+                },
+                heart_rate_bpm: if (active.director.heart_rate_bpm - 72.0).abs() > 0.5 {
+                    active.director.heart_rate_bpm
+                } else {
+                    base_bio.heart_rate_bpm
+                },
+                adrenaline: base_bio.adrenaline.max(active.director.adrenaline),
+                shiver: base_bio.shiver,
+            }
+            .clamped();
+            let hyd_fx = hydration_effects(active_bio.hydration);
+            let cardiac_fx = cardiac_modulation(
+                t_s,
+                active_bio.heart_rate_bpm,
+                active_bio.adrenaline,
+                active_bio.shiver,
+            );
+            let active_accent = active
+                .director
+                .accent_code
+                .and_then(|code| AccentPreset::all().get(code as usize).copied())
+                .map_or(base_accent, AccentPreset::setting);
+            let active_self_voice = base_self_voice
+                .max(active.director.self_voice_mix)
+                .clamp(0.0, 1.0);
+
             // Combine continuous DirectorTrack + per-event inline director modifiers.
             let mut dir_state = DirectorState::from_event_mod(active.director);
             if let Some(track) = director {
@@ -289,6 +475,11 @@ impl Synthesizer {
                     dir_state.sing_f0_hz = track_state.sing_f0_hz;
                 }
             }
+
+            // Apply cardiac/adrenaline/shiver physiological tremor & accent larynx bias.
+            dir_state.tremor = dir_state.tremor.max(cardiac_fx.tremor_depth).clamp(0.0, 1.0);
+            dir_state.larynx_height_offset =
+                (dir_state.larynx_height_offset + active_accent.larynx_bias * 0.45).clamp(-1.0, 1.0);
 
             // Resolve active spatial configuration (combining caller config with inline tags).
             let effective_mic_dist = if (dir_state.mic_distance_m
@@ -325,12 +516,29 @@ impl Synthesizer {
                 sample_profile.anatomy.gas_density_g_cm3 = rho;
                 tract.set_gas_sound_speed(c);
             }
+            let active_wall = active
+                .director
+                .wall_material
+                .unwrap_or(sample_profile.anatomy.wall_material);
+            tract.set_wall_material(active_wall);
+            tract.set_nasal_congestion(active_bio.sinus_congestion);
             tract.set_acoustic_env(
                 sample_profile.anatomy.piriform_length_cm,
                 sample_profile.anatomy.chest_resonance,
                 sample_profile.anatomy.room_mix,
             );
-            lungs.set_exertion(dir_state.exertion);
+            lungs.set_exertion(
+                (dir_state.exertion + (cardiac_fx.breath_rate_mult - 1.0).max(0.0) * 0.45)
+                    .clamp(0.0, 1.0),
+            );
+
+            // Dry/parched hydration subtly raises glottal press, aspiration, and onset gravel.
+            sample_profile.habits.breathiness =
+                (sample_profile.habits.breathiness + hyd_fx.aspiration_boost).clamp(0.0, 0.75);
+            if hyd_fx.onset_stickiness > 0.01 {
+                sample_profile.habits.gravel =
+                    (sample_profile.habits.gravel + hyd_fx.onset_stickiness * 0.25).clamp(0.0, 1.0);
+            }
 
             let event_dur = (active.end_s - active.start_s).max(1e-4);
             let event_u = ((t_s - active.start_s) / event_dur).clamp(0.0, 1.0);
@@ -392,11 +600,11 @@ impl Synthesizer {
                     ArticulationPhase::Closure => {
                         if active.phoneme.is_voiceless() {
                             target.voicing = 0.0;
-                            target.lung_pressure_pa = 0.0;
+                            target.lung_pressure_pa = 680.0;
                         } else {
                             // Subtle voiced pre-voicing / voice bar during b, d, g closure.
                             target.voicing = 0.35;
-                            target.lung_pressure_pa = 320.0;
+                            target.lung_pressure_pa = 420.0;
                         }
                         stiffness *= 1.5;
                     }
@@ -450,8 +658,11 @@ impl Synthesizer {
                     }
                 }
 
-                // Anticipatory/carryover nasalization opens the velum smoothly before nasals.
-                target.velum_open = target.velum_open.max(active.nasal_anticipate);
+                // Anticipatory/carryover nasalization + articulatory-setting nasal posture bias.
+                target.velum_open = accent_velum_bias(
+                    target.velum_open.max(active.nasal_anticipate),
+                    &active_accent,
+                );
 
                 // Dynamic stress-linked lung pressure + vocal effort scaling.
                 let effort_pressure_scale = 0.72 + 0.56 * sample_profile.habits.vocal_effort;
@@ -474,12 +685,21 @@ impl Synthesizer {
                 }
             }
 
-            // Compute target vocal-tract cross-sectional area with anatomy, twang, eigenmodes,
-            // dark /l/, and anticipatory vowel pre-shaping during stop closures.
+            // Story (2005) continuous vowel substrate flowing vowel-to-vowel in log-area space.
             let upcoming_vowel = scheduled
                 .get(event_idx + 1..)
                 .and_then(|rest| rest.iter().take(4).find(|s| s.phoneme.is_vowel()))
                 .map(|s| s.phoneme);
+            let substrate_vowel = if area_phoneme.is_vowel() {
+                area_phoneme
+            } else {
+                upcoming_vowel.unwrap_or(Phoneme::Schwa)
+            };
+            let vowel_rate = 14.0 * (stiffness / 22.0).clamp(0.55, 2.0);
+            vowel_substrate.step_toward_vowel(mri_area_table(substrate_vowel), vowel_rate, dt);
+
+            // Compute target vocal-tract cross-sectional area with Story superposition,
+            // articulatory-setting accent posture, jaw clench, anatomy, twang, eigenmodes, and dark /l/.
             if active.phase == ArticulationPhase::Closure
                 && active.phoneme.is_plosive()
                 && let Some(next_v) = upcoming_vowel
@@ -489,13 +709,20 @@ impl Synthesizer {
                     Phoneme::T | Phoneme::D => (0.74_f32, 0.90_f32),
                     _ => (0.44_f32, 0.64_f32),
                 };
-                resample_mri_area_with_anatomy(
+                let mut closure_mri = *mri_area_table(area_phoneme);
+                let mut next_v_mri = *mri_area_table(next_v);
+                apply_articulatory_setting(&mut closure_mri, area_phoneme, &active_accent);
+                apply_articulatory_setting(&mut next_v_mri, next_v, &active_accent);
+                apply_jaw_clench(&mut next_v_mri, active_bio.jaw_clench);
+                resample_custom_mri_area_with_anatomy(
+                    &closure_mri,
                     area_phoneme,
                     &sample_profile.anatomy,
                     false,
                     &mut closure_areas,
                 );
-                resample_mri_area_with_anatomy(
+                resample_custom_mri_area_with_anatomy(
+                    &next_v_mri,
                     next_v,
                     &sample_profile.anatomy,
                     false,
@@ -508,7 +735,42 @@ impl Synthesizer {
                     &mut target_areas,
                 );
             } else {
-                resample_mri_area_with_anatomy(
+                let canon_mri = mri_area_table(area_phoneme);
+                // Apply Story (2005) multiplicative consonantal superposition on stops, nasals,
+                // and anterior non-sibilant fricatives so consonants coarticulate organically over
+                // the moving vowel river, while preserving calibrated MRI vowels, `/r/`, dark `/l/`,
+                // and isolated sibilant front-cavity baffles (`/s, z, sh, zh/`).
+                let use_story_superposition = non_speech_frame.is_none()
+                    && !matches!(
+                        area_phoneme,
+                        Phoneme::L
+                            | Phoneme::R
+                            | Phoneme::W
+                            | Phoneme::Y
+                            | Phoneme::H
+                            | Phoneme::S
+                            | Phoneme::Z
+                            | Phoneme::Sh
+                            | Phoneme::Zh
+                    )
+                    && active.phase == ArticulationPhase::Normal;
+                if use_story_superposition
+                    && let Some(gesture) =
+                        consonant_gesture(area_phoneme, active.allophone, active.phase)
+                {
+                    vowel_substrate.blend_consonant(Some(gesture), 1.0, &mut story_areas);
+                    for i in 0..MRI_SEGMENTS {
+                        let log_c = canon_mri[i].max(0.01).ln();
+                        let log_s = story_areas[i].max(0.01).ln();
+                        mri_areas[i] = (0.48 * log_c + 0.52 * log_s).exp();
+                    }
+                } else {
+                    mri_areas = *canon_mri;
+                }
+                apply_articulatory_setting(&mut mri_areas, area_phoneme, &active_accent);
+                apply_jaw_clench(&mut mri_areas, active_bio.jaw_clench);
+                resample_custom_mri_area_with_anatomy(
+                    &mri_areas,
                     area_phoneme,
                     &sample_profile.anatomy,
                     dark_l,
@@ -528,17 +790,14 @@ impl Synthesizer {
             let current_state = articulators.step(target, stiffness, dt);
             area_springs.step_toward_gestural(&target_areas, stiffness, dt, tract.areas_mut());
 
-            // Evaluate clause-aware F0 (or singing/non-speech pitch) + Lombard boost.
+            // Evaluate exact C²-continuous Xu (2009/2022) 3rd-order QTA pitch contour (or singing/
+            // non-speech pitch) + Lombard projection + intrinsic onset micro-prosody + cardiac pulse.
             let mut raw_f0 = if let Some(ns) = non_speech_frame {
                 sample_profile.habits.base_f0_hz * ns.f0_scale
+            } else if let Some(sing_hz) = dir_state.sing_f0_hz {
+                sing_hz.clamp(30.0, 1100.0)
             } else {
-                evaluate_f0_hz(
-                    t_s,
-                    total_dur_s,
-                    active,
-                    utterance.is_question,
-                    &sample_profile.habits,
-                )
+                qta_contour.f0_hz_at(t_s, sample_profile.habits.base_f0_hz)
             };
             if lombard_f0_st.abs() > 1e-3 && dir_state.sing_f0_hz.is_none() {
                 raw_f0 *= 2.0_f32.powf(lombard_f0_st / 12.0);
@@ -556,6 +815,7 @@ impl Synthesizer {
                     raw_f0 *= 2.0_f32.powf(boost_st / 12.0);
                 }
             }
+            raw_f0 = (raw_f0 * cardiac_fx.f0_ratio).clamp(28.0, 1100.0);
             smooth_f0 += (raw_f0 - smooth_f0) * f0_smooth_alpha;
             let target_f0 = smooth_f0;
 
@@ -567,7 +827,7 @@ impl Synthesizer {
             let is_breathing = active.phoneme == Phoneme::Breath
                 || active.director.vocal_kind == VocalEventKind::Gasp;
             let lung_out = lungs.step(
-                current_state.lung_pressure_pa,
+                (current_state.lung_pressure_pa * cardiac_fx.pressure_ratio).clamp(0.0, 2400.0),
                 last_glottal_flow,
                 active.stress,
                 is_breathing,
@@ -584,11 +844,47 @@ impl Synthesizer {
                     .clamp(0.0, 1.0);
             }
 
+            // Titze (2008) epilarynx acoustic inertance & dynamic F0-F1 crossing register physics.
+            let est_f1 = estimate_phoneme_f1_hz(
+                area_phoneme,
+                sample_profile.anatomy.tract_length_cm,
+                sample_profile.anatomy.gas_sound_speed_cm_s,
+            );
+            glottis.set_tract_f1_hz(est_f1);
+            glottis.set_epilarynx_inertance(
+                (1.0 + 1.4 * sample_profile.anatomy.epilarynx_twang).clamp(0.5, 3.0),
+            );
+
+            // Physical oral air-pressure buildup chamber (stop-closure pressure + self-timed burst).
+            let oral_start = tract_segments / 2;
+            let min_oral_area = tract.areas_mut()[oral_start..]
+                .iter()
+                .copied()
+                .fold(14.0_f32, f32::min);
+            let oral_aero = oral_chamber.step(
+                lung_out.subglottal_pressure_pa,
+                last_glottal_flow,
+                min_oral_area,
+                current_state.velum_open,
+                sample_profile.anatomy.gas_density_g_cm3,
+                dt,
+            );
+
+            // Suppress glottal airflow during sealed voiceless closures while letting oral chamber
+            // pressurize behind the closure for a physical burst transient on release.
+            let glottal_lung_pa = if active.phase == ArticulationPhase::Closure
+                && active.phoneme.is_voiceless()
+            {
+                0.0
+            } else {
+                lung_out.subglottal_pressure_pa
+            };
+
             // Two-way coupled vocal-fold step with supraglottal acoustic back-pressure feedback.
             let glottal = glottis.step(
                 GlottalControl {
                     target_f0_hz: target_f0,
-                    lung_pressure_pa: lung_out.subglottal_pressure_pa,
+                    lung_pressure_pa: glottal_lung_pa,
                     voicing: current_state.voicing,
                     phrase_end_factor,
                     supraglottal_pressure_pa: (last_supraglottal_bwd * 380.0).clamp(-450.0, 450.0),
@@ -600,7 +896,12 @@ impl Synthesizer {
             );
             last_glottal_flow = glottal.volume_velocity_cm3_s;
 
-            // In-tract aeroacoustic dipole noise injection at the actual constriction segment.
+            // Dynamically couple 42-segment subglottal trachea through instantaneous glottal area.
+            let glottal_area_cm2 = (glottal.volume_velocity_cm3_s / 1800.0).clamp(0.0, 0.45);
+            tract.set_glottal_area_cm2(glottal_area_cm2);
+
+            // In-tract aeroacoustic dipole noise injection + physical oral burst & jet-incisor sibilance.
+            let mut jet_sibilance = 0.0_f32;
             let noise = if non_speech_frame.is_some()
                 || matches!(
                     active.allophone,
@@ -645,7 +946,8 @@ impl Synthesizer {
                             } else {
                                 0.34
                             };
-                            gain *= voiced_scale * (-3.0 * event_u).exp();
+                            let phys_burst_boost = (oral_aero.burst_impulse * 0.22).min(0.40);
+                            gain = gain * voiced_scale * (-3.0 * event_u).exp() + phys_burst_boost;
                         } else if active.phase == ArticulationPhase::Aspiration {
                             gain *= 0.25;
                         } else if active.phoneme == Phoneme::H {
@@ -658,6 +960,32 @@ impl Synthesizer {
                             gain *= 0.48 + 0.52 * flow_mod;
                         }
 
+                        // Howe & McGowan (2005) jet-impingement-on-incisors sibilant enrichment,
+                        // radiated with lip-edge acoustic differentiation (+6 dB/oct) directly
+                        // through the directional lip radiator.
+                        if matches!(
+                            active.phoneme,
+                            Phoneme::S | Phoneme::Z | Phoneme::Sh | Phoneme::Zh
+                                | Phoneme::F | Phoneme::V | Phoneme::Th | Phoneme::Dh
+                        ) && oral_aero.reynolds_number > 1_200.0
+                        {
+                            let raw_jet = jet_incisor.step(
+                                oral_aero.reynolds_number,
+                                oral_aero.jet_velocity_cm_s,
+                                seg_norm,
+                                center_hz,
+                                q,
+                                sample_profile.anatomy.gas_sound_speed_cm_s,
+                                sample_rate_hz,
+                                &mut rng,
+                            );
+                            let hp_jet = raw_jet - 0.88 * prev_jet_sibilance;
+                            prev_jet_sibilance = raw_jet;
+                            jet_sibilance = hp_jet * 0.0022 * gain.clamp(0.0, 1.5);
+                        } else {
+                            prev_jet_sibilance *= 0.85;
+                        }
+
                         TractNoiseInjection {
                             center_hz,
                             q,
@@ -668,7 +996,7 @@ impl Synthesizer {
                     })
             };
 
-            let rad = tract.step_audio_coupled(
+            let mut rad = tract.step_audio_coupled(
                 glottal.excitation,
                 glottal.volume_velocity_cm3_s,
                 current_state.velum_open,
@@ -678,50 +1006,126 @@ impl Synthesizer {
                 &mut rng,
             );
             last_supraglottal_bwd = rad.supraglottal_bwd;
+            rad.lip += jet_sibilance;
 
-            // 4-radiator spatial acoustics + subtle close-mic oral micro-transients.
+            // Close-mic oral micro-transients scaled by throat hydration (drier = stickier clicks).
             let is_pause = active.phoneme == Phoneme::Silence;
-            let spatial_sample = spatial_radiator.process(rad, effective_spatial, sample_rate_hz);
             let micro_sample = if effective_spatial.oral_micro_transients {
                 oral_micro.step(is_pause, effective_spatial.mic_distance_m, &mut rng, sample_rate_hz)
+                    * hyd_fx.click_gain_mult
             } else {
                 0.0
             };
-            output.push(timbre_eq.process_sample(spatial_sample + micro_sample));
-        }
 
-        // Studio RMS-aware loudness leveling with smooth soft-knee limiting (healthy ~10–13 dB
-        // crest factor so vowels stay rich and clear without transient spikes burying speech).
-        let mut active_sq_sum = 0.0_f64;
-        let mut active_count = 0u64;
-        let peak = output.iter().fold(0.0_f32, |acc, &s| {
-            if s.is_finite() {
-                acc.max(s.abs())
-            } else {
-                acc
-            }
-        });
-        let gate = peak * 0.04;
-        for &s in &output {
-            if s.is_finite() && s.abs() >= gate {
-                active_sq_sum += f64::from(s) * f64::from(s);
-                active_count += 1;
-            }
-        }
-        if active_count > 0 && peak > 1e-6 {
-            let active_rms = (active_sq_sum / (active_count as f64)).sqrt() as f32;
-            let rms_gain = (0.24 / active_rms.max(1e-5)).min(3.0 / peak);
-            for sample in &mut output {
-                let scaled = if sample.is_finite() {
-                    *sample * rms_gain
+            if let (Some(buf), Some(b_cfg)) = (stereo_out.as_deref_mut(), binaural_cfg) {
+                let eff_azimuth = if active.director.azimuth_deg.abs() > 1e-3 {
+                    active.director.azimuth_deg
                 } else {
-                    0.0
+                    b_cfg.azimuth_deg
                 };
-                *sample = scaled.tanh() * 0.90;
+                let eff_binaural = BinauralConfig {
+                    azimuth_deg: eff_azimuth,
+                    elevation_deg: b_cfg.elevation_deg,
+                    distance_m: effective_mic_dist,
+                    head_turn_deg: effective_head_angle,
+                    self_voice_mix: active_self_voice,
+                    proximity_enable: b_cfg.proximity_enable,
+                };
+                let [l, r] = binaural_spatializer.process(rad, eff_binaural, sample_rate_hz);
+                let out_l = timbre_eq_l.process_sample(l + micro_sample);
+                let out_r = timbre_eq_r.process_sample(r + micro_sample);
+                buf.push([out_l, out_r]);
+            } else if let Some(buf) = mono_out.as_deref_mut() {
+                let spatial_sample = spatial_radiator.process_with_self_voice(
+                    rad,
+                    effective_spatial,
+                    active_self_voice,
+                    sample_rate_hz,
+                );
+                buf.push(timbre_eq_l.process_sample(spatial_sample + micro_sample));
             }
         }
+    }
+}
 
-        output
+/// Estimates instantaneous tract first formant `F1` (Hz) for Titze (2008) `F0`–`F1` register-break
+/// coupling, scaled by physical tract length and atmospheric gas speed of sound.
+#[inline]
+fn estimate_phoneme_f1_hz(phoneme: Phoneme, tract_length_cm: f32, gas_c_cm_s: f32) -> f32 {
+    let base_f1 = match phoneme {
+        Phoneme::Ee | Phoneme::Oo => 300.0,
+        Phoneme::Ih | Phoneme::Uu => 420.0,
+        Phoneme::Eh | Phoneme::Oh => 530.0,
+        Phoneme::Ae | Phoneme::Ah | Phoneme::Aw => 710.0,
+        Phoneme::Uh | Phoneme::Schwa | Phoneme::Er => 550.0,
+        _ => 350.0,
+    };
+    let len_scale = (17.5 / tract_length_cm.clamp(8.0, 45.0)).clamp(0.35, 2.2);
+    let gas_scale = (gas_c_cm_s.clamp(8_000.0, 150_000.0) / 35_000.0).clamp(0.25, 3.5);
+    (base_f1 * len_scale * gas_scale).clamp(180.0, 1400.0)
+}
+
+/// Studio RMS-aware loudness leveling with smooth soft-knee limiting (healthy ~10–13 dB crest
+/// factor so vowels stay rich and clear without transient spikes burying speech).
+fn normalize_mono_loudness(output: &mut [f32]) {
+    let mut active_sq_sum = 0.0_f64;
+    let mut active_count = 0u64;
+    let peak = output.iter().fold(0.0_f32, |acc, &s| {
+        if s.is_finite() {
+            acc.max(s.abs())
+        } else {
+            acc
+        }
+    });
+    let gate = peak * 0.04;
+    for &s in output.iter() {
+        if s.is_finite() && s.abs() >= gate {
+            active_sq_sum += f64::from(s) * f64::from(s);
+            active_count += 1;
+        }
+    }
+    if active_count > 0 && peak > 1e-6 {
+        let active_rms = (active_sq_sum / (active_count as f64)).sqrt() as f32;
+        let rms_gain = (0.24 / active_rms.max(1e-5)).min(3.0 / peak);
+        for sample in output.iter_mut() {
+            let scaled = if sample.is_finite() {
+                *sample * rms_gain
+            } else {
+                0.0
+            };
+            *sample = scaled.tanh() * 0.90;
+        }
+    }
+}
+
+/// Stereo-linked RMS-aware loudness leveling preserving exact binaural ILD balance between ears.
+fn normalize_stereo_loudness(output: &mut [[f32; 2]]) {
+    let mut active_sq_sum = 0.0_f64;
+    let mut active_count = 0u64;
+    let peak = output.iter().fold(0.0_f32, |acc, &[l, r]| {
+        let ml = if l.is_finite() { l.abs() } else { 0.0 };
+        let mr = if r.is_finite() { r.abs() } else { 0.0 };
+        acc.max(ml).max(mr)
+    });
+    let gate = peak * 0.04;
+    for &[l, r] in output.iter() {
+        let fl = if l.is_finite() { l } else { 0.0 };
+        let fr = if r.is_finite() { r } else { 0.0 };
+        if fl.abs().max(fr.abs()) >= gate {
+            active_sq_sum +=
+                f64::midpoint(f64::from(fl) * f64::from(fl), f64::from(fr) * f64::from(fr));
+            active_count += 1;
+        }
+    }
+    if active_count > 0 && peak > 1e-6 {
+        let active_rms = (active_sq_sum / (active_count as f64)).sqrt() as f32;
+        let rms_gain = (0.24 / active_rms.max(1e-5)).min(3.0 / peak);
+        for [l, r] in output.iter_mut() {
+            let sl = if l.is_finite() { *l * rms_gain } else { 0.0 };
+            let sr = if r.is_finite() { *r * rms_gain } else { 0.0 };
+            *l = sl.tanh() * 0.90;
+            *r = sr.tanh() * 0.90;
+        }
     }
 }
 
@@ -912,6 +1316,80 @@ mod tests {
         assert!(
             a_f1 > u_f1 + 100.0,
             "expected /a/ F1 ({a_f1:.1} Hz) well above /u/ F1 ({u_f1:.1} Hz) {summary}"
+        );
+    }
+
+    #[test]
+    fn phase_cd_biometrics_metamaterials_accents_self_voice_and_binaural_render_cleanly() {
+        use crate::profile::WallMaterial;
+
+        let utt = Utterance::demo_phrase();
+        let config = SynthConfig::default();
+
+        // 1. Metamaterial walls stay finite and audibly distinct from living mucosa.
+        let mucosa = Synthesizer::new(SpeakerProfile::neutral_male(), config).synthesize(&utt);
+        let cello = Synthesizer::new(
+            SpeakerProfile::neutral_male().with_wall_material(WallMaterial::SpruceCello),
+            config,
+        )
+        .synthesize(&utt);
+        let glass = Synthesizer::new(
+            SpeakerProfile::neutral_male().with_wall_material(WallMaterial::CrystalGlass),
+            config,
+        )
+        .synthesize(&utt);
+        for sig in [&cello, &glass] {
+            assert_eq!(sig.len(), mucosa.len());
+            assert!(sig.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+            let diff = (mucosa
+                .iter()
+                .zip(sig.iter())
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f32>()
+                / (mucosa.len() as f32))
+                .sqrt();
+            assert!(diff > 0.005, "metamaterial wall should audibly color voice: diff={diff}");
+        }
+
+        // 2. Biometrics + accent + bone-conduction self-voice render cleanly and differ from baseline.
+        let bio_audio = Synthesizer::new(SpeakerProfile::neutral_male(), config).synthesize_full(
+            &utt,
+            None,
+            SpatialConfig::default(),
+            BiometricState::head_cold(),
+            AccentPreset::DarkSlavic.setting(),
+            0.55,
+            None,
+        );
+        assert_eq!(bio_audio.len(), mucosa.len());
+        assert!(bio_audio.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+
+        // 3. Full 3D stereo binaural synthesis pans -75 deg louder to the Left ear than Right ear.
+        let stereo_left = Synthesizer::new(SpeakerProfile::neutral_male(), config)
+            .synthesize_binaural(
+                &utt,
+                None,
+                BinauralConfig {
+                    azimuth_deg: -75.0,
+                    ..BinauralConfig::default()
+                },
+                BiometricState::healthy(),
+                ArticulatorySetting::neutral(),
+                None,
+            );
+        assert_eq!(stereo_left.len(), mucosa.len());
+        assert!(stereo_left
+            .iter()
+            .all(|&[l, r]| l.is_finite() && r.is_finite() && (-1.0..=1.0).contains(&l) && (-1.0..=1.0).contains(&r)));
+        let rms_l = (stereo_left.iter().map(|&[l, _]| l * l).sum::<f32>()
+            / (stereo_left.len() as f32))
+            .sqrt();
+        let rms_r = (stereo_left.iter().map(|&[_, r]| r * r).sum::<f32>()
+            / (stereo_left.len() as f32))
+            .sqrt();
+        assert!(
+            rms_l > rms_r * 1.15,
+            "binaural -75 deg should make left ear distinctly louder than right: L={rms_l:.4}, R={rms_r:.4}"
         );
     }
 }

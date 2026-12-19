@@ -13,7 +13,8 @@
 use std::f32::consts::{PI, TAU};
 
 use crate::profile::Anatomy;
-use crate::prosody::Phoneme;
+use crate::prosody::{Allophone, ArticulationPhase, Phoneme};
+use crate::tract::DEFAULT_TRACT_SEGMENTS;
 
 /// Number of segments in each canonical MRI vocal-tract area table (glottis `0` to lips `43`).
 pub const MRI_SEGMENTS: usize = 44;
@@ -388,16 +389,17 @@ pub const fn mri_area_table(phoneme: Phoneme) -> &'static [f32; MRI_SEGMENTS] {
     }
 }
 
-/// Resamples the 44-segment canonical MRI area table for `phoneme` into `out` (in cm²)
-/// using piecewise-linear `pharynx_ratio` warping (mapping output coordinate `pharynx_ratio`
-/// onto the nominal [`NOMINAL_PHARYNX_RATIO`] = `0.48`) and linear interpolation in **log-area
-/// space**.
-pub fn resample_mri_area(phoneme: Phoneme, pharynx_ratio: f32, out: &mut [f32]) {
+/// Resamples an arbitrary 44-segment MRI area table into `out` (in cm²) using
+/// piecewise-linear `pharynx_ratio` warping and linear interpolation in **log-area space**.
+pub fn resample_area_table(
+    table: &[f32; MRI_SEGMENTS],
+    pharynx_ratio: f32,
+    out: &mut [f32],
+) {
     let len = out.len();
     if len == 0 {
         return;
     }
-    let table = mri_area_table(phoneme);
     if len == 1 {
         out[0] = table[0];
         return;
@@ -431,6 +433,14 @@ pub fn resample_mri_area(phoneme: Phoneme, pharynx_ratio: f32, out: &mut [f32]) 
     }
 }
 
+/// Resamples the 44-segment canonical MRI area table for `phoneme` into `out` (in cm²)
+/// using piecewise-linear `pharynx_ratio` warping (mapping output coordinate `pharynx_ratio`
+/// onto the nominal [`NOMINAL_PHARYNX_RATIO`] = `0.48`) and linear interpolation in **log-area
+/// space**.
+pub fn resample_mri_area(phoneme: Phoneme, pharynx_ratio: f32, out: &mut [f32]) {
+    resample_area_table(mri_area_table(phoneme), pharynx_ratio, out);
+}
+
 /// Resamples the canonical MRI area table for `phoneme` with full speaker-specific [`Anatomy`]
 /// shaping:
 ///
@@ -445,8 +455,21 @@ pub fn resample_mri_area(phoneme: Phoneme, pharynx_ratio: f32, out: &mut [f32]) 
 /// 4. **Dark `/l/` velarization** (`dark_l == true` on [`Phoneme::L`]): retracts the dorsal back
 ///    tongue (`segs 16..24` narrower toward `~0.85 cm²`) and slightly relaxes alveolar closure,
 ///    distinguishing syllable-coda `"world"`/`"deal"` from onset `"let"`.
-#[allow(clippy::too_many_lines)]
 pub fn resample_mri_area_with_anatomy(
+    phoneme: Phoneme,
+    anatomy: &Anatomy,
+    dark_l: bool,
+    out: &mut [f32],
+) {
+    resample_custom_mri_area_with_anatomy(mri_area_table(phoneme), phoneme, anatomy, dark_l, out);
+}
+
+/// Resamples a custom 44-segment MRI area profile (e.g. Story vowel-substrate superposition,
+/// biometric jaw clench, or articulatory-setting accent posture) with full speaker-specific
+/// [`Anatomy`] shaping into `out`.
+#[allow(clippy::too_many_lines)]
+pub fn resample_custom_mri_area_with_anatomy(
+    table: &[f32; MRI_SEGMENTS],
     phoneme: Phoneme,
     anatomy: &Anatomy,
     dark_l: bool,
@@ -463,7 +486,7 @@ pub fn resample_mri_area_with_anatomy(
         0.0
     };
     let eff_pharynx_ratio = (anatomy.pharynx_ratio - 0.045 * larynx_h).clamp(0.30, 0.70);
-    resample_mri_area(phoneme, eff_pharynx_ratio, out);
+    resample_area_table(table, eff_pharynx_ratio, out);
 
     if len == 1 {
         return;
@@ -839,6 +862,502 @@ impl AreaSpringBank {
     }
 }
 
+/// Natural logarithm of `16.0` (`ln(16)`), defining Story's (2005) Gaussian constriction half-width
+/// where `g = 1/16` at `|x - place_norm| = width_norm`.
+const LN_16: f32 = 2.772_588_7;
+
+/// Parametric consonantal constriction gesture riding multiplicatively over a continuous
+/// vowel-tract substrate (Story, JASA 2005).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConsonantGesture {
+    /// Normalized constriction center along the 44-segment vocal tract (`0.0` = glottis, `1.0` = lips).
+    pub place_norm: f32,
+    /// Target minimum constriction cross-sectional area in cm² (e.g., `~0.012` for stops,
+    /// `0.11–0.22` for fricatives, `0.35–0.65` for liquids/glides/nasals).
+    pub min_area_cm2: f32,
+    /// Gaussian constriction half-width in normalized tract coordinates (typically `0.06..=0.16`).
+    pub width_norm: f32,
+    /// Degree of consonantal occlusion riding on the vowel substrate in `0.0..=1.0`
+    /// (`0.0` = pure vowel substrate, `1.0` = full consonant).
+    pub strength: f32,
+    /// Lip rounding/spreading bias in `-1.0..=1.0` applied at oral exit segments `40..44`
+    /// (positive narrows/rounds lips; negative spreads/widens lips).
+    pub lip_protrusion: f32,
+}
+
+/// Returns the anatomically grounded Story (2005) [`ConsonantGesture`] for `phoneme`,
+/// `allophone`, and [`ArticulationPhase`], or `None` for pure vowels, [`Phoneme::Silence`],
+/// [`Phoneme::Breath`], and glottal [`Phoneme::H`].
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub const fn consonant_gesture(
+    phoneme: Phoneme,
+    allophone: Allophone,
+    phase: ArticulationPhase,
+) -> Option<ConsonantGesture> {
+    match phoneme {
+        // Pure vowels, non-speech, and glottal fricative ride directly on the vowel substrate.
+        Phoneme::Silence
+        | Phoneme::Breath
+        | Phoneme::H
+        | Phoneme::Ah
+        | Phoneme::Ae
+        | Phoneme::Ee
+        | Phoneme::Ih
+        | Phoneme::Eh
+        | Phoneme::Uh
+        | Phoneme::Oo
+        | Phoneme::Uu
+        | Phoneme::Oh
+        | Phoneme::Aw
+        | Phoneme::Er
+        | Phoneme::Schwa => None,
+
+        // Bilabials: /p, b, m, w/
+        Phoneme::P | Phoneme::B => Some(match (allophone, phase) {
+            (Allophone::Unreleased, _) => ConsonantGesture {
+                place_norm: 0.988,
+                min_area_cm2: 0.012,
+                width_norm: 0.16,
+                strength: 0.96,
+                lip_protrusion: 0.45,
+            },
+            (_, ArticulationPhase::Burst) => ConsonantGesture {
+                place_norm: 0.98,
+                min_area_cm2: 0.28,
+                width_norm: 0.12,
+                strength: 0.72,
+                lip_protrusion: 0.15,
+            },
+            (_, ArticulationPhase::Aspiration) => ConsonantGesture {
+                place_norm: 0.98,
+                min_area_cm2: 0.52,
+                width_norm: 0.12,
+                strength: 0.35,
+                lip_protrusion: 0.05,
+            },
+            (_, ArticulationPhase::Closure | ArticulationPhase::Normal) => ConsonantGesture {
+                place_norm: 0.988,
+                min_area_cm2: 0.012,
+                width_norm: 0.16,
+                strength: 1.0,
+                lip_protrusion: 0.50,
+            },
+        }),
+        Phoneme::M => Some(ConsonantGesture {
+            place_norm: 0.988,
+            min_area_cm2: 0.014,
+            width_norm: 0.16,
+            strength: 1.0,
+            lip_protrusion: 0.45,
+        }),
+        Phoneme::W => Some(ConsonantGesture {
+            place_norm: 0.96,
+            min_area_cm2: 0.40,
+            width_norm: 0.12,
+            strength: 0.85,
+            lip_protrusion: 0.75,
+        }),
+
+        // Labiodentals: /f, v/
+        Phoneme::F => Some(ConsonantGesture {
+            place_norm: 0.92,
+            min_area_cm2: 0.14,
+            width_norm: 0.09,
+            strength: 0.95,
+            lip_protrusion: -0.10,
+        }),
+        Phoneme::V => Some(ConsonantGesture {
+            place_norm: 0.92,
+            min_area_cm2: 0.18,
+            width_norm: 0.09,
+            strength: 0.90,
+            lip_protrusion: -0.10,
+        }),
+
+        // Dentals: /θ, ð/
+        Phoneme::Th => Some(ConsonantGesture {
+            place_norm: 0.87,
+            min_area_cm2: 0.18,
+            width_norm: 0.09,
+            strength: 0.92,
+            lip_protrusion: -0.05,
+        }),
+        Phoneme::Dh => Some(ConsonantGesture {
+            place_norm: 0.87,
+            min_area_cm2: 0.22,
+            width_norm: 0.09,
+            strength: 0.88,
+            lip_protrusion: -0.05,
+        }),
+
+        // Alveolars: /t, d, n, s, z, l/
+        Phoneme::T | Phoneme::D => Some(match (allophone, phase) {
+            (Allophone::Flapped, _) => ConsonantGesture {
+                place_norm: 0.82,
+                min_area_cm2: 0.12,
+                width_norm: 0.08,
+                strength: 0.65,
+                lip_protrusion: 0.0,
+            },
+            (Allophone::Unreleased, _) => ConsonantGesture {
+                place_norm: 0.82,
+                min_area_cm2: 0.012,
+                width_norm: 0.10,
+                strength: 0.95,
+                lip_protrusion: 0.0,
+            },
+            (Allophone::AffricateStop, ArticulationPhase::Burst) => ConsonantGesture {
+                place_norm: 0.77,
+                min_area_cm2: 0.24,
+                width_norm: 0.10,
+                strength: 0.75,
+                lip_protrusion: 0.25,
+            },
+            (Allophone::AffricateStop, ArticulationPhase::Aspiration) => ConsonantGesture {
+                place_norm: 0.76,
+                min_area_cm2: 0.35,
+                width_norm: 0.10,
+                strength: 0.50,
+                lip_protrusion: 0.25,
+            },
+            (Allophone::AffricateStop, ArticulationPhase::Closure | ArticulationPhase::Normal) => {
+                ConsonantGesture {
+                    place_norm: 0.78,
+                    min_area_cm2: 0.012,
+                    width_norm: 0.10,
+                    strength: 1.0,
+                    lip_protrusion: 0.20,
+                }
+            }
+            (_, ArticulationPhase::Burst) => ConsonantGesture {
+                place_norm: 0.82,
+                min_area_cm2: 0.30,
+                width_norm: 0.09,
+                strength: 0.70,
+                lip_protrusion: 0.0,
+            },
+            (_, ArticulationPhase::Aspiration) => ConsonantGesture {
+                place_norm: 0.82,
+                min_area_cm2: 0.50,
+                width_norm: 0.09,
+                strength: 0.32,
+                lip_protrusion: 0.0,
+            },
+            (_, ArticulationPhase::Closure | ArticulationPhase::Normal) => ConsonantGesture {
+                place_norm: 0.82,
+                min_area_cm2: 0.012,
+                width_norm: 0.10,
+                strength: 1.0,
+                lip_protrusion: 0.0,
+            },
+        }),
+        Phoneme::N => Some(ConsonantGesture {
+            place_norm: 0.82,
+            min_area_cm2: 0.015,
+            width_norm: 0.10,
+            strength: 1.0,
+            lip_protrusion: 0.0,
+        }),
+        Phoneme::S => Some(ConsonantGesture {
+            place_norm: 0.83,
+            min_area_cm2: 0.11,
+            width_norm: 0.07,
+            strength: 0.98,
+            lip_protrusion: -0.15,
+        }),
+        Phoneme::Z => Some(ConsonantGesture {
+            place_norm: 0.83,
+            min_area_cm2: 0.15,
+            width_norm: 0.07,
+            strength: 0.94,
+            lip_protrusion: -0.12,
+        }),
+        Phoneme::L => Some(match allophone {
+            Allophone::DarkL => ConsonantGesture {
+                place_norm: 0.78,
+                min_area_cm2: 0.55,
+                width_norm: 0.13,
+                strength: 0.80,
+                lip_protrusion: 0.15,
+            },
+            _ => ConsonantGesture {
+                place_norm: 0.83,
+                min_area_cm2: 0.45,
+                width_norm: 0.09,
+                strength: 0.88,
+                lip_protrusion: -0.05,
+            },
+        }),
+
+        // Postalveolars & Rhotic: /ʃ, ʒ, ɹ/
+        Phoneme::Sh => Some(match allophone {
+            Allophone::AffricateFric => ConsonantGesture {
+                place_norm: 0.74,
+                min_area_cm2: 0.15,
+                width_norm: 0.09,
+                strength: 0.98,
+                lip_protrusion: 0.38,
+            },
+            _ => ConsonantGesture {
+                place_norm: 0.74,
+                min_area_cm2: 0.16,
+                width_norm: 0.10,
+                strength: 0.95,
+                lip_protrusion: 0.35,
+            },
+        }),
+        Phoneme::Zh => Some(match allophone {
+            Allophone::AffricateFric => ConsonantGesture {
+                place_norm: 0.74,
+                min_area_cm2: 0.18,
+                width_norm: 0.09,
+                strength: 0.94,
+                lip_protrusion: 0.35,
+            },
+            _ => ConsonantGesture {
+                place_norm: 0.74,
+                min_area_cm2: 0.19,
+                width_norm: 0.10,
+                strength: 0.90,
+                lip_protrusion: 0.32,
+            },
+        }),
+        Phoneme::R => Some(ConsonantGesture {
+            place_norm: 0.66,
+            min_area_cm2: 0.48,
+            width_norm: 0.14,
+            strength: 0.82,
+            lip_protrusion: 0.30,
+        }),
+
+        // Palatal: /j/
+        Phoneme::Y => Some(ConsonantGesture {
+            place_norm: 0.62,
+            min_area_cm2: 0.42,
+            width_norm: 0.12,
+            strength: 0.85,
+            lip_protrusion: -0.20,
+        }),
+
+        // Velars: /k, ɡ, ŋ/
+        Phoneme::K | Phoneme::G => Some(match (allophone, phase) {
+            (Allophone::Unreleased, _) => ConsonantGesture {
+                place_norm: 0.54,
+                min_area_cm2: 0.014,
+                width_norm: 0.13,
+                strength: 0.95,
+                lip_protrusion: 0.0,
+            },
+            (_, ArticulationPhase::Burst) => ConsonantGesture {
+                place_norm: 0.54,
+                min_area_cm2: 0.32,
+                width_norm: 0.13,
+                strength: 0.70,
+                lip_protrusion: 0.0,
+            },
+            (_, ArticulationPhase::Aspiration) => ConsonantGesture {
+                place_norm: 0.54,
+                min_area_cm2: 0.55,
+                width_norm: 0.13,
+                strength: 0.32,
+                lip_protrusion: 0.0,
+            },
+            (_, ArticulationPhase::Closure | ArticulationPhase::Normal) => ConsonantGesture {
+                place_norm: 0.54,
+                min_area_cm2: 0.014,
+                width_norm: 0.13,
+                strength: 1.0,
+                lip_protrusion: 0.0,
+            },
+        }),
+        Phoneme::Ng => Some(ConsonantGesture {
+            place_norm: 0.54,
+            min_area_cm2: 0.25,
+            width_norm: 0.13,
+            strength: 0.95,
+            lip_protrusion: 0.0,
+        }),
+    }
+}
+
+/// Applies Story's (JASA 2005) multiplicative consonantal perturbation function `c(x)` onto
+/// an underlying 44-segment `vowel_areas` substrate, writing the coarticulated cross-sectional
+/// area function (cm²) into `out`.
+///
+/// When `gesture.strength <= 0.0`, `out` receives an exact copy of `vowel_areas`.
+pub fn superimpose_consonant_on_vowel(
+    vowel_areas: &[f32; DEFAULT_TRACT_SEGMENTS],
+    gesture: ConsonantGesture,
+    out: &mut [f32; DEFAULT_TRACT_SEGMENTS],
+) {
+    let s = if gesture.strength.is_finite() {
+        gesture.strength.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if s <= 0.0 {
+        *out = *vowel_areas;
+        return;
+    }
+
+    let place_norm = if gesture.place_norm.is_finite() {
+        gesture.place_norm.clamp(0.0, 1.0)
+    } else {
+        0.80
+    };
+    let width = if gesture.width_norm.is_finite() {
+        gesture.width_norm.clamp(0.02, 0.50)
+    } else {
+        0.10
+    };
+    let min_area = if gesture.min_area_cm2.is_finite() {
+        gesture.min_area_cm2.clamp(0.01, 14.0)
+    } else {
+        0.05
+    };
+    let lip_p = if gesture.lip_protrusion.is_finite() {
+        gesture.lip_protrusion.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let inv_last = 1.0 / ((DEFAULT_TRACT_SEGMENTS - 1) as f32);
+
+    for i in 0..DEFAULT_TRACT_SEGMENTS {
+        let x = (i as f32) * inv_last;
+        let g = (-LN_16 * ((x - place_norm) / width).powi(2)).exp();
+        let raw_v = if vowel_areas[i].is_finite() {
+            vowel_areas[i]
+        } else {
+            NEUTRAL_AREA_CM2
+        };
+        let a_v = raw_v.max(0.05);
+        let ratio = (min_area / a_v).clamp(0.005, 1.0);
+        let c_x = 1.0 - s * (1.0 - ratio) * g;
+        let mut area = a_v * c_x;
+
+        // Gentle lip rounding/spreading near oral exit segments 40..44.
+        if i >= 40 && lip_p != 0.0 {
+            let lip_w = ((i - 39) as f32) * 0.25;
+            area *= (-0.55 * lip_p * s * lip_w).exp();
+        }
+
+        out[i] = area.clamp(0.01, 14.0);
+    }
+}
+
+/// Continuous underlying 44-segment vowel-tract river (Story 2005) interpolating smoothly in
+/// **log-area space** between consecutive vowels so superimposed consonants ride organically
+/// over the moving vocalic stream without staircasing.
+#[derive(Debug, Clone)]
+pub struct VowelSubstrate {
+    log_areas: [f32; DEFAULT_TRACT_SEGMENTS],
+    areas: [f32; DEFAULT_TRACT_SEGMENTS],
+}
+
+impl Default for VowelSubstrate {
+    fn default() -> Self {
+        Self::new(AREA_SCHWA)
+    }
+}
+
+impl VowelSubstrate {
+    /// Creates a new [`VowelSubstrate`] initialized at `neutral` cross-sectional areas (cm²).
+    #[must_use]
+    pub fn new(neutral: [f32; DEFAULT_TRACT_SEGMENTS]) -> Self {
+        let mut log_areas = [0.0_f32; DEFAULT_TRACT_SEGMENTS];
+        let mut areas = [NEUTRAL_AREA_CM2; DEFAULT_TRACT_SEGMENTS];
+        for i in 0..DEFAULT_TRACT_SEGMENTS {
+            let safe = if neutral[i].is_finite() {
+                neutral[i].clamp(0.05, 14.0)
+            } else {
+                NEUTRAL_AREA_CM2
+            };
+            areas[i] = safe;
+            log_areas[i] = safe.ln();
+        }
+        Self { log_areas, areas }
+    }
+
+    /// Immediately snaps the vowel substrate to `areas` (cm²) in log-area space.
+    pub fn reset(&mut self, areas: [f32; DEFAULT_TRACT_SEGMENTS]) {
+        for i in 0..DEFAULT_TRACT_SEGMENTS {
+            let safe = if areas[i].is_finite() {
+                areas[i].clamp(0.05, 14.0)
+            } else {
+                NEUTRAL_AREA_CM2
+            };
+            self.areas[i] = safe;
+            self.log_areas[i] = safe.ln();
+        }
+    }
+
+    /// Smoothly relaxes the vowel substrate toward `target_vowel` in log-area space over
+    /// timestep `dt` (seconds) with exponential corner rate `rate_hz` (Hz).
+    pub fn step_toward_vowel(
+        &mut self,
+        target_vowel: &[f32; DEFAULT_TRACT_SEGMENTS],
+        rate_hz: f32,
+        dt: f32,
+    ) {
+        let dt_safe = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        if dt_safe <= 0.0 {
+            return;
+        }
+        let rate_safe = if rate_hz.is_finite() {
+            rate_hz.clamp(0.1, 200.0)
+        } else {
+            8.0
+        };
+        let alpha = (1.0 - (-TAU * rate_safe * dt_safe).exp()).clamp(0.0, 1.0);
+
+        for i in 0..DEFAULT_TRACT_SEGMENTS {
+            let raw = target_vowel[i];
+            if raw.is_finite() {
+                let target_log = raw.clamp(0.05, 14.0).ln();
+                self.log_areas[i] += (target_log - self.log_areas[i]) * alpha;
+                self.areas[i] = self.log_areas[i].exp().clamp(0.05, 14.0);
+            }
+        }
+    }
+
+    /// Returns the current smooth underlying vowel-substrate cross-sectional areas (cm²).
+    #[must_use]
+    pub const fn current(&self) -> &[f32; DEFAULT_TRACT_SEGMENTS] {
+        &self.areas
+    }
+
+    /// Superimposes an optional [`ConsonantGesture`] scaled by `consonant_blend` (`0.0..=1.0`)
+    /// onto the current vowel substrate, writing the combined 44-segment areas into `out`.
+    pub fn blend_consonant(
+        &self,
+        gesture: Option<ConsonantGesture>,
+        consonant_blend: f32,
+        out: &mut [f32; DEFAULT_TRACT_SEGMENTS],
+    ) {
+        let blend = if consonant_blend.is_finite() {
+            consonant_blend.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        match gesture {
+            Some(mut g) if blend > 0.0 => {
+                let base_s = if g.strength.is_finite() {
+                    g.strength.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                g.strength = (base_s * blend).clamp(0.0, 1.0);
+                superimpose_consonant_on_vowel(&self.areas, g, out);
+            }
+            _ => {
+                *out = self.areas;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1162,5 +1681,175 @@ mod tests {
         let mut a_eig = [0.0_f32; MRI_SEGMENTS];
         resample_mri_area_with_anatomy(Phoneme::Ah, &eig_anat, false, &mut a_eig);
         assert!(a_eig.iter().all(|&v| v.is_finite() && v >= MIN_VOWEL_AREA_CM2));
+    }
+
+    #[test]
+    fn story_consonant_zero_strength_preserves_vowel_exact() {
+        let vowel = mri_area_table(Phoneme::Ee);
+        let gesture = ConsonantGesture {
+            place_norm: 0.82,
+            min_area_cm2: 0.012,
+            width_norm: 0.10,
+            strength: 0.0,
+            lip_protrusion: 0.65,
+        };
+        let mut out = [0.0_f32; DEFAULT_TRACT_SEGMENTS];
+        superimpose_consonant_on_vowel(vowel, gesture, &mut out);
+        for i in 0..DEFAULT_TRACT_SEGMENTS {
+            assert_eq!(
+                out[i].to_bits(),
+                vowel[i].to_bits(),
+                "zero-strength gesture altered segment {i}: {} vs {}",
+                out[i],
+                vowel[i]
+            );
+        }
+    }
+
+    #[test]
+    fn story_bilabial_superposition_preserves_vowel_coarticulation() {
+        let p_closure =
+            consonant_gesture(Phoneme::P, Allophone::Default, ArticulationPhase::Closure)
+                .expect("/p/ closure must produce a consonant gesture");
+        let vowel_ee = mri_area_table(Phoneme::Ee);
+        let vowel_ah = mri_area_table(Phoneme::Ah);
+
+        let mut p_on_ee = [0.0_f32; DEFAULT_TRACT_SEGMENTS];
+        let mut p_on_ah = [0.0_f32; DEFAULT_TRACT_SEGMENTS];
+        superimpose_consonant_on_vowel(vowel_ee, p_closure, &mut p_on_ee);
+        superimpose_consonant_on_vowel(vowel_ah, p_closure, &mut p_on_ah);
+
+        // Both /p/ on /i/ and /p/ on /a/ seal the lips cleanly (< 0.1 cm² on segments 42..44).
+        for seg in 42..DEFAULT_TRACT_SEGMENTS {
+            assert!(
+                p_on_ee[seg] < 0.1,
+                "/p/ on /i/ failed to seal lip seg {seg}: {}",
+                p_on_ee[seg]
+            );
+            assert!(
+                p_on_ah[seg] < 0.1,
+                "/p/ on /a/ failed to seal lip seg {seg}: {}",
+                p_on_ah[seg]
+            );
+        }
+
+        // Underlying pharyngeal (seg 12) and palatal (seg 30) vowel body stays distinctly /i/ vs /a/.
+        assert!(
+            (p_on_ee[12] - vowel_ee[12]).abs() < 1e-3 && (p_on_ah[12] - vowel_ah[12]).abs() < 1e-3,
+            "pharynx distorted during bilabial closure"
+        );
+        assert!(
+            p_on_ee[12] > p_on_ah[12] * 4.0,
+            "expected /i/ pharynx ({}) much wider than /a/ pharynx ({})",
+            p_on_ee[12],
+            p_on_ah[12]
+        );
+        assert!(
+            p_on_ah[30] > p_on_ee[30] * 10.0,
+            "expected /a/ mid-oral ({}) much wider than /i/ palatal constriction ({})",
+            p_on_ah[30],
+            p_on_ee[30]
+        );
+    }
+
+    #[test]
+    fn consonant_gesture_covers_all_phonemes_allophones_and_phases() {
+        for &ph in &ALL_PHONEMES {
+            let g = consonant_gesture(ph, Allophone::Default, ArticulationPhase::Normal);
+            if ph.is_vowel() || matches!(ph, Phoneme::Silence | Phoneme::Breath | Phoneme::H) {
+                assert!(g.is_none(), "expected None for {ph:?}, got {g:?}");
+            } else {
+                let g = g.unwrap_or_else(|| panic!("expected Some(ConsonantGesture) for {ph:?}"));
+                assert!(g.place_norm.is_finite() && (0.0..=1.0).contains(&g.place_norm));
+                assert!(g.min_area_cm2.is_finite() && (0.01..=1.0).contains(&g.min_area_cm2));
+                assert!(g.width_norm.is_finite() && (0.05..=0.20).contains(&g.width_norm));
+                assert!(g.strength.is_finite() && (0.0..=1.0).contains(&g.strength));
+                assert!(g.lip_protrusion.is_finite() && (-1.0..=1.0).contains(&g.lip_protrusion));
+            }
+        }
+
+        // Plosive release widens monotonically: Closure < Burst < Aspiration.
+        let p_close =
+            consonant_gesture(Phoneme::P, Allophone::Default, ArticulationPhase::Closure).unwrap();
+        let p_burst =
+            consonant_gesture(Phoneme::P, Allophone::Default, ArticulationPhase::Burst).unwrap();
+        let p_asp =
+            consonant_gesture(Phoneme::P, Allophone::Default, ArticulationPhase::Aspiration)
+                .unwrap();
+        assert!(p_close.min_area_cm2 < p_burst.min_area_cm2);
+        assert!(p_burst.min_area_cm2 < p_asp.min_area_cm2);
+        assert!(p_close.strength > p_burst.strength && p_burst.strength > p_asp.strength);
+
+        // Flapped /t/ is softer and wider than canonical closure.
+        let t_close =
+            consonant_gesture(Phoneme::T, Allophone::Default, ArticulationPhase::Closure).unwrap();
+        let t_flap =
+            consonant_gesture(Phoneme::T, Allophone::Flapped, ArticulationPhase::Closure).unwrap();
+        assert!(t_flap.strength < t_close.strength && t_flap.min_area_cm2 > t_close.min_area_cm2);
+
+        // Dark /l/ retracts place slightly posteriorly compared to light /l/.
+        let l_light =
+            consonant_gesture(Phoneme::L, Allophone::Default, ArticulationPhase::Normal).unwrap();
+        let l_dark =
+            consonant_gesture(Phoneme::L, Allophone::DarkL, ArticulationPhase::Normal).unwrap();
+        assert!(l_dark.place_norm < l_light.place_norm);
+    }
+
+    #[test]
+    fn vowel_substrate_transitions_smoothly_in_log_area_and_blends_consonant() {
+        let ah = *mri_area_table(Phoneme::Ah);
+        let ee = *mri_area_table(Phoneme::Ee);
+        let mut substrate = VowelSubstrate::new(ah);
+
+        // Monotonic log-area glide from /a/ toward /i/ with zero NaN/Inf.
+        let mut prev_log_err: Vec<f32> = (0..DEFAULT_TRACT_SEGMENTS)
+            .map(|i| (substrate.current()[i].ln() - ee[i].ln()).abs())
+            .collect();
+        for _ in 0..120 {
+            substrate.step_toward_vowel(&ee, 6.0, 0.005);
+            for (i, err) in prev_log_err.iter_mut().enumerate() {
+                let a = substrate.current()[i];
+                assert!(a.is_finite() && (0.05..=14.0).contains(&a));
+                let new_err = (a.ln() - ee[i].ln()).abs();
+                assert!(
+                    new_err <= *err + 1e-5,
+                    "non-monotonic substrate step at seg {i}: {new_err} > {err}"
+                );
+                *err = new_err;
+            }
+        }
+        // Should have converged tightly to /i/ after 0.6 s at 6 Hz.
+        for (i, &target) in ee.iter().enumerate() {
+            assert!(
+                (substrate.current()[i] - target).abs() < 1e-3,
+                "substrate did not converge at seg {i}"
+            );
+        }
+
+        // Blending a consonant at 0.0 returns exact substrate; at 1.0 seals the constriction.
+        let k_gesture =
+            consonant_gesture(Phoneme::K, Allophone::Default, ArticulationPhase::Closure);
+        let mut out_zero = [0.0_f32; DEFAULT_TRACT_SEGMENTS];
+        let mut out_full = [0.0_f32; DEFAULT_TRACT_SEGMENTS];
+        substrate.blend_consonant(k_gesture, 0.0, &mut out_zero);
+        substrate.blend_consonant(k_gesture, 1.0, &mut out_full);
+        for i in 0..DEFAULT_TRACT_SEGMENTS {
+            assert_eq!(out_zero[i].to_bits(), substrate.current()[i].to_bits());
+            assert!(out_full[i].is_finite() && out_full[i] >= 0.01);
+        }
+        // Velar place (~0.54 -> seg 23) is tightly constricted under full /k/.
+        assert!(
+            out_full[23] < 0.05,
+            "expected velar seal at seg 23, got {}",
+            out_full[23]
+        );
+
+        // Reset restores cleanly even after non-finite step inputs.
+        substrate.step_toward_vowel(&[f32::NAN; DEFAULT_TRACT_SEGMENTS], f32::INFINITY, f32::NAN);
+        assert!(substrate.current().iter().all(|a| a.is_finite() && *a > 0.0));
+        substrate.reset(ah);
+        for (i, &expected) in ah.iter().enumerate() {
+            assert!((substrate.current()[i] - expected).abs() < 1e-5);
+        }
     }
 }

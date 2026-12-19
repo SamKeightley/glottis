@@ -561,6 +561,98 @@
       background: rgba(56, 189, 248, 0.1);
     }
 
+    .select-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px 12px;
+    }
+
+    .select-field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .select-field label {
+      font-size: 0.76rem;
+      color: #cbd5e1;
+      font-weight: 550;
+    }
+
+    .studio-select {
+      width: 100%;
+      background: var(--panel-elev);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      color: var(--text);
+      font-size: 0.78rem;
+      font-weight: 550;
+      padding: 7px 9px;
+      outline: none;
+      cursor: pointer;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    .studio-select:hover {
+      border-color: var(--accent-2);
+    }
+
+    .studio-select:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.16);
+    }
+
+    .studio-select option {
+      background: #121826;
+      color: #e6edf7;
+    }
+
+    .binaural-toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 8px 11px;
+      border-radius: 10px;
+      background: var(--panel-elev);
+      border: 1px solid var(--border);
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+
+    .binaural-toggle-row.active {
+      border-color: rgba(56, 189, 248, 0.55);
+      background: rgba(56, 189, 248, 0.10);
+    }
+
+    .binaural-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: var(--text);
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .binaural-toggle input[type="checkbox"] {
+      width: 15px;
+      height: 15px;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+
+    .binaural-badge {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.70rem;
+      color: var(--accent);
+      background: rgba(56, 189, 248, 0.10);
+      border: 1px solid rgba(56, 189, 248, 0.25);
+      border-radius: 999px;
+      padding: 2px 8px;
+    }
+
     .clone-row {
       display: flex;
       flex-direction: column;
@@ -932,6 +1024,89 @@
           </div>
         </div>
 
+        <div class="section-divider"></div>
+
+        <div class="card-header">
+          <span class="card-title">Biometrics, Metamaterials, Accents &amp; 3D Binaural</span>
+          <button class="btn-reset-mini" id="resetBioBtn" type="button" title="Reset material, accent, biometrics, self-voice, and 3D binaural to neutral defaults">Reset</button>
+        </div>
+
+        <div class="select-grid">
+          <div class="select-field">
+            <label for="selMaterial">Wall Material</label>
+            <select class="studio-select" id="selMaterial">
+              <option value="mucosa" selected>Living Mucosa</option>
+              <option value="cello">Spruce Cello</option>
+              <option value="brass">Brass Horn</option>
+              <option value="stone">Wet Stone</option>
+              <option value="glass">Crystal Glass</option>
+              <option value="chitin">Insect Chitin</option>
+            </select>
+          </div>
+          <div class="select-field">
+            <label for="selAccent">Articulatory Accent</label>
+            <select class="studio-select" id="selAccent">
+              <option value="neutral" selected>Neutral</option>
+              <option value="american">General American</option>
+              <option value="rp">Received Pronunciation</option>
+              <option value="slavic">Dark Slavic</option>
+              <option value="twang">Nasal Twang</option>
+              <option value="french">Crisp French</option>
+              <option value="tough">Gritted Tough</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="mini-controls-grid">
+          <div class="slider-row">
+            <div class="slider-label"><span>Sinus Congestion</span><span class="slider-val" id="valCongestion">0.00</span></div>
+            <input type="range" id="slCongestion" min="0.00" max="1.00" step="0.01" value="0.00" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label"><span>Jaw Clench</span><span class="slider-val" id="valClench">0.00</span></div>
+            <input type="range" id="slClench" min="0.00" max="1.00" step="0.01" value="0.00" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label"><span>Hydration</span><span class="slider-val" id="valHydration">0.80</span></div>
+            <input type="range" id="slHydration" min="0.00" max="1.00" step="0.01" value="0.80" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label"><span>Heart Rate BPM</span><span class="slider-val" id="valBpm">72 BPM</span></div>
+            <input type="range" id="slBpm" min="50" max="190" step="1" value="72" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label"><span>Adrenaline</span><span class="slider-val" id="valAdrenaline">0.00</span></div>
+            <input type="range" id="slAdrenaline" min="0.00" max="1.00" step="0.01" value="0.00" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label"><span>Cranial Self-Voice</span><span class="slider-val" id="valSelfVoice">0.00</span></div>
+            <input type="range" id="slSelfVoice" min="0.00" max="1.00" step="0.01" value="0.00" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label"><span>Binaural Azimuth</span><span class="slider-val" id="valAzimuth">0°</span></div>
+            <input type="range" id="slAzimuth" min="-180" max="180" step="1" value="0" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label"><span>Binaural Elevation</span><span class="slider-val" id="valElevation">0°</span></div>
+            <input type="range" id="slElevation" min="-90" max="90" step="1" value="0" />
+          </div>
+        </div>
+
+        <div class="binaural-toggle-row" id="binauralToggleRow">
+          <label class="binaural-toggle" for="chkBinaural">
+            <input type="checkbox" id="chkBinaural" />
+            <span>Stereo 3D Binaural</span>
+          </label>
+          <span class="binaural-badge" id="binauralBadge">Mono · JS DSP</span>
+        </div>
+
         <div class="metrics">
           <div class="metric-box">
             <div class="k">Segments</div>
@@ -1067,14 +1242,35 @@
         trimix: { name: "Trimix",    soundSpeedCmS: 58000.0, density: 0.00052,  glowRgb: [52, 211, 153] }
       };
 
+      // --- Acoustic wall metamaterials (mirrors glottis-core/src/profile.rs::WallMaterial) ---
+      const WALL_MATERIALS = {
+        mucosa: { name: "Living Mucosa", dampScale: 1.00, resHz: 185.0,  resQ: 1.5, resDb: 0.0,  color: null },
+        cello:  { name: "Spruce Cello",  dampScale: 0.65, resHz: 260.0,  resQ: 3.4, resDb: 6.5,  color: "#f59e0b" },
+        brass:  { name: "Brass Horn",    dampScale: 0.40, resHz: 880.0,  resQ: 4.5, resDb: 8.5,  color: "#facc15" },
+        stone:  { name: "Wet Stone",     dampScale: 0.52, resHz: 145.0,  resQ: 3.6, resDb: 7.0,  color: "#94a3b8" },
+        glass:  { name: "Crystal Glass", dampScale: 0.32, resHz: 1450.0, resQ: 6.8, resDb: 9.5,  color: "#67e8f9" },
+        chitin: { name: "Insect Chitin", dampScale: 0.78, resHz: 640.0,  resQ: 4.2, resDb: 6.0,  color: "#a3e635" }
+      };
+
+      // --- Biomechanical Articulatory Setting accents (mirrors glottis-core/src/biometrics.rs) ---
+      const ACCENTS = {
+        neutral:  { name: "Neutral",                tongueBacking:  0.00, lipRounding:  0.00, nasalBias:  0.00, jawBias:  0.00, larynxBias:  0.00 },
+        american: { name: "General American",       tongueBacking:  0.12, lipRounding:  0.05, nasalBias:  0.06, jawBias:  0.22, larynxBias: -0.05 },
+        rp:       { name: "Received Pronunciation", tongueBacking: -0.18, lipRounding: -0.18, nasalBias: -0.08, jawBias: -0.12, larynxBias:  0.12 },
+        slavic:   { name: "Dark Slavic",            tongueBacking:  0.72, lipRounding:  0.22, nasalBias: -0.05, jawBias: -0.18, larynxBias: -0.50 },
+        twang:    { name: "Nasal Twang",            tongueBacking: -0.35, lipRounding: -0.45, nasalBias:  0.36, jawBias:  0.15, larynxBias:  0.42 },
+        french:   { name: "Crisp French",           tongueBacking: -0.58, lipRounding:  0.62, nasalBias:  0.18, jawBias: -0.08, larynxBias:  0.15 },
+        tough:    { name: "Gritted Tough",          tongueBacking:  0.38, lipRounding: -0.25, nasalBias: -0.10, jawBias: -0.78, larynxBias: -0.45 }
+      };
+
       // --- Cardinal vowel & nasal targets ---
       const VOWELS = {
-        a: { tonguePos: 0.34, tongueDiam: 0.95, lipOpen: 2.55, velum: 0.00 },
-        e: { tonguePos: 0.62, tongueDiam: 1.35, lipOpen: 2.05, velum: 0.00 },
-        i: { tonguePos: 0.74, tongueDiam: 0.62, lipOpen: 1.65, velum: 0.00 },
-        o: { tonguePos: 0.42, tongueDiam: 1.10, lipOpen: 0.92, velum: 0.00 },
-        u: { tonguePos: 0.50, tongueDiam: 0.78, lipOpen: 0.62, velum: 0.00 },
-        m: { tonguePos: 0.46, tongueDiam: 1.95, lipOpen: 0.04, velum: 0.92 }
+        a: { tonguePos: 0.34, tongueDiam: 0.95, lipOpen: 2.55, velum: 0.00, phoneme: "ah" },
+        e: { tonguePos: 0.62, tongueDiam: 1.35, lipOpen: 2.05, velum: 0.00, phoneme: "eh" },
+        i: { tonguePos: 0.74, tongueDiam: 0.62, lipOpen: 1.65, velum: 0.00, phoneme: "ee" },
+        o: { tonguePos: 0.42, tongueDiam: 1.10, lipOpen: 0.92, velum: 0.00, phoneme: "oh" },
+        u: { tonguePos: 0.50, tongueDiam: 0.78, lipOpen: 0.62, velum: 0.00, phoneme: "oo" },
+        m: { tonguePos: 0.46, tongueDiam: 1.95, lipOpen: 0.04, velum: 0.92, phoneme: "m" }
       };
 
       // --- Target & spring-smoothed state ---
@@ -1100,7 +1296,19 @@
         syrinxRatio: 0.0,
         gasKey: "air",
         gasSpeedCmS: 35000.0,
-        gasDensity: 0.00114
+        gasDensity: 0.00114,
+        materialKey: "mucosa",
+        accentKey: "neutral",
+        congestion: 0.0,
+        clench: 0.0,
+        hydration: 0.80,
+        bpm: 72.0,
+        adrenaline: 0.0,
+        selfVoice: 0.0,
+        azimuth: 0.0,
+        elevation: 0.0,
+        binauralEnabled: false,
+        activePhoneme: "ah"
       };
 
       const springs = {
@@ -1128,7 +1336,15 @@
         gravel: new ArticulatorSpring(targets.gravel),
         syrinxRatio: new ArticulatorSpring(targets.syrinxRatio),
         gasSpeedCmS: new ArticulatorSpring(targets.gasSpeedCmS),
-        gasDensity: new ArticulatorSpring(targets.gasDensity)
+        gasDensity: new ArticulatorSpring(targets.gasDensity),
+        congestion: new ArticulatorSpring(targets.congestion),
+        clench: new ArticulatorSpring(targets.clench),
+        hydration: new ArticulatorSpring(targets.hydration),
+        bpm: new ArticulatorSpring(targets.bpm),
+        adrenaline: new ArticulatorSpring(targets.adrenaline),
+        selfVoice: new ArticulatorSpring(targets.selfVoice),
+        azimuth: new ArticulatorSpring(targets.azimuth),
+        elevation: new ArticulatorSpring(targets.elevation)
       };
 
       // --- 1D Branched Kelly-Lochbaum Waveguide Engine ---
@@ -1182,6 +1398,26 @@
           b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0,
           z1: 0.0, z2: 0.0, cachedDb: -99.0, cachedSr: 0.0
         },
+        wallRes: {
+          b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0,
+          z1: 0.0, z2: 0.0, cachedHz: 0.0, cachedQ: 0.0, cachedDb: -99.0, cachedSr: 0.0
+        },
+        boneMandible: {
+          b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0,
+          z1: 0.0, z2: 0.0, cachedHz: 0.0, cachedQ: 0.0, cachedDb: -99.0, cachedSr: 0.0
+        },
+        boneCranial: {
+          b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0,
+          z1: 0.0, z2: 0.0, cachedHz: 0.0, cachedQ: 0.0, cachedDb: -99.0, cachedSr: 0.0
+        },
+        boneLp: 0.0,
+        bioTimeS: 0.0,
+        cachedCongestion: -1.0,
+        itdLeftBuf: new Float32Array(256),
+        itdRightBuf: new Float32Array(256),
+        itdWriteIdx: 0,
+        leftShadowLp: 0.0,
+        rightShadowLp: 0.0,
         dcX: 0.0,
         dcY: 0.0,
         pinkB0: 0.0,
@@ -1194,23 +1430,99 @@
         scopeIdx: 0
       };
 
-      function updateNasalGeometry(nasalLen) {
+      function updateNasalGeometry(nasalLen, congestion = 0.0) {
         const nM1 = Math.max(1, nasalLen - 1);
+        const cong = Math.max(0.0, Math.min(1.0, congestion));
         for (let i = 0; i < nasalLen; i++) {
           const x = i / nM1;
           let a;
           if (x < 0.25) a = 1.2 + x * 3.2;
           else if (x < 0.75) a = 2.0;
           else a = 2.0 - (x - 0.75) * 4.4;
-          waveguide.nasalAreas[i] = Math.max(0.45, a);
+          a = Math.max(0.45, a);
+          if (cong > 0.001) {
+            const dist = (x - 0.65) / 0.32;
+            const bell = Math.exp(-1.6 * dist * dist);
+            const swelling = Math.max(0.0, Math.min(1.0, 0.42 + 0.58 * bell));
+            const scale = Math.max(0.08, 1.0 - cong * 0.92 * swelling);
+            a = Math.max(0.03, a * scale);
+          }
+          waveguide.nasalAreas[i] = a;
         }
         for (let ns = 0; ns < nasalLen - 1; ns++) {
           const aL = waveguide.nasalAreas[ns];
           const aR = waveguide.nasalAreas[ns + 1];
           waveguide.nasalRefl[ns] = (aL - aR) / (aL + aR);
         }
+        waveguide.cachedCongestion = cong;
       }
-      updateNasalGeometry(waveguide.nasalLen);
+      updateNasalGeometry(waveguide.nasalLen, 0.0);
+
+      function configurePeakingEq(flt, centerHz, q, gainDb, sr) {
+        const fc = Math.max(30.0, Math.min(sr * 0.44, centerHz));
+        const qSafe = Math.max(0.3, Math.min(18.0, q));
+        const db = Math.max(-18.0, Math.min(18.0, gainDb));
+        if (
+          Math.abs(flt.cachedHz - fc) < 0.5 &&
+          Math.abs(flt.cachedQ - qSafe) < 0.02 &&
+          Math.abs(flt.cachedDb - db) < 0.05 &&
+          Math.abs(flt.cachedSr - sr) < 1.0
+        ) {
+          return;
+        }
+        if (Math.abs(db) < 0.02) {
+          flt.b0 = 1.0; flt.b1 = 0.0; flt.b2 = 0.0; flt.a1 = 0.0; flt.a2 = 0.0;
+        } else {
+          const amp = Math.pow(10.0, db / 40.0);
+          const w0 = (2.0 * Math.PI * fc) / Math.max(8000.0, sr);
+          const sinW = Math.sin(w0);
+          const cosW = Math.cos(w0);
+          const alpha = sinW / (2.0 * qSafe);
+          const invA0 = 1.0 / (1.0 + alpha / amp);
+          flt.b0 = (1.0 + alpha * amp) * invA0;
+          flt.b1 = (-2.0 * cosW) * invA0;
+          flt.b2 = (1.0 - alpha * amp) * invA0;
+          flt.a1 = (-2.0 * cosW) * invA0;
+          flt.a2 = (1.0 - alpha / amp) * invA0;
+        }
+        flt.cachedHz = fc;
+        flt.cachedQ = qSafe;
+        flt.cachedDb = db;
+        flt.cachedSr = sr;
+      }
+
+      function processBiquad(flt, x) {
+        const y = flt.b0 * x + flt.z1;
+        flt.z1 = flt.b1 * x - flt.a1 * y + flt.z2;
+        flt.z2 = flt.b2 * x - flt.a2 * y;
+        return y;
+      }
+
+      function delayReadWrite(buf, writeIdx, input, delaySamples) {
+        buf[writeIdx] = input;
+        const d = Math.max(0.0, Math.min(250.0, delaySamples));
+        const i0 = Math.floor(d);
+        const frac = d - i0;
+        const idx0 = (writeIdx - i0) & 255;
+        const idx1 = (writeIdx - i0 - 1) & 255;
+        return buf[idx0] * (1.0 - frac) + buf[idx1] * frac;
+      }
+
+      // Windkessel cardiac pulse + 6-9 Hz adrenaline modulation (mirrors glottis-core/src/biometrics.rs)
+      function evalCardiacBiometrics(timeS, bpm, adrenaline) {
+        const hz = Math.max(50.0, Math.min(190.0, bpm)) / 60.0;
+        const phase = (timeS * hz) % 1.0;
+        const sys = (phase - 0.14) / 0.095;
+        const dia = (phase - 0.42) / 0.16;
+        const pulse = Math.max(-0.5, Math.min(1.0, Math.exp(-0.5 * sys * sys) + 0.32 * Math.exp(-0.5 * dia * dia) - 0.36));
+        const hrDrive = Math.max(0.0, Math.min(1.0, (bpm - 72.0) / 118.0));
+        const pulseGain = 0.15 + 0.85 * hrDrive + 0.35 * adrenaline;
+        const adrWave = Math.sin(2.0 * Math.PI * 7.5 * timeS + 1.1 * Math.sin(2.0 * Math.PI * 0.7 * timeS));
+        return {
+          f0Ratio: Math.max(0.85, Math.min(1.25, 1.0 + 0.07 * adrenaline + 0.009 * pulseGain * pulse + 0.022 * adrenaline * adrWave)),
+          ampRatio: Math.max(0.75, Math.min(1.30, 1.0 + 0.08 * adrenaline + 0.032 * pulseGain * pulse + 0.045 * adrenaline * adrWave))
+        };
+      }
 
       function configureProximityShelf(shelf, gainDb, sr) {
         const db = Math.max(0.0, Math.min(10.5, gainDb));
@@ -1367,6 +1679,43 @@
             d = d * (1.0 - blendP) + 0.68 * blendP;
           }
 
+          // Biomechanical Articulatory Setting accent posture + mandibular jaw clench
+          const accent = rig && rig.accent ? rig.accent : null;
+          if (accent) {
+            const openMask = Math.max(0.0, Math.min(1.0, (d - 0.25) / 0.55));
+            if (Math.abs(accent.tongueBacking) > 0.001) {
+              const distB = Math.abs(x - 0.33) / 0.21;
+              const distF = Math.abs(x - 0.71) / 0.18;
+              const wB = distB < 1.0 ? 0.5 * (1.0 + Math.cos(Math.PI * distB)) : 0.0;
+              const wF = distF < 1.0 ? 0.5 * (1.0 + Math.cos(Math.PI * distF)) : 0.0;
+              d *= Math.exp((-0.21 * wB + 0.16 * wF) * accent.tongueBacking * openMask);
+            }
+            if (Math.abs(accent.larynxBias) > 0.001 && x < 0.42) {
+              const taper = 1.0 - x / 0.42;
+              d *= Math.exp(-0.14 * accent.larynxBias * taper * taper * openMask);
+            }
+            if (Math.abs(accent.jawBias) > 0.001) {
+              const distJ = Math.abs(x - 0.76) / 0.24;
+              if (distJ < 1.0) {
+                const wJ = 0.5 * (1.0 + Math.cos(Math.PI * distJ));
+                d *= Math.exp(0.21 * accent.jawBias * wJ * openMask);
+              }
+            }
+            if (Math.abs(accent.lipRounding) > 0.001 && x > 0.80) {
+              const lT = (x - 0.80) / 0.20;
+              const lW = lT * lT * (3.0 - 2.0 * lT);
+              d *= Math.exp(-0.26 * accent.lipRounding * lW * openMask);
+            }
+          }
+          const jawClench = rig ? Math.max(0.0, Math.min(1.0, rig.clench || 0.0)) : 0.0;
+          if (jawClench > 0.001 && x > 0.54 && x < 0.98) {
+            const openMask = Math.max(0.0, Math.min(1.0, (d - 0.70) / 0.55));
+            const jawCeil = 3.04 * (1.0 - 0.46 * jawClench);
+            const compressed = d * (1.0 - 0.42 * jawClench * openMask);
+            const effCeil = d + (jawCeil - d) * openMask;
+            d = Math.max(0.68, Math.min(compressed, effCeil));
+          }
+
           d = Math.max(0.03, Math.min(4.2, d));
           waveguide.diameters[i] = d;
           waveguide.areas[i] = 0.25 * Math.PI * d * d;
@@ -1422,10 +1771,38 @@
         uiDirty: false
       };
 
-      function processAudioBlock(out) {
+      function processAudioBlock(outL, outR) {
         const sr = waveguide.sampleRate;
-        const nSamples = out.length;
+        const nSamples = outL.length;
         const dtBlock = nSamples / sr;
+
+        // If an external glottis-wasm WasmEngine is attached, delegate live streaming directly to Rust/WASM.
+        if (wasmEngine && !micState.active && !ttsState.active) {
+          if (!isAudioRunning) {
+            outL.fill(0.0);
+            if (outR) outR.fill(0.0);
+            return;
+          }
+          if (targets.binauralEnabled && typeof wasmEngine.render_chunk_binaural_interleaved === "function") {
+            const interleaved = wasmEngine.render_chunk_binaural_interleaved(nSamples);
+            for (let i = 0; i < nSamples; i++) {
+              const l = interleaved[i * 2] || 0.0;
+              const r = interleaved[i * 2 + 1] || l;
+              outL[i] = l;
+              if (outR) outR[i] = r;
+              waveguide.scopeBuf[waveguide.scopeIdx] = 0.5 * (l + r);
+              waveguide.scopeIdx = (waveguide.scopeIdx + 1) & 511;
+            }
+          } else if (typeof wasmEngine.render_chunk === "function") {
+            wasmEngine.render_chunk(outL);
+            for (let i = 0; i < nSamples; i++) {
+              if (outR) outR[i] = outL[i];
+              waveguide.scopeBuf[waveguide.scopeIdx] = outL[i];
+              waveguide.scopeIdx = (waveguide.scopeIdx + 1) & 511;
+            }
+          }
+          return;
+        }
 
         // Resolve effective articulatory & phonation targets for the current mode
         let effF0 = targets.f0;
@@ -1517,6 +1894,14 @@
         let curSyrinxRatio = springs.syrinxRatio.pos;
         let curGasSpeed = springs.gasSpeedCmS.pos;
         let curGasDensity = springs.gasDensity.pos;
+        let curCongestion = springs.congestion.pos;
+        let curClench = springs.clench.pos;
+        let curHydration = springs.hydration.pos;
+        let curBpm = springs.bpm.pos;
+        let curAdrenaline = springs.adrenaline.pos;
+        let curSelfVoice = springs.selfVoice.pos;
+        let curAzimuth = springs.azimuth.pos;
+        let curElevation = springs.elevation.pos;
 
         for (let s = 0; s < subSteps; s++) {
           curF0 = springs.f0.step(effF0, stiff * 0.95, subDt);
@@ -1544,11 +1929,21 @@
           curSyrinxRatio = Math.max(0.0, Math.min(3.0, springs.syrinxRatio.step(targets.syrinxRatio, 10.0, subDt)));
           curGasSpeed = Math.max(8000.0, Math.min(150000.0, springs.gasSpeedCmS.step(targets.gasSpeedCmS, 8.0, subDt)));
           curGasDensity = Math.max(0.00005, Math.min(0.02, springs.gasDensity.step(targets.gasDensity, 8.0, subDt)));
+          curCongestion = Math.max(0.0, Math.min(1.0, springs.congestion.step(targets.congestion, 10.0, subDt)));
+          curClench = Math.max(0.0, Math.min(1.0, springs.clench.step(targets.clench, 12.0, subDt)));
+          curHydration = Math.max(0.0, Math.min(1.0, springs.hydration.step(targets.hydration, 10.0, subDt)));
+          curBpm = Math.max(50.0, Math.min(190.0, springs.bpm.step(targets.bpm, 10.0, subDt)));
+          curAdrenaline = Math.max(0.0, Math.min(1.0, springs.adrenaline.step(targets.adrenaline, 10.0, subDt)));
+          curSelfVoice = Math.max(0.0, Math.min(1.0, springs.selfVoice.step(targets.selfVoice, 12.0, subDt)));
+          curAzimuth = Math.max(-180.0, Math.min(180.0, springs.azimuth.step(targets.azimuth, 14.0, subDt)));
+          curElevation = Math.max(-90.0, Math.min(90.0, springs.elevation.step(targets.elevation, 14.0, subDt)));
         }
 
-        // Apply physiological aging + ARKit facial rig tract length + Lombard far-field reflex
+        // Apply physiological aging + ARKit facial rig + accent larynx length + Lombard far-field reflex
+        const accentObj = ACCENTS[targets.accentKey] || ACCENTS.neutral;
+        const wallMat = WALL_MATERIALS[targets.materialKey] || WALL_MATERIALS.mucosa;
         const ageOff = computeAgeOffsets(curAge);
-        const rigLenFactor = Math.max(0.90, Math.min(1.12, 1.0 - 0.055 * curSmile + 0.042 * curLipPucker));
+        const rigLenFactor = Math.max(0.86, Math.min(1.16, 1.0 - 0.055 * curSmile + 0.042 * curLipPucker - 0.035 * accentObj.larynxBias));
         const effTractLenCm = Math.max(9.5, Math.min(34.0, curLen * ageOff.tractScale * rigLenFactor));
         waveguide.effectiveTractLenCm = effTractLenCm;
 
@@ -1556,10 +1951,12 @@
           ? Math.max(0.0, Math.min(1.0, Math.log(curMicDist / 1.5) / Math.log(10.0 / 1.5)))
           : 0.0;
         const lombardF0Mul = Math.pow(2.0, (3.2 * lombardNorm) / 12.0);
+        const dryness = Math.max(0.0, Math.min(1.0, (0.80 - curHydration) / 0.80));
         const effTwang = Math.min(1.0, curTwang + 0.35 * lombardNorm);
-        const effGravel = Math.min(1.0, curGravel + ageOff.gravelAdd);
-        const effBreathFinal = Math.min(0.60, curBreath + ageOff.breathAdd);
+        const effGravel = Math.min(1.0, curGravel + ageOff.gravelAdd + 0.24 * dryness * dryness);
+        const effBreathFinal = Math.min(0.65, curBreath + ageOff.breathAdd + 0.14 * dryness * dryness);
         const effF0Base = Math.max(38.0, Math.min(580.0, curF0 * ageOff.f0Scale * lombardF0Mul));
+        const effVelumWithAccent = Math.max(0.0, Math.min(1.0, curVelum + accentObj.nasalBias));
 
         const prevTractLen = waveguide.tractLen;
         const tractLen = computeTractSegments(effTractLenCm, sr, curGasSpeed);
@@ -1575,7 +1972,7 @@
 
         const prevNasalLen = waveguide.nasalLen;
         const nasalLen = computeNasalSegments((effTractLenCm / 17.5), sr, curGasSpeed);
-        if (nasalLen !== prevNasalLen) {
+        if (nasalLen !== prevNasalLen || Math.abs(curCongestion - waveguide.cachedCongestion) > 0.004) {
           if (nasalLen < prevNasalLen) {
             for (let ns = nasalLen; ns < prevNasalLen; ns++) {
               waveguide.nasalFwd[ns] = 0.0;
@@ -1584,17 +1981,19 @@
             }
           }
           waveguide.nasalLen = nasalLen;
-          updateNasalGeometry(nasalLen);
+          updateNasalGeometry(nasalLen, curCongestion);
         }
 
         updateTractAreas(curTPos, curTDiam, curLip, curPharynx, tractLen, curTipPos, curTipDiam, {
           jawOpen: curJawOpen,
           smile: curSmile,
           lipPucker: curLipPucker,
-          twang: effTwang
+          twang: effTwang,
+          clench: curClench,
+          accent: accentObj
         });
 
-        const damp = Math.max(0.85, Math.min(0.998, 1.0 - curDamp));
+        const damp = Math.max(0.85, Math.min(0.999, 1.0 - curDamp * wallMat.dampScale));
         const velum = waveguide.velumIndex;
         const areas = waveguide.areas;
         const refl = waveguide.refl;
@@ -1606,7 +2005,7 @@
 
         const aPharynx = Math.max(1e-4, areas[velum]);
         const aOral = Math.max(1e-4, areas[velum + 1]);
-        const aNasalPort = Math.max(1e-4, curVelum * waveguide.nasalAreas[0]);
+        const aNasalPort = Math.max(1e-4, effVelumWithAccent * waveguide.nasalAreas[0]);
         const aSum = aPharynx + aOral + aNasalPort;
         const alphaP = (2.0 * aPharynx) / aSum;
         const alphaO = (2.0 * aOral) / aSum;
@@ -1635,6 +2034,34 @@
 
         const proxDb = curMicDist < 0.30 ? Math.min(9.5, 5.0 * Math.log(0.30 / curMicDist)) : 0.0;
         configureProximityShelf(waveguide.proxShelf, proxDb, sr);
+        configurePeakingEq(waveguide.wallRes, wallMat.resHz, wallMat.resQ, wallMat.resDb, sr);
+        configurePeakingEq(waveguide.boneMandible, 185.0, 1.3, 5.5, sr);
+        configurePeakingEq(waveguide.boneCranial, 520.0, 1.6, 3.5, sr);
+        const boneLpAlpha = Math.max(1e-4, Math.min(1.0, dtS / (1.0 / (2.0 * Math.PI * 1150.0) + dtS)));
+
+        // Woodworth spherical-head ITD & contralateral head-shadow ILD (when Stereo 3D Binaural is enabled)
+        const binOn = Boolean(targets.binauralEnabled);
+        const azRad = (curAzimuth * Math.PI) / 180.0;
+        const sinAz = Math.sin(azRad);
+        const absAz = Math.abs(azRad);
+        const effAngle = absAz <= Math.PI * 0.5 ? absAz : Math.PI - absAz;
+        const itdSec = (0.0875 / 343.0) * (effAngle + Math.sin(effAngle));
+        const itdSamp = itdSec * sr;
+        const leftDelaySamp = sinAz >= 0.0 ? itdSamp : 0.0;
+        const rightDelaySamp = sinAz < 0.0 ? itdSamp : 0.0;
+        const nearBoost = curMicDist < 0.50 ? 1.0 + 0.55 * ((0.50 - curMicDist) / 0.45) : 1.0;
+        const shadowStrength = Math.abs(sinAz);
+        const contraGain = Math.pow(10.0, (-6.2 * shadowStrength * nearBoost) / 20.0);
+        const leftEarGain = sinAz >= 0.0 ? contraGain : 1.0;
+        const rightEarGain = sinAz < 0.0 ? contraGain : 1.0;
+        const contraFc = 18000.0 * Math.pow(1600.0 / 18000.0, shadowStrength);
+        const leftShadowAlpha = sinAz >= 0.0
+          ? Math.max(1e-4, Math.min(1.0, dtS / (1.0 / (2.0 * Math.PI * contraFc) + dtS)))
+          : 1.0;
+        const rightShadowAlpha = sinAz < 0.0
+          ? Math.max(1e-4, Math.min(1.0, dtS / (1.0 / (2.0 * Math.PI * contraFc) + dtS)))
+          : 1.0;
+        updateWebAudioBinauralNodes(curAzimuth, curElevation);
 
         const hasAirAbs = curMicDist > 1.0;
         const airNorm = hasAirAbs ? Math.min(1.0, (curMicDist - 1.0) / 4.0) : 0.0;
@@ -1656,7 +2083,7 @@
         const envTarget = isAudioRunning ? 1.0 : 0.0;
         const voiceWeight = curVoicing * (1.0 - curWhisper);
         const noiseWeight = Math.min(1.0, effBreathFinal + curWhisper * 0.42 + (1.0 - curVoicing) * 0.24);
-        const glottalOq = Math.max(0.42, Math.min(0.64, 0.60 - 0.14 * effTwang));
+        const glottalOq = Math.max(0.42, Math.min(0.68, 0.60 - 0.14 * effTwang + 0.05 * dryness));
         const gasAeroScale = Math.pow(0.00114 / curGasDensity, 0.10);
         const useSyrinx = curSyrinxRatio > 0.05;
         const shelf = waveguide.proxShelf;
@@ -1664,17 +2091,19 @@
         for (let i = 0; i < nSamples; i++) {
           // Smooth master fade envelope
           waveguide.masterEnv += (envTarget - waveguide.masterEnv) * 0.0025;
+          waveguide.bioTimeS += dtS;
 
-          // Subtle 1/f jitter, shimmer, and elderly/emotional laryngeal tremor
+          // Subtle 1/f jitter, shimmer, cardiac pulse, sympathetic adrenaline, and elderly tremor
           const pink = nextPink();
-          let tremorF0 = 1.0;
-          let tremorAmp = 1.0;
+          const bioMod = evalCardiacBiometrics(waveguide.bioTimeS, curBpm, curAdrenaline);
+          let tremorF0 = bioMod.f0Ratio;
+          let tremorAmp = bioMod.ampRatio;
           if (ageOff.tremor > 0.005) {
             waveguide.tremorPhase += 5.6 / sr;
             if (waveguide.tremorPhase >= 1.0) waveguide.tremorPhase -= 1.0;
             const tSin = Math.sin(2.0 * Math.PI * waveguide.tremorPhase);
-            tremorF0 = 1.0 + tSin * 0.032 * ageOff.tremor;
-            tremorAmp = 1.0 + tSin * 0.08 * ageOff.tremor;
+            tremorF0 *= 1.0 + tSin * 0.032 * ageOff.tremor;
+            tremorAmp *= 1.0 + tSin * 0.08 * ageOff.tremor;
           }
 
           const instF0 = Math.max(36.0, effF0Base * tremorF0 * waveguide.cycleF0Mod * (1.0 + pink * (0.008 + effGravel * 0.012)));
@@ -1799,6 +2228,11 @@
           const throatSpatial = waveguide.throatLp * 0.085;
           let rad = lipSpatial + nostrilSpatial + throatSpatial;
 
+          // Acoustic wall metamaterial body resonance (cello/brass/stone/glass/chitin)
+          if (wallMat.resDb > 0.05) {
+            rad = processBiquad(waveguide.wallRes, rad);
+          }
+
           // Cardioid near-field proximity shelf (140 Hz)
           const proxOut = shelf.b0 * rad + shelf.z1;
           shelf.z1 = shelf.b1 * rad - shelf.a1 * proxOut + shelf.z2;
@@ -1811,16 +2245,46 @@
             rad = waveguide.airAbsLp;
           }
 
+          // Cranial bone-conduction "self-voice" path (185 Hz mandible + 520 Hz cranium + 1150 Hz skull LPF)
+          let boneSig = 0.0;
+          if (curSelfVoice > 0.002) {
+            const internalSrc = rad * 0.55 + waveguide.throatLp * 0.45;
+            const bm = processBiquad(waveguide.boneMandible, internalSrc);
+            const bc = processBiquad(waveguide.boneCranial, bm);
+            waveguide.boneLp += (bc - waveguide.boneLp) * boneLpAlpha;
+            boneSig = waveguide.boneLp;
+          }
+
           const dcOut = rad - waveguide.dcX + 0.994 * waveguide.dcY;
           waveguide.dcX = rad;
           waveguide.dcY = dcOut;
 
-          // Safe soft-clipping limiter
-          const sample = Math.tanh(dcOut * 2.1) * 0.58 * waveguide.masterEnv;
-          out[i] = Number.isFinite(sample) ? sample : 0.0;
+          if (binOn && outR) {
+            const airMix = dcOut * (1.0 - curSelfVoice);
+            const boneMix = boneSig * curSelfVoice;
+            const wIdx = waveguide.itdWriteIdx;
+            const delL = delayReadWrite(waveguide.itdLeftBuf, wIdx, airMix, leftDelaySamp);
+            const delR = delayReadWrite(waveguide.itdRightBuf, wIdx, airMix, rightDelaySamp);
+            waveguide.itdWriteIdx = (wIdx + 1) & 255;
 
-          // Record scope buffer
-          waveguide.scopeBuf[waveguide.scopeIdx] = out[i];
+            waveguide.leftShadowLp += (delL - waveguide.leftShadowLp) * leftShadowAlpha;
+            waveguide.rightShadowLp += (delR - waveguide.rightShadowLp) * rightShadowAlpha;
+            const earL = (leftShadowAlpha >= 0.999 ? delL : waveguide.leftShadowLp) * leftEarGain + boneMix;
+            const earR = (rightShadowAlpha >= 0.999 ? delR : waveguide.rightShadowLp) * rightEarGain + boneMix;
+
+            const sL = Math.tanh(earL * 2.1) * 0.58 * waveguide.masterEnv;
+            const sR = Math.tanh(earR * 2.1) * 0.58 * waveguide.masterEnv;
+            outL[i] = Number.isFinite(sL) ? sL : 0.0;
+            outR[i] = Number.isFinite(sR) ? sR : 0.0;
+            waveguide.scopeBuf[waveguide.scopeIdx] = 0.5 * (outL[i] + outR[i]);
+          } else {
+            const monoMix = dcOut * (1.0 - curSelfVoice) + boneSig * curSelfVoice;
+            const sample = Math.tanh(monoMix * 2.1) * 0.58 * waveguide.masterEnv;
+            const safe = Number.isFinite(sample) ? sample : 0.0;
+            outL[i] = safe;
+            if (outR) outR[i] = safe;
+            waveguide.scopeBuf[waveguide.scopeIdx] = safe;
+          }
           waveguide.scopeIdx = (waveguide.scopeIdx + 1) & 511;
         }
 
@@ -2164,9 +2628,13 @@
         }
       }
 
-      // --- WebAudio lifecycle (ScriptProcessorNode for universal file:// support) ---
+      // --- WebAudio lifecycle (ScriptProcessorNode + StereoPanner/Pinna filter + optional WASM bridge) ---
       let audioCtx = null;
       let scriptNode = null;
+      let binauralPinnaFilter = null;
+      let binauralPanner = null;
+      let wasmTtsSource = null;
+      let wasmEngine = window.glottisWasmEngine || null;
       let isAudioRunning = false;
 
       const audioToggleBtn = document.getElementById("audioToggleBtn");
@@ -2183,6 +2651,122 @@
       const micPitchReadout = document.getElementById("micPitchReadout");
       const micMeterFill = document.getElementById("micMeterFill");
 
+      const selMaterial = document.getElementById("selMaterial");
+      const selAccent = document.getElementById("selAccent");
+      const chkBinaural = document.getElementById("chkBinaural");
+      const binauralToggleRow = document.getElementById("binauralToggleRow");
+      const binauralBadge = document.getElementById("binauralBadge");
+
+      function updateBinauralBadge() {
+        const engineTag = wasmEngine ? "WASM" : "JS DSP";
+        const modeTag = targets.binauralEnabled ? "3D Stereo" : "Mono";
+        binauralBadge.textContent = `${modeTag} · ${engineTag}`;
+        binauralToggleRow.classList.toggle("active", Boolean(targets.binauralEnabled));
+      }
+
+      function updateWebAudioBinauralNodes(azimuthDeg, elevationDeg) {
+        if (!audioCtx) return;
+        const jsBinauralPreview = Boolean(targets.binauralEnabled) && !wasmEngine;
+        const now = audioCtx.currentTime;
+        if (binauralPinnaFilter) {
+          const elNorm = Math.max(0.0, Math.min(1.0, (elevationDeg + 90.0) / 180.0));
+          const pinnaHz = 6500.0 + 4000.0 * elNorm;
+          binauralPinnaFilter.frequency.setTargetAtTime(pinnaHz, now, 0.015);
+          binauralPinnaFilter.gain.setTargetAtTime(jsBinauralPreview ? -6.5 : 0.0, now, 0.015);
+        }
+        if (binauralPanner) {
+          const pan = jsBinauralPreview ? Math.sin((azimuthDeg * Math.PI) / 180.0) * 0.45 : 0.0;
+          binauralPanner.pan.setTargetAtTime(Math.max(-1.0, Math.min(1.0, pan)), now, 0.015);
+        }
+      }
+
+      function syncWasmState() {
+        if (!wasmEngine) return;
+        try {
+          if (typeof wasmEngine.set_profile_params === "function") {
+            wasmEngine.set_profile_params(
+              targets.tractLength,
+              targets.f0,
+              1.0,
+              targets.breathiness,
+              targets.stiffnessHz,
+              1.0
+            );
+          }
+          if (typeof wasmEngine.set_gas_medium === "function") {
+            wasmEngine.set_gas_medium(targets.gasKey);
+          }
+          if (typeof wasmEngine.set_wall_material === "function") {
+            wasmEngine.set_wall_material(targets.materialKey);
+          }
+          if (typeof wasmEngine.set_accent === "function") {
+            wasmEngine.set_accent(targets.accentKey);
+          }
+          if (typeof wasmEngine.set_biometrics === "function") {
+            wasmEngine.set_biometrics(
+              targets.congestion,
+              targets.clench,
+              targets.hydration,
+              targets.bpm,
+              targets.adrenaline,
+              0.0
+            );
+          }
+          if (typeof wasmEngine.set_self_voice === "function") {
+            wasmEngine.set_self_voice(targets.selfVoice);
+          }
+          if (typeof wasmEngine.set_spatial_params === "function") {
+            wasmEngine.set_spatial_params(targets.headAngle, targets.micDist);
+          }
+          if (typeof wasmEngine.set_binaural === "function") {
+            wasmEngine.set_binaural(
+              targets.azimuth,
+              targets.elevation,
+              Math.max(0.08, targets.micDist),
+              Math.abs(targets.headAngle),
+              targets.selfVoice
+            );
+          }
+          if (typeof wasmEngine.set_facial_rig === "function") {
+            wasmEngine.set_facial_rig(
+              targets.jawOpen,
+              0.0,
+              targets.lipPucker,
+              0.0,
+              Math.max(0.0, targets.smile),
+              0.0,
+              0.0
+            );
+          }
+          if (typeof wasmEngine.set_age === "function") {
+            wasmEngine.set_age(targets.age);
+          }
+          if (typeof wasmEngine.set_target_phoneme === "function") {
+            wasmEngine.set_target_phoneme(targets.activePhoneme || "ah", targets.f0, false);
+          }
+        } catch (_) {}
+      }
+
+      window.glottisStudio = {
+        attachWasmEngine(engine) {
+          wasmEngine = engine || null;
+          window.glottisWasmEngine = wasmEngine;
+          syncWasmState();
+          updateBinauralBadge();
+          updateWebAudioBinauralNodes(targets.azimuth, targets.elevation);
+        },
+        detachWasmEngine() {
+          wasmEngine = null;
+          window.glottisWasmEngine = null;
+          updateBinauralBadge();
+          updateWebAudioBinauralNodes(targets.azimuth, targets.elevation);
+        },
+        syncWasmState,
+        getState() {
+          return Object.assign({}, targets, { wasmAttached: Boolean(wasmEngine) });
+        }
+      };
+
       function ensureAudioEngine() {
         if (!audioCtx) {
           const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -2190,7 +2774,7 @@
           waveguide.sampleRate = audioCtx.sampleRate;
           document.getElementById("metSr").textContent = `${(audioCtx.sampleRate / 1000).toFixed(1)} kHz`;
 
-          scriptNode = audioCtx.createScriptProcessor(512, 1, 1);
+          scriptNode = audioCtx.createScriptProcessor(512, 1, 2);
           scriptNode.onaudioprocess = (ev) => {
             if (micState.active && ev.inputBuffer && ev.inputBuffer.numberOfChannels > 0) {
               const inp = ev.inputBuffer.getChannelData(0);
@@ -2204,10 +2788,28 @@
                 analyzeMicFrame();
               }
             }
-            const out = ev.outputBuffer.getChannelData(0);
-            processAudioBlock(out);
+            const outL = ev.outputBuffer.getChannelData(0);
+            const outR = ev.outputBuffer.numberOfChannels > 1 ? ev.outputBuffer.getChannelData(1) : null;
+            processAudioBlock(outL, outR);
           };
-          scriptNode.connect(audioCtx.destination);
+
+          binauralPinnaFilter = audioCtx.createBiquadFilter();
+          binauralPinnaFilter.type = "peaking";
+          binauralPinnaFilter.Q.value = 3.2;
+          binauralPinnaFilter.frequency.value = 8500.0;
+          binauralPinnaFilter.gain.value = 0.0;
+
+          if (typeof audioCtx.createStereoPanner === "function") {
+            binauralPanner = audioCtx.createStereoPanner();
+            binauralPanner.pan.value = 0.0;
+            scriptNode.connect(binauralPinnaFilter);
+            binauralPinnaFilter.connect(binauralPanner);
+            binauralPanner.connect(audioCtx.destination);
+          } else {
+            scriptNode.connect(binauralPinnaFilter);
+            binauralPinnaFilter.connect(audioCtx.destination);
+          }
+          updateWebAudioBinauralNodes(targets.azimuth, targets.elevation);
         }
         return audioCtx;
       }
@@ -2703,6 +3305,11 @@
       }
 
       function stopTts(restoreAudio = true) {
+        if (wasmTtsSource) {
+          try { wasmTtsSource.stop(); } catch (_) {}
+          try { wasmTtsSource.disconnect(); } catch (_) {}
+          wasmTtsSource = null;
+        }
         ttsState.active = false;
         ttsState.currentLabel = "";
         ttsState.uiDirty = false;
@@ -2718,7 +3325,61 @@
           stopTts(true);
           return;
         }
-        const parsed = parseTextToEvents(ttsInput.value);
+        const text = (ttsInput.value || "").trim();
+        if (!text) return;
+
+        // If glottis-wasm WasmEngine is attached, synthesize full physical mono or 3D binaural stereo via WASM.
+        if (wasmEngine && typeof wasmEngine.synthesize_text === "function") {
+          if (micState.active) stopLiveMic(false);
+          const ctxAudio = ensureAudioEngine();
+          if (ctxAudio.state === "suspended") ctxAudio.resume();
+          syncWasmState();
+
+          const sr = typeof wasmEngine.sample_rate === "function" ? wasmEngine.sample_rate() : ctxAudio.sampleRate;
+          let audioBuf = null;
+          if (targets.binauralEnabled && typeof wasmEngine.synthesize_text_binaural_interleaved === "function") {
+            const stereo = wasmEngine.synthesize_text_binaural_interleaved(text);
+            const frames = Math.floor(stereo.length / 2);
+            if (frames > 0) {
+              audioBuf = ctxAudio.createBuffer(2, frames, sr);
+              const chL = audioBuf.getChannelData(0);
+              const chR = audioBuf.getChannelData(1);
+              for (let i = 0; i < frames; i++) {
+                chL[i] = stereo[i * 2];
+                chR[i] = stereo[i * 2 + 1];
+              }
+            }
+          } else {
+            const mono = wasmEngine.synthesize_text(text);
+            if (mono.length > 0) {
+              audioBuf = ctxAudio.createBuffer(1, mono.length, sr);
+              audioBuf.getChannelData(0).set(mono);
+            }
+          }
+          if (audioBuf) {
+            ttsState.wasAudioRunning = isAudioRunning;
+            ttsState.active = true;
+            ttsState.currentLabel = targets.binauralEnabled ? "WASM 3D Binaural" : "WASM";
+            isAudioRunning = false;
+            const src = ctxAudio.createBufferSource();
+            src.buffer = audioBuf;
+            src.connect(ctxAudio.destination);
+            src.onended = () => {
+              if (wasmTtsSource === src) {
+                wasmTtsSource = null;
+                stopTts(true);
+              }
+            };
+            wasmTtsSource = src;
+            src.start();
+            updateTtsUI();
+            updateAudioUI();
+            ttsStatus.textContent = `Speaking (${ttsState.currentLabel})`;
+            return;
+          }
+        }
+
+        const parsed = parseTextToEvents(text);
         if (parsed.events.length === 0) return;
 
         if (micState.active) stopLiveMic(false);
@@ -2765,7 +3426,15 @@
         twang: { el: document.getElementById("slTwang"), val: document.getElementById("valTwang"), fmt: (v) => v.toFixed(2) },
         headAngle: { el: document.getElementById("slHeadAngle"), val: document.getElementById("valHeadAngle"), fmt: (v) => `${Math.round(v)}°` },
         micDist: { el: document.getElementById("slMicDist"), val: document.getElementById("valMicDist"), fmt: (v) => `${v.toFixed(2)} m` },
-        age: { el: document.getElementById("slAge"), val: document.getElementById("valAge"), fmt: (v) => `${Math.round(v)} yr` }
+        age: { el: document.getElementById("slAge"), val: document.getElementById("valAge"), fmt: (v) => `${Math.round(v)} yr` },
+        congestion: { el: document.getElementById("slCongestion"), val: document.getElementById("valCongestion"), fmt: (v) => v.toFixed(2) },
+        clench: { el: document.getElementById("slClench"), val: document.getElementById("valClench"), fmt: (v) => v.toFixed(2) },
+        hydration: { el: document.getElementById("slHydration"), val: document.getElementById("valHydration"), fmt: (v) => v.toFixed(2) },
+        bpm: { el: document.getElementById("slBpm"), val: document.getElementById("valBpm"), fmt: (v) => `${Math.round(v)} BPM` },
+        adrenaline: { el: document.getElementById("slAdrenaline"), val: document.getElementById("valAdrenaline"), fmt: (v) => v.toFixed(2) },
+        selfVoice: { el: document.getElementById("slSelfVoice"), val: document.getElementById("valSelfVoice"), fmt: (v) => v.toFixed(2) },
+        azimuth: { el: document.getElementById("slAzimuth"), val: document.getElementById("valAzimuth"), fmt: (v) => `${Math.round(v)}°` },
+        elevation: { el: document.getElementById("slElevation"), val: document.getElementById("valElevation"), fmt: (v) => `${Math.round(v)}°` }
       };
 
       const gasHint = document.getElementById("gasHint");
@@ -2776,10 +3445,16 @@
           ctrl.el.value = targets[key];
           ctrl.val.textContent = ctrl.fmt(targets[key]);
         }
+        selMaterial.value = targets.materialKey;
+        selAccent.value = targets.accentKey;
+        chkBinaural.checked = Boolean(targets.binauralEnabled);
         document.getElementById("metPharynx").textContent = targets.pharynxRatio.toFixed(2);
         const speedMs = Math.round(targets.gasSpeedCmS / 100.0);
         gasHint.textContent = `c = ${speedMs} m/s`;
         metGas.textContent = `${speedMs} m/s`;
+        updateBinauralBadge();
+        updateWebAudioBinauralNodes(targets.azimuth, targets.elevation);
+        syncWasmState();
       }
 
       for (const [key, ctrl] of Object.entries(controls)) {
@@ -2790,8 +3465,48 @@
           if (key === "tonguePos" || key === "tongueDiam" || key === "lipOpen" || key === "velum") {
             clearActiveVowel();
           }
+          if (key === "azimuth" || key === "elevation") {
+            updateWebAudioBinauralNodes(targets.azimuth, targets.elevation);
+          }
+          syncWasmState();
         });
       }
+
+      selMaterial.addEventListener("change", () => {
+        if (WALL_MATERIALS[selMaterial.value]) {
+          targets.materialKey = selMaterial.value;
+          syncWasmState();
+        }
+      });
+
+      selAccent.addEventListener("change", () => {
+        if (ACCENTS[selAccent.value]) {
+          targets.accentKey = selAccent.value;
+          syncWasmState();
+        }
+      });
+
+      chkBinaural.addEventListener("change", () => {
+        targets.binauralEnabled = Boolean(chkBinaural.checked);
+        updateBinauralBadge();
+        updateWebAudioBinauralNodes(targets.azimuth, targets.elevation);
+        syncWasmState();
+      });
+
+      document.getElementById("resetBioBtn").addEventListener("click", () => {
+        targets.materialKey = "mucosa";
+        targets.accentKey = "neutral";
+        targets.congestion = 0.0;
+        targets.clench = 0.0;
+        targets.hydration = 0.80;
+        targets.bpm = 72.0;
+        targets.adrenaline = 0.0;
+        targets.selfVoice = 0.0;
+        targets.azimuth = 0.0;
+        targets.elevation = 0.0;
+        targets.binauralEnabled = false;
+        syncSlidersFromTargets();
+      });
 
       function clearActiveVowel() {
         document.querySelectorAll(".vowel-btn").forEach((b) => b.classList.remove("active"));
@@ -2808,6 +3523,7 @@
         targets.tongueDiam = v.tongueDiam;
         targets.lipOpen = v.lipOpen;
         targets.velum = v.velum;
+        targets.activePhoneme = v.phoneme || "ah";
         syncSlidersFromTargets();
         clearActiveVowel();
         btn.classList.add("active");
@@ -2829,6 +3545,9 @@
         targets.age = p.age;
         targets.gravel = p.gravel;
         targets.syrinxRatio = p.syrinxRatio;
+        if (wasmEngine && typeof wasmEngine.set_preset === "function") {
+          try { wasmEngine.set_preset(btn.dataset.preset); } catch (_) {}
+        }
         syncSlidersFromTargets();
         cloneBadge.className = "clone-badge";
         document.querySelectorAll(".preset-btn").forEach((b) => b.classList.remove("active"));
@@ -3008,9 +3727,18 @@
           springs.syrinxRatio.step(targets.syrinxRatio, 10.0, dt);
           springs.gasSpeedCmS.step(targets.gasSpeedCmS, 8.0, dt);
           springs.gasDensity.step(targets.gasDensity, 8.0, dt);
+          springs.congestion.step(targets.congestion, 10.0, dt);
+          springs.clench.step(targets.clench, 12.0, dt);
+          springs.hydration.step(targets.hydration, 10.0, dt);
+          springs.bpm.step(targets.bpm, 10.0, dt);
+          springs.adrenaline.step(targets.adrenaline, 10.0, dt);
+          springs.selfVoice.step(targets.selfVoice, 12.0, dt);
+          springs.azimuth.step(targets.azimuth, 14.0, dt);
+          springs.elevation.step(targets.elevation, 14.0, dt);
 
+          const accentObj = ACCENTS[targets.accentKey] || ACCENTS.neutral;
           const ageOff = computeAgeOffsets(springs.age.pos);
-          const rigLenFactor = Math.max(0.90, Math.min(1.12, 1.0 - 0.055 * springs.smile.pos + 0.042 * springs.lipPucker.pos));
+          const rigLenFactor = Math.max(0.86, Math.min(1.16, 1.0 - 0.055 * springs.smile.pos + 0.042 * springs.lipPucker.pos - 0.035 * accentObj.larynxBias));
           const effTractLenCm = Math.max(9.5, Math.min(34.0, springs.tractLength.pos * ageOff.tractScale * rigLenFactor));
           waveguide.effectiveTractLenCm = effTractLenCm;
 
@@ -3020,9 +3748,9 @@
           waveguide.velumIndex = Math.max(2, Math.min(len - 3, Math.floor(len * springs.pharynxRatio.pos)));
 
           const nLen = computeNasalSegments(effTractLenCm / 17.5, waveguide.sampleRate, curGasSpeed);
-          if (nLen !== waveguide.nasalLen) {
+          if (nLen !== waveguide.nasalLen || Math.abs(springs.congestion.pos - waveguide.cachedCongestion) > 0.004) {
             waveguide.nasalLen = nLen;
-            updateNasalGeometry(nLen);
+            updateNasalGeometry(nLen, springs.congestion.pos);
           }
 
           updateTractAreas(
@@ -3037,7 +3765,9 @@
               jawOpen: springs.jawOpen.pos,
               smile: springs.smile.pos,
               lipPucker: springs.lipPucker.pos,
-              twang: springs.twang.pos
+              twang: springs.twang.pos,
+              clench: springs.clench.pos,
+              accent: accentObj
             }
           );
           for (let i = 0; i < len; i++) waveguide.pressureVis[i] *= 0.88;
@@ -3225,8 +3955,9 @@
           ctx.stroke();
         }
 
-        // Draw crisp vocal-tract walls
-        ctx.strokeStyle = `rgb(${gR}, ${gG}, ${gB})`;
+        // Draw crisp vocal-tract walls (tinted by active wall metamaterial when non-mucosa)
+        const wallMeta = WALL_MATERIALS[targets.materialKey] || WALL_MATERIALS.mucosa;
+        ctx.strokeStyle = wallMeta.color || `rgb(${gR}, ${gG}, ${gB})`;
         ctx.lineWidth = 2.6;
         ctx.beginPath();
         ctx.moveTo(outerWall[0].x, outerWall[0].y);
@@ -3331,8 +4062,12 @@
         ctx.fillText("TONGUE", thPt.x - 22, thPt.y + 24);
         ctx.fillStyle = "rgba(148, 163, 184, 0.85)";
         ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+        const accentMeta = ACCENTS[targets.accentKey] || ACCENTS.neutral;
+        const binHud = targets.binauralEnabled
+          ? ` · 3D AZ ${Math.round(springs.azimuth.pos)}° EL ${Math.round(springs.elevation.pos)}°`
+          : "";
         ctx.fillText(
-          `GAS: ${gasMeta.name.toUpperCase()} (${Math.round(springs.gasSpeedCmS.pos / 100)} m/s) · EFF TRACT: ${waveguide.effectiveTractLenCm.toFixed(1)} cm · MIC: ${springs.micDist.pos.toFixed(2)} m @ ${Math.round(springs.headAngle.pos)}°`,
+          `GAS: ${gasMeta.name.toUpperCase()} (${Math.round(springs.gasSpeedCmS.pos / 100)} m/s) · WALL: ${wallMeta.name.toUpperCase()} · ACCENT: ${accentMeta.name.toUpperCase()}${binHud}`,
           14,
           20
         );

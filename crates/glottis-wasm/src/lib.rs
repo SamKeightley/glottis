@@ -7,10 +7,11 @@
 
 #![forbid(unsafe_code)]
 
-use glottis_core::wav::decode_wav;
+use glottis_core::wav::{decode_wav, encode_wav_stereo_i16};
 use glottis_core::{
-    DirectorState, DirectorTrack, EmotionPreset, FacialRig, GasMedium, Phoneme, SpatialConfig,
-    SpeakerProfile, StreamingSynthesizer, SynthConfig, Synthesizer, clone_voice_from_samples,
+    AccentPreset, ArticulatorySetting, BinauralConfig, BiometricState, DirectorState,
+    DirectorTrack, EmotionPreset, FacialRig, GasMedium, Phoneme, SpatialConfig, SpeakerProfile,
+    StreamingSynthesizer, SynthConfig, Synthesizer, WallMaterial, clone_voice_from_samples,
     text_to_utterance,
 };
 #[cfg(feature = "wasm-bindings")]
@@ -18,11 +19,13 @@ use wasm_bindgen::prelude::wasm_bindgen;
 
 /// Stateful speech synthesis engine tailored for WebAssembly and Web Audio hosts.
 ///
-/// Combines offline text-to-speech synthesis ([`Self::synthesize_text`]) with a real-time
-/// zero-allocation streaming vocal-tract synthesizer ([`Self::render_chunk`]), `ARKit` facial-rig
-/// puppeteering ([`Self::set_facial_rig`]), physical acting/spatial/atmosphere controls, Voice
-/// Algebra grafting ([`Self::graft_presets`]), and live voice cloning via
-/// [`Self::clone_from_wav_bytes`].
+/// Combines offline text-to-speech synthesis ([`Self::synthesize_text`],
+/// [`Self::synthesize_text_binaural_wav`]) with a real-time zero-allocation streaming
+/// vocal-tract synthesizer ([`Self::render_chunk`], [`Self::render_chunk_binaural_interleaved`]),
+/// `ARKit` facial-rig puppeteering ([`Self::set_facial_rig`]), physical acting/spatial/atmosphere
+/// controls, wall metamaterials, biometric micro-states, articulatory-setting accents, cranial
+/// bone-conduction self-voice, Voice Algebra grafting ([`Self::graft_presets`]), and live voice
+/// cloning via [`Self::clone_from_wav_bytes`].
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "wasm-bindings", wasm_bindgen)]
 pub struct WasmEngine {
@@ -31,6 +34,10 @@ pub struct WasmEngine {
     profile: SpeakerProfile,
     director: DirectorState,
     spatial: SpatialConfig,
+    binaural: BinauralConfig,
+    biometrics: BiometricState,
+    accent: ArticulatorySetting,
+    self_voice_mix: f32,
     streaming: StreamingSynthesizer,
 }
 
@@ -53,6 +60,10 @@ impl WasmEngine {
             profile,
             director: DirectorState::neutral(),
             spatial: SpatialConfig::default(),
+            binaural: BinauralConfig::default(),
+            biometrics: BiometricState::healthy(),
+            accent: ArticulatorySetting::neutral(),
+            self_voice_mix: 0.0,
             streaming,
         }
     }
@@ -235,6 +246,102 @@ impl WasmEngine {
         self.profile = aged;
     }
 
+    /// Switches the physical vocal-tract [`WallMaterial`] (`mucosa`, `cello`, `brass`, `stone`,
+    /// `glass`, `chitin`) live for both offline and streaming synthesis.
+    ///
+    /// Returns `true` if `name` matched a valid wall material, or `false` otherwise.
+    pub fn set_wall_material(&mut self, name: &str) -> bool {
+        let Some(material) = WallMaterial::from_name(name) else {
+            return false;
+        };
+        self.base_profile = self.base_profile.with_wall_material(material);
+        self.profile = self.profile.with_wall_material(material);
+        self.streaming.set_wall_material(material);
+        true
+    }
+
+    /// Updates live physiological biometric micro-states (`congestion`, `jaw_clench`, `hydration`,
+    /// `adrenaline`, `shiver` in `[0.0, 1.0]`, and `heart_rate_bpm` in `[50.0, 190.0]`).
+    ///
+    /// Non-finite inputs fall back to healthy resting defaults (`0.0`, `0.0`, `0.8`, `72.0`,
+    /// `0.0`, `0.0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_biometrics(
+        &mut self,
+        congestion: f32,
+        jaw_clench: f32,
+        hydration: f32,
+        heart_rate_bpm: f32,
+        adrenaline: f32,
+        shiver: f32,
+    ) {
+        let bio = BiometricState {
+            sinus_congestion: congestion,
+            jaw_clench,
+            hydration,
+            heart_rate_bpm,
+            adrenaline,
+            shiver,
+        }
+        .clamped();
+        self.biometrics = bio;
+        self.streaming.set_biometrics(bio);
+    }
+
+    /// Updates the biomechanical [`AccentPreset`] articulatory setting (`neutral`, `american`,
+    /// `rp`, `slavic`, `twang`, `french`, `tough`) live for both offline and streaming synthesis.
+    ///
+    /// Returns `true` if `name` matched a known accent preset, or `false` otherwise.
+    pub fn set_accent(&mut self, name: &str) -> bool {
+        let Some(preset) = AccentPreset::from_name(name) else {
+            return false;
+        };
+        self.accent = preset.setting();
+        self.streaming.set_accent_preset(preset);
+        true
+    }
+
+    /// Updates the cranial bone-conduction "self-voice" blend (`0.0..=1.0`, non-finite resets to
+    /// `0.0`) for both mono and binaural synthesis.
+    pub fn set_self_voice(&mut self, mix: f32) {
+        let clamped = clamp_finite(mix, 0.0, 1.0, 0.0);
+        self.self_voice_mix = clamped;
+        self.binaural.self_voice_mix = clamped;
+        self.streaming.set_self_voice(clamped);
+    }
+
+    /// Updates live 3D binaural spatialization parameters:
+    /// - `azimuth_deg` in `[-180.0, 180.0]` (`-90` left, `+90` right)
+    /// - `elevation_deg` in `[-90.0, 90.0]`
+    /// - `distance_m` in `[0.08, 10.0]`
+    /// - `head_turn_deg` (`|angle|` clamped to `[0.0, 180.0]`)
+    /// - `self_voice_mix` in `[0.0, 1.0]`
+    ///
+    /// Non-finite parameters preserve their previous values.
+    pub fn set_binaural(
+        &mut self,
+        azimuth_deg: f32,
+        elevation_deg: f32,
+        distance_m: f32,
+        head_turn_deg: f32,
+        self_voice_mix: f32,
+    ) {
+        self.binaural.azimuth_deg =
+            clamp_finite(azimuth_deg, -180.0, 180.0, self.binaural.azimuth_deg);
+        self.binaural.elevation_deg =
+            clamp_finite(elevation_deg, -90.0, 90.0, self.binaural.elevation_deg);
+        self.binaural.distance_m = clamp_finite(distance_m, 0.08, 10.0, self.binaural.distance_m);
+        self.binaural.head_turn_deg = if head_turn_deg.is_finite() {
+            head_turn_deg.abs().clamp(0.0, 180.0)
+        } else {
+            self.binaural.head_turn_deg
+        };
+        self.binaural.self_voice_mix =
+            clamp_finite(self_voice_mix, 0.0, 1.0, self.binaural.self_voice_mix);
+        self.self_voice_mix = self.binaural.self_voice_mix;
+        self.streaming.set_binaural(self.binaural);
+    }
+
     /// Orthogonal Voice Algebra: grafts `tract_preset`'s vocal-tract geometry, `glottis_preset`'s
     /// vocal-fold source physics, and `habits_preset`'s motor/prosodic delivery into a composite
     /// speaker profile and morphs smoothly toward it.
@@ -276,29 +383,48 @@ impl WasmEngine {
     }
 
     /// Synthesizes English `text` (including optional inline tags such as `[stress]`, `[whisper]`,
-    /// `[breath]`, and `[pause:200ms]`) into mono floating-point audio in `[-1.0, 1.0]`.
+    /// `[breath]`, `[pause:200ms]`, `[material:cello]`, `[accent:rp]`, `[cold]`) into mono
+    /// floating-point audio in `[-1.0, 1.0]`, applying active wall material, biometrics, accent,
+    /// and cranial self-voice settings.
     #[must_use]
     pub fn synthesize_text(&self, text: &str) -> Vec<f32> {
         let utterance = text_to_utterance(text);
-        let director = if self.director == DirectorState::neutral() {
-            None
-        } else {
-            let mut state = self.director;
-            if self.spatial.head_angle_deg.abs() > 1e-3 {
-                state.head_angle_deg = self.spatial.head_angle_deg;
-            }
-            if (self.spatial.mic_distance_m - SpatialConfig::default().mic_distance_m).abs() > 1e-3
-            {
-                state.mic_distance_m = self.spatial.mic_distance_m;
-            }
-            Some(DirectorTrack::constant(state))
-        };
-        Synthesizer::new(self.profile.clone(), self.config).synthesize_directed(
+        let director = self.effective_director();
+        Synthesizer::new(self.profile.clone(), self.config).synthesize_full(
             &utterance,
             director.as_ref(),
             self.spatial,
+            self.biometrics,
+            self.accent,
+            self.self_voice_mix,
             None,
         )
+    }
+
+    /// Synthesizes English `text` into 3D binaural interleaved stereo floating-point samples
+    /// `[L0, R0, L1, R1, ...]` in `[-1.0, 1.0]` using active wall material, biometrics, accent,
+    /// self-voice, and 3D binaural spatialization settings.
+    #[must_use]
+    pub fn synthesize_text_binaural_interleaved(&self, text: &str) -> Vec<f32> {
+        let frames = self.synthesize_binaural_frames(text);
+        let mut interleaved = Vec::with_capacity(frames.len() * 2);
+        for [l, r] in frames {
+            interleaved.push(l);
+            interleaved.push(r);
+        }
+        interleaved
+    }
+
+    /// Synthesizes English `text` into an encoded 2-channel 16-bit PCM stereo binaural WAV file
+    /// payload (`Vec<u8>`) ready for browser download or `AudioContext.decodeAudioData`.
+    #[must_use]
+    pub fn synthesize_text_binaural_wav(&self, text: &str) -> Vec<u8> {
+        let frames = self.synthesize_binaural_frames(text);
+        let mut wav_bytes = Vec::with_capacity(44 + frames.len() * 4);
+        if encode_wav_stereo_i16(&mut wav_bytes, self.config.sample_rate, &frames).is_err() {
+            return Vec::new();
+        }
+        wav_bytes
     }
 
     /// Updates the live streaming articulatory target by phoneme name (case-insensitive, e.g.
@@ -323,6 +449,21 @@ impl WasmEngine {
     pub fn render_chunk(&mut self, out: &mut [f32]) {
         self.streaming.render_chunk(out);
     }
+
+    /// Renders `num_frames` stereo 3D binaural audio frames from the live streaming synthesizer
+    /// and returns interleaved floating-point samples `[L0, R0, L1, R1, ...]` of length
+    /// `2 * num_frames` in `[-1.0, 1.0]`.
+    #[must_use]
+    pub fn render_chunk_binaural_interleaved(&mut self, num_frames: usize) -> Vec<f32> {
+        let mut frames = vec![[0.0_f32; 2]; num_frames];
+        self.streaming.render_chunk_binaural(&mut frames);
+        let mut interleaved = Vec::with_capacity(num_frames * 2);
+        for [l, r] in frames {
+            interleaved.push(l);
+            interleaved.push(r);
+        }
+        interleaved
+    }
 }
 
 impl WasmEngine {
@@ -338,10 +479,63 @@ impl WasmEngine {
         self.config
     }
 
+    /// Returns the active physiological [`BiometricState`].
+    #[must_use]
+    pub const fn biometrics(&self) -> BiometricState {
+        self.biometrics
+    }
+
+    /// Returns the active biomechanical [`ArticulatorySetting`].
+    #[must_use]
+    pub const fn accent(&self) -> ArticulatorySetting {
+        self.accent
+    }
+
+    /// Returns the active 3D [`BinauralConfig`].
+    #[must_use]
+    pub const fn binaural(&self) -> BinauralConfig {
+        self.binaural
+    }
+
+    /// Returns the active cranial bone-conduction self-voice mix in `[0.0, 1.0]`.
+    #[must_use]
+    pub const fn self_voice_mix(&self) -> f32 {
+        self.self_voice_mix
+    }
+
     /// Updates the live streaming articulatory target [`Phoneme`], fundamental frequency in Hz,
     /// and whisper delivery mode.
     pub fn set_target(&mut self, phoneme: Phoneme, target_f0_hz: f32, whisper: bool) {
         self.streaming.set_target(phoneme, target_f0_hz, whisper);
+    }
+
+    fn effective_director(&self) -> Option<DirectorTrack> {
+        if self.director == DirectorState::neutral() {
+            None
+        } else {
+            let mut state = self.director;
+            if self.spatial.head_angle_deg.abs() > 1e-3 {
+                state.head_angle_deg = self.spatial.head_angle_deg;
+            }
+            if (self.spatial.mic_distance_m - SpatialConfig::default().mic_distance_m).abs() > 1e-3
+            {
+                state.mic_distance_m = self.spatial.mic_distance_m;
+            }
+            Some(DirectorTrack::constant(state))
+        }
+    }
+
+    fn synthesize_binaural_frames(&self, text: &str) -> Vec<[f32; 2]> {
+        let utterance = text_to_utterance(text);
+        let director = self.effective_director();
+        Synthesizer::new(self.profile.clone(), self.config).synthesize_binaural(
+            &utterance,
+            director.as_ref(),
+            self.binaural,
+            self.biometrics,
+            self.accent,
+            None,
+        )
     }
 
     fn apply_profile(&mut self, profile: SpeakerProfile) {
@@ -699,5 +893,129 @@ mod tests {
         engine.set_target(Phoneme::Ah, engine.profile().habits.base_f0_hz, false);
         let streamed = render_stream(&mut engine, 40);
         assert_finite_bounded(&streamed, "graft_presets_stream");
+    }
+
+    #[test]
+    fn wall_material_biometrics_accent_and_self_voice_render_cleanly() {
+        let mut engine = WasmEngine::new(44_100);
+        assert!(!engine.set_wall_material("unobtanium"));
+        assert!(engine.set_wall_material("cello"));
+        assert_eq!(engine.profile().anatomy.wall_material, WallMaterial::SpruceCello);
+        assert!(engine.set_wall_material("glass"));
+        assert_eq!(engine.profile().anatomy.wall_material, WallMaterial::CrystalGlass);
+
+        assert!(!engine.set_accent("klingon"));
+        assert!(engine.set_accent("rp"));
+        assert_eq!(engine.accent(), AccentPreset::ReceivedPronunciation.setting());
+        assert!(engine.set_accent("slavic"));
+        assert_eq!(engine.accent(), AccentPreset::DarkSlavic.setting());
+
+        engine.set_biometrics(0.8, 0.5, 0.2, 148.0, 0.7, 0.4);
+        let bio = engine.biometrics();
+        assert!((bio.sinus_congestion - 0.8).abs() < 1e-5);
+        assert!((bio.jaw_clench - 0.5).abs() < 1e-5);
+        assert!((bio.hydration - 0.2).abs() < 1e-5);
+        assert!((bio.heart_rate_bpm - 148.0).abs() < 1e-5);
+        assert!((bio.adrenaline - 0.7).abs() < 1e-5);
+        assert!((bio.shiver - 0.4).abs() < 1e-5);
+
+        // Non-finite biometric values fall back safely to healthy defaults.
+        engine.set_biometrics(f32::NAN, -1.0, f32::INFINITY, 400.0, 2.0, f32::NEG_INFINITY);
+        let safe_bio = engine.biometrics();
+        assert!(safe_bio.sinus_congestion.abs() < 1e-5);
+        assert!(safe_bio.jaw_clench.abs() < 1e-5);
+        assert!((safe_bio.hydration - 0.8).abs() < 1e-5);
+        assert!((safe_bio.heart_rate_bpm - 190.0).abs() < 1e-5);
+        assert!((safe_bio.adrenaline - 1.0).abs() < 1e-5);
+        assert!(safe_bio.shiver.abs() < 1e-5);
+
+        engine.set_self_voice(0.45);
+        assert!((engine.self_voice_mix() - 0.45).abs() < 1e-5);
+        assert!((engine.binaural().self_voice_mix - 0.45).abs() < 1e-5);
+        engine.set_self_voice(f32::NAN);
+        assert!(engine.self_voice_mix().abs() < 1e-5);
+        engine.set_self_voice(0.35);
+
+        engine.set_target(Phoneme::Ah, 125.0, false);
+        let streamed = render_stream(&mut engine, 40);
+        assert_finite_bounded(&streamed, "phase_cd_stream");
+
+        let tts = engine.synthesize_text("Hello world");
+        assert_finite_bounded(&tts, "phase_cd_tts");
+    }
+
+    #[test]
+    fn binaural_streaming_interleaved_and_wav_synthesis() {
+        let mut engine = WasmEngine::new(44_100);
+        assert!(engine.set_wall_material("brass"));
+        assert!(engine.set_accent("american"));
+        engine.set_biometrics(0.15, 0.1, 0.75, 88.0, 0.2, 0.0);
+        engine.set_binaural(75.0, 15.0, 0.40, 10.0, 0.15);
+
+        let b_cfg = engine.binaural();
+        assert!((b_cfg.azimuth_deg - 75.0).abs() < 1e-5);
+        assert!((b_cfg.elevation_deg - 15.0).abs() < 1e-5);
+        assert!((b_cfg.distance_m - 0.40).abs() < 1e-5);
+        assert!((b_cfg.head_turn_deg - 10.0).abs() < 1e-5);
+        assert!((b_cfg.self_voice_mix - 0.15).abs() < 1e-5);
+
+        engine.set_target(Phoneme::Ah, 125.0, false);
+        let interleaved = engine.render_chunk_binaural_interleaved(4_410);
+        assert_eq!(interleaved.len(), 4_410 * 2);
+        assert_finite_bounded(&interleaved, "binaural_interleaved_right");
+
+        let mut sum_l = 0.0_f32;
+        let mut sum_r = 0.0_f32;
+        for &[l, r] in interleaved.as_chunks::<2>().0 {
+            sum_l += l * l;
+            sum_r += r * r;
+        }
+        let rms_l = (sum_l / 4_410.0).sqrt();
+        let rms_r = (sum_r / 4_410.0).sqrt();
+        assert!(
+            rms_r > rms_l * 1.10,
+            "expected +75 deg azimuth to favor right ear: L={rms_l:.4}, R={rms_r:.4}"
+        );
+
+        // Verify negative azimuth (-75 deg) shifts energy to the left ear.
+        let mut left_engine = WasmEngine::new(44_100);
+        left_engine.set_binaural(-75.0, 0.0, 0.40, 0.0, 0.0);
+        left_engine.set_target(Phoneme::Ah, 125.0, false);
+        let left_interleaved = left_engine.render_chunk_binaural_interleaved(4_410);
+        let l_rms = (left_interleaved
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[l, _]| l * l)
+            .sum::<f32>()
+            / 4_410.0)
+            .sqrt();
+        let r_rms = (left_interleaved
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[_, r]| r * r)
+            .sum::<f32>()
+            / 4_410.0)
+            .sqrt();
+        assert!(
+            l_rms > r_rms * 1.10,
+            "expected -75 deg azimuth to favor left ear: L={l_rms:.4}, R={r_rms:.4}"
+        );
+
+        // Verify stereo binaural WAV synthesis produces a valid 2-channel RIFF/WAVE payload.
+        let wav_bytes = engine.synthesize_text_binaural_wav("ah");
+        assert!(wav_bytes.len() > 44, "expected non-empty stereo WAV bytes");
+        assert_eq!(&wav_bytes[0..4], b"RIFF");
+        assert_eq!(&wav_bytes[8..12], b"WAVE");
+        let channels = u16::from_le_bytes([wav_bytes[22], wav_bytes[23]]);
+        assert_eq!(channels, 2, "expected 2-channel stereo WAV");
+        let decoded = decode_wav(&wav_bytes).expect("decode stereo binaural WAV");
+        assert_eq!(decoded.sample_rate, 44_100);
+        assert_finite_bounded(&decoded.samples, "binaural_wav_decoded");
+
+        let stereo_tts = engine.synthesize_text_binaural_interleaved("ah");
+        assert!(stereo_tts.len() >= 2 && stereo_tts.len().is_multiple_of(2));
+        assert_finite_bounded(&stereo_tts, "binaural_tts_interleaved");
     }
 }

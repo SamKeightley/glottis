@@ -2,9 +2,10 @@
 
 use std::collections::HashSet;
 
-use crate::profile::GasMedium;
+use crate::profile::{GasMedium, WallMaterial};
 use crate::prosody::{
     ClauseKind, EventDirectorMod, Phoneme, PhonemeEvent, Utterance, VocalEventKind,
+    accent_code_from_name,
 };
 
 /// High-frequency function words that are naturally compressed and de-accented in running speech.
@@ -123,6 +124,38 @@ fn apply_inline_tag(tag: &str, state: &mut TagParserState, events: &mut Vec<Phon
             state.director.gas_override = None;
             return true;
         }
+        "[/material]" => {
+            state.director.wall_material = None;
+            return true;
+        }
+        "[/accent]" => {
+            state.director.accent_code = None;
+            return true;
+        }
+        "[cold]" => {
+            state.director.congestion = 0.85;
+            return true;
+        }
+        "[/cold]" => {
+            state.director.congestion = 0.0;
+            return true;
+        }
+        "[clenched]" => {
+            state.director.jaw_clench = 0.80;
+            return true;
+        }
+        "[/clenched]" => {
+            state.director.jaw_clench = 0.0;
+            return true;
+        }
+        "[dry]" => {
+            state.director.hydration = 0.15;
+            return true;
+        }
+        "[/dry]" => {
+            state.director.hydration = 0.8;
+            return true;
+        }
         "[sigh]" => {
             emit_non_speech(VocalEventKind::Sigh, 0.42, state.director, events);
             return true;
@@ -135,8 +168,13 @@ fn apply_inline_tag(tag: &str, state: &mut TagParserState, events: &mut Vec<Phon
             emit_non_speech(VocalEventKind::Grunt, 0.22, state.director, events);
             return true;
         }
-        "[throat-clear]" | "[throat_clear]" => {
+        "[throat-clear]" | "[throat_clear]" | "[clear-throat]" | "[clear_throat]" => {
             emit_non_speech(VocalEventKind::ThroatClear, 0.30, state.director, events);
+            return true;
+        }
+        "[/emotion]" => {
+            state.director.apply_emotion(EventDirectorMod::neutral());
+            state.emotion_whisper = false;
             return true;
         }
         "[gasp]" => {
@@ -252,6 +290,72 @@ fn apply_inline_tag(tag: &str, state: &mut TagParserState, events: &mut Vec<Phon
                 return true;
             }
         }
+        "material" => {
+            if let Some(mat) = WallMaterial::from_name(val) {
+                state.director.wall_material = Some(mat);
+                return true;
+            }
+        }
+        "congestion" => {
+            if let Some(v) = parse_finite_f32(val) {
+                state.director.congestion = v.clamp(0.0, 1.0);
+                return true;
+            }
+        }
+        "clench" | "jaw-clench" | "jaw_clench" => {
+            if let Some(v) = parse_finite_f32(val) {
+                state.director.jaw_clench = v.clamp(0.0, 1.0);
+                return true;
+            }
+        }
+        "hydration" => {
+            if let Some(v) = parse_finite_f32(val) {
+                state.director.hydration = v.clamp(0.0, 1.0);
+                return true;
+            }
+        }
+        "bpm" | "heart-rate" | "heart_rate" => {
+            let num = val.strip_suffix("bpm").unwrap_or(val);
+            if let Some(v) = parse_finite_f32(num) {
+                state.director.heart_rate_bpm = v.clamp(45.0, 200.0);
+                return true;
+            }
+        }
+        "adrenaline" => {
+            if let Some(v) = parse_finite_f32(val) {
+                state.director.adrenaline = v.clamp(0.0, 1.0);
+                return true;
+            }
+        }
+        "accent" => {
+            if let Some(code) = accent_code_from_name(val) {
+                state.director.accent_code = Some(code);
+                return true;
+            }
+        }
+        "self-voice" | "selfvoice" | "self_voice" => {
+            if let Some(v) = parse_finite_f32(val) {
+                state.director.self_voice_mix = v.clamp(0.0, 1.0);
+                return true;
+            }
+        }
+        "azimuth" => {
+            let num = val
+                .strip_suffix("deg")
+                .or_else(|| val.strip_suffix('°'))
+                .unwrap_or(val);
+            if let Some(v) = parse_finite_f32(num) {
+                state.director.azimuth_deg = v.clamp(-180.0, 180.0);
+                return true;
+            }
+        }
+        "pitch" | "f0-shift" | "f0_shift" => {
+            let num = val.strip_suffix("st").unwrap_or(val);
+            if let Some(v) = parse_finite_f32(num) {
+                state.director.f0_shift_st = v.clamp(-24.0, 24.0);
+                return true;
+            }
+        }
         _ => {}
     }
 
@@ -261,19 +365,29 @@ fn apply_inline_tag(tag: &str, state: &mut TagParserState, events: &mut Vec<Phon
 fn is_closing_state_tag(token: &str) -> bool {
     matches!(
         token.to_ascii_lowercase().as_str(),
-        "[/whisper]" | "[/sing]" | "[/gas]"
+        "[/whisper]"
+            | "[/sing]"
+            | "[/gas]"
+            | "[/material]"
+            | "[/accent]"
+            | "[/cold]"
+            | "[/clenched]"
+            | "[/dry]"
     )
 }
 
 /// Converts arbitrary English text into a timed, prosodically stressed [`Utterance`].
 ///
-/// Supports inline SSML-lite Director & Non-Speech tags:
+/// Supports inline SSML-lite Director, Biometric, Material & Non-Speech tags:
 /// - `[breath]`, `[pause:250ms]`, `[stress]`, `[whisper]` / `[/whisper]`
 /// - `[emotion:authority|whisper|shout|exhausted|terrified|singing|neutral]`
 /// - `[twang:0.8]`, `[larynx:-0.4]`, `[effort:0.9]`, `[tremor:0.5]`, `[vibrato:0.6]`, `[smile:0.6]`
-/// - `[distance:0.08m]` / `[distance:10m]`, `[angle:75deg]`
-/// - `[sing:220hz]` / `[sing:a3]` / `[/sing]`
+/// - `[distance:0.08m]` / `[distance:10m]`, `[angle:75deg]`, `[azimuth:-60deg]`, `[self-voice:0.6]`
+/// - `[sing:220hz]` / `[sing:a3]` / `[/sing]`, `[pitch:+2st]`
 /// - `[gas:helium|sf6|trimix|alpine|air]` / `[/gas]`
+/// - `[material:mucosa|cello|brass|stone|glass|chitin]` / `[/material]`
+/// - `[congestion:0.8]` / `[cold]`, `[clench:0.8]` / `[clenched]`, `[hydration:0.2]` / `[dry]`
+/// - `[bpm:150]`, `[adrenaline:0.8]`, `[accent:american|rp|slavic|twang|french|tough|neutral]`
 /// - Non-speech physical vocalizations: `[sigh]`, `[laugh]`, `[grunt]`, `[throat-clear]`, `[gasp]`
 #[must_use]
 #[allow(clippy::too_many_lines)]
@@ -299,6 +413,8 @@ pub fn text_to_utterance(text: &str) -> Utterance {
     let mut clause_has_wh = false;
     let mut final_clause_kind = if is_question {
         ClauseKind::YesNoQuestion
+    } else if trimmed.ends_with('!') {
+        ClauseKind::Exclamation
     } else {
         ClauseKind::Statement
     };
@@ -414,6 +530,7 @@ pub fn text_to_utterance(text: &str) -> Utterance {
             let is_last = tokens[idx + 1..].iter().all(|t| is_closing_state_tag(t));
             let clause_kind = match punct {
                 ',' | ';' | ':' => ClauseKind::Continuation,
+                '!' => ClauseKind::Exclamation,
                 '?' => {
                     if clause_has_wh {
                         ClauseKind::WhQuestion
@@ -1533,7 +1650,7 @@ mod tests {
 
         let multi = text_to_utterance("Hello! How does my voice sound today? Is it clear?");
         let m_sched = schedule_utterance(&multi, &SpeakerProfile::neutral_female().habits);
-        assert!(m_sched.iter().any(|s| s.clause_kind == ClauseKind::Statement));
+        assert!(m_sched.iter().any(|s| s.clause_kind == ClauseKind::Exclamation));
         assert!(m_sched.iter().any(|s| s.clause_kind == ClauseKind::WhQuestion));
         assert!(m_sched.iter().any(|s| s.clause_kind == ClauseKind::YesNoQuestion));
     }
@@ -1749,6 +1866,95 @@ mod tests {
                 stress_idx < vowel_count,
                 "invalid stress index {stress_idx} for {word} ({vowel_count} vowels)"
             );
+        }
+    }
+
+    #[test]
+    fn parses_extended_biometric_material_accent_and_binaural_tags() {
+        let script = "[material:cello] [congestion:0.8] [clench:0.7] [hydration:0.2] \
+                      [bpm:150] [adrenaline:0.8] [accent:rp] [self-voice:0.6] [azimuth:-60deg] \
+                      [pitch:+2st] hello \
+                      [material:brass] [cold] [clenched] [dry] [accent:slavic] \
+                      [selfvoice:0.3] [azimuth:45] world \
+                      [/material] [/cold] [/clenched] [/dry] [/accent] clear";
+        let utt = text_to_utterance(script);
+
+        // "hello" vowel (/oh/) carries all explicit numeric/named values.
+        let hello_oh = utt
+            .events
+            .iter()
+            .find(|e| e.phoneme == Phoneme::Oh)
+            .expect("missing /oh/ in hello");
+        assert_eq!(hello_oh.director.wall_material, Some(WallMaterial::SpruceCello));
+        assert!((hello_oh.director.congestion - 0.8).abs() < 1e-5);
+        assert!((hello_oh.director.jaw_clench - 0.7).abs() < 1e-5);
+        assert!((hello_oh.director.hydration - 0.2).abs() < 1e-5);
+        assert!((hello_oh.director.heart_rate_bpm - 150.0).abs() < 1e-4);
+        assert!((hello_oh.director.adrenaline - 0.8).abs() < 1e-5);
+        assert_eq!(hello_oh.director.accent_code, Some(2));
+        assert!((hello_oh.director.self_voice_mix - 0.6).abs() < 1e-5);
+        assert!((hello_oh.director.azimuth_deg - (-60.0)).abs() < 1e-4);
+        assert!((hello_oh.director.f0_shift_st - 2.0).abs() < 1e-5);
+
+        // "world" vowel (/er/) carries shorthand tags ([cold], [clenched], [dry], [selfvoice], bare azimuth).
+        let world_er = utt
+            .events
+            .iter()
+            .find(|e| e.phoneme == Phoneme::Er)
+            .expect("missing /er/ in world");
+        assert_eq!(world_er.director.wall_material, Some(WallMaterial::BrassHorn));
+        assert!((world_er.director.congestion - 0.85).abs() < 1e-5);
+        assert!((world_er.director.jaw_clench - 0.80).abs() < 1e-5);
+        assert!((world_er.director.hydration - 0.15).abs() < 1e-5);
+        assert_eq!(world_er.director.accent_code, Some(3));
+        assert!((world_er.director.self_voice_mix - 0.3).abs() < 1e-5);
+        assert!((world_er.director.azimuth_deg - 45.0).abs() < 1e-4);
+
+        // "clear" vowel (/ih/) resets after closing tags.
+        let clear_ih = utt
+            .events
+            .iter()
+            .find(|e| e.phoneme == Phoneme::Ih)
+            .expect("missing /ih/ in clear");
+        assert_eq!(clear_ih.director.wall_material, None);
+        assert!((clear_ih.director.congestion - 0.0).abs() < 1e-5);
+        assert!((clear_ih.director.jaw_clench - 0.0).abs() < 1e-5);
+        assert!((clear_ih.director.hydration - 0.8).abs() < 1e-5);
+        assert_eq!(clear_ih.director.accent_code, None);
+
+        // Verify all 6 wall materials and all 7 accents parse via inline tags.
+        for (tag, expected) in [
+            ("[material:mucosa] a", WallMaterial::LivingMucosa),
+            ("[material:cello] a", WallMaterial::SpruceCello),
+            ("[material:brass] a", WallMaterial::BrassHorn),
+            ("[material:stone] a", WallMaterial::WetStone),
+            ("[material:glass] a", WallMaterial::CrystalGlass),
+            ("[material:chitin] a", WallMaterial::InsectChitin),
+        ] {
+            let u = text_to_utterance(tag);
+            let v = u
+                .events
+                .iter()
+                .find(|e| e.phoneme.is_vowel())
+                .expect("vowel");
+            assert_eq!(v.director.wall_material, Some(expected), "tag={tag}");
+        }
+        for (tag, expected) in [
+            ("[accent:neutral] a", 0_u8),
+            ("[accent:american] a", 1_u8),
+            ("[accent:rp] a", 2_u8),
+            ("[accent:slavic] a", 3_u8),
+            ("[accent:twang] a", 4_u8),
+            ("[accent:french] a", 5_u8),
+            ("[accent:tough] a", 6_u8),
+        ] {
+            let u = text_to_utterance(tag);
+            let v = u
+                .events
+                .iter()
+                .find(|e| e.phoneme.is_vowel())
+                .expect("vowel");
+            assert_eq!(v.director.accent_code, Some(expected), "tag={tag}");
         }
     }
 }
