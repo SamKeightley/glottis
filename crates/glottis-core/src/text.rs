@@ -2,7 +2,10 @@
 
 use std::collections::HashSet;
 
-use crate::prosody::{ClauseKind, Phoneme, PhonemeEvent, Utterance};
+use crate::profile::GasMedium;
+use crate::prosody::{
+    ClauseKind, EventDirectorMod, Phoneme, PhonemeEvent, Utterance, VocalEventKind,
+};
 
 /// High-frequency function words that are naturally compressed and de-accented in running speech.
 const FUNCTION_WORDS: &[&str] = &[
@@ -18,13 +21,260 @@ const WH_WORDS: &[&str] = &[
     "who", "what", "what's", "where", "where's", "wheres", "when", "why", "how", "which",
 ];
 
+/// Parses a singing pitch specification in Hz (`"220hz"`, `"440"`) or scientific pitch
+/// notation (`"c3"`, `"f#3"`, `"bb3"`, `"a3"`, `"c4"`, `"c5"`), returning the frequency in Hz.
+#[must_use]
+pub fn parse_pitch_spec_hz(spec: &str) -> Option<f32> {
+    let s = spec.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+
+    // Numeric Hz form: "220hz", "220.5hz", or bare "220".
+    if let Some(hz_str) = s.strip_suffix("hz") {
+        let hz = hz_str.trim().parse::<f32>().ok()?;
+        return (hz.is_finite() && (45.0..=1200.0).contains(&hz)).then_some(hz);
+    }
+    if s.as_bytes()[0].is_ascii_digit() {
+        let hz = s.parse::<f32>().ok()?;
+        return (hz.is_finite() && (45.0..=1200.0).contains(&hz)).then_some(hz);
+    }
+
+    // Musical note form: [a-g][#|b]?[1-6], e.g. "c3", "a3", "f#4", "bb3", "c5".
+    let bytes = s.as_bytes();
+    let base_semi: i32 = match bytes[0] {
+        b'c' => 0,
+        b'd' => 2,
+        b'e' => 4,
+        b'f' => 5,
+        b'g' => 7,
+        b'a' => 9,
+        b'b' => 11,
+        _ => return None,
+    };
+    let (accidental, oct_idx): (i32, usize) = match bytes.get(1).copied() {
+        Some(b'#') => (1, 2),
+        Some(b'b') => (-1, 2),
+        _ => (0, 1),
+    };
+    let octave_str = s.get(oct_idx..)?;
+    if octave_str.is_empty() {
+        return None;
+    }
+    let octave = octave_str.parse::<i32>().ok()?;
+    if !(1..=6).contains(&octave) {
+        return None;
+    }
+    let midi = (octave + 1) * 12 + base_semi + accidental;
+    let hz = 440.0 * 2.0_f32.powf(((midi - 69) as f32) / 12.0);
+    (hz.is_finite() && (45.0..=1200.0).contains(&hz)).then_some(hz)
+}
+
+struct TagParserState {
+    whisper_mode: bool,
+    emotion_whisper: bool,
+    force_stress_next: bool,
+    director: EventDirectorMod,
+}
+
+fn parse_finite_f32(val: &str) -> Option<f32> {
+    let parsed = val.trim().parse::<f32>().ok()?;
+    parsed.is_finite().then_some(parsed)
+}
+
+/// Attempts to parse and apply a single bracketed tag (`[...]` lowercased).
+/// Returns `true` if the tag was recognized and handled.
+#[allow(clippy::too_many_lines)]
+fn apply_inline_tag(tag: &str, state: &mut TagParserState, events: &mut Vec<PhonemeEvent>) -> bool {
+    let emit_non_speech =
+        |kind: VocalEventKind, dur: f32, dir: EventDirectorMod, evs: &mut Vec<PhonemeEvent>| {
+            let mut ev = PhonemeEvent::non_speech(kind, dur);
+            let mut d = dir;
+            d.vocal_kind = kind;
+            ev.director = d;
+            evs.push(ev);
+        };
+
+    match tag {
+        "[breath]" => {
+            let mut d = state.director;
+            d.vocal_kind = VocalEventKind::Speech;
+            d.sing_f0_hz = None;
+            events.push(PhonemeEvent::new(Phoneme::Breath, 0.0).with_director(d));
+            return true;
+        }
+        "[stress]" => {
+            state.force_stress_next = true;
+            return true;
+        }
+        "[whisper]" => {
+            state.whisper_mode = true;
+            return true;
+        }
+        "[/whisper]" => {
+            state.whisper_mode = false;
+            return true;
+        }
+        "[/sing]" => {
+            state.director.sing_f0_hz = None;
+            return true;
+        }
+        "[/gas]" => {
+            state.director.gas_override = None;
+            return true;
+        }
+        "[sigh]" => {
+            emit_non_speech(VocalEventKind::Sigh, 0.42, state.director, events);
+            return true;
+        }
+        "[laugh]" => {
+            emit_non_speech(VocalEventKind::Laugh, 0.42, state.director, events);
+            return true;
+        }
+        "[grunt]" => {
+            emit_non_speech(VocalEventKind::Grunt, 0.22, state.director, events);
+            return true;
+        }
+        "[throat-clear]" | "[throat_clear]" => {
+            emit_non_speech(VocalEventKind::ThroatClear, 0.30, state.director, events);
+            return true;
+        }
+        "[gasp]" => {
+            emit_non_speech(VocalEventKind::Gasp, 0.24, state.director, events);
+            return true;
+        }
+        _ => {}
+    }
+
+    let Some(inner) = tag.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return false;
+    };
+    let Some((key, val)) = inner.split_once(':') else {
+        return false;
+    };
+    let key = key.trim();
+    let val = val.trim();
+
+    match key {
+        "pause" => {
+            if let Some(ms_str) = val.strip_suffix("ms")
+                && let Some(ms) = parse_finite_f32(ms_str)
+            {
+                let dur = (ms / 1000.0).clamp(0.02, 3.0);
+                events.push(PhonemeEvent::with_duration(Phoneme::Silence, 0.0, dur));
+                return true;
+            }
+        }
+        "emotion" => {
+            if let Some(preset) = EventDirectorMod::from_emotion_name(val) {
+                state.director.apply_emotion(preset);
+                state.emotion_whisper = matches!(
+                    val,
+                    "whisper" | "intimate-whisper" | "intimate_whisper" | "intimate"
+                );
+                return true;
+            }
+        }
+        "twang" => {
+            if let Some(v) = parse_finite_f32(val) {
+                state.director.twang = v.clamp(-0.5, 1.0);
+                return true;
+            }
+        }
+        "larynx" => {
+            if let Some(v) = parse_finite_f32(val) {
+                state.director.larynx_height = v.clamp(-1.0, 1.0);
+                return true;
+            }
+        }
+        "effort" => {
+            if let Some(v) = parse_finite_f32(val) {
+                state.director.effort = v.clamp(0.0, 1.0);
+                return true;
+            }
+        }
+        "tremor" => {
+            if let Some(v) = parse_finite_f32(val) {
+                state.director.tremor = v.clamp(0.0, 1.0);
+                return true;
+            }
+        }
+        "vibrato" => {
+            if let Some(v) = parse_finite_f32(val) {
+                state.director.vibrato_depth = v.clamp(0.0, 1.5);
+                return true;
+            }
+        }
+        "smile" => {
+            if let Some(v) = parse_finite_f32(val) {
+                state.director.smile = v.clamp(-1.0, 1.0);
+                return true;
+            }
+        }
+        "precision" => {
+            if let Some(v) = parse_finite_f32(val) {
+                state.director.precision = v.clamp(0.4, 1.6);
+                return true;
+            }
+        }
+        "exertion" => {
+            if let Some(v) = parse_finite_f32(val) {
+                state.director.exertion = v.clamp(0.0, 1.0);
+                return true;
+            }
+        }
+        "distance" => {
+            let num = val.strip_suffix('m').unwrap_or(val);
+            if let Some(v) = parse_finite_f32(num) {
+                state.director.mic_distance_m = v.clamp(0.05, 20.0);
+                return true;
+            }
+        }
+        "angle" => {
+            let num = val
+                .strip_suffix("deg")
+                .or_else(|| val.strip_suffix('°'))
+                .unwrap_or(val);
+            if let Some(v) = parse_finite_f32(num) {
+                state.director.head_angle_deg = v.clamp(-180.0, 180.0);
+                return true;
+            }
+        }
+        "sing" => {
+            if let Some(hz) = parse_pitch_spec_hz(val) {
+                state.director.sing_f0_hz = Some(hz);
+                return true;
+            }
+        }
+        "gas" => {
+            if let Some(gas) = GasMedium::from_name(val) {
+                state.director.gas_override = Some(gas);
+                return true;
+            }
+        }
+        _ => {}
+    }
+
+    false
+}
+
+fn is_closing_state_tag(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "[/whisper]" | "[/sing]" | "[/gas]"
+    )
+}
+
 /// Converts arbitrary English text into a timed, prosodically stressed [`Utterance`].
 ///
-/// Supports inline SSML-lite director tags:
-/// - `[breath]` — inserts an audible inhalation breath.
-/// - `[pause:250ms]` — inserts an explicit silence pause in milliseconds.
-/// - `[stress]` — boosts primary prosodic focus on the next word.
-/// - `[whisper]` / `[/whisper]` — toggles whispered (unvoiced, breathy) delivery.
+/// Supports inline SSML-lite Director & Non-Speech tags:
+/// - `[breath]`, `[pause:250ms]`, `[stress]`, `[whisper]` / `[/whisper]`
+/// - `[emotion:authority|whisper|shout|exhausted|terrified|singing|neutral]`
+/// - `[twang:0.8]`, `[larynx:-0.4]`, `[effort:0.9]`, `[tremor:0.5]`, `[vibrato:0.6]`, `[smile:0.6]`
+/// - `[distance:0.08m]` / `[distance:10m]`, `[angle:75deg]`
+/// - `[sing:220hz]` / `[sing:a3]` / `[/sing]`
+/// - `[gas:helium|sf6|trimix|alpine|air]` / `[/gas]`
+/// - Non-speech physical vocalizations: `[sigh]`, `[laugh]`, `[grunt]`, `[throat-clear]`, `[gasp]`
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn text_to_utterance(text: &str) -> Utterance {
@@ -39,8 +289,12 @@ pub fn text_to_utterance(text: &str) -> Utterance {
     let is_question = trimmed.ends_with('?');
     let mut events = Vec::new();
     let mut seen_content_words: HashSet<String> = HashSet::new();
-    let mut whisper_mode = false;
-    let mut force_stress_next = false;
+    let mut tag_state = TagParserState {
+        whisper_mode: false,
+        emotion_whisper: false,
+        force_stress_next: false,
+        director: EventDirectorMod::neutral(),
+    };
     let mut emitted_word = false;
     let mut clause_has_wh = false;
     let mut final_clause_kind = if is_question {
@@ -54,40 +308,40 @@ pub fn text_to_utterance(text: &str) -> Utterance {
 
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
     for (idx, raw_token) in tokens.iter().enumerate() {
-        let lower_tok = raw_token.to_ascii_lowercase();
-        if lower_tok == "[breath]" {
-            events.push(PhonemeEvent::new(Phoneme::Breath, 0.0));
-            continue;
-        }
-        if lower_tok == "[stress]" {
-            force_stress_next = true;
-            continue;
-        }
-        if lower_tok == "[whisper]" {
-            whisper_mode = true;
-            continue;
-        }
-        if lower_tok == "[/whisper]" {
-            whisper_mode = false;
-            continue;
-        }
-        if let Some(rest) = lower_tok.strip_prefix("[pause:")
-            && let Some(ms_str) = rest.strip_suffix("ms]")
-            && let Ok(ms) = ms_str.parse::<f32>()
-        {
-            let dur = (ms / 1000.0).clamp(0.02, 3.0);
-            events.push(PhonemeEvent::with_duration(Phoneme::Silence, 0.0, dur));
-            continue;
-        }
-
         let mut word_clean = String::new();
         let mut trailing_punct: Option<char> = None;
 
-        for ch in raw_token.chars() {
-            if ch.is_ascii_alphabetic() || ch == '\'' {
-                word_clean.push(ch.to_ascii_lowercase());
-            } else if matches!(ch, '.' | ',' | '!' | '?' | ';' | ':') {
-                trailing_punct = Some(ch);
+        // Check for inline bracketed tag (optionally followed by trailing punctuation like `[sigh],`).
+        if raw_token.starts_with('[')
+            && let Some(close_idx) = raw_token.find(']')
+        {
+            let tag_str = raw_token[..=close_idx].to_ascii_lowercase();
+            let after_tag = &raw_token[close_idx + 1..];
+            if apply_inline_tag(&tag_str, &mut tag_state, &mut events) {
+                for ch in after_tag.chars() {
+                    if matches!(ch, '.' | ',' | '!' | '?' | ';' | ':') {
+                        trailing_punct = Some(ch);
+                    }
+                }
+                if trailing_punct.is_none() {
+                    continue;
+                }
+            } else {
+                for ch in raw_token.chars() {
+                    if ch.is_ascii_alphabetic() || ch == '\'' {
+                        word_clean.push(ch.to_ascii_lowercase());
+                    } else if matches!(ch, '.' | ',' | '!' | '?' | ';' | ':') {
+                        trailing_punct = Some(ch);
+                    }
+                }
+            }
+        } else {
+            for ch in raw_token.chars() {
+                if ch.is_ascii_alphabetic() || ch == '\'' {
+                    word_clean.push(ch.to_ascii_lowercase());
+                } else if matches!(ch, '.' | ',' | '!' | '?' | ';' | ':') {
+                    trailing_punct = Some(ch);
+                }
             }
         }
 
@@ -97,13 +351,13 @@ pub fn text_to_utterance(text: &str) -> Utterance {
             }
             let is_function = FUNCTION_WORDS.contains(&word_clean.as_str());
             let is_repeated = !is_function && !seen_content_words.insert(word_clean.clone());
-            let is_emphatic = force_stress_next
+            let is_emphatic = tag_state.force_stress_next
                 || (raw_token.len() > 1
                     && raw_token
                         .chars()
                         .filter(char::is_ascii_alphabetic)
                         .all(|c| c.is_ascii_uppercase()));
-            force_stress_next = false;
+            tag_state.force_stress_next = false;
 
             let word_stress = if is_emphatic {
                 1.0
@@ -125,9 +379,16 @@ pub fn text_to_utterance(text: &str) -> Utterance {
                     events.last().map(|e| e.phoneme),
                     Some(Phoneme::Silence | Phoneme::Breath)
                 )
+                && events
+                    .last()
+                    .is_none_or(|e| e.director.vocal_kind == VocalEventKind::Speech)
             {
                 events.push(PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.024));
             }
+
+            let effective_whisper = tag_state.whisper_mode || tag_state.emotion_whisper;
+            let mut speech_director = tag_state.director;
+            speech_director.vocal_kind = VocalEventKind::Speech;
 
             let mut vowel_idx = 0usize;
             for ph in phonemes {
@@ -142,15 +403,15 @@ pub fn text_to_utterance(text: &str) -> Utterance {
                 } else {
                     word_stress * 0.30
                 };
-                let mut ev = PhonemeEvent::new(ph, ph_stress);
-                ev.whisper = whisper_mode;
+                let mut ev = PhonemeEvent::new(ph, ph_stress).with_director(speech_director);
+                ev.whisper = effective_whisper;
                 events.push(ev);
             }
             emitted_word = true;
         }
 
         if let Some(punct) = trailing_punct {
-            let is_last = idx + 1 == tokens.len();
+            let is_last = tokens[idx + 1..].iter().all(|t| is_closing_state_tag(t));
             let clause_kind = match punct {
                 ',' | ';' | ':' => ClauseKind::Continuation,
                 '?' => {
@@ -345,6 +606,7 @@ fn lookup_lexicon(word: &str) -> Option<(&'static [Phoneme], usize)> {
         "physics" => Some((&[F, Ih, Z, Ih, K, S], 0)),
         "pitch" => Some((&[P, Ih, T, Sh], 0)),
         "program" => Some((&[P, R, Oh, Uu, G, R, Ae, M], 0)),
+        "pure" => Some((&[P, Y, Uu, R], 0)),
         "purely" => Some((&[P, Y, Uu, R, L, Ee], 0)),
         "radio" => Some((&[R, Eh, Ee, D, Ee, Oh, Uu], 0)),
         "resonance" => Some((&[R, Eh, Z, Schwa, N, Schwa, N, S], 0)),
@@ -411,6 +673,7 @@ fn lookup_lexicon(word: &str) -> Option<(&'static [Phoneme], usize)> {
         "behind" => Some((&[B, Ih, H, Ah, Ee, N, D], 1)),
         "believe" => Some((&[B, Ih, L, Ee, V], 1)),
         "below" => Some((&[B, Ih, L, Oh, Uu], 1)),
+        "beneath" => Some((&[B, Ih, N, Ee, Th], 1)),
         "best" => Some((&[B, Eh, S, T], 0)),
         "better" => Some((&[B, Eh, T, Er], 0)),
         "between" => Some((&[B, Ih, T, W, Ee, N], 1)),
@@ -432,6 +695,7 @@ fn lookup_lexicon(word: &str) -> Option<(&'static [Phoneme], usize)> {
         "city" => Some((&[S, Ih, T, Ee], 0)),
         "clear" => Some((&[K, L, Ih, R], 0)),
         "close" => Some((&[K, L, Oh, Uu, S], 0)),
+        "closely" => Some((&[K, L, Oh, Uu, S, L, Ee], 0)),
         "cold" => Some((&[K, Oh, Uu, L, D], 0)),
         "color" => Some((&[K, Uh, L, Er], 0)),
         "come" => Some((&[K, Uh, M], 0)),
@@ -519,6 +783,7 @@ fn lookup_lexicon(word: &str) -> Option<(&'static [Phoneme], usize)> {
         "how" => Some((&[H, Ah, Oo], 0)),
         "however" => Some((&[H, Ah, Oo, Eh, V, Er], 2)),
         "human" => Some((&[H, Y, Oo, M, Schwa, N], 0)),
+        "hybrid" => Some((&[H, Ah, Ee, B, R, Ih, D], 0)),
         "idea" => Some((&[Ah, Ee, D, Ee, Schwa], 2)),
         "imagine" => Some((&[Ih, M, Ae, D, Zh, Ih, N], 1)),
         "important" => Some((&[Ih, M, P, Aw, R, T, Schwa, N, T], 1)),
@@ -625,6 +890,7 @@ fn lookup_lexicon(word: &str) -> Option<(&'static [Phoneme], usize)> {
         "really" => Some((&[R, Ih, L, Ee], 0)),
         "reason" => Some((&[R, Ee, Z, Schwa, N], 0)),
         "remember" => Some((&[R, Ih, M, Eh, M, B, Er], 1)),
+        "remembers" => Some((&[R, Ih, M, Eh, M, B, Er, Z], 1)),
         "right" | "write" => Some((&[R, Ah, Ee, T], 0)),
         "river" => Some((&[R, Ih, V, Er], 0)),
         "room" => Some((&[R, Oo, M], 0)),
@@ -662,6 +928,7 @@ fn lookup_lexicon(word: &str) -> Option<(&'static [Phoneme], usize)> {
         "soon" => Some((&[S, Oo, N], 0)),
         "space" => Some((&[S, P, Eh, Ee, S], 0)),
         "special" => Some((&[S, P, Eh, Sh, Schwa, L], 0)),
+        "spoken" => Some((&[S, P, Oh, Uu, K, Schwa, N], 0)),
         "stand" => Some((&[S, T, Ae, N, D], 0)),
         "start" => Some((&[S, T, Ah, R, T], 0)),
         "state" => Some((&[S, T, Eh, Ee, T], 0)),
@@ -733,6 +1000,151 @@ fn lookup_lexicon(word: &str) -> Option<(&'static [Phoneme], usize)> {
         "yes" => Some((&[Y, Eh, S], 0)),
         "young" => Some((&[Y, Uh, Ng], 0)),
         "zero" => Some((&[Z, Ih, R, Oh, Uu], 0)),
+
+        // Dramatic, emotional, singing, gas-medium, and physical-acoustics vocabulary
+        "afraid" => Some((&[Schwa, F, R, Eh, Ee, D], 1)),
+        "alive" => Some((&[Schwa, L, Ah, Ee, V], 1)),
+        "alpine" => Some((&[Ae, L, P, Ah, Ee, N], 0)),
+        "anger" => Some((&[Ae, Ng, G, Er], 0)),
+        "angry" => Some((&[Ae, Ng, G, R, Ee], 0)),
+        "anyone" => Some((&[Eh, N, Ee, W, Uh, N], 0)),
+        "attention" => Some((&[Schwa, T, Eh, N, Sh, Schwa, N], 1)),
+        "authority" => Some((&[Schwa, Th, Aw, R, Ih, T, Ee], 1)),
+        "awake" => Some((&[Schwa, W, Eh, Ee, K], 1)),
+        "battle" => Some((&[B, Ae, T, Schwa, L], 0)),
+        "blood" => Some((&[B, L, Uh, D], 0)),
+        "bodies" => Some((&[B, Ah, D, Ee, Z], 0)),
+        "bones" => Some((&[B, Oh, Uu, N, Z], 0)),
+        "breathing" => Some((&[B, R, Ee, Dh, Ih, Ng], 0)),
+        "broken" => Some((&[B, R, Oh, Uu, K, Schwa, N], 0)),
+        "calm" => Some((&[K, Ah, M], 0)),
+        "captain" => Some((&[K, Ae, P, T, Schwa, N], 0)),
+        "carefully" => Some((&[K, Eh, R, F, Schwa, L, Ee], 0)),
+        "certainly" => Some((&[S, Er, T, Schwa, N, L, Ee], 0)),
+        "chest" => Some((&[T, Sh, Eh, S, T], 0)),
+        "chorus" => Some((&[K, Aw, R, Schwa, S], 0)),
+        "closer" => Some((&[K, L, Oh, Uu, S, Er], 0)),
+        "coming" => Some((&[K, Uh, M, Ih, Ng], 0)),
+        "couldn't" => Some((&[K, Uu, D, Schwa, N, T], 0)),
+        "danger" => Some((&[D, Eh, Ee, N, D, Zh, Er], 0)),
+        "dark" => Some((&[D, Ah, R, K], 0)),
+        "darkness" => Some((&[D, Ah, R, K, N, Schwa, S], 0)),
+        "days" => Some((&[D, Eh, Ee, Z], 0)),
+        "dead" => Some((&[D, Eh, D], 0)),
+        "deeply" => Some((&[D, Ee, P, L, Ee], 0)),
+        "definitely" => Some((&[D, Eh, F, Ih, N, Schwa, T, L, Ee], 0)),
+        "distance" => Some((&[D, Ih, S, T, Schwa, N, S], 0)),
+        "diving" => Some((&[D, Ah, Ee, V, Ih, Ng], 0)),
+        "dream" => Some((&[D, R, Ee, M], 0)),
+        "dreams" => Some((&[D, R, Ee, M, Z], 0)),
+        "everybody" => Some((&[Eh, V, R, Ee, B, Ah, D, Ee], 0)),
+        "exhausted" => Some((&[Ih, G, Z, Aw, S, T, Ih, D], 1)),
+        "eyes" => Some((&[Ah, Ee, Z], 0)),
+        "fear" => Some((&[F, Ih, R], 0)),
+        "feeling" => Some((&[F, Ee, L, Ih, Ng], 0)),
+        "finally" => Some((&[F, Ah, Ee, N, Schwa, L, Ee], 0)),
+        "forget" => Some((&[F, Er, G, Eh, T], 1)),
+        "forgive" => Some((&[F, Er, G, Ih, V], 1)),
+        "formant" => Some((&[F, Aw, R, M, Schwa, N, T], 0)),
+        "formants" => Some((&[F, Aw, R, M, Schwa, N, T, S], 0)),
+        "gas" => Some((&[G, Ae, S], 0)),
+        "general" => Some((&[D, Zh, Eh, N, Er, Schwa, L], 0)),
+        "gentle" => Some((&[D, Zh, Eh, N, T, Schwa, L], 0)),
+        "giant" => Some((&[D, Zh, Ah, Ee, Schwa, N, T], 0)),
+        "goodbye" => Some((&[G, Uu, D, B, Ah, Ee], 1)),
+        "hadn't" => Some((&[H, Ae, D, Schwa, N, T], 0)),
+        "hands" => Some((&[H, Ae, N, D, Z], 0)),
+        "harmony" => Some((&[H, Ah, R, M, Schwa, N, Ee], 0)),
+        "hasn't" => Some((&[H, Ae, Z, Schwa, N, T], 0)),
+        "haven't" => Some((&[H, Ae, V, Schwa, N, T], 0)),
+        "he'd" => Some((&[H, Ee, D], 0)),
+        "he's" => Some((&[H, Ee, Z], 0)),
+        "hearts" => Some((&[H, Ah, R, T, S], 0)),
+        "heavy" => Some((&[H, Eh, V, Ee], 0)),
+        "helium" => Some((&[H, Ee, L, Ee, Schwa, M], 0)),
+        "here's" => Some((&[H, Ih, R, Z], 0)),
+        "honest" => Some((&[Ah, N, Ih, S, T], 0)),
+        "i'll" => Some((&[Ah, Ee, L], 0)),
+        "i've" => Some((&[Ah, Ee, V], 0)),
+        "iron" => Some((&[Ah, Ee, Er, N], 0)),
+        "kill" => Some((&[K, Ih, L], 0)),
+        "king" => Some((&[K, Ih, Ng], 0)),
+        "larynx" => Some((&[L, Eh, R, Ih, Ng, K, S], 0)),
+        "leaving" => Some((&[L, Ee, V, Ih, Ng], 0)),
+        "let's" => Some((&[L, Eh, T, S], 0)),
+        "lives" => Some((&[L, Ah, Ee, V, Z], 0)),
+        "looking" => Some((&[L, Uu, K, Ih, Ng], 0)),
+        "lung" => Some((&[L, Uh, Ng], 0)),
+        "lungs" => Some((&[L, Uh, Ng, Z], 0)),
+        "maybe" => Some((&[M, Eh, Ee, B, Ee], 0)),
+        "melody" => Some((&[M, Eh, L, Schwa, D, Ee], 0)),
+        "metal" => Some((&[M, Eh, T, Schwa, L], 0)),
+        "moon" => Some((&[M, Oo, N], 0)),
+        "mountains" => Some((&[M, Ah, Oo, N, T, Schwa, N, Z], 0)),
+        "nights" => Some((&[N, Ah, Ee, T, S], 0)),
+        "nobody" => Some((&[N, Oh, Uu, B, Ah, D, Ee], 0)),
+        "nowhere" => Some((&[N, Oh, Uu, W, Eh, R], 0)),
+        "perhaps" => Some((&[P, Er, H, Ae, P, S], 1)),
+        "pharynx" => Some((&[F, Eh, R, Ih, Ng, K, S], 0)),
+        "planet" => Some((&[P, L, Ae, N, Ih, T], 0)),
+        "pressure" => Some((&[P, R, Eh, Sh, Er], 0)),
+        "probably" => Some((&[P, R, Ah, B, Schwa, B, L, Ee], 0)),
+        "queen" => Some((&[K, W, Ee, N], 0)),
+        "quickly" => Some((&[K, W, Ih, K, L, Ee], 0)),
+        "quietly" => Some((&[K, W, Ah, Ee, Schwa, T, L, Ee], 0)),
+        "running" => Some((&[R, Uh, N, Ih, Ng], 0)),
+        "save" => Some((&[S, Eh, Ee, V], 0)),
+        "shadow" => Some((&[Sh, Ae, D, Oh, Uu], 0)),
+        "shadows" => Some((&[Sh, Ae, D, Oh, Uu, Z], 0)),
+        "she'd" => Some((&[Sh, Ee, D], 0)),
+        "she's" => Some((&[Sh, Ee, Z], 0)),
+        "shouldn't" => Some((&[Sh, Uu, D, Schwa, N, T], 0)),
+        "shout" => Some((&[Sh, Ah, Oo, T], 0)),
+        "shouting" => Some((&[Sh, Ah, Oo, T, Ih, Ng], 0)),
+        "singing" => Some((&[S, Ih, Ng, Ih, Ng], 0)),
+        "slowly" => Some((&[S, L, Oh, Uu, L, Ee], 0)),
+        "soldier" => Some((&[S, Oh, Uu, L, D, Zh, Er], 0)),
+        "soldiers" => Some((&[S, Oh, Uu, L, D, Zh, Er, Z], 0)),
+        "someone" => Some((&[S, Uh, M, W, Uh, N], 0)),
+        "somewhere" => Some((&[S, Uh, M, W, Eh, R], 0)),
+        "song" => Some((&[S, Aw, Ng], 0)),
+        "songs" => Some((&[S, Aw, Ng, Z], 0)),
+        "sorry" => Some((&[S, Ah, R, Ee], 0)),
+        "standing" => Some((&[S, T, Ae, N, D, Ih, Ng], 0)),
+        "star" => Some((&[S, T, Ah, R], 0)),
+        "stars" => Some((&[S, T, Ah, R, Z], 0)),
+        "steel" => Some((&[S, T, Ee, L], 0)),
+        "stone" => Some((&[S, T, Oh, Uu, N], 0)),
+        "storm" => Some((&[S, T, Aw, R, M], 0)),
+        "suddenly" => Some((&[S, Uh, D, Schwa, N, L, Ee], 0)),
+        "sulfur" => Some((&[S, Uh, L, F, Er], 0)),
+        "syrinx" => Some((&[S, Ih, R, Ih, Ng, K, S], 0)),
+        "terrified" => Some((&[T, Eh, R, Ih, F, Ah, Ee, D], 0)),
+        "there's" => Some((&[Dh, Eh, R, Z], 0)),
+        "they'd" => Some((&[Dh, Eh, Ee, D], 0)),
+        "they'll" => Some((&[Dh, Eh, Ee, L], 0)),
+        "they've" => Some((&[Dh, Eh, Ee, V], 0)),
+        "thunder" => Some((&[Th, Uh, N, D, Er], 0)),
+        "times" => Some((&[T, Ah, Ee, M, Z], 0)),
+        "titan" => Some((&[T, Ah, Ee, T, Schwa, N], 0)),
+        "truly" => Some((&[T, R, Oo, L, Ee], 0)),
+        "truth" => Some((&[T, R, Oo, Th], 0)),
+        "urgent" => Some((&[Er, D, Zh, Schwa, N, T], 0)),
+        "voices" => Some((&[V, Aw, Ee, S, Ih, Z], 0)),
+        "waiting" => Some((&[W, Eh, Ee, T, Ih, Ng], 0)),
+        "walking" => Some((&[W, Aw, K, Ih, Ng], 0)),
+        "warning" => Some((&[W, Aw, R, N, Ih, Ng], 0)),
+        "wasn't" => Some((&[W, Uh, Z, Schwa, N, T], 0)),
+        "waveguide" => Some((&[W, Eh, Ee, V, G, Ah, Ee, D], 0)),
+        "we'd" => Some((&[W, Ee, D], 0)),
+        "we'll" => Some((&[W, Ee, L], 0)),
+        "we've" => Some((&[W, Ee, V], 0)),
+        "weren't" => Some((&[W, Er, N, T], 0)),
+        "whispering" => Some((&[W, Ih, S, P, Er, Ih, Ng], 0)),
+        "worlds" => Some((&[W, Er, L, D, Z], 0)),
+        "wouldn't" => Some((&[W, Uu, D, Schwa, N, T], 0)),
+        "you'd" => Some((&[Y, Oo, D], 0)),
+        "you've" => Some((&[Y, Oo, V], 0)),
         _ => None,
     }
 }
@@ -1124,5 +1536,219 @@ mod tests {
         assert!(m_sched.iter().any(|s| s.clause_kind == ClauseKind::Statement));
         assert!(m_sched.iter().any(|s| s.clause_kind == ClauseKind::WhQuestion));
         assert!(m_sched.iter().any(|s| s.clause_kind == ClauseKind::YesNoQuestion));
+    }
+
+    #[test]
+    fn parses_pitch_specs_in_hz_and_musical_notes() {
+        assert!((parse_pitch_spec_hz("220hz").expect("220hz") - 220.0).abs() < 1e-4);
+        assert!((parse_pitch_spec_hz("a3").expect("a3") - 220.0).abs() < 1e-3);
+        assert!((parse_pitch_spec_hz("A4").expect("A4") - 440.0).abs() < 1e-3);
+        assert!((parse_pitch_spec_hz("c3").expect("c3") - 130.8128).abs() < 0.05);
+        assert!((parse_pitch_spec_hz("c4").expect("c4") - 261.6256).abs() < 0.05);
+        assert!((parse_pitch_spec_hz("c5").expect("c5") - 523.2511).abs() < 0.05);
+        assert!((parse_pitch_spec_hz("f#3").expect("f#3") - 184.9972).abs() < 0.05);
+        assert!((parse_pitch_spec_hz("bb3").expect("bb3") - 233.0819).abs() < 0.05);
+        assert!(parse_pitch_spec_hz("invalid").is_none());
+    }
+
+    #[test]
+    fn parses_inline_director_emotion_singing_gas_and_non_speech_tags() {
+        let script = "[sigh] [emotion:authority] [twang:0.8] [larynx:-0.4] [effort:0.9] \
+                      [tremor:0.5] [vibrato:0.6] [smile:0.6] [distance:0.08m] [angle:75deg] \
+                      [gas:helium] [sing:a3] sing [/sing] [gas:sf6] [distance:10m] giant \
+                      [laugh] [grunt] [throat-clear] [gasp]";
+        let utt = text_to_utterance(script);
+
+        // Non-speech vocalizations emitted with realistic durations.
+        assert!(utt.events.iter().any(|e| {
+            e.director.vocal_kind == VocalEventKind::Sigh && e.duration_s == Some(0.42)
+        }));
+        assert!(utt.events.iter().any(|e| {
+            e.director.vocal_kind == VocalEventKind::Laugh && e.duration_s == Some(0.42)
+        }));
+        assert!(utt.events.iter().any(|e| {
+            e.director.vocal_kind == VocalEventKind::Grunt && e.duration_s == Some(0.22)
+        }));
+        assert!(utt.events.iter().any(|e| {
+            e.director.vocal_kind == VocalEventKind::ThroatClear && e.duration_s == Some(0.30)
+        }));
+        assert!(utt.events.iter().any(|e| {
+            e.director.vocal_kind == VocalEventKind::Gasp && e.duration_s == Some(0.24)
+        }));
+
+        // "sing" phonemes carry all active scalar modifiers + Helium + A3 (220 Hz).
+        let sing_vowel = utt
+            .events
+            .iter()
+            .find(|e| e.phoneme == Phoneme::Ih && e.director.sing_f0_hz.is_some())
+            .expect("missing sung /ih/ in sing");
+        assert!((sing_vowel.director.twang - 0.8).abs() < 1e-5);
+        assert!((sing_vowel.director.larynx_height - (-0.4)).abs() < 1e-5);
+        assert!((sing_vowel.director.effort - 0.9).abs() < 1e-5);
+        assert!((sing_vowel.director.tremor - 0.5).abs() < 1e-5);
+        assert!((sing_vowel.director.vibrato_depth - 0.6).abs() < 1e-5);
+        assert!((sing_vowel.director.smile - 0.6).abs() < 1e-5);
+        assert!((sing_vowel.director.mic_distance_m - 0.08).abs() < 1e-5);
+        assert!((sing_vowel.director.head_angle_deg - 75.0).abs() < 1e-5);
+        assert_eq!(sing_vowel.director.gas_override, Some(GasMedium::Helium));
+        assert!((sing_vowel.director.sing_f0_hz.expect("sing hz") - 220.0).abs() < 1e-3);
+
+        // "giant" after [/sing] [gas:sf6] [distance:10m] clears singing and switches gas/distance.
+        let giant_vowel = utt
+            .events
+            .iter()
+            .find(|e| e.phoneme == Phoneme::Ah && e.director.gas_override == Some(GasMedium::Sf6))
+            .expect("missing /ah/ in giant with SF6 gas");
+        assert!(giant_vowel.director.sing_f0_hz.is_none());
+        assert!((giant_vowel.director.mic_distance_m - 10.0).abs() < 1e-5);
+
+        // Emotion whisper sets whisper flag and resets cleanly on [emotion:neutral].
+        let w_utt = text_to_utterance("[emotion:whisper] hello [emotion:neutral] world");
+        let hello_v = w_utt
+            .events
+            .iter()
+            .find(|e| e.phoneme == Phoneme::Oh)
+            .expect("missing hello vowel");
+        let world_v = w_utt
+            .events
+            .iter()
+            .find(|e| e.phoneme == Phoneme::Er)
+            .expect("missing world vowel");
+        assert!(hello_v.whisper);
+        assert!(!world_v.whisper);
+    }
+
+    #[test]
+    fn connected_english_allophonic_pipeline_end_to_end() {
+        use crate::profile::SpeakerProfile;
+        use crate::prosody::{Allophone, ArticulationPhase, schedule_utterance};
+
+        let habits = SpeakerProfile::neutral_male().habits;
+
+        // Unreleased stops + affricate + nuclear accent in dramatic benchmark sentence.
+        let utt = text_to_utterance(
+            "I'd pay. But where's the guarantee you actually let my men go?",
+        );
+        let sched = schedule_utterance(&utt, &habits);
+
+        // "I'd pay" -> D before P is unreleased; "let my" -> T before M is unreleased.
+        assert!(
+            sched
+                .iter()
+                .any(|s| s.phoneme == Phoneme::D && s.allophone == Allophone::Unreleased),
+            "expected unreleased /d/ in `I'd pay`"
+        );
+        assert!(
+            sched
+                .iter()
+                .any(|s| s.phoneme == Phoneme::T && s.allophone == Allophone::Unreleased),
+            "expected unreleased /t/ in `let my`"
+        );
+        // "actually" -> K before T unreleased, T+Sh fused affricate.
+        assert!(
+            sched
+                .iter()
+                .any(|s| s.phoneme == Phoneme::K && s.allophone == Allophone::Unreleased),
+            "expected unreleased /k/ in `actually`"
+        );
+        assert!(
+            sched.iter().any(|s| {
+                s.phoneme == Phoneme::T
+                    && s.phase == ArticulationPhase::Burst
+                    && s.allophone == Allophone::AffricateStop
+            }),
+            "expected fused affricate stop in `actually`"
+        );
+        assert!(
+            sched
+                .iter()
+                .any(|s| s.phoneme == Phoneme::Sh && s.allophone == Allophone::AffricateFric),
+            "expected fused affricate fric in `actually`"
+        );
+        // Both clauses have nuclear accents.
+        assert!(
+            sched.iter().filter(|s| s.is_nuclear_accent).count() >= 2,
+            "expected nuclear clause focus in both clauses"
+        );
+
+        // Intervocalic flapping across benchmark words.
+        for word in ["better", "water", "calibrated", "city", "little", "later"] {
+            let w_sched = schedule_utterance(&text_to_utterance(word), &habits);
+            assert!(
+                w_sched
+                    .iter()
+                    .any(|s| s.phoneme == Phoneme::T && s.allophone == Allophone::Flapped),
+                "expected intervocalic flapped /t/ in `{word}`"
+            );
+        }
+
+        // Dark vs. light /l/.
+        for word in ["world", "deal", "all", "call", "tell"] {
+            let w_sched = schedule_utterance(&text_to_utterance(word), &habits);
+            assert!(
+                w_sched
+                    .iter()
+                    .any(|s| s.phoneme == Phoneme::L && s.allophone == Allophone::DarkL),
+                "expected dark coda /l/ in `{word}`"
+            );
+        }
+        for word in ["let", "light", "hello"] {
+            let w_sched = schedule_utterance(&text_to_utterance(word), &habits);
+            assert!(
+                w_sched
+                    .iter()
+                    .any(|s| s.phoneme == Phoneme::L && s.allophone == Allophone::Default),
+                "expected light onset /l/ in `{word}`"
+            );
+        }
+    }
+
+    #[test]
+    fn enriched_lexicon_covers_dramatic_and_physics_words() {
+        let words = [
+            "walk",
+            "deal",
+            "give",
+            "word",
+            "free",
+            "men",
+            "let",
+            "pay",
+            "guarantee",
+            "actually",
+            "giant",
+            "helium",
+            "sing",
+            "voice",
+            "clear",
+            "physics",
+            "human",
+            "breath",
+            "chest",
+            "throat",
+            "sound",
+            "authority",
+            "exhausted",
+            "terrified",
+            "urgent",
+            "shout",
+            "singing",
+            "titan",
+            "sulfur",
+            "larynx",
+            "formant",
+            "waveguide",
+            "syrinx",
+        ];
+        for word in words {
+            let Some((phs, stress_idx)) = lookup_lexicon(word) else {
+                panic!("missing enriched lexicon word: {word}");
+            };
+            let vowel_count = phs.iter().filter(|p| p.is_vowel()).count();
+            assert!(
+                stress_idx < vowel_count,
+                "invalid stress index {stress_idx} for {word} ({vowel_count} vowels)"
+            );
+        }
     }
 }

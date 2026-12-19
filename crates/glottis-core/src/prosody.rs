@@ -2,7 +2,7 @@
 //! and automatic pre-phrase inhalation breath scheduling.
 
 use crate::articulator::ArticulatorTarget;
-use crate::profile::SpeakingHabits;
+use crate::profile::{GasMedium, SpeakingHabits};
 
 /// English phoneme inventory covering vowels, nasals, liquids, glides, fricatives, and stops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +95,251 @@ pub enum ArticulationPhase {
     Aspiration,
 }
 
+/// Contextual allophonic realization of a scheduled phoneme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Allophone {
+    /// Default canonical realization (light `/l/`, released stop, standard fricative).
+    #[default]
+    Default,
+    /// Pre-consonantal unreleased stop (`p̚, t̚, k̚, b̚, d̚, g̚`) with suppressed burst/aspiration.
+    Unreleased,
+    /// Intervocalic alveolar tap/flap (`/ɾ/` for `T`/`D` between a stressed and unstressed vowel).
+    Flapped,
+    /// Velarized coda/post-vocalic dark `/ɫ/` (`"world"`, `"deal"`, `"all"`).
+    DarkL,
+    /// Stop closure/burst portion of a fused English affricate (`/tʃ/`, `/dʒ/`).
+    AffricateStop,
+    /// Crisp fricative release portion of a fused English affricate (`/tʃ/`, `/dʒ/`).
+    AffricateFric,
+}
+
+/// Spoken vs. non-speech physical vocalization mode for an event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VocalEventKind {
+    /// Standard spoken or sung phoneme articulation.
+    #[default]
+    Speech,
+    /// Relaxed audible exhalation sigh (`[sigh]`).
+    Sigh,
+    /// Rhythmic voiced/aspirated laugh burst (`[laugh]`).
+    Laugh,
+    /// Short pressed effort grunt (`[grunt]`).
+    Grunt,
+    /// Double-pulse pharyngeal/glottal throat clear (`[throat-clear]`).
+    ThroatClear,
+    /// Sharp startled inhalation gasp (`[gasp]`).
+    Gasp,
+}
+
+/// Neutral reference studio microphone distance in meters.
+pub const NEUTRAL_MIC_DISTANCE_M: f32 = 0.35;
+
+/// Lightweight per-event director physics overrides carried on [`PhonemeEvent`] and
+/// [`ScheduledPhoneme`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EventDirectorMod {
+    /// Epilaryngeal "twang" projection offset (`-0.5..=1.0`, `0.0` = neutral).
+    pub twang: f32,
+    /// Dynamic larynx height offset (`-1.0..=1.0`, `0.0` = neutral).
+    pub larynx_height: f32,
+    /// False-fold engagement boost for gravel and subharmonic grit (`0.0..=1.0`).
+    pub false_fold_engagement: f32,
+    /// Vocal effort drive (`0.0` = whisper-soft, `0.5` = conversational neutral, `1.0` = shout).
+    pub effort: f32,
+    /// Emotional laryngeal/respiratory micro-tremor (`0.0..=1.0`).
+    pub tremor: f32,
+    /// Singing cricothyroid vibrato depth in semitones (`0.0..=1.5`).
+    pub vibrato_depth: f32,
+    /// Lip rounding vs. smiling tract-shortening polarity (`-1.0` = dark/rounded, `+1.0` = smiling).
+    pub smile: f32,
+    /// Articulator stiffness multiplier (`0.4` = slurred/exhausted, `1.0` = neutral, `1.6` = crisp).
+    pub precision: f32,
+    /// Speaker-to-microphone distance in meters (`0.05..=20.0`, neutral `0.35`).
+    pub mic_distance_m: f32,
+    /// Speaker head azimuth relative to the microphone in degrees (`-180.0..=180.0`, `0.0` = on-axis).
+    pub head_angle_deg: f32,
+    /// Physical exertion / panting respiratory drive (`0.0..=1.0`).
+    pub exertion: f32,
+    /// Optional musical singing target pitch in Hz (`Some(hz)` locks `F0` to the note).
+    pub sing_f0_hz: Option<f32>,
+    /// Spoken vs. non-speech physical vocalization mode.
+    pub vocal_kind: VocalEventKind,
+    /// Optional vocal-tract gas-medium override (`[gas:helium]`, `[gas:sf6]`, etc.).
+    pub gas_override: Option<GasMedium>,
+}
+
+impl Default for EventDirectorMod {
+    fn default() -> Self {
+        Self::neutral()
+    }
+}
+
+impl EventDirectorMod {
+    /// Returns neutral director modifiers that leave speaker anatomy and habits unchanged.
+    #[must_use]
+    pub const fn neutral() -> Self {
+        Self {
+            twang: 0.0,
+            larynx_height: 0.0,
+            false_fold_engagement: 0.0,
+            effort: 0.5,
+            tremor: 0.0,
+            vibrato_depth: 0.0,
+            smile: 0.0,
+            precision: 1.0,
+            mic_distance_m: NEUTRAL_MIC_DISTANCE_M,
+            head_angle_deg: 0.0,
+            exertion: 0.0,
+            sing_f0_hz: None,
+            vocal_kind: VocalEventKind::Speech,
+            gas_override: None,
+        }
+    }
+
+    /// Clamps every field to its valid physical range.
+    #[must_use]
+    pub fn clamped(self) -> Self {
+        Self {
+            twang: self.twang.clamp(-0.5, 1.0),
+            larynx_height: self.larynx_height.clamp(-1.0, 1.0),
+            false_fold_engagement: self.false_fold_engagement.clamp(0.0, 1.0),
+            effort: self.effort.clamp(0.0, 1.0),
+            tremor: self.tremor.clamp(0.0, 1.0),
+            vibrato_depth: self.vibrato_depth.clamp(0.0, 1.5),
+            smile: self.smile.clamp(-1.0, 1.0),
+            precision: self.precision.clamp(0.4, 1.6),
+            mic_distance_m: self.mic_distance_m.clamp(0.05, 20.0),
+            head_angle_deg: self.head_angle_deg.clamp(-180.0, 180.0),
+            exertion: self.exertion.clamp(0.0, 1.0),
+            sing_f0_hz: self.sing_f0_hz.map(|hz| hz.clamp(45.0, 1200.0)),
+            vocal_kind: self.vocal_kind,
+            gas_override: self.gas_override,
+        }
+    }
+
+    /// Looks up canonical director physics modifiers for a named emotion preset
+    /// (`neutral`, `authority`, `whisper`, `shout`, `exhausted`, `terrified`, `singing`).
+    #[must_use]
+    pub fn from_emotion_name(name: &str) -> Option<Self> {
+        let mut out = Self::neutral();
+        match name.trim().to_ascii_lowercase().as_str() {
+            "neutral" | "default" | "normal" => {}
+            "authority" | "gravelly-authority" | "gravelly_authority" | "gravelly" => {
+                out.larynx_height = -0.45;
+                out.twang = 0.18;
+                out.false_fold_engagement = 0.55;
+                out.effort = 0.68;
+                out.smile = -0.25;
+                out.precision = 1.18;
+                out.mic_distance_m = 0.28;
+            }
+            "whisper" | "intimate-whisper" | "intimate_whisper" | "intimate" => {
+                out.larynx_height = -0.10;
+                out.twang = -0.25;
+                out.effort = 0.12;
+                out.smile = 0.10;
+                out.precision = 0.88;
+                out.mic_distance_m = 0.08;
+                out.exertion = 0.05;
+            }
+            "shout" | "urgent-shout" | "urgent_shout" | "urgent" | "yell" => {
+                out.larynx_height = 0.25;
+                out.twang = 0.68;
+                out.false_fold_engagement = 0.30;
+                out.effort = 0.95;
+                out.smile = -0.10;
+                out.tremor = 0.06;
+                out.precision = 1.28;
+                out.mic_distance_m = 0.65;
+                out.exertion = 0.35;
+            }
+            "exhausted" | "tired" | "weary" => {
+                out.larynx_height = -0.22;
+                out.twang = -0.20;
+                out.false_fold_engagement = 0.18;
+                out.effort = 0.22;
+                out.smile = -0.20;
+                out.tremor = 0.12;
+                out.precision = 0.58;
+                out.exertion = 0.78;
+            }
+            "terrified" | "fear" | "scared" | "panicked" => {
+                out.larynx_height = 0.55;
+                out.twang = 0.22;
+                out.false_fold_engagement = 0.08;
+                out.effort = 0.76;
+                out.smile = -0.15;
+                out.tremor = 0.68;
+                out.precision = 1.22;
+                out.exertion = 0.65;
+            }
+            "singing" | "warm-singing" | "warm_singing" | "sing" | "warm" => {
+                out.larynx_height = -0.20;
+                out.twang = 0.48;
+                out.effort = 0.66;
+                out.smile = 0.22;
+                out.vibrato_depth = 0.65;
+                out.precision = 1.08;
+                out.mic_distance_m = 0.40;
+            }
+            _ => return None,
+        }
+        Some(out)
+    }
+
+    /// Applies an emotion preset's acting parameters while preserving orthogonal scene overrides
+    /// (`sing_f0_hz`, `gas_override`, `head_angle_deg`, and `vocal_kind`).
+    pub const fn apply_emotion(&mut self, emotion: Self) {
+        self.twang = emotion.twang;
+        self.larynx_height = emotion.larynx_height;
+        self.false_fold_engagement = emotion.false_fold_engagement;
+        self.effort = emotion.effort;
+        self.tremor = emotion.tremor;
+        self.vibrato_depth = emotion.vibrato_depth;
+        self.smile = emotion.smile;
+        self.precision = emotion.precision;
+        self.mic_distance_m = emotion.mic_distance_m;
+        self.exertion = emotion.exertion;
+    }
+
+    /// Smoothly linearly interpolates between two [`EventDirectorMod`] snapshots (`t` in `[0.0, 1.0]`).
+    #[must_use]
+    pub fn lerp(&self, other: &Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        let sing_f0_hz = match (self.sing_f0_hz, other.sing_f0_hz) {
+            (Some(a), Some(b)) => Some((a * (b / a).powf(t)).clamp(45.0, 1200.0)),
+            (Some(a), None) => (t < 0.5).then_some(a),
+            (None, Some(b)) => (t >= 0.5).then_some(b),
+            (None, None) => None,
+        };
+        Self {
+            twang: mix(self.twang, other.twang),
+            larynx_height: mix(self.larynx_height, other.larynx_height),
+            false_fold_engagement: mix(self.false_fold_engagement, other.false_fold_engagement),
+            effort: mix(self.effort, other.effort),
+            tremor: mix(self.tremor, other.tremor),
+            vibrato_depth: mix(self.vibrato_depth, other.vibrato_depth),
+            smile: mix(self.smile, other.smile),
+            precision: mix(self.precision, other.precision),
+            mic_distance_m: mix(self.mic_distance_m, other.mic_distance_m),
+            head_angle_deg: mix(self.head_angle_deg, other.head_angle_deg),
+            exertion: mix(self.exertion, other.exertion),
+            sing_f0_hz,
+            vocal_kind: if t < 0.5 {
+                self.vocal_kind
+            } else {
+                other.vocal_kind
+            },
+            gas_override: if t < 0.5 {
+                self.gas_override
+            } else {
+                other.gas_override
+            },
+        }
+    }
+}
+
 impl Phoneme {
     /// Returns `true` if this phoneme is a vowel nucleus.
     #[must_use]
@@ -164,6 +409,22 @@ impl Phoneme {
         }
     }
 
+    /// Returns `(segment_norm_0_to_1, in_tract_mix)` locating the physical aerodynamic noise
+    /// constriction along the normalized vocal tract (`0.0` = glottis, `1.0` = lips) together
+    /// with the fraction of turbulence injected into the waveguide vs. radiated downstream.
+    #[must_use]
+    pub const fn constriction_segment_norm(self) -> Option<(f32, f32)> {
+        match self {
+            Self::S | Self::Z | Self::T | Self::D => Some((0.84, 0.55)),
+            Self::Sh | Self::Zh => Some((0.76, 0.65)),
+            Self::K | Self::G => Some((0.55, 0.72)),
+            Self::F | Self::V | Self::P | Self::B => Some((0.94, 0.45)),
+            Self::Th | Self::Dh => Some((0.89, 0.48)),
+            Self::H => Some((0.04, 0.90)),
+            _ => None,
+        }
+    }
+
     /// Base intrinsic duration in seconds (before Klatt stress & speaking-rate scaling).
     #[must_use]
     pub const fn intrinsic_duration_s(self) -> f32 {
@@ -175,8 +436,10 @@ impl Phoneme {
             Self::S | Self::Sh | Self::F | Self::Th => 0.082,
             Self::Ih | Self::Uh | Self::Uu | Self::M | Self::N | Self::Ng => 0.080,
             Self::Z | Self::Zh | Self::V | Self::Dh | Self::L | Self::R => 0.072,
-            Self::Schwa | Self::H | Self::W | Self::Y => 0.062,
+            Self::H | Self::W | Self::Y => 0.062,
             Self::P | Self::B | Self::T | Self::D | Self::K | Self::G => 0.060,
+            // Unstressed schwas compress crisply (~48 ms) for stress-timed English rhythm.
+            Self::Schwa => 0.058,
         }
     }
 
@@ -555,7 +818,7 @@ pub enum ClauseKind {
     WhQuestion,
 }
 
-/// A single timed phoneme event with prosodic stress weight and optional whisper flag.
+/// A single timed phoneme event with prosodic stress weight, whisper flag, and director modifiers.
 #[derive(Debug, Clone, Copy)]
 pub struct PhonemeEvent {
     /// Phoneme identity.
@@ -568,6 +831,8 @@ pub struct PhonemeEvent {
     pub whisper: bool,
     /// Optional clause-boundary intonation tag attached to punctuation/final silence events.
     pub clause_kind: Option<ClauseKind>,
+    /// Per-event expressive director modifiers, singing pitch target, gas override, and vocalization kind.
+    pub director: EventDirectorMod,
 }
 
 impl PhonemeEvent {
@@ -580,6 +845,7 @@ impl PhonemeEvent {
             duration_s: None,
             whisper: false,
             clause_kind: None,
+            director: EventDirectorMod::neutral(),
         }
     }
 
@@ -592,6 +858,31 @@ impl PhonemeEvent {
             duration_s: Some(duration_s),
             whisper: false,
             clause_kind: None,
+            director: EventDirectorMod::neutral(),
+        }
+    }
+
+    /// Creates a non-speech physical vocalization event (`[sigh]`, `[laugh]`, `[grunt]`,
+    /// `[throat-clear]`, `[gasp]`) with an appropriate carrier posture and duration.
+    #[must_use]
+    pub const fn non_speech(kind: VocalEventKind, duration_s: f32) -> Self {
+        let (phoneme, stress) = match kind {
+            VocalEventKind::Speech => (Phoneme::Schwa, 0.5),
+            VocalEventKind::Sigh => (Phoneme::H, 0.35),
+            VocalEventKind::Laugh => (Phoneme::Ah, 0.75),
+            VocalEventKind::Grunt => (Phoneme::Uh, 0.85),
+            VocalEventKind::ThroatClear => (Phoneme::H, 0.60),
+            VocalEventKind::Gasp => (Phoneme::Breath, 0.80),
+        };
+        let mut director = EventDirectorMod::neutral();
+        director.vocal_kind = kind;
+        Self {
+            phoneme,
+            stress,
+            duration_s: Some(duration_s),
+            whisper: false,
+            clause_kind: None,
+            director,
         }
     }
 
@@ -599,6 +890,34 @@ impl PhonemeEvent {
     #[must_use]
     pub const fn with_clause_kind(mut self, kind: ClauseKind) -> Self {
         self.clause_kind = Some(kind);
+        self
+    }
+
+    /// Attaches an [`EventDirectorMod`] override to this event.
+    #[must_use]
+    pub const fn with_director(mut self, director: EventDirectorMod) -> Self {
+        self.director = director;
+        self
+    }
+
+    /// Sets the [`VocalEventKind`] on this event's director metadata.
+    #[must_use]
+    pub const fn with_vocal_kind(mut self, vocal_kind: VocalEventKind) -> Self {
+        self.director.vocal_kind = vocal_kind;
+        self
+    }
+
+    /// Locks this event's fundamental frequency to a musical singing pitch in Hz.
+    #[must_use]
+    pub const fn with_sing_f0(mut self, f0_hz: f32) -> Self {
+        self.director.sing_f0_hz = Some(f0_hz);
+        self
+    }
+
+    /// Overrides the vocal-tract acoustic [`GasMedium`] for this event.
+    #[must_use]
+    pub const fn with_gas(mut self, gas: GasMedium) -> Self {
+        self.director.gas_override = Some(gas);
         self
     }
 }
@@ -643,12 +962,16 @@ pub struct ScheduledPhoneme {
     pub phoneme: Phoneme,
     /// Sub-phonemic articulation phase (for 3-phase plosives).
     pub phase: ArticulationPhase,
+    /// Contextual allophonic realization (unreleased stop, flap, dark `/l/`, affricate).
+    pub allophone: Allophone,
     /// Start time in seconds.
     pub start_s: f32,
     /// End time in seconds.
     pub end_s: f32,
     /// Stress weight (`0.0`..`1.0`).
     pub stress: f32,
+    /// Whether this phoneme carries the clause's primary nuclear pitch accent.
+    pub is_nuclear_accent: bool,
     /// Whether this phoneme should be whispered.
     pub whisper: bool,
     /// Anticipatory or carryover nasalization weight (`0.0..=1.0`) for early velum opening.
@@ -661,6 +984,8 @@ pub struct ScheduledPhoneme {
     pub clause_end_s: f32,
     /// Intonation contour type for the clause containing this phoneme.
     pub clause_kind: ClauseKind,
+    /// Per-event expressive director modifiers, singing target, gas override, and vocalization kind.
+    pub director: EventDirectorMod,
 }
 
 const fn is_nasal(phoneme: Phoneme) -> bool {
@@ -674,6 +999,36 @@ const fn is_voiced_obstruent(phoneme: Phoneme) -> bool {
     )
 }
 
+const fn is_obstruent_or_nasal(phoneme: Phoneme) -> bool {
+    matches!(
+        phoneme,
+        Phoneme::P
+            | Phoneme::B
+            | Phoneme::T
+            | Phoneme::D
+            | Phoneme::K
+            | Phoneme::G
+            | Phoneme::M
+            | Phoneme::N
+            | Phoneme::Ng
+            | Phoneme::F
+            | Phoneme::V
+            | Phoneme::Th
+            | Phoneme::Dh
+            | Phoneme::S
+            | Phoneme::Z
+            | Phoneme::Sh
+            | Phoneme::Zh
+    )
+}
+
+const fn is_affricate_pair(first: Phoneme, second: Phoneme) -> bool {
+    matches!(
+        (first, second),
+        (Phoneme::T, Phoneme::Sh) | (Phoneme::D, Phoneme::Zh)
+    )
+}
+
 const fn is_diphthong_pair(first: Phoneme, second: Phoneme) -> bool {
     matches!(
         (first, second),
@@ -683,9 +1038,52 @@ const fn is_diphthong_pair(first: Phoneme, second: Phoneme) -> bool {
     )
 }
 
+fn is_flapped_alveolar(events: &[PhonemeEvent], idx: usize) -> bool {
+    let ev = events[idx];
+    if ev.director.vocal_kind != VocalEventKind::Speech
+        || !matches!(ev.phoneme, Phoneme::T | Phoneme::D)
+        || idx == 0
+        || idx + 1 >= events.len()
+    {
+        return false;
+    }
+
+    let prev = events[idx - 1];
+    let next = events[idx + 1];
+    if prev.director.vocal_kind != VocalEventKind::Speech
+        || next.director.vocal_kind != VocalEventKind::Speech
+        || !prev.phoneme.is_vowel()
+        || !next.phoneme.is_vowel()
+    {
+        return false;
+    }
+
+    let prev_is_diphthong_offglide = idx >= 2
+        && events[idx - 2].director.vocal_kind == VocalEventKind::Speech
+        && is_diphthong_pair(events[idx - 2].phoneme, prev.phoneme);
+    let prev_eff_stress = if prev_is_diphthong_offglide {
+        prev.stress
+            .clamp(0.0, 1.0)
+            .max(events[idx - 2].stress.clamp(0.0, 1.0) * 0.62)
+    } else {
+        prev.stress.clamp(0.0, 1.0)
+    };
+    let next_stress = next.stress.clamp(0.0, 1.0);
+
+    let next_is_unstressed = next_stress < 0.45;
+    let prev_prominent = prev_eff_stress >= 0.45
+        || prev_is_diphthong_offglide
+        || (prev.phoneme != Phoneme::Schwa
+            && next.phoneme == Phoneme::Schwa
+            && prev_eff_stress >= 0.25);
+
+    next_is_unstressed && prev_prominent
+}
+
 fn is_phrase_break(event: &PhonemeEvent) -> bool {
     event.clause_kind.is_some()
         || event.phoneme == Phoneme::Breath
+        || event.director.vocal_kind != VocalEventKind::Speech
         || (event.phoneme == Phoneme::Silence && event.duration_s.unwrap_or(0.115) >= 0.10)
 }
 
@@ -704,9 +1102,59 @@ fn is_in_phrase_final_syllable(events: &[PhonemeEvent], vowel_idx: usize) -> boo
     true
 }
 
-/// Resolves an [`Utterance`] into concrete Klatt-scaled timestamps, automatically
-/// expanding plosive consonants into 3-phase closure, burst, and aspiration (VOT) spans
-/// and grouping phonemes into intonational clauses.
+fn finalize_clause(
+    items: &mut [ScheduledPhoneme],
+    from_idx: usize,
+    c_start: f32,
+    c_end: f32,
+    kind: ClauseKind,
+) {
+    let span_end = c_end.max(c_start + 1e-4);
+    let clause = &mut items[from_idx..];
+    for item in clause.iter_mut() {
+        item.clause_start_s = c_start;
+        item.clause_end_s = span_end;
+        item.clause_kind = kind;
+    }
+
+    // Nuclear clause accent focus: identify the last non-function stressed content vowel
+    // nucleus in this clause and boost its stress (×1.15, clamped to 1.0) and F0 prominence.
+    let mut nuclear_idx: Option<usize> = None;
+    for i in (0..clause.len()).rev() {
+        let item = clause[i];
+        if item.director.vocal_kind == VocalEventKind::Speech
+            && item.phoneme.is_vowel()
+            && item.stress >= 0.40
+        {
+            if i > 0
+                && clause[i - 1].director.vocal_kind == VocalEventKind::Speech
+                && is_diphthong_pair(clause[i - 1].phoneme, item.phoneme)
+                && clause[i - 1].stress >= 0.40
+            {
+                nuclear_idx = Some(i - 1);
+            } else {
+                nuclear_idx = Some(i);
+            }
+            break;
+        }
+    }
+
+    if let Some(n_idx) = nuclear_idx {
+        let boosted = (clause[n_idx].stress * 1.15).min(1.0);
+        clause[n_idx].stress = boosted;
+        clause[n_idx].is_nuclear_accent = true;
+        if n_idx + 1 < clause.len()
+            && is_diphthong_pair(clause[n_idx].phoneme, clause[n_idx + 1].phoneme)
+        {
+            clause[n_idx + 1].stress = clause[n_idx + 1].stress.max(boosted * 0.62);
+            clause[n_idx + 1].is_nuclear_accent = true;
+        }
+    }
+}
+
+/// Resolves an [`Utterance`] into concrete Klatt-scaled timestamps, applying connected English
+/// allophonic phonology (unreleased stops, single-closure affricates, intervocalic flapping,
+/// dark `/l/`, nuclear clause focus) and grouping phonemes into intonational clauses.
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec<ScheduledPhoneme> {
@@ -721,34 +1169,158 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
     let mut clause_has_speech = false;
     let mut last_speech_end_s = 0.0_f32;
 
-    let finalize_clause = |items: &mut [ScheduledPhoneme],
-                           from_idx: usize,
-                           c_start: f32,
-                           c_end: f32,
-                           kind: ClauseKind| {
-        let span_end = c_end.max(c_start + 1e-4);
-        for item in &mut items[from_idx..] {
-            item.clause_start_s = c_start;
-            item.clause_end_s = span_end;
-            item.clause_kind = kind;
-        }
-    };
-
     for (idx, ev) in utterance.events.iter().enumerate() {
         let stress = ev.stress.clamp(0.0, 1.0);
-        let is_speech = !matches!(ev.phoneme, Phoneme::Silence | Phoneme::Breath);
+        let is_non_speech = ev.director.vocal_kind != VocalEventKind::Speech;
+        let is_speech = !is_non_speech && !matches!(ev.phoneme, Phoneme::Silence | Phoneme::Breath);
         if is_speech && !clause_has_speech {
             clause_start_s = cursor;
             clause_has_speech = true;
         }
 
+        let prev_ev = idx.checked_sub(1).map(|i| utterance.events[i]);
+        let next_ev = utterance.events.get(idx + 1).copied();
+
+        // Non-speech physical vocalizations ([sigh], [laugh], [grunt], [throat-clear], [gasp])
+        // bypass speech plosive expansion and allophonic rules.
+        if is_non_speech {
+            let dur = ev
+                .duration_s
+                .unwrap_or_else(|| ev.phoneme.intrinsic_duration_s())
+                / rate;
+            out.push(ScheduledPhoneme {
+                phoneme: ev.phoneme,
+                phase: ArticulationPhase::Normal,
+                allophone: Allophone::Default,
+                start_s: cursor,
+                end_s: cursor + dur,
+                stress,
+                is_nuclear_accent: false,
+                whisper: ev.whisper,
+                nasal_anticipate: 0.0,
+                gravel_boost: 0.0,
+                clause_start_s,
+                clause_end_s: cursor + dur,
+                clause_kind: ClauseKind::Statement,
+                director: ev.director,
+            });
+            cursor += dur;
+            if let Some(kind) = ev.clause_kind
+                && clause_has_speech
+            {
+                finalize_clause(
+                    &mut out,
+                    clause_first_idx,
+                    clause_start_s,
+                    last_speech_end_s,
+                    kind,
+                );
+                clause_first_idx = out.len();
+                clause_start_s = cursor;
+                clause_has_speech = false;
+            }
+            continue;
+        }
+
         if ev.phoneme.is_plosive() {
+            let next_speech = next_ev.filter(|n| n.director.vocal_kind == VocalEventKind::Speech);
+
+            // Rule 2: True single-closure affricates `/tʃ, dʒ/` (38 ms Closure + 8 ms Burst,
+            // zero 42 ms aspiration gap before the fused 58 ms `Sh`/`Zh`).
+            if next_speech.is_some_and(|n| is_affricate_pair(ev.phoneme, n.phoneme)) {
+                let closure_dur = 0.038 / rate;
+                let burst_dur = 0.008 / rate;
+                for (phase, dur) in [
+                    (ArticulationPhase::Closure, closure_dur),
+                    (ArticulationPhase::Burst, burst_dur),
+                ] {
+                    out.push(ScheduledPhoneme {
+                        phoneme: ev.phoneme,
+                        phase,
+                        allophone: Allophone::AffricateStop,
+                        start_s: cursor,
+                        end_s: cursor + dur,
+                        stress,
+                        is_nuclear_accent: false,
+                        whisper: ev.whisper,
+                        nasal_anticipate: 0.0,
+                        gravel_boost: 0.0,
+                        clause_start_s,
+                        clause_end_s: cursor + dur,
+                        clause_kind: ClauseKind::Statement,
+                        director: ev.director,
+                    });
+                    cursor += dur;
+                }
+                last_speech_end_s = cursor;
+                continue;
+            }
+
+            // Rule 3: Intervocalic alveolar flapping (`T`/`D` between stressed and unstressed
+            // vowels -> single ultra-fast 24 ms voiced alveolar tap `/ɾ/`).
+            if is_flapped_alveolar(&utterance.events, idx) {
+                let flap_dur = 0.024 / rate;
+                out.push(ScheduledPhoneme {
+                    phoneme: ev.phoneme,
+                    phase: ArticulationPhase::Normal,
+                    allophone: Allophone::Flapped,
+                    start_s: cursor,
+                    end_s: cursor + flap_dur,
+                    stress,
+                    is_nuclear_accent: false,
+                    whisper: ev.whisper,
+                    nasal_anticipate: 0.0,
+                    gravel_boost: 0.0,
+                    clause_start_s,
+                    clause_end_s: cursor + flap_dur,
+                    clause_kind: ClauseKind::Statement,
+                    director: ev.director,
+                });
+                cursor += flap_dur;
+                last_speech_end_s = cursor;
+                continue;
+            }
+
             let voiceless = ev.phoneme.is_voiceless();
-            let prev_ph = idx.checked_sub(1).map(|i| utterance.events[i].phoneme);
+            let prev_ph = prev_ev.map(|p| p.phoneme);
             let preceded_by_s = prev_ph == Some(Phoneme::S);
             let preceded_by_s_or_n = matches!(prev_ph, Some(Phoneme::S | Phoneme::N));
             let closure_scale = if preceded_by_s_or_n { 0.75 } else { 1.0 };
-            let closure_dur = if voiceless { 0.052 } else { 0.048 } * closure_scale / rate;
+            let base_closure = if voiceless { 0.052 } else { 0.048 };
+
+            // Rule 1: Unreleased pre-consonantal stops (`p̚, t̚, k̚, b̚, d̚, g̚`) before another
+            // stop, nasal, or obstruent -> shortened 0.85× Closure + 6 ms gentle release (no burst/VOT).
+            if next_speech.is_some_and(|n| is_obstruent_or_nasal(n.phoneme)) {
+                let closure_dur = base_closure * closure_scale * 0.85 / rate;
+                let release_dur = 0.006 / rate;
+                for (phase, dur) in [
+                    (ArticulationPhase::Closure, closure_dur),
+                    (ArticulationPhase::Normal, release_dur),
+                ] {
+                    out.push(ScheduledPhoneme {
+                        phoneme: ev.phoneme,
+                        phase,
+                        allophone: Allophone::Unreleased,
+                        start_s: cursor,
+                        end_s: cursor + dur,
+                        stress,
+                        is_nuclear_accent: false,
+                        whisper: ev.whisper,
+                        nasal_anticipate: 0.0,
+                        gravel_boost: 0.0,
+                        clause_start_s,
+                        clause_end_s: cursor + dur,
+                        clause_kind: ClauseKind::Statement,
+                        director: ev.director,
+                    });
+                    cursor += dur;
+                }
+                last_speech_end_s = cursor;
+                continue;
+            }
+
+            // Standard released 3-phase plosive (before vowels, approximants, or phrase boundary).
+            let closure_dur = base_closure * closure_scale / rate;
             let burst_dur = 0.011 / rate;
             // English voiceless stops after /s/ ("speak", "stress", "stop") are unaspirated.
             let aspiration_dur = if voiceless {
@@ -765,15 +1337,18 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                 out.push(ScheduledPhoneme {
                     phoneme: ev.phoneme,
                     phase,
+                    allophone: Allophone::Default,
                     start_s: cursor,
                     end_s: cursor + dur,
                     stress,
+                    is_nuclear_accent: false,
                     whisper: ev.whisper,
                     nasal_anticipate: 0.0,
                     gravel_boost: 0.0,
                     clause_start_s,
                     clause_end_s: cursor + dur,
                     clause_kind: ClauseKind::Statement,
+                    director: ev.director,
                 });
                 cursor += dur;
             }
@@ -781,11 +1356,27 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             continue;
         }
 
+        // Contextual allophone selection for non-plosive speech segments.
+        let is_affricate_fric = prev_ev.is_some_and(|p| {
+            p.director.vocal_kind == VocalEventKind::Speech
+                && is_affricate_pair(p.phoneme, ev.phoneme)
+        });
+        let allophone = if is_affricate_fric {
+            Allophone::AffricateFric
+        } else if ev.phoneme == Phoneme::L
+            && !next_ev.is_some_and(|n| {
+                n.director.vocal_kind == VocalEventKind::Speech && n.phoneme.is_vowel()
+            })
+        {
+            // Rule 4: Coda / pre-consonantal / final `/l/` is velarized dark `/ɫ/`.
+            Allophone::DarkL
+        } else {
+            Allophone::Default
+        };
+
         let base = ev
             .duration_s
             .unwrap_or_else(|| ev.phoneme.intrinsic_duration_s());
-        let prev_ev = idx.checked_sub(1).map(|i| utterance.events[i]);
-        let next_ev = utterance.events.get(idx + 1).copied();
 
         let is_diphthong_nucleus = ev.duration_s.is_none()
             && ev.phoneme.is_vowel()
@@ -795,46 +1386,50 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             && prev_ev.is_some_and(|p| is_diphthong_pair(p.phoneme, ev.phoneme));
 
         // Klatt-style lengthening: crisp unstressed syllables, fluid diphthong glides,
-        // pre-voiceless vowel shortening, and clause-final pre-boundary lengthening.
-        let stress_scale = if ev.phoneme.is_vowel() {
-            0.66 + 0.56 * stress
+        // pre-voiceless vowel shortening, crisp 58 ms affricate fricatives, and clause-final lengthening.
+        let dur = if is_affricate_fric {
+            ev.duration_s.unwrap_or(0.058) / rate
         } else {
-            0.84 + 0.28 * stress
-        };
-        let diphthong_scale = if is_diphthong_nucleus {
-            0.80
-        } else if is_diphthong_offglide {
-            0.60
-        } else {
-            1.0
-        };
-        let coda_scale = if ev.duration_s.is_none() && ev.phoneme.is_vowel() {
-            if let Some(n) = next_ev {
-                if n.phoneme.is_voiceless() && n.phoneme != Phoneme::H {
-                    0.85
-                } else if is_voiced_obstruent(n.phoneme) {
-                    1.12
+            let stress_scale = if ev.phoneme.is_vowel() {
+                0.66 + 0.56 * stress
+            } else {
+                0.84 + 0.28 * stress
+            };
+            let diphthong_scale = if is_diphthong_nucleus {
+                0.80
+            } else if is_diphthong_offglide {
+                0.60
+            } else {
+                1.0
+            };
+            let coda_scale = if ev.duration_s.is_none() && ev.phoneme.is_vowel() {
+                if let Some(n) = next_ev {
+                    if n.phoneme.is_voiceless() && n.phoneme != Phoneme::H {
+                        0.85
+                    } else if is_voiced_obstruent(n.phoneme) {
+                        1.12
+                    } else {
+                        1.0
+                    }
                 } else {
                     1.0
                 }
             } else {
                 1.0
-            }
-        } else {
-            1.0
+            };
+            let clause_final = ev.duration_s.is_none()
+                && ev.phoneme.is_vowel()
+                && is_in_phrase_final_syllable(&utterance.events, idx)
+                && utterance.events[idx + 1..].iter().any(is_phrase_break);
+            let final_scale = if (idx + 2 >= total_events || clause_final)
+                && !matches!(ev.phoneme, Phoneme::Silence | Phoneme::Breath)
+            {
+                1.22
+            } else {
+                1.0
+            };
+            (base * stress_scale * diphthong_scale * coda_scale * final_scale) / rate
         };
-        let clause_final = ev.duration_s.is_none()
-            && ev.phoneme.is_vowel()
-            && is_in_phrase_final_syllable(&utterance.events, idx)
-            && utterance.events[idx + 1..].iter().any(is_phrase_break);
-        let final_scale = if (idx + 2 >= total_events || clause_final)
-            && !matches!(ev.phoneme, Phoneme::Silence | Phoneme::Breath)
-        {
-            1.22
-        } else {
-            1.0
-        };
-        let dur = (base * stress_scale * diphthong_scale * coda_scale * final_scale) / rate;
 
         // Keep diphthong offglides smoothly energized instead of dropping abruptly.
         let effective_stress = if is_diphthong_offglide {
@@ -879,15 +1474,18 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
         out.push(ScheduledPhoneme {
             phoneme: ev.phoneme,
             phase: ArticulationPhase::Normal,
+            allophone,
             start_s: cursor,
             end_s: cursor + dur,
             stress: effective_stress,
+            is_nuclear_accent: false,
             whisper: ev.whisper,
             nasal_anticipate,
             gravel_boost,
             clause_start_s,
             clause_end_s: cursor + dur,
             clause_kind: ClauseKind::Statement,
+            director: ev.director,
         });
         cursor += dur;
         if is_speech {
@@ -897,7 +1495,13 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
         if let Some(kind) = ev.clause_kind
             && clause_has_speech
         {
-            finalize_clause(&mut out, clause_first_idx, clause_start_s, last_speech_end_s, kind);
+            finalize_clause(
+                &mut out,
+                clause_first_idx,
+                clause_start_s,
+                last_speech_end_s,
+                kind,
+            );
             clause_first_idx = out.len();
             clause_start_s = cursor;
             clause_has_speech = false;
@@ -915,13 +1519,20 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
         } else {
             cursor
         };
-        finalize_clause(&mut out, clause_first_idx, clause_start_s, end_s, default_kind);
+        finalize_clause(
+            &mut out,
+            clause_first_idx,
+            clause_start_s,
+            end_s,
+            default_kind,
+        );
     }
 
     out
 }
 
-/// Evaluates a clause-aware Fujisaki/ToBI-inspired `F0` pitch contour (in Hz) at time `t_s`.
+/// Evaluates a clause-aware Fujisaki/ToBI-inspired `F0` pitch contour (in Hz) at time `t_s`,
+/// or locks directly to the musical target note when `active.director.sing_f0_hz` is set.
 #[must_use]
 pub fn evaluate_f0_hz(
     t_s: f32,
@@ -930,6 +1541,10 @@ pub fn evaluate_f0_hz(
     is_question: bool,
     habits: &SpeakingHabits,
 ) -> f32 {
+    if let Some(sing_hz) = active.director.sing_f0_hz {
+        return sing_hz.clamp(45.0, 1200.0);
+    }
+
     let clause_span = active.clause_end_s - active.clause_start_s;
     let (progress, clause_kind) = if clause_span > 1e-4 {
         (
@@ -987,12 +1602,14 @@ pub fn evaluate_f0_hz(
         }
     };
 
-    // Syllable-aligned H* pitch accent peaking smoothly across stressed vowels.
+    // Syllable-aligned H* pitch accent peaking smoothly across stressed vowels, with extra
+    // prominence on the clause's primary nuclear accent.
     let accent_semitones = if active.phoneme.is_vowel() {
         let dur = (active.end_s - active.start_s).max(1e-4);
         let u = ((t_s - active.start_s) / dur).clamp(0.0, 1.0);
         let gesture = 0.62 + 0.38 * (u * std::f32::consts::PI).sin();
-        active.stress * habits.f0_range_semitones * 0.28 * gesture
+        let nuclear_boost = if active.is_nuclear_accent { 1.35 } else { 1.0 };
+        active.stress * habits.f0_range_semitones * 0.28 * gesture * nuclear_boost
     } else {
         0.0
     };
@@ -1064,15 +1681,18 @@ mod tests {
         let active_unstressed = ScheduledPhoneme {
             phoneme: Phoneme::Ah,
             phase: ArticulationPhase::Normal,
+            allophone: Allophone::Default,
             start_s: 0.0,
             end_s: 1.0,
             stress: 0.0,
+            is_nuclear_accent: false,
             whisper: false,
             nasal_anticipate: 0.0,
             gravel_boost: 0.0,
             clause_start_s: 0.0,
             clause_end_s: 0.0,
             clause_kind: ClauseKind::Statement,
+            director: EventDirectorMod::neutral(),
         };
         let f0_start = evaluate_f0_hz(0.0, 1.0, &active_unstressed, false, &profile.habits);
         let f0_end = evaluate_f0_hz(1.0, 1.0, &active_unstressed, false, &profile.habits);
@@ -1141,5 +1761,251 @@ mod tests {
             .find(|s| s.phoneme == Phoneme::Oh)
             .expect("missing /o/");
         assert!((no_oh.nasal_anticipate - 0.18).abs() < 1e-5);
+    }
+
+    #[test]
+    fn unreleased_preconsonantal_stops_suppress_burst_and_aspiration() {
+        let profile = SpeakerProfile::neutral_male();
+        // "let my" -> /l eh t m ah ee/ (T before nasal M) and "I'd pay" -> D before P.
+        let utt = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::L, 0.3),
+                PhonemeEvent::new(Phoneme::Eh, 0.85),
+                PhonemeEvent::new(Phoneme::T, 0.3),
+                PhonemeEvent::new(Phoneme::M, 0.2),
+                PhonemeEvent::new(Phoneme::Ah, 0.85),
+                PhonemeEvent::new(Phoneme::D, 0.3),
+                PhonemeEvent::new(Phoneme::P, 0.3),
+                PhonemeEvent::new(Phoneme::Eh, 0.85),
+            ],
+            is_question: false,
+        };
+        let sched = schedule_utterance(&utt, &profile.habits);
+
+        let t_spans: Vec<_> = sched.iter().filter(|s| s.phoneme == Phoneme::T).collect();
+        assert_eq!(t_spans.len(), 2, "unreleased /t/ must emit Closure + 6 ms release only");
+        assert_eq!(t_spans[0].phase, ArticulationPhase::Closure);
+        assert_eq!(t_spans[0].allophone, Allophone::Unreleased);
+        assert!((t_spans[0].end_s - t_spans[0].start_s - 0.052 * 0.85).abs() < 1e-5);
+        assert_eq!(t_spans[1].phase, ArticulationPhase::Normal);
+        assert_eq!(t_spans[1].allophone, Allophone::Unreleased);
+        assert!((t_spans[1].end_s - t_spans[1].start_s - 0.006).abs() < 1e-5);
+
+        let d_spans: Vec<_> = sched.iter().filter(|s| s.phoneme == Phoneme::D).collect();
+        assert_eq!(d_spans.len(), 2, "unreleased /d/ before /p/ must emit 2 spans");
+        assert_eq!(d_spans[0].allophone, Allophone::Unreleased);
+        assert!((d_spans[0].end_s - d_spans[0].start_s - 0.048 * 0.85).abs() < 1e-5);
+        assert!((d_spans[1].end_s - d_spans[1].start_s - 0.006).abs() < 1e-5);
+
+        // Following P before vowel Eh must remain a released 3-phase stop.
+        let p_spans: Vec<_> = sched.iter().filter(|s| s.phoneme == Phoneme::P).collect();
+        assert_eq!(p_spans.len(), 3);
+        assert_eq!(p_spans[0].allophone, Allophone::Default);
+    }
+
+    #[test]
+    fn fuses_english_affricates_without_aspiration_gap() {
+        let profile = SpeakerProfile::neutral_male();
+        // "actually" (/ae k t sh oo/) + "just" (/d zh uh s t/)
+        let utt = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::Ae, 0.85),
+                PhonemeEvent::new(Phoneme::K, 0.25),
+                PhonemeEvent::new(Phoneme::T, 0.25),
+                PhonemeEvent::new(Phoneme::Sh, 0.25),
+                PhonemeEvent::new(Phoneme::Oo, 0.30),
+                PhonemeEvent::new(Phoneme::D, 0.25),
+                PhonemeEvent::new(Phoneme::Zh, 0.25),
+                PhonemeEvent::new(Phoneme::Uh, 0.85),
+            ],
+            is_question: false,
+        };
+        let sched = schedule_utterance(&utt, &profile.habits);
+
+        // K before T is unreleased.
+        let k_spans: Vec<_> = sched.iter().filter(|s| s.phoneme == Phoneme::K).collect();
+        assert_eq!(k_spans.len(), 2);
+        assert_eq!(k_spans[0].allophone, Allophone::Unreleased);
+
+        // T + Sh fused into 38 ms Closure + 8 ms Burst + 58 ms AffricateFric (zero Aspiration).
+        let t_spans: Vec<_> = sched.iter().filter(|s| s.phoneme == Phoneme::T).collect();
+        assert_eq!(t_spans.len(), 2);
+        assert_eq!(t_spans[0].phase, ArticulationPhase::Closure);
+        assert_eq!(t_spans[0].allophone, Allophone::AffricateStop);
+        assert!((t_spans[0].end_s - t_spans[0].start_s - 0.038).abs() < 1e-5);
+        assert_eq!(t_spans[1].phase, ArticulationPhase::Burst);
+        assert_eq!(t_spans[1].allophone, Allophone::AffricateStop);
+        assert!((t_spans[1].end_s - t_spans[1].start_s - 0.008).abs() < 1e-5);
+        assert!(
+            !t_spans.iter().any(|s| s.phase == ArticulationPhase::Aspiration),
+            "affricate /tʃ/ must not emit an aspiration phase"
+        );
+
+        let sh = sched.iter().find(|s| s.phoneme == Phoneme::Sh).expect("missing /sh/");
+        assert_eq!(sh.allophone, Allophone::AffricateFric);
+        assert!((sh.end_s - sh.start_s - 0.058).abs() < 1e-5);
+
+        // D + Zh fused identically.
+        let d_spans: Vec<_> = sched.iter().filter(|s| s.phoneme == Phoneme::D).collect();
+        assert_eq!(d_spans.len(), 2);
+        assert_eq!(d_spans[0].allophone, Allophone::AffricateStop);
+        assert!((d_spans[0].end_s - d_spans[0].start_s - 0.038).abs() < 1e-5);
+        assert!((d_spans[1].end_s - d_spans[1].start_s - 0.008).abs() < 1e-5);
+
+        let zh = sched.iter().find(|s| s.phoneme == Phoneme::Zh).expect("missing /zh/");
+        assert_eq!(zh.allophone, Allophone::AffricateFric);
+        assert!((zh.end_s - zh.start_s - 0.058).abs() < 1e-5);
+    }
+
+    #[test]
+    fn flaps_intervocalic_alveolars_only_before_unstressed_vowels() {
+        let profile = SpeakerProfile::neutral_male();
+        // "better" -> /b eh t er/ (flaps) and "later" -> /l eh ee t er/ (flaps after diphthong).
+        let better = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::B, 0.25),
+                PhonemeEvent::new(Phoneme::Eh, 0.85),
+                PhonemeEvent::new(Phoneme::T, 0.25),
+                PhonemeEvent::new(Phoneme::Er, 0.30),
+            ],
+            is_question: false,
+        };
+        let b_sched = schedule_utterance(&better, &profile.habits);
+        let t_spans: Vec<_> = b_sched.iter().filter(|s| s.phoneme == Phoneme::T).collect();
+        assert_eq!(t_spans.len(), 1, "flapped /t/ must be a single 24 ms tap");
+        assert_eq!(t_spans[0].phase, ArticulationPhase::Normal);
+        assert_eq!(t_spans[0].allophone, Allophone::Flapped);
+        assert!((t_spans[0].end_s - t_spans[0].start_s - 0.024).abs() < 1e-5);
+
+        // "today" -> /t schwa d eh ee/ (D precedes stressed Eh -> must NOT flap!).
+        let today = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::T, 0.25),
+                PhonemeEvent::new(Phoneme::Schwa, 0.30),
+                PhonemeEvent::new(Phoneme::D, 0.25),
+                PhonemeEvent::new(Phoneme::Eh, 0.85),
+                PhonemeEvent::new(Phoneme::Ee, 0.30),
+            ],
+            is_question: false,
+        };
+        let t_sched = schedule_utterance(&today, &profile.habits);
+        let d_spans: Vec<_> = t_sched.iter().filter(|s| s.phoneme == Phoneme::D).collect();
+        assert_eq!(d_spans.len(), 3, "/d/ before stressed vowel must stay 3-phase");
+        assert_eq!(d_spans[0].allophone, Allophone::Default);
+    }
+
+    #[test]
+    fn distinguishes_dark_coda_l_from_light_onset_l() {
+        let profile = SpeakerProfile::neutral_male();
+        // "let" (/l eh t/) -> light L; "world" (/w er l d/) and "deal" (/d ee l/) -> dark L.
+        let utt = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::L, 0.25),
+                PhonemeEvent::new(Phoneme::Eh, 0.85),
+                PhonemeEvent::new(Phoneme::W, 0.25),
+                PhonemeEvent::new(Phoneme::Er, 0.85),
+                PhonemeEvent::new(Phoneme::L, 0.25),
+                PhonemeEvent::new(Phoneme::D, 0.25),
+                PhonemeEvent::new(Phoneme::Ee, 0.85),
+                PhonemeEvent::new(Phoneme::L, 0.25),
+            ],
+            is_question: false,
+        };
+        let sched = schedule_utterance(&utt, &profile.habits);
+        let ls: Vec<_> = sched.iter().filter(|s| s.phoneme == Phoneme::L).collect();
+        assert_eq!(ls.len(), 3);
+        assert_eq!(ls[0].allophone, Allophone::Default, "prevocalic /l/ is light");
+        assert_eq!(ls[1].allophone, Allophone::DarkL, "pre-consonantal /l/ is dark");
+        assert_eq!(ls[2].allophone, Allophone::DarkL, "utterance-final /l/ is dark");
+    }
+
+    #[test]
+    fn boosts_nuclear_clause_accent_and_compresses_unstressed_schwa() {
+        let profile = SpeakerProfile::neutral_male();
+        let utt = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::H, 0.25),
+                PhonemeEvent::new(Phoneme::Ah, 0.80),
+                PhonemeEvent::new(Phoneme::N, 0.25),
+                PhonemeEvent::new(Phoneme::Schwa, 0.30),
+                PhonemeEvent::new(Phoneme::M, 0.25),
+                PhonemeEvent::new(Phoneme::Eh, 0.80),
+                PhonemeEvent::new(Phoneme::Ee, 0.28),
+                PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.16)
+                    .with_clause_kind(ClauseKind::Statement),
+            ],
+            is_question: false,
+        };
+        let sched = schedule_utterance(&utt, &profile.habits);
+
+        let ah = sched.iter().find(|s| s.phoneme == Phoneme::Ah).expect("missing /a/");
+        let eh = sched.iter().find(|s| s.phoneme == Phoneme::Eh).expect("missing /eh/");
+        assert!(!ah.is_nuclear_accent);
+        assert!(eh.is_nuclear_accent);
+        assert!((eh.stress - 0.80 * 1.15).abs() < 1e-5);
+
+        let schwa = sched
+            .iter()
+            .find(|s| s.phoneme == Phoneme::Schwa)
+            .expect("missing schwa");
+        let schwa_ms = (schwa.end_s - schwa.start_s) * 1000.0;
+        assert!(
+            (42.0..=52.0).contains(&schwa_ms),
+            "expected crisp ~48 ms unstressed schwa, got {schwa_ms:.1} ms"
+        );
+
+        // Nuclear accent raises F0 prominence compared to an identical non-nuclear vowel.
+        let mut non_nuclear = *eh;
+        non_nuclear.is_nuclear_accent = false;
+        let mid_t = f32::midpoint(eh.start_s, eh.end_s);
+        let total = sched.last().map_or(1.0, |s| s.end_s);
+        let f0_nuc = evaluate_f0_hz(mid_t, total, eh, false, &profile.habits);
+        let f0_reg = evaluate_f0_hz(mid_t, total, &non_nuclear, false, &profile.habits);
+        assert!(f0_nuc > f0_reg + 1.0, "nuclear accent must lift F0 ({f0_nuc} vs {f0_reg})");
+    }
+
+    #[test]
+    fn constriction_segment_norm_covers_obstruents_and_aspirates() {
+        assert_eq!(Phoneme::S.constriction_segment_norm(), Some((0.84, 0.55)));
+        assert_eq!(Phoneme::T.constriction_segment_norm(), Some((0.84, 0.55)));
+        assert_eq!(Phoneme::Sh.constriction_segment_norm(), Some((0.76, 0.65)));
+        assert_eq!(Phoneme::Zh.constriction_segment_norm(), Some((0.76, 0.65)));
+        assert_eq!(Phoneme::K.constriction_segment_norm(), Some((0.55, 0.72)));
+        assert_eq!(Phoneme::G.constriction_segment_norm(), Some((0.55, 0.72)));
+        assert_eq!(Phoneme::F.constriction_segment_norm(), Some((0.94, 0.45)));
+        assert_eq!(Phoneme::P.constriction_segment_norm(), Some((0.94, 0.45)));
+        assert_eq!(Phoneme::Th.constriction_segment_norm(), Some((0.89, 0.48)));
+        assert_eq!(Phoneme::Dh.constriction_segment_norm(), Some((0.89, 0.48)));
+        assert_eq!(Phoneme::H.constriction_segment_norm(), Some((0.04, 0.90)));
+        assert_eq!(Phoneme::Ah.constriction_segment_norm(), None);
+        assert_eq!(Phoneme::M.constriction_segment_norm(), None);
+        assert_eq!(Phoneme::L.constriction_segment_norm(), None);
+    }
+
+    #[test]
+    fn singing_f0_override_locks_pitch_and_non_speech_schedules_cleanly() {
+        let profile = SpeakerProfile::neutral_male();
+        let utt = Utterance {
+            events: vec![
+                PhonemeEvent::non_speech(VocalEventKind::Sigh, 0.42),
+                PhonemeEvent::new(Phoneme::Ah, 0.85).with_sing_f0(220.0),
+                PhonemeEvent::non_speech(VocalEventKind::Gasp, 0.24),
+            ],
+            is_question: false,
+        };
+        let sched = schedule_utterance(&utt, &profile.habits);
+        assert_eq!(sched.len(), 3);
+        assert_eq!(sched[0].director.vocal_kind, VocalEventKind::Sigh);
+        assert!((sched[0].end_s - sched[0].start_s - 0.42).abs() < 1e-5);
+        assert_eq!(sched[2].director.vocal_kind, VocalEventKind::Gasp);
+
+        let f0 = evaluate_f0_hz(
+            f32::midpoint(sched[1].start_s, sched[1].end_s),
+            sched[2].end_s,
+            &sched[1],
+            false,
+            &profile.habits,
+        );
+        assert!((f0 - 220.0).abs() < 1e-4);
     }
 }

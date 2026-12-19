@@ -206,6 +206,160 @@ pub fn build_tract_areas(state: &ArticulatorTarget, anatomy: &Anatomy, areas_cm2
     }
 }
 
+/// ARKit-compatible facial `BlendShape` rig for live zero-latency vocal-tract puppeteering.
+///
+/// All oral `BlendShape` weights are normalized in `[0.0, 1.0]`; [`Self::larynx_height`] is
+/// normalized in `[-1.0, 1.0]` (`-1.0` = deeply lowered/dark, `0.0` = neutral, `+1.0` = raised).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct FacialRig {
+    /// Jaw opening (`0.0` = neutral, `1.0` = wide open; widens mid-oral cavity).
+    pub jaw_open: f32,
+    /// Lip funneling / protrusion (`0.0..=1.0`; rounds lips and lengthens effective tract).
+    pub lip_funnel: f32,
+    /// Tight lip puckering (`0.0..=1.0`; narrows lip segments and lengthens effective tract).
+    pub lip_pucker: f32,
+    /// Bilabial lip closure (`0.0..=1.0`; seals lip segments toward `0.01 cm²`).
+    pub lip_close: f32,
+    /// Mouth smile / horizontal retraction (`0.0..=1.0`; spreads lips and shortens tract).
+    pub mouth_smile: f32,
+    /// Tongue fronting / protrusion (`0.0..=1.0`; widens mid-pharynx and narrows front oral zone).
+    pub tongue_out: f32,
+    /// Vertical larynx height (`-1.0` = lowered/dark, `0.0` = neutral, `+1.0` = raised/bright).
+    pub larynx_height: f32,
+}
+
+/// Applies live ARKit-compatible [`FacialRig`] `BlendShapes` directly onto vocal-tract
+/// cross-sectional `areas` (in cm², glottis -> lips) and returns the effective vocal-tract length
+/// multiplier in `0.94..=1.05` (`< 1.0` shortened by smile/raised larynx, `> 1.0` lengthened by
+/// lip pucker/funnel or lowered larynx).
+///
+/// A default zeroed [`FacialRig`] leaves `areas` unchanged and returns `1.0`.
+#[must_use]
+pub fn apply_facial_rig_to_areas(rig: &FacialRig, areas: &mut [f32]) -> f32 {
+    let clamp01 = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    let jaw_open = clamp01(rig.jaw_open);
+    let lip_funnel = clamp01(rig.lip_funnel);
+    let lip_pucker = clamp01(rig.lip_pucker);
+    let lip_close = clamp01(rig.lip_close);
+    let mouth_smile = clamp01(rig.mouth_smile);
+    let tongue_out = clamp01(rig.tongue_out);
+    let larynx_height = if rig.larynx_height.is_finite() {
+        rig.larynx_height.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+
+    // Effective acoustic tract-length scaling factor from lip protrusion/retraction & larynx height.
+    let length_factor = (1.0 - 0.045 * mouth_smile
+        + 0.038 * lip_pucker
+        + 0.024 * lip_funnel
+        - 0.032 * larynx_height)
+        .clamp(0.94, 1.05);
+
+    let len = areas.len();
+    if len == 0 {
+        return length_factor;
+    }
+
+    // Fast no-op path when all BlendShapes are neutral.
+    if jaw_open == 0.0
+        && lip_funnel == 0.0
+        && lip_pucker == 0.0
+        && lip_close == 0.0
+        && mouth_smile == 0.0
+        && tongue_out == 0.0
+        && larynx_height == 0.0
+    {
+        return length_factor;
+    }
+
+    let pi = std::f32::consts::PI;
+    let last_f = (len - 1).max(1) as f32;
+
+    for (i, slot) in areas.iter_mut().enumerate() {
+        let u = (i as f32) / last_f;
+        let base = if slot.is_finite() {
+            slot.max(0.01)
+        } else {
+            2.0
+        };
+        let mut log_a = base.ln();
+
+        // 1. Larynx height scales lower hypopharynx (`u < 0.42`): lowered expands, raised narrows.
+        if larynx_height != 0.0 && u < 0.42 {
+            let t = 1.0 - (u / 0.42);
+            log_a += -0.22 * larynx_height * t * t;
+        }
+
+        // 2. Jaw opening widens mid-oral / front cavity (`u in 0.46..0.96`).
+        if jaw_open > 0.0 && u > 0.44 {
+            let dist = ((u - 0.72) / 0.28).abs();
+            if dist < 1.0 {
+                let w = f32::midpoint(1.0, (pi * dist).cos());
+                log_a += 0.62 * jaw_open * w;
+            }
+        }
+
+        // 3. Tongue fronting widens lower/mid pharynx (`0.22..0.54`) and narrows front oral zone
+        // (`0.68..0.90`) as tongue mass advances toward the alveolar/dental ridge.
+        if tongue_out > 0.0 {
+            let back_dist = ((u - 0.36) / 0.18).abs();
+            if back_dist < 1.0 {
+                let w = f32::midpoint(1.0, (pi * back_dist).cos());
+                log_a += 0.45 * tongue_out * w;
+            }
+            let front_dist = ((u - 0.79) / 0.12).abs();
+            if front_dist < 1.0 {
+                let w = f32::midpoint(1.0, (pi * front_dist).cos());
+                log_a -= 0.75 * tongue_out * w;
+            }
+        }
+
+        // 4. Mouth smile spreads labial aperture (`u > 0.82`).
+        if mouth_smile > 0.0 && u > 0.82 {
+            let t = (u - 0.82) / 0.18;
+            let w = t * t * (3.0 - 2.0 * t);
+            log_a += 0.38 * mouth_smile * w;
+        }
+
+        // 5. Lip funnel widens the labial vestibule slightly (`0.74..0.86`) and rounds lip exit.
+        if lip_funnel > 0.0 {
+            let vest_dist = ((u - 0.80) / 0.08).abs();
+            if vest_dist < 1.0 {
+                let w = f32::midpoint(1.0, (pi * vest_dist).cos());
+                log_a += 0.25 * lip_funnel * w;
+            }
+            if u > 0.85 {
+                let t = (u - 0.85) / 0.15;
+                let w = t * t * (3.0 - 2.0 * t);
+                let target_log = 0.85_f32.ln();
+                log_a = log_a * (1.0 - lip_funnel * w * 0.75) + target_log * (lip_funnel * w * 0.75);
+            }
+        }
+
+        // 6. Lip pucker narrows the labial exit (`u > 0.85`) tightly toward ~0.36 cm².
+        if lip_pucker > 0.0 && u > 0.85 {
+            let t = (u - 0.85) / 0.15;
+            let w = t * t * (3.0 - 2.0 * t);
+            let target_log = 0.36_f32.ln();
+            log_a = log_a * (1.0 - lip_pucker * w * 0.88) + target_log * (lip_pucker * w * 0.88);
+        }
+
+        // 7. Bilabial lip closure seals the lips (`u > 0.87`) toward `0.01 cm²`.
+        if lip_close > 0.0 && u > 0.87 {
+            let t = (u - 0.87) / 0.13;
+            let w = t * t * (3.0 - 2.0 * t);
+            let seal_log = 0.01_f32.ln();
+            let blend = lip_close * w;
+            log_a = log_a * (1.0 - blend) + seal_log * blend;
+        }
+
+        *slot = log_a.exp().clamp(0.01, 14.0);
+    }
+
+    length_factor
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,5 +384,81 @@ mod tests {
         closed.lip_diameter_cm = 0.0;
         build_tract_areas(&closed, &anatomy, &mut areas);
         assert!(areas.iter().all(|&a| a.is_finite() && a > 0.0));
+    }
+
+    #[test]
+    fn facial_rig_modulates_oral_cavity_lips_and_effective_length() {
+        let base = [2.5_f32; 44];
+
+        // Default neutral rig is an exact no-op with length factor 1.0.
+        let mut neutral = base;
+        let len_neutral = apply_facial_rig_to_areas(&FacialRig::default(), &mut neutral);
+        assert!((len_neutral - 1.0).abs() < 1e-6);
+        assert_eq!(neutral, base);
+
+        // Jaw open widens mid-oral cavity (seg ~31).
+        let mut jaw_areas = base;
+        let _ = apply_facial_rig_to_areas(
+            &FacialRig {
+                jaw_open: 1.0,
+                ..FacialRig::default()
+            },
+            &mut jaw_areas,
+        );
+        assert!(jaw_areas[31] > base[31] * 1.5, "jaw_open did not widen oral cavity: {}", jaw_areas[31]);
+
+        // Mouth smile spreads lips and shortens effective tract length (< 1.0).
+        let mut smile_areas = base;
+        let len_smile = apply_facial_rig_to_areas(
+            &FacialRig {
+                mouth_smile: 1.0,
+                ..FacialRig::default()
+            },
+            &mut smile_areas,
+        );
+        assert!(
+            (0.94..0.98).contains(&len_smile),
+            "unexpected smile length factor: {len_smile}"
+        );
+        assert!(smile_areas[43] > base[43] * 1.25);
+
+        // Lip pucker narrows lips and lengthens effective tract (> 1.0).
+        let mut pucker_areas = base;
+        let len_pucker = apply_facial_rig_to_areas(
+            &FacialRig {
+                lip_pucker: 1.0,
+                ..FacialRig::default()
+            },
+            &mut pucker_areas,
+        );
+        assert!(
+            (1.02..=1.05).contains(&len_pucker),
+            "unexpected pucker length factor: {len_pucker}"
+        );
+        assert!(pucker_areas[43] < 0.6, "lip_pucker did not narrow lips: {}", pucker_areas[43]);
+
+        // Lip close seals lips down near 0.01 cm².
+        let mut closed_areas = base;
+        let _ = apply_facial_rig_to_areas(
+            &FacialRig {
+                lip_close: 1.0,
+                ..FacialRig::default()
+            },
+            &mut closed_areas,
+        );
+        assert!(closed_areas[43] < 0.02, "lip_close did not seal lips: {}", closed_areas[43]);
+
+        // Tongue fronting widens pharynx (seg ~15) and narrows front oral zone (seg ~34).
+        let mut tongue_areas = base;
+        let _ = apply_facial_rig_to_areas(
+            &FacialRig {
+                tongue_out: 1.0,
+                ..FacialRig::default()
+            },
+            &mut tongue_areas,
+        );
+        assert!(tongue_areas[15] > base[15] * 1.25);
+        assert!(tongue_areas[34] < base[34] * 0.65);
+        assert!(tongue_areas.iter().all(|&a| a.is_finite() && a >= 0.01));
     }
 }
