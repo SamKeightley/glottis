@@ -131,6 +131,92 @@ impl FoldSide {
     }
 }
 
+/// Computes the exact Klatt & Klatt (1990) first-order glottal spectral-tilt pole `a` in
+/// `[0.0, 0.985]` for the unity-DC filter `y[n] = (1 - a) * x[n] + a * y[n - 1]` whose
+/// attenuation at `3000 Hz` equals `tilt_db` dB at sample period `dt = 1 / sample_rate`.
+///
+/// Solves `|H(w)|^2 = (1 - a)^2 / (1 + a^2 - 2 a cos(w)) = 10^(-tilt_db / 10)` analytically via
+/// the numerically stable rationalized quadratic root.
+#[inline]
+pub(crate) fn klatt_tilt_pole(tilt_db: f32, dt: f32) -> f32 {
+    if !tilt_db.is_finite() || tilt_db <= 0.05 || !dt.is_finite() || dt <= 0.0 {
+        return 0.0;
+    }
+    let db = f64::from(tilt_db.clamp(0.0, 28.0));
+    let g2 = 10.0_f64.powf(-db / 10.0);
+    let omega = (std::f64::consts::TAU * 3_000.0 * f64::from(dt))
+        .clamp(1e-4, std::f64::consts::PI);
+    let cos_w = omega.cos();
+    let a_coeff = 1.0 - g2;
+    let b_coeff = 1.0 - g2 * cos_w;
+    let disc = (g2 * (1.0 - cos_w) * (2.0 - g2 * (1.0 + cos_w))).max(0.0);
+    let pole = a_coeff / (b_coeff + disc.sqrt()).max(1e-12);
+    (pole as f32).clamp(0.0, 0.985)
+}
+
+/// Fine-grained Klatt & Klatt (1990) glottal voice-quality controls overriding or augmenting
+/// the speaker's baseline `Rd` parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct GlottalVoiceQuality {
+    /// Optional explicit open quotient `OQ = t_e` in `0.25..=0.88` (`None` = derive from `Rd`).
+    pub oq_override: Option<f32>,
+    /// Optional explicit speed quotient `SQ = t_p / (t_e - t_p)` in `1.0..=5.0` (`None` = derive from `Rd`).
+    pub sq_override: Option<f32>,
+    /// Independent Klatt & Klatt (1990) first-order glottal spectral tilt in dB at 3 kHz
+    /// (`0.0..=28.0`; `0.0` = no extra tilt beyond LF `Ra`, `6..12` = warm modal, `16..26` = velvety soft).
+    pub tilt_db: f32,
+    /// Glottalization / creaky-voice irregular double-pulsing drive (`0.0..=1.0`), active on
+    /// phrase endings and stressed word-initial vowel onsets.
+    pub glottalization: f32,
+}
+
+impl GlottalVoiceQuality {
+    /// Returns a sanitized copy with non-finite values replaced by safe defaults and all fields
+    /// clamped to their physical operating ranges.
+    #[inline]
+    #[must_use]
+    pub(crate) fn sanitized(self) -> Self {
+        Self {
+            oq_override: self
+                .oq_override
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.25, 0.88)),
+            sq_override: self
+                .sq_override
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(1.0, 5.0)),
+            tilt_db: if self.tilt_db.is_finite() {
+                self.tilt_db.clamp(0.0, 28.0)
+            } else {
+                0.0
+            },
+            glottalization: if self.glottalization.is_finite() {
+                self.glottalization.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+        }
+    }
+}
+
+/// Pitch-synchronous intra-cycle glottal state exposed every sample to drive sub-millisecond
+/// vocal-tract coupling (`ΔB1(φ)`, `ΔB2(φ)`, subglottal tracheal pole–zero coupling, and
+/// pitch-synchronous aspiration modulation).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct GlottalCycleState {
+    /// Normalized voiced glottal flow derivative `E(t) = dU_g/dt` (tilt-filtered, zero DC,
+    /// including pitch-synchronous voiced aspiration and false-fold rasp).
+    pub flow_derivative: f32,
+    /// Normalized instantaneous glottal open-phase envelope in `[0.0, 1.0]` (`0.0` during
+    /// closed phase, peaking smoothly near `1.0` at peak glottal opening `φ ≈ t_p`).
+    pub open_phase_norm: f32,
+    /// Normalized instantaneous glottal aperture in `[0.0, 1.0]`.
+    pub glottal_area_norm: f32,
+    /// Pitch-synchronous turbulence modulation envelope in `[0.25, 1.25]` peaking during
+    /// maximum glottal airflow (`φ ≈ t_p`).
+    pub aspiration_mod: f32,
+}
+
 /// Coupled asymmetric 4-mass vocal-fold oscillator with ventricular false-fold resonator and
 /// dynamic mucosal fatigue state.
 #[derive(Debug, Clone)]
@@ -171,9 +257,12 @@ pub struct TwoMassGlottis {
     register_bif: f32,
     /// Previous glottal volume velocity (cm³/s) for sample-rate-invariant flow derivative.
     prev_flow_cm3_s: f32,
-    /// Most recent normalized voiced glottal flow derivative `dU_g/dt` (plus voiced aspiration
-    /// and ventricular rasp) for driving cascade–parallel formant vocal tracts.
-    last_flow_deriv: f32,
+    /// Fine-grained Klatt & Klatt (1990) glottal voice-quality controls.
+    voice_quality: GlottalVoiceQuality,
+    /// One-pole Klatt spectral-tilt low-pass filter state.
+    tilt_lpf: f32,
+    /// Most recent pitch-synchronous intra-cycle glottal state.
+    last_cycle: GlottalCycleState,
 }
 
 /// Instantaneous control inputs to the vocal-fold solver.
@@ -233,8 +322,38 @@ impl TwoMassGlottis {
             register_chaos_state: 0.43,
             register_bif: 0.0,
             prev_flow_cm3_s: 0.0,
-            last_flow_deriv: 0.0,
+            voice_quality: GlottalVoiceQuality {
+                oq_override: None,
+                sq_override: None,
+                tilt_db: 0.0,
+                glottalization: 0.0,
+            },
+            tilt_lpf: 0.0,
+            last_cycle: GlottalCycleState {
+                flow_derivative: 0.0,
+                open_phase_norm: 0.0,
+                glottal_area_norm: 0.0,
+                aspiration_mod: 0.0,
+            },
         }
+    }
+
+    /// Sets fine-grained Klatt & Klatt (1990) glottal voice-quality controls (`OQ`/`SQ`
+    /// overrides, independent spectral tilt in dB at 3 kHz, and creaky-voice glottalization).
+    pub fn set_voice_quality(&mut self, quality: GlottalVoiceQuality) {
+        self.voice_quality = quality.sanitized();
+    }
+
+    /// Returns the currently configured [`GlottalVoiceQuality`] controls.
+    #[must_use]
+    pub const fn voice_quality(&self) -> GlottalVoiceQuality {
+        self.voice_quality
+    }
+
+    /// Returns the most recent pitch-synchronous intra-cycle [`GlottalCycleState`].
+    #[must_use]
+    pub const fn last_cycle_state(&self) -> GlottalCycleState {
+        self.last_cycle
     }
 
     /// Returns the most recent normalized voiced glottal flow derivative `dU_g/dt` (plus
@@ -242,7 +361,7 @@ impl TwoMassGlottis {
     /// Klatt cascade–parallel formant vocal tract with zero DC offset.
     #[must_use]
     pub const fn last_flow_derivative(&self) -> f32 {
-        self.last_flow_deriv
+        self.last_cycle.flow_derivative
     }
 
     /// Sets the estimated vocal-tract first formant frequency `F1` in Hz (`180.0..=1400.0`)
@@ -419,7 +538,12 @@ impl TwoMassGlottis {
         let shimmer = 1.0 + self.shimmer_noise.next_sample(rng) * habits.shimmer_amount;
 
         // Phrase-final vocal fry introduces gentle sub-harmonic tension modulation when pressure drops.
-        let fry_strength = habits.fry_tendency * phrase_end_factor.clamp(0.0, 1.0);
+        let fry_strength = if self.voice_quality.glottalization > 0.0 {
+            (habits.fry_tendency * phrase_end_factor.clamp(0.0, 1.0))
+                .max(self.voice_quality.glottalization)
+        } else {
+            habits.fry_tendency * phrase_end_factor.clamp(0.0, 1.0)
+        };
         self.fry_phase = (self.fry_phase + (target_f0_hz.max(0.0) * 0.5) * dt).fract();
         let fry_mod = if fry_strength > 0.01 {
             1.0 - fry_strength * 0.35 * (self.fry_phase * TAU).sin().max(0.0)
@@ -536,7 +660,12 @@ impl TwoMassGlottis {
         // Abduction widens the resting glottal opening when voicing approaches 0.
         // Resting glottis is slightly convergent (a01 > a02) to sustain the mucosal wave.
         let abduction_area = (1.0 - voicing_clamped) * 0.28;
-        let a02 = anatomy.glottal_rest_area_cm2 + abduction_area + bow_chink + fatigue_chink;
+        let base_a02 = anatomy.glottal_rest_area_cm2 + abduction_area + bow_chink + fatigue_chink;
+        let a02 = if let Some(oq) = self.voice_quality.oq_override {
+            (base_a02 + (oq - 0.56) * 0.05 * voicing_clamped).max(0.002)
+        } else {
+            base_a02
+        };
         let a01 = a02 + 0.018 * voicing_clamped;
 
         // Coupled ventricular (false-fold) engagement when gravel > 0.15 or vocal_effort > 0.70.
@@ -697,9 +826,26 @@ impl TwoMassGlottis {
             0.0
         };
         self.prev_flow_cm3_s = flow;
-        self.last_flow_deriv =
+        let raw_flow_deriv =
             (flow_deriv * voicing_clamped + voiced_aspiration * 0.75 + vent_rasp * 1.15)
                 .clamp(-2.5, 2.5);
+        let flow_derivative = if self.voice_quality.tilt_db > 0.05 {
+            let tilt_a = klatt_tilt_pole(self.voice_quality.tilt_db, dt);
+            self.tilt_lpf = (1.0 - tilt_a) * raw_flow_deriv + tilt_a * self.tilt_lpf;
+            self.tilt_lpf.clamp(-2.5, 2.5)
+        } else {
+            self.tilt_lpf = raw_flow_deriv;
+            raw_flow_deriv
+        };
+        let open_phase_norm = (a_min / 0.14).clamp(0.0, 1.0) * voicing_clamped;
+        let glottal_area_norm = (a_min / 0.25).clamp(0.0, 1.0);
+        let aspiration_mod = (0.30 + 0.90 * open_phase_norm).clamp(0.25, 1.25);
+        self.last_cycle = GlottalCycleState {
+            flow_derivative,
+            open_phase_norm,
+            glottal_area_norm,
+            aspiration_mod,
+        };
 
         // Inject normalized glottal volume velocity plus pitch-synchronous aspiration directly;
         // the vocal tract's lip-radiation filter supplies the single +6 dB/octave differentiation.
@@ -1127,6 +1273,106 @@ mod tests {
         assert!(
             hf_above < hf_below * 0.90,
             "above-F1 compliant load should thin high-frequency excitation (head register): below={hf_below:.4}, above={hf_above:.4}"
+        );
+    }
+
+    #[test]
+    fn klatt_tilt_pole_matches_exact_3khz_attenuation() {
+        let dt_44k = 1.0 / 44_100.0_f32;
+        assert!(klatt_tilt_pole(0.0, dt_44k).abs() < 1e-6);
+
+        let a = f64::from(klatt_tilt_pole(12.0, dt_44k));
+        assert!((0.0..0.985).contains(&a), "pole out of stable range: {a}");
+
+        let w = std::f64::consts::TAU * 3_000.0 / 44_100.0;
+        let mag2 = (1.0 - a).powi(2) / (1.0 + a * a - 2.0 * a * w.cos());
+        let atten_db = -10.0 * mag2.log10();
+        assert!(
+            (atten_db - 12.0).abs() < 0.05,
+            "expected -12.0 dB at 3 kHz, got -{atten_db:.3} dB (a={a:.6})"
+        );
+    }
+
+    #[test]
+    fn two_mass_exposes_cycle_state_and_applies_klatt_tilt() {
+        let mut profile = SpeakerProfile::neutral_male();
+        profile.habits.jitter_amount = 0.0;
+        profile.habits.shimmer_amount = 0.0;
+        profile.habits.fry_tendency = 0.0;
+        profile.habits.breathiness = 0.0;
+
+        let dt = 1.0 / 44_100.0_f32;
+        let ctrl = GlottalControl {
+            target_f0_hz: 120.0,
+            lung_pressure_pa: 950.0,
+            voicing: 1.0,
+            phrase_end_factor: 0.0,
+            supraglottal_pressure_pa: 0.0,
+        };
+
+        let mut g_base = TwoMassGlottis::new();
+        let mut g_tilt = TwoMassGlottis::new();
+        g_tilt.set_voice_quality(GlottalVoiceQuality {
+            tilt_db: 12.0,
+            ..GlottalVoiceQuality::default()
+        });
+        let mut rng_a = Rng::new(101);
+        let mut rng_b = Rng::new(101);
+
+        let mut max_open = 0.0_f32;
+        let mut min_open = 1.0_f32;
+        let mut base_derivs = Vec::with_capacity(8_820);
+        let mut tilt_derivs = Vec::with_capacity(8_820);
+
+        for i in 0..13_230 {
+            let out_a = g_base.step(ctrl, &profile.anatomy, &profile.habits, &mut rng_a, dt);
+            let out_b = g_tilt.step(ctrl, &profile.anatomy, &profile.habits, &mut rng_b, dt);
+            // Tilt-only voice quality keeps TwoMassGlottis::step GlottalOutput.excitation bit-identical.
+            assert!((out_a.excitation - out_b.excitation).abs() < 1e-6);
+
+            let st_a = g_base.last_cycle_state();
+            let st_b = g_tilt.last_cycle_state();
+            assert!((st_a.flow_derivative - g_base.last_flow_derivative()).abs() < 1e-6);
+            assert!((0.0..=1.0).contains(&st_a.open_phase_norm));
+            assert!((0.0..=1.0).contains(&st_a.glottal_area_norm));
+            assert!((0.25..=1.25).contains(&st_a.aspiration_mod));
+            if i >= 4_410 {
+                max_open = max_open.max(st_a.open_phase_norm);
+                min_open = min_open.min(st_a.open_phase_norm);
+                base_derivs.push(st_a.flow_derivative);
+                tilt_derivs.push(st_b.flow_derivative);
+            }
+        }
+        assert!(
+            max_open > 0.35 && min_open < 0.05,
+            "expected open_phase_norm to swing from closed to open: min={min_open:.3}, max={max_open:.3}"
+        );
+
+        let band_rms = |xs: &[f32], freqs: &[f32]| -> f64 {
+            let n_len = xs.len().max(2) as f64;
+            let mut power = 0.0_f64;
+            for &freq_hz in freqs {
+                let w = std::f64::consts::TAU * f64::from(freq_hz) / 44_100.0;
+                let (mut re, mut im) = (0.0_f64, 0.0_f64);
+                for (n, &s) in xs.iter().enumerate() {
+                    let hann = 0.5 - 0.5 * (std::f64::consts::TAU * (n as f64) / (n_len - 1.0)).cos();
+                    let (sn, cs) = (w * (n as f64)).sin_cos();
+                    let val = f64::from(s) * hann;
+                    re += val * cs;
+                    im -= val * sn;
+                }
+                power += re * re + im * im;
+            }
+            power.sqrt()
+        };
+        let low_band = [100.0_f32, 150.0, 200.0, 250.0, 300.0];
+        let hi_band = [2_850.0_f32, 2_925.0, 3_000.0, 3_075.0, 3_150.0];
+        let base_ratio = band_rms(&base_derivs, &hi_band) / band_rms(&base_derivs, &low_band).max(1e-9);
+        let tilt_ratio = band_rms(&tilt_derivs, &hi_band) / band_rms(&tilt_derivs, &low_band).max(1e-9);
+        let delta_db = 20.0 * (base_ratio / tilt_ratio.max(1e-9)).log10();
+        assert!(
+            (10.0..=14.0).contains(&delta_db),
+            "expected 12 dB spectral tilt around 3 kHz vs 200 Hz, got {delta_db:.2} dB"
         );
     }
 }

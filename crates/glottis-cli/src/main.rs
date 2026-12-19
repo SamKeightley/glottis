@@ -11,13 +11,17 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use glottis_core::performance::{MuscleScore, capture_muscle_score, reperform_muscle_score};
-use glottis_core::wav::{read_wav, write_wav_f32, write_wav_i16, write_wav_stereo_i16};
+use glottis_core::wav::{
+    read_wav, write_wav_f32, write_wav_i16, write_wav_i24, write_wav_stereo_i16,
+    write_wav_stereo_i24,
+};
 use glottis_core::{
     AccentPreset, ArticulatorySetting, BinauralConfig, BiometricState, DirectorState,
-    DirectorTrack, EmotionPreset, GasMedium, GlottalWavetable, GlottalWavetableBank, GlottisKind,
-    Phoneme, PhonemeEvent, SpatialConfig, SpeakerProfile, StreamingConverter, StreamingSynthesizer,
-    SynthConfig, Synthesizer, TractModel, Utterance, WallMaterial, clone_voice_from_samples,
-    convert_voice, optimize_cloned_profile, run_intelligibility_benchmark, text_to_utterance,
+    DirectorTrack, EmotionPreset, GasMedium, GlottalVoiceQuality, GlottalWavetable,
+    GlottalWavetableBank, GlottisKind, GlottisTrack, Phoneme, PhonemeEvent, SpatialConfig,
+    SpeakerProfile, StreamingConverter, StreamingSynthesizer, SynthConfig, Synthesizer, TractModel,
+    Utterance, WallMaterial, clone_voice_from_samples, convert_voice, optimize_cloned_profile,
+    run_intelligibility_benchmark, text_to_utterance,
 };
 
 const STREAM_CHUNK_SIZE: usize = 512;
@@ -25,6 +29,7 @@ const STREAM_CHUNK_SIZE: usize = 512;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WavFormat {
     Pcm16,
+    Pcm24,
     Float32,
 }
 
@@ -32,6 +37,7 @@ impl WavFormat {
     const fn label(self) -> &'static str {
         match self {
             Self::Pcm16 => "16-bit PCM",
+            Self::Pcm24 => "24-bit PCM",
             Self::Float32 => "32-bit float",
         }
     }
@@ -59,6 +65,7 @@ enum RunMode {
     Fdtd2d,
     CaptureScore { in_wav: String, out_score: String },
     Reperform(String),
+    RenderTrack(String),
     Multimodal3d,
 }
 
@@ -99,6 +106,12 @@ struct CliArgs {
     mode: RunMode,
     glottis: GlottisKind,
     tract_model: TractModel,
+    sample_rate: u32,
+    oversample: u32,
+    oq: Option<f32>,
+    sq: Option<f32>,
+    tilt_db: f32,
+    export_track: Option<String>,
     wav_format: WavFormat,
     out_path: String,
     out_path_explicit: bool,
@@ -139,6 +152,9 @@ fn print_usage() {
     eprintln!("  --distance <meters>         Mic/listener distance in meters (close-mic <0.3m vs Lombard >1.5m)");
     eprintln!("  --angle <degrees>           Speaker head turn in degrees (-180..180, 0 = on-axis)");
     eprintln!("  --syrinx <ratio>            Avian dual-source secondary pitch ratio (e.g. 1.5; 1D & 2D FDTD)");
+    eprintln!("  --oq <0.25..0.88>           Klatt glottal Open Quotient override (smaller = pressed, larger = soft)");
+    eprintln!("  --sq <1.0..5.0>             Klatt glottal Speed Quotient / opening-to-closing skew override");
+    eprintln!("  --tilt <0..28>              Klatt spectral tilt attenuation in dB at 3 kHz (0 = bright, 18 = velvety)");
     eprintln!();
     eprintln!("MODE:");
     eprintln!("  --text <sentence>           Synthesize English text with inline physics/acting tags:");
@@ -147,7 +163,10 @@ fn print_usage() {
     eprintln!("                              [gas:<name>]..[/gas], [material:<name>]..[/material], [accent:<name>]..[/accent],");
     eprintln!("                              [cold]..[/cold], [clenched]..[/clenched], [dry]..[/dry], [congestion:0.8],");
     eprintln!("                              [clench:0.7], [hydration:0.2], [bpm:140], [adrenaline:0.8], [self-voice:0.4],");
-    eprintln!("                              [azimuth:45], [pitch:+2st]");
+    eprintln!("                              [azimuth:45], [pitch:+2st], [oq:0.4->0.75], [sq:2.5], [tl:4->18],");
+    eprintln!("                              [f0:110->155->95], [larynx:-0.4->+0.3], [twang:0.1->0.7], [rate:0.85]");
+    eprintln!("  --export-track <file.gtrack> Export the compiled 2 ms high-resolution acoustic parameter track");
+    eprintln!("  --render-track <file.gtrack> Render audio directly from an edited 2 ms .gtrack parameter score");
     eprintln!("  --convert <source.wav>      Speech-to-speech: preserve source acting/prosody with target anatomy");
     eprintln!("  --pipe-convert              Real-time streaming voice conversion: raw LE f32 mono PCM stdin -> stdout (44.1 kHz)");
     eprintln!("  --stream-morph <target>     Stream 512-sample chunks morphing live to a preset across /a e i o u/");
@@ -166,6 +185,9 @@ fn print_usage() {
     eprintln!("  --out <path.wav>            Output WAV path (default: glottis_demo.wav)");
     eprintln!("  --glottis <lf|two-mass>     Vocal-fold excitation model (default: lf)");
     eprintln!("  --tract <formant|waveguide> Vocal-tract acoustic engine (default: formant)");
+    eprintln!("  --sample-rate <Hz>          Output sample rate (e.g. 44100, 48000, 96000; default: 44100)");
+    eprintln!("  --oversample <1|2|4>        Internal physics oversampling factor (default: 2)");
+    eprintln!("  --wav-i24                   Write 24-bit studio PCM WAV (mono or stereo binaural)");
     eprintln!("  --wav-f32                   Write 32-bit IEEE float WAV instead of 16-bit PCM (mono modes)");
     eprintln!("  --help                      Show this help message");
 }
@@ -253,6 +275,12 @@ where
         mode: RunMode::Synthesize,
         glottis: GlottisKind::Lf,
         tract_model: TractModel::Formant,
+        sample_rate: 44_100,
+        oversample: 2,
+        oq: None,
+        sq: None,
+        tilt_db: 0.0,
+        export_track: None,
         wav_format: WavFormat::Pcm16,
         out_path: String::from("glottis_demo.wav"),
         out_path_explicit: false,
@@ -377,6 +405,38 @@ where
                 cli.mode = RunMode::CaptureScore { in_wav, out_score };
             }
             "--reperform" => cli.mode = RunMode::Reperform(next_val("--reperform")?),
+            "--render-track" => cli.mode = RunMode::RenderTrack(next_val("--render-track")?),
+            "--export-track" => cli.export_track = Some(next_val("--export-track")?),
+            "--oq" => cli.oq = Some(parse_f32_range("--oq", &next_val("--oq")?, 0.25, 0.88)?),
+            "--sq" => cli.sq = Some(parse_f32_range("--sq", &next_val("--sq")?, 1.0, 5.0)?),
+            "--tilt" => {
+                cli.tilt_db = parse_f32_range("--tilt", &next_val("--tilt")?, 0.0, 28.0)?;
+            }
+            "--sample-rate" => {
+                let raw = next_val("--sample-rate")?;
+                let sr = raw
+                    .parse::<u32>()
+                    .map_err(|err| format!("error: invalid --sample-rate `{raw}`: {err}"))?;
+                if !(8_000..=192_000).contains(&sr) {
+                    return Err(format!(
+                        "error: --sample-rate `{raw}` out of range (expected 8000..=192000)"
+                    ));
+                }
+                cli.sample_rate = sr;
+            }
+            "--oversample" => {
+                let raw = next_val("--oversample")?;
+                cli.oversample = match raw.trim() {
+                    "1" => 1,
+                    "2" => 2,
+                    "4" => 4,
+                    other => {
+                        return Err(format!(
+                            "error: invalid --oversample `{other}` (expected: 1, 2, 4)"
+                        ));
+                    }
+                };
+            }
             "--direct-region" => {
                 let raw = next_val("--direct-region")?;
                 cli.direct_regions.push(parse_direct_region(&raw)?);
@@ -413,6 +473,7 @@ where
                     }
                 };
             }
+            "--wav-i24" => cli.wav_format = WavFormat::Pcm24,
             "--wav-f32" => cli.wav_format = WavFormat::Float32,
             "--out" => {
                 cli.out_path = next_val("--out")?;
@@ -486,6 +547,7 @@ fn write_output_wav(
 ) -> Result<(), String> {
     let result = match format {
         WavFormat::Pcm16 => write_wav_i16(path, sample_rate, samples),
+        WavFormat::Pcm24 => write_wav_i24(path, sample_rate, samples),
         WavFormat::Float32 => write_wav_f32(path, sample_rate, samples),
     };
     result.map_err(|err| format!("error writing `{path}` ({}): {err}", format.label()))
@@ -1463,8 +1525,16 @@ fn main() -> ExitCode {
     let accent = build_accent(&cli);
     let binaural_cfg = build_binaural_config(&cli);
     let config = SynthConfig {
+        sample_rate: cli.sample_rate,
         glottis: cli.glottis,
         tract_model: cli.tract_model,
+        oversample: cli.oversample,
+        voice_quality: GlottalVoiceQuality {
+            oq_override: cli.oq,
+            sq_override: cli.sq,
+            tilt_db: cli.tilt_db,
+            glottalization: 0.0,
+        },
         ..SynthConfig::default()
     };
     let (rendered, label) = match cli.mode {
@@ -1512,6 +1582,50 @@ fn main() -> ExitCode {
                     eprintln!("{msg}");
                     return ExitCode::FAILURE;
                 }
+            }
+        }
+        RunMode::RenderTrack(ref track_path) => {
+            let track = match GlottisTrack::load_from_file(track_path) {
+                Ok(t) => t,
+                Err(err) => {
+                    eprintln!("error loading .gtrack `{track_path}`: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            println!(
+                "Rendering `{track_path}` ({:.2}s, {} frames @ {:.1} ms hop, {}x oversample) through `{}`...",
+                track.duration_s,
+                track.frames.len(),
+                track.hop_s * 1000.0,
+                config.oversample,
+                profile.name
+            );
+            let synth = Synthesizer::new(profile.clone(), config);
+            if cli.binaural {
+                let stereo = synth.synthesize_from_track_binaural(
+                    &track,
+                    binaural_cfg,
+                    biometrics,
+                    accent,
+                    wavetable_bank,
+                );
+                (
+                    RenderedAudio::Stereo(stereo),
+                    format!("{} (gtrack binaural)", profile.name),
+                )
+            } else {
+                let mono = synth.synthesize_from_track(
+                    &track,
+                    spatial_cfg,
+                    biometrics,
+                    accent,
+                    cli.self_voice,
+                    wavetable_bank,
+                );
+                (
+                    RenderedAudio::Mono(mono),
+                    format!("{} (gtrack)", profile.name),
+                )
             }
         }
         RunMode::Multimodal3d => {
@@ -1563,6 +1677,19 @@ fn main() -> ExitCode {
                 .as_deref()
                 .map_or_else(Utterance::demo_phrase, text_to_utterance);
             let synth = Synthesizer::new(profile.clone(), config);
+            if let Some(ref track_out) = cli.export_track {
+                let track = synth.compile_track(&utterance, director.as_ref());
+                if let Err(err) = track.save_to_file(track_out) {
+                    eprintln!("error exporting .gtrack `{track_out}`: {err}");
+                    return ExitCode::FAILURE;
+                }
+                println!(
+                    "Exported {} frames ({:.2}s @ {:.1} ms hop) -> {track_out}",
+                    track.frames.len(),
+                    track.duration_s,
+                    track.hop_s * 1000.0
+                );
+            }
             if cli.binaural {
                 let stereo = synth.synthesize_binaural(
                     &utterance,
@@ -1612,13 +1739,24 @@ fn main() -> ExitCode {
             );
         }
         RenderedAudio::Stereo(frames) => {
-            if let Err(err) = write_wav_stereo_i16(&cli.out_path, config.sample_rate, &frames) {
+            let write_res = match cli.wav_format {
+                WavFormat::Pcm24 => write_wav_stereo_i24(&cli.out_path, config.sample_rate, &frames),
+                WavFormat::Pcm16 | WavFormat::Float32 => {
+                    write_wav_stereo_i16(&cli.out_path, config.sample_rate, &frames)
+                }
+            };
+            if let Err(err) = write_res {
                 eprintln!("error writing stereo WAV `{}`: {err}", cli.out_path);
                 return ExitCode::FAILURE;
             }
+            let stereo_label = if cli.wav_format == WavFormat::Pcm24 {
+                "24-bit PCM stereo"
+            } else {
+                "16-bit PCM stereo"
+            };
             let dur_s = (frames.len() as f32) / (config.sample_rate as f32);
             println!(
-                "Synthesized {} stereo frames ({dur_s:.2}s @ {} Hz, 16-bit PCM stereo) for `{label}` -> {}",
+                "Synthesized {} stereo frames ({dur_s:.2}s @ {} Hz, {stereo_label}) for `{label}` -> {}",
                 frames.len(),
                 config.sample_rate,
                 cli.out_path,
@@ -1741,6 +1879,34 @@ mod tests {
         let fm = parse_args_from(["--tract", "klatt"]).expect("parse tract klatt");
         assert_eq!(fm.tract_model, TractModel::Formant);
         assert!(parse_args_from(["--tract", "neural"]).is_err());
+
+        let hr = parse_args_from([
+            "--sample-rate",
+            "96000",
+            "--oversample",
+            "4",
+            "--wav-i24",
+            "--oq",
+            "0.62",
+            "--sq",
+            "2.4",
+            "--tilt",
+            "11.5",
+            "--export-track",
+            "out.gtrack",
+        ])
+        .expect("parse hi-res flags");
+        assert_eq!(hr.sample_rate, 96_000);
+        assert_eq!(hr.oversample, 4);
+        assert_eq!(hr.wav_format, WavFormat::Pcm24);
+        assert_eq!(hr.oq, Some(0.62));
+        assert_eq!(hr.sq, Some(2.4));
+        assert!((hr.tilt_db - 11.5).abs() < 1e-5);
+        assert_eq!(hr.export_track.as_deref(), Some("out.gtrack"));
+        let rt = parse_args_from(["--render-track", "edited.gtrack"]).expect("parse render-track");
+        assert!(matches!(rt.mode, RunMode::RenderTrack(ref p) if p == "edited.gtrack"));
+        assert!(parse_args_from(["--oversample", "3"]).is_err());
+        assert!(parse_args_from(["--sample-rate", "4000"]).is_err());
     }
 
     #[test]

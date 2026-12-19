@@ -13,8 +13,11 @@ use crate::biometrics::{
     apply_articulatory_setting, apply_jaw_clench, cardiac_modulation, hydration_effects,
 };
 use crate::director::{DirectorState, DirectorTrack};
-use crate::formant::{FormantTrack, FormantTract};
-use crate::glottis::{GlottalControl, GlottalOutput, TwoMassGlottis};
+use crate::formant::{FormantTract, IntraCycleCoupling, OversampleDecimator};
+use crate::glottis::{
+    GlottalControl, GlottalCycleState, GlottalOutput, GlottalVoiceQuality, TwoMassGlottis,
+};
+use crate::gtrack::{DEFAULT_TRACK_HOP_S, GlottisTrack};
 use crate::lf_glottis::{GlottalWavetable, GlottalWavetableBank, LfGlottis};
 use crate::lungs::{LungModel, NonSpeechKind, evaluate_non_speech};
 use crate::profile::{Anatomy, SpeakerProfile, SpeakingHabits};
@@ -88,10 +91,18 @@ impl GlottisSource {
     }
 
     #[inline]
-    pub(crate) fn last_flow_derivative(&self) -> f32 {
+    pub(crate) fn set_voice_quality(&mut self, quality: GlottalVoiceQuality) {
         match self {
-            Self::Lf(g) => g.last_flow_derivative(),
-            Self::TwoMass(g) => g.last_flow_derivative(),
+            Self::Lf(g) => g.set_voice_quality(quality),
+            Self::TwoMass(g) => g.set_voice_quality(quality),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn last_cycle_state(&self) -> GlottalCycleState {
+        match self {
+            Self::Lf(g) => g.last_cycle_state(),
+            Self::TwoMass(g) => g.last_cycle_state(),
         }
     }
 
@@ -114,7 +125,7 @@ impl GlottisSource {
 /// Configuration for [`Synthesizer`].
 #[derive(Debug, Clone, Copy)]
 pub struct SynthConfig {
-    /// Output sample rate in Hz (e.g., `44_100` or `48_000`).
+    /// Output sample rate in Hz (e.g., `44_100`, `48_000`, or `96_000`).
     pub sample_rate: u32,
     /// Deterministic RNG seed for reproducible aeroacoustic noise and micro-jitter.
     pub seed: u64,
@@ -123,6 +134,13 @@ pub struct SynthConfig {
     /// Physical vocal-tract solver (`Formant` by default for crisp human speech intelligibility;
     /// `Waveguide` for 1D Kelly–Lochbaum transmission-line acoustics).
     pub tract_model: TractModel,
+    /// Internal physics oversampling factor for the high-resolution formant engine (`1`, `2`, or
+    /// `4`; default `2` = `88.2 / 96 / 192 kHz` internal glottal + 8-formant physics with
+    /// 4th-order Butterworth anti-aliasing decimation).
+    pub oversample: u32,
+    /// Global Klatt & Klatt (1990) glottal voice-quality overrides (`OQ`, `SQ`, `TL` spectral
+    /// tilt in dB at 3 kHz, and creaky glottalization).
+    pub voice_quality: GlottalVoiceQuality,
 }
 
 impl Default for SynthConfig {
@@ -132,6 +150,8 @@ impl Default for SynthConfig {
             seed: 0x676C_6F74_7469_7301,
             glottis: GlottisKind::Lf,
             tract_model: TractModel::Formant,
+            oversample: 2,
+            voice_quality: GlottalVoiceQuality::default(),
         }
     }
 }
@@ -286,6 +306,301 @@ impl Synthesizer {
         stereo
     }
 
+    /// Compiles an [`Utterance`] into a dense `2 ms` editable [`GlottisTrack`] (`.gtrack`)
+    /// containing exact `F0`, 8-formant/bandwidth trajectories, Klatt `OQ`/`SQ`/`TL`, VISC vowel
+    /// motion, coarticulated clusters, and glottalization curves.
+    #[must_use]
+    pub fn compile_track(
+        &self,
+        utterance: &Utterance,
+        director: Option<&DirectorTrack>,
+    ) -> GlottisTrack {
+        let scheduled = schedule_utterance(utterance, &self.profile.habits);
+        let qta_contour = build_qta_targets_from_scheduled(&scheduled, &self.profile.habits);
+        GlottisTrack::compile(
+            &scheduled,
+            &qta_contour,
+            &self.profile,
+            director,
+            DEFAULT_TRACK_HOP_S,
+        )
+    }
+
+    /// Synthesizes mono audio directly from an edited `2 ms` [`GlottisTrack`] (`.gtrack`) using
+    /// the active speaker anatomy, oversampling factor, biometrics, accent, and spatial rig.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthesize_from_track(
+        &self,
+        track: &GlottisTrack,
+        spatial_cfg: SpatialConfig,
+        biometrics: BiometricState,
+        accent: ArticulatorySetting,
+        self_voice_mix: f32,
+        wavetable_bank: Option<GlottalWavetableBank>,
+    ) -> Vec<f32> {
+        let mut mono = Vec::new();
+        self.synthesize_track_pipeline(
+            track,
+            spatial_cfg,
+            None,
+            biometrics,
+            accent,
+            self_voice_mix,
+            wavetable_bank.as_ref(),
+            Some(&mut mono),
+            None,
+        );
+        normalize_mono_loudness(&mut mono);
+        mono
+    }
+
+    /// Synthesizes 3D stereo binaural audio directly from an edited `2 ms` [`GlottisTrack`].
+    #[must_use]
+    pub fn synthesize_from_track_binaural(
+        &self,
+        track: &GlottisTrack,
+        binaural_cfg: BinauralConfig,
+        biometrics: BiometricState,
+        accent: ArticulatorySetting,
+        wavetable_bank: Option<GlottalWavetableBank>,
+    ) -> Vec<[f32; 2]> {
+        let spatial_cfg = SpatialConfig {
+            head_angle_deg: binaural_cfg.head_turn_deg,
+            mic_distance_m: binaural_cfg.distance_m,
+            proximity_enable: binaural_cfg.proximity_enable,
+            oral_micro_transients: true,
+        };
+        let mut stereo = Vec::new();
+        self.synthesize_track_pipeline(
+            track,
+            spatial_cfg,
+            Some(binaural_cfg),
+            biometrics,
+            accent,
+            binaural_cfg.self_voice_mix,
+            wavetable_bank.as_ref(),
+            None,
+            Some(&mut stereo),
+        );
+        normalize_stereo_loudness(&mut stereo);
+        stereo
+    }
+
+    /// Core high-resolution pipeline rendering a [`GlottisTrack`] with `1×/2×/4×` oversampling,
+    /// intra-cycle `ΔB1(φ)/ΔB2(φ)` & subglottal coupling, biometrics, accents, and spatial audio.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn synthesize_track_pipeline(
+        &self,
+        track: &GlottisTrack,
+        spatial_cfg: SpatialConfig,
+        binaural_cfg: Option<BinauralConfig>,
+        biometrics: BiometricState,
+        accent: ArticulatorySetting,
+        self_voice_mix: f32,
+        wavetable_bank: Option<&GlottalWavetableBank>,
+        mut mono_out: Option<&mut Vec<f32>>,
+        mut stereo_out: Option<&mut Vec<[f32; 2]>>,
+    ) {
+        if track.frames.is_empty() || track.duration_s <= 0.0 {
+            return;
+        }
+        let sample_rate = self.config.sample_rate.max(8_000);
+        let sample_rate_hz = sample_rate as f32;
+        let dt = 1.0 / sample_rate_hz;
+        let oversample = resolve_oversample(self.config.oversample);
+        let sub_sr = sample_rate_hz * (oversample as f32);
+        let sub_dt = 1.0 / sub_sr;
+        let total_samples = (track.duration_s * sample_rate_hz).ceil() as usize;
+
+        if let Some(ref mut buf) = mono_out {
+            buf.reserve(total_samples);
+        }
+        if let Some(ref mut buf) = stereo_out {
+            buf.reserve(total_samples);
+        }
+
+        let base_bio = biometrics.clamped();
+        let base_accent = accent.clamped();
+        let active_self_voice = if self_voice_mix.is_finite() {
+            self_voice_mix.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let mut rng = Rng::new(self.config.seed);
+        let mut glottis = GlottisSource::new(self.config.glottis);
+        if let (GlottisSource::Lf(lf), Some(bank)) = (&mut glottis, wavetable_bank) {
+            lf.set_wavetable_bank(*bank);
+        }
+        let mut lungs = LungModel::new();
+        let mut formant_engine = FormantTract::new();
+        let mut dec_lip = OversampleDecimator::new(sample_rate_hz, oversample);
+        let mut dec_nostril = OversampleDecimator::new(sample_rate_hz, oversample);
+        let mut dec_throat = OversampleDecimator::new(sample_rate_hz, oversample);
+        let mut dec_chest = OversampleDecimator::new(sample_rate_hz, oversample);
+        let mut spatial_radiator = SpatialRadiator::new();
+        let mut binaural_spatializer = BinauralSpatializer::new();
+        let mut timbre_eq_l =
+            TimbreEq::from_gains_db(self.profile.anatomy.timbre_eq_db, sample_rate_hz);
+        let mut timbre_eq_r =
+            TimbreEq::from_gains_db(self.profile.anatomy.timbre_eq_db, sample_rate_hz);
+
+        let hyd_fx = hydration_effects(base_bio.hydration);
+        let mut last_supraglottal_bwd = 0.0_f32;
+        let mut last_glottal_flow = 0.0_f32;
+
+        for sample_idx in 0..total_samples {
+            let t_s = (sample_idx as f32) * dt;
+            let tf = track.sample_at(t_s);
+            let cardiac_fx = cardiac_modulation(
+                t_s,
+                base_bio.heart_rate_bpm,
+                base_bio.adrenaline,
+                base_bio.shiver,
+            );
+            let mut sample_profile = self.profile.clone();
+            sample_profile.anatomy.larynx_height =
+                (sample_profile.anatomy.larynx_height + tf.larynx_offset + base_accent.larynx_bias * 0.45)
+                    .clamp(-1.0, 1.0);
+            sample_profile.anatomy.epilarynx_twang =
+                (sample_profile.anatomy.epilarynx_twang + tf.twang_offset).clamp(0.0, 1.0);
+            sample_profile.habits.breathiness =
+                (sample_profile.habits.breathiness + hyd_fx.aspiration_boost).clamp(0.0, 0.75);
+            sample_profile.habits.tremor_amount = sample_profile
+                .habits
+                .tremor_amount
+                .max(cardiac_fx.tremor_depth)
+                .clamp(0.0, 1.0);
+
+            let is_breathing = tf.formant.phoneme == Phoneme::Breath;
+            let lung_out = lungs.step(
+                (tf.lung_pressure_pa * cardiac_fx.pressure_ratio).clamp(0.0, 2400.0),
+                last_glottal_flow,
+                tf.formant.stress,
+                is_breathing,
+                dt,
+            );
+            sample_profile.habits.breathiness =
+                (sample_profile.habits.breathiness + lung_out.breathiness_boost * 0.45)
+                    .clamp(0.0, 0.75);
+            sample_profile.habits.fry_tendency =
+                (sample_profile.habits.fry_tendency + lung_out.fry_boost * 0.35).clamp(0.0, 0.85);
+
+            let mut f_frame = tf.formant;
+            let accent_velum = accent_velum_bias(f_frame.velum_open, &base_accent);
+            if accent_velum > f_frame.velum_open + 0.02 && f_frame.phoneme.is_vowel() {
+                let extra = (accent_velum - f_frame.velum_open).clamp(0.0, 0.5);
+                f_frame.velum_open = accent_velum;
+                f_frame.fnz = (f_frame.fnz + 240.0 * extra).clamp(f_frame.fnp, 1200.0);
+                f_frame.bnz = (f_frame.bnz + 55.0 * extra).clamp(f_frame.bnp, 260.0);
+            }
+            let (resolved_f, _, _) = FormantTract::resolve_formants(
+                &f_frame,
+                &sample_profile.anatomy,
+                &base_bio,
+                &base_accent,
+                sub_sr,
+            );
+            glottis.set_tract_f1_hz(resolved_f[0]);
+            glottis.set_epilarynx_inertance(
+                (1.0 + 1.4 * sample_profile.anatomy.epilarynx_twang).clamp(0.5, 3.0),
+            );
+            glottis.set_voice_quality(GlottalVoiceQuality {
+                oq_override: if tf.oq > 0.0 {
+                    Some(tf.oq)
+                } else {
+                    self.config.voice_quality.oq_override
+                },
+                sq_override: if tf.sq > 0.0 {
+                    Some(tf.sq)
+                } else {
+                    self.config.voice_quality.sq_override
+                },
+                tilt_db: if self.config.voice_quality.tilt_db > 0.05 {
+                    self.config.voice_quality.tilt_db
+                } else {
+                    tf.tilt_db
+                },
+                glottalization: tf
+                    .glottalization
+                    .max(self.config.voice_quality.glottalization),
+            });
+
+            let formant_voicing = (f_frame.av * 2.5).clamp(0.0, 1.0);
+            let formant_lung_pa = if formant_voicing > 0.01 {
+                lung_out.subglottal_pressure_pa.max(380.0)
+            } else {
+                0.0
+            };
+            let target_f0 = (tf.f0_hz * cardiac_fx.f0_ratio).clamp(28.0, 1100.0);
+
+            let mut lip_out = 0.0_f32;
+            let mut nostril_out = 0.0_f32;
+            let mut throat_out = 0.0_f32;
+            let mut chest_out = 0.0_f32;
+            for _ in 0..oversample {
+                let glottal = glottis.step(
+                    GlottalControl {
+                        target_f0_hz: target_f0,
+                        lung_pressure_pa: formant_lung_pa,
+                        voicing: formant_voicing,
+                        phrase_end_factor: tf.phrase_end_factor,
+                        supraglottal_pressure_pa: (last_supraglottal_bwd * 340.0)
+                            .clamp(-420.0, 420.0),
+                    },
+                    &sample_profile.anatomy,
+                    &sample_profile.habits,
+                    &mut rng,
+                    sub_dt,
+                );
+                last_glottal_flow = glottal.volume_velocity_cm3_s;
+                let cyc = glottis.last_cycle_state();
+                let sub_rad = formant_engine.step_hires(
+                    &f_frame,
+                    cyc.flow_derivative,
+                    glottal.volume_velocity_cm3_s,
+                    IntraCycleCoupling {
+                        open_phase_norm: cyc.open_phase_norm,
+                        aspiration_mod: cyc.aspiration_mod,
+                        breathiness: sample_profile.habits.breathiness,
+                    },
+                    &sample_profile.anatomy,
+                    &base_bio,
+                    &base_accent,
+                    sub_sr,
+                    &mut rng,
+                );
+                last_supraglottal_bwd = sub_rad.supraglottal_bwd;
+                lip_out = dec_lip.push(sub_rad.lip);
+                nostril_out = dec_nostril.push(sub_rad.nostril);
+                throat_out = dec_throat.push(sub_rad.throat);
+                chest_out = dec_chest.push(sub_rad.chest);
+            }
+            let rad = crate::tract::TractRadiation {
+                mono: (lip_out + nostril_out + throat_out + chest_out).clamp(-4.0, 4.0),
+                lip: lip_out,
+                nostril: nostril_out,
+                throat: throat_out,
+                chest: chest_out,
+                supraglottal_bwd: last_supraglottal_bwd,
+            };
+
+            if let (Some(buf), Some(b_cfg)) = (stereo_out.as_deref_mut(), binaural_cfg) {
+                let [l, r] = binaural_spatializer.process(rad, b_cfg, sample_rate_hz);
+                buf.push([timbre_eq_l.process_sample(l), timbre_eq_r.process_sample(r)]);
+            } else if let Some(buf) = mono_out.as_deref_mut() {
+                let spatial_sample = spatial_radiator.process_with_self_voice(
+                    rad,
+                    spatial_cfg,
+                    active_self_voice,
+                    sample_rate_hz,
+                );
+                buf.push(timbre_eq_l.process_sample(spatial_sample));
+            }
+        }
+    }
+
     /// Core sample-by-sample physical vocal-tract synthesis pipeline shared by mono and binaural
     /// entrypoints: Story (2005) vowel-substrate + multiplicative consonantal superposition,
     /// Xu (2009/2022) exact `C²` 3rd-order qTA pitch targets, Titze (2008) epilarynx inertance
@@ -365,12 +680,25 @@ impl Synthesizer {
         let mut oral_micro = OralMicroAcoustics::new();
         let mut tract = VocalTract::new(tract_segments, nasal_segments);
         let use_formant_tract = self.config.tract_model == TractModel::Formant;
-        let formant_plan = if use_formant_tract {
-            Some(FormantTrack::from_scheduled(&scheduled))
+        let oversample = resolve_oversample(self.config.oversample);
+        let sub_sr = sample_rate_hz * (oversample as f32);
+        let sub_dt = 1.0 / sub_sr;
+        let dense_track = if use_formant_tract {
+            Some(GlottisTrack::compile(
+                &scheduled,
+                &qta_contour,
+                &self.profile,
+                director,
+                DEFAULT_TRACK_HOP_S,
+            ))
         } else {
             None
         };
         let mut formant_engine = FormantTract::new();
+        let mut dec_lip = OversampleDecimator::new(sample_rate_hz, oversample);
+        let mut dec_nostril = OversampleDecimator::new(sample_rate_hz, oversample);
+        let mut dec_throat = OversampleDecimator::new(sample_rate_hz, oversample);
+        let mut dec_chest = OversampleDecimator::new(sample_rate_hz, oversample);
         tract.set_fractional_delay(frac);
         tract.set_gas_sound_speed(initial_gas_c);
         tract.set_wall_material(self.profile.anatomy.wall_material);
@@ -941,9 +1269,11 @@ impl Synthesizer {
                     .clamp(0.0, 1.0);
             }
 
-            let rad = if let Some(ref f_plan) = formant_plan {
-                // Klatt (1980 / KLSYN88) + Holmes–Mattingly–Shearme cascade–parallel formant tract.
-                let mut f_frame = f_plan.evaluate(event_idx, t_s, active, non_speech_frame);
+            let rad = if let Some(ref g_track) = dense_track {
+                // High-resolution dense 2 ms GlottisTrack + 8-formant oversampled Klatt–Fant
+                // cascade–parallel vocal tract with intra-cycle ΔB1/ΔB2 & subglottal coupling.
+                let tf = g_track.sample_at(t_s);
+                let mut f_frame = tf.formant;
                 let accent_velum = accent_velum_bias(f_frame.velum_open, &active_accent);
                 if accent_velum > f_frame.velum_open + 0.02 && active.phoneme.is_vowel() {
                     let extra = (accent_velum - f_frame.velum_open).clamp(0.0, 0.5);
@@ -957,12 +1287,35 @@ impl Synthesizer {
                     &sample_profile.anatomy,
                     &active_bio,
                     &active_accent,
-                    sample_rate_hz,
+                    sub_sr,
                 );
                 glottis.set_tract_f1_hz(resolved_f[0]);
                 glottis.set_epilarynx_inertance(
                     (1.0 + 1.4 * sample_profile.anatomy.epilarynx_twang).clamp(0.5, 3.0),
                 );
+                let eff_tilt = if active.director.tilt_db.is_some() {
+                    tf.tilt_db
+                } else if self.config.voice_quality.tilt_db > 0.05 {
+                    self.config.voice_quality.tilt_db
+                } else {
+                    tf.tilt_db
+                };
+                glottis.set_voice_quality(GlottalVoiceQuality {
+                    oq_override: if tf.oq > 0.0 {
+                        Some(tf.oq)
+                    } else {
+                        self.config.voice_quality.oq_override
+                    },
+                    sq_override: if tf.sq > 0.0 {
+                        Some(tf.sq)
+                    } else {
+                        self.config.voice_quality.sq_override
+                    },
+                    tilt_db: eff_tilt,
+                    glottalization: tf
+                        .glottalization
+                        .max(self.config.voice_quality.glottalization),
+                });
 
                 // Drive the physical glottis whenever the Klatt frame has voiced excitation (`av > 0`).
                 let formant_voicing = (f_frame.av * 2.5).clamp(0.0, 1.0);
@@ -971,39 +1324,61 @@ impl Synthesizer {
                 } else {
                     0.0
                 };
-                let glottal = glottis.step(
-                    GlottalControl {
-                        target_f0_hz: target_f0,
-                        lung_pressure_pa: formant_lung_pa,
-                        voicing: formant_voicing,
-                        phrase_end_factor,
-                        supraglottal_pressure_pa: (last_supraglottal_bwd * 340.0)
-                            .clamp(-420.0, 420.0),
-                    },
-                    &sample_profile.anatomy,
-                    &sample_profile.habits,
-                    &mut rng,
-                    dt,
-                );
-                last_glottal_flow = glottal.volume_velocity_cm3_s;
-                let voiced_deriv = glottis.last_flow_derivative();
-
-                let effort_scale = (0.78 + 0.44 * sample_profile.habits.vocal_effort).clamp(0.55, 1.35);
+                let effort_scale =
+                    (0.78 + 0.44 * sample_profile.habits.vocal_effort).clamp(0.55, 1.35);
                 f_frame.ah *= effort_scale;
                 f_frame.af *= effort_scale;
 
-                let rad_out = formant_engine.step(
-                    &f_frame,
-                    voiced_deriv,
-                    glottal.volume_velocity_cm3_s,
-                    &sample_profile.anatomy,
-                    &active_bio,
-                    &active_accent,
-                    sample_rate_hz,
-                    &mut rng,
-                );
-                last_supraglottal_bwd = rad_out.supraglottal_bwd;
-                rad_out
+                let mut lip_out = 0.0_f32;
+                let mut nostril_out = 0.0_f32;
+                let mut throat_out = 0.0_f32;
+                let mut chest_out = 0.0_f32;
+                for _ in 0..oversample {
+                    let glottal = glottis.step(
+                        GlottalControl {
+                            target_f0_hz: target_f0,
+                            lung_pressure_pa: formant_lung_pa,
+                            voicing: formant_voicing,
+                            phrase_end_factor,
+                            supraglottal_pressure_pa: (last_supraglottal_bwd * 340.0)
+                                .clamp(-420.0, 420.0),
+                        },
+                        &sample_profile.anatomy,
+                        &sample_profile.habits,
+                        &mut rng,
+                        sub_dt,
+                    );
+                    last_glottal_flow = glottal.volume_velocity_cm3_s;
+                    let cyc = glottis.last_cycle_state();
+                    let sub_rad = formant_engine.step_hires(
+                        &f_frame,
+                        cyc.flow_derivative,
+                        glottal.volume_velocity_cm3_s,
+                        IntraCycleCoupling {
+                            open_phase_norm: cyc.open_phase_norm,
+                            aspiration_mod: cyc.aspiration_mod,
+                            breathiness: sample_profile.habits.breathiness,
+                        },
+                        &sample_profile.anatomy,
+                        &active_bio,
+                        &active_accent,
+                        sub_sr,
+                        &mut rng,
+                    );
+                    last_supraglottal_bwd = sub_rad.supraglottal_bwd;
+                    lip_out = dec_lip.push(sub_rad.lip);
+                    nostril_out = dec_nostril.push(sub_rad.nostril);
+                    throat_out = dec_throat.push(sub_rad.throat);
+                    chest_out = dec_chest.push(sub_rad.chest);
+                }
+                crate::tract::TractRadiation {
+                    mono: (lip_out + nostril_out + throat_out + chest_out).clamp(-4.0, 4.0),
+                    lip: lip_out,
+                    nostril: nostril_out,
+                    throat: throat_out,
+                    chest: chest_out,
+                    supraglottal_bwd: last_supraglottal_bwd,
+                }
             } else {
                 // Titze (2008) epilarynx acoustic inertance & dynamic F0-F1 crossing register physics.
                 let est_f1 = estimate_phoneme_f1_hz(
@@ -1226,6 +1601,16 @@ impl Synthesizer {
                 buf.push(timbre_eq_l.process_sample(spatial_sample + micro_sample));
             }
         }
+    }
+}
+
+/// Normalizes oversampling factor into `{1, 2, 4}`.
+#[inline]
+const fn resolve_oversample(raw: u32) -> u32 {
+    match raw {
+        0 | 1 => 1,
+        2 => 2,
+        _ => 4,
     }
 }
 
@@ -1611,5 +1996,37 @@ mod tests {
             max_diff < 0.42,
             "formant tract had unexpected discontinuity glitch: max_diff={max_diff:.4}"
         );
+    }
+
+    #[test]
+    fn high_resolution_96khz_oversampling_and_gtrack_roundtrip_work_cleanly() {
+        let male = SpeakerProfile::neutral_male();
+        let utt = crate::text::text_to_utterance(
+            "[oq:0.42->0.76] [tl:4->18] Hello world! [/tl] [/oq] [f0:115->165->100] Smooth control. [/f0]",
+        );
+        let config_96k = SynthConfig {
+            sample_rate: 96_000,
+            oversample: 2,
+            ..SynthConfig::default()
+        };
+        let synth = Synthesizer::new(male, config_96k);
+        let audio = synth.synthesize(&utt);
+        assert!(audio.len() > 150_000, "expected 96 kHz audio buffer");
+        assert!(audio.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+
+        let track = synth.compile_track(&utt, None);
+        let roundtripped = GlottisTrack::from_text(&track.to_text()).expect("gtrack parse");
+        let rendered = synth.synthesize_from_track(
+            &roundtripped,
+            SpatialConfig::default(),
+            BiometricState::healthy(),
+            ArticulatorySetting::neutral(),
+            0.0,
+            None,
+        );
+        assert!(rendered.len() > 150_000);
+        assert!(rendered.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+        let rms = (rendered.iter().map(|s| s * s).sum::<f32>() / (rendered.len() as f32)).sqrt();
+        assert!(rms > 0.05, "expected audible gtrack render, rms={rms:.4}");
     }
 }
