@@ -38,7 +38,7 @@ pub use clone::{
 pub use convert::{StreamingConverter, convert_voice};
 pub use lf_glottis::{GlottalWavetable, LfGlottis};
 pub use profile::{Anatomy, SpeakerProfile, SpeakingHabits};
-pub use prosody::{ArticulationPhase, Phoneme, PhonemeEvent, Utterance};
+pub use prosody::{ArticulationPhase, ClauseKind, Phoneme, PhonemeEvent, Utterance};
 pub use stream::StreamingSynthesizer;
 pub use synth::{GlottisKind, SynthConfig, Synthesizer};
 pub use text::text_to_utterance;

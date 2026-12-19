@@ -165,10 +165,9 @@ impl Synthesizer {
         let mut area_springs = AreaSpringBank::new(tract_segments);
         area_springs.reset(&target_areas);
         let mut last_area_phoneme = Phoneme::Schwa;
-        // 90 ms low-pass F0 smoother turns target accents into a natural, continuous human pitch
-        // arc without 10 Hz per-phoneme FM warble.
+        // 55 ms low-pass F0 smoother preserves responsive syllable pitch accents without 10 Hz FM warble.
         let mut smooth_f0 = self.profile.habits.base_f0_hz;
-        let f0_smooth_alpha = 1.0 - (-dt / 0.090).exp();
+        let f0_smooth_alpha = 1.0 - (-dt / 0.055).exp();
 
         for sample_idx in 0..total_samples {
             let t_s = (sample_idx as f32) * dt;
@@ -221,7 +220,16 @@ impl Synthesizer {
                     }
                     stiffness *= 1.5;
                 }
-                ArticulationPhase::Normal => {}
+                ArticulationPhase::Normal => {
+                    // Anticipatory `/h/` coarticulation: shape the tract for the upcoming vowel
+                    // so glottal aspiration resonates through the vowel's F1/F2/F3 formants.
+                    if active.phoneme == Phoneme::H
+                        && let Some(next_v) = scheduled.get(event_idx + 1)
+                        && next_v.phoneme.is_vowel()
+                    {
+                        area_phoneme = next_v.phoneme;
+                    }
+                }
             }
 
             // Overlapping anticipatory/carryover nasalization opens the velum smoothly before nasals.
@@ -241,6 +249,12 @@ impl Synthesizer {
             if active.whisper {
                 target.voicing = 0.0;
                 target.lung_pressure_pa = target.lung_pressure_pa.max(650.0);
+            } else if active.phoneme == Phoneme::Breath {
+                // Soft raised-sine inhalation swell prevents an abrupt breath gasp at phrase start.
+                let dur = (active.end_s - active.start_s).max(1e-4);
+                let u = ((t_s - active.start_s) / dur).clamp(0.0, 1.0);
+                let env = (u * std::f32::consts::PI).sin();
+                target.lung_pressure_pa = 18.0 * env * env;
             }
 
             if area_phoneme != last_area_phoneme {
@@ -275,12 +289,14 @@ impl Synthesizer {
             }
             smooth_f0 += (raw_f0 - smooth_f0) * f0_smooth_alpha;
             let target_f0 = smooth_f0;
-            let phrase_end_factor = ((t_s / total_dur_s.max(1e-4)) - 0.80).clamp(0.0, 0.20) * 5.0;
+            let clause_span = (active.clause_end_s - active.clause_start_s).max(1e-4);
+            let clause_progress = ((t_s - active.clause_start_s) / clause_span).clamp(0.0, 1.0);
+            let phrase_end_factor = (clause_progress - 0.78).clamp(0.0, 0.22) / 0.22;
 
             let mut sample_habits = self.profile.habits;
             if active.gravel_boost > 0.0 && sample_habits.gravel > 0.05 {
                 sample_habits.gravel =
-                    (sample_habits.gravel + active.gravel_boost * sample_habits.gravel * 0.35)
+                    (sample_habits.gravel + active.gravel_boost * sample_habits.gravel * 0.45)
                         .clamp(0.0, 1.0);
             }
 
@@ -297,17 +313,56 @@ impl Synthesizer {
                 dt,
             );
 
+            let next_vowel = scheduled
+                .get(event_idx + 1..)
+                .and_then(|rest| rest.iter().take(3).find(|s| s.phoneme.is_vowel()))
+                .map(|s| s.phoneme);
             let noise = active
                 .phoneme
                 .noise_spec(active.phase)
-                .map(|(center_hz, q, mut gain)| {
-                    // Exponential decay envelope on plosive bursts eliminates blocky noise ticks.
+                .map(|(mut center_hz, q, mut gain)| {
+                    // Coarticulate place-of-articulation burst & sibilant spectra with upcoming vowel.
+                    if matches!(active.phoneme, Phoneme::K | Phoneme::G)
+                        && active.phase == ArticulationPhase::Burst
+                    {
+                        center_hz = match next_vowel {
+                            Some(Phoneme::Ee | Phoneme::Ih | Phoneme::Eh | Phoneme::Ae) => 2950.0,
+                            Some(Phoneme::Oo | Phoneme::Uu | Phoneme::Oh | Phoneme::Aw) => 1350.0,
+                            _ => center_hz,
+                        };
+                    } else if matches!(
+                        active.phoneme,
+                        Phoneme::S | Phoneme::Z | Phoneme::Sh | Phoneme::Zh
+                    ) && matches!(
+                        next_vowel,
+                        Some(Phoneme::Oo | Phoneme::Uu | Phoneme::Oh | Phoneme::Aw)
+                    ) {
+                        center_hz *= 0.88;
+                    }
+
+                    // Exponential decay envelope on plosive bursts; voiced stops (b/d/g) have
+                    // much gentler bursts than voiceless (p/t/k). Let tract-filtered glottal
+                    // aspiration carry most of `/h/` and VOT so vowel formants ring naturally.
                     if active.phase == ArticulationPhase::Burst {
                         let dur = (active.end_s - active.start_s).max(1e-4);
                         let u = ((t_s - active.start_s) / dur).clamp(0.0, 1.0);
-                        gain *= 0.62 * (-2.8 * u).exp();
+                        let voiced_scale = if active.phoneme.is_voiceless() {
+                            0.72
+                        } else {
+                            0.32
+                        };
+                        gain *= voiced_scale * (-3.0 * u).exp();
                     } else if active.phase == ArticulationPhase::Aspiration {
-                        gain *= 0.58;
+                        gain *= 0.28;
+                    } else if active.phoneme == Phoneme::H {
+                        gain *= 0.25;
+                    } else if matches!(
+                        active.phoneme,
+                        Phoneme::Z | Phoneme::V | Phoneme::Dh | Phoneme::Zh
+                    ) {
+                        // Pitch-synchronous aerodynamic modulation fuses voiced fricatives with voicing.
+                        let flow_mod = (glottal.volume_velocity_cm3_s / 320.0).clamp(0.0, 1.3);
+                        gain *= 0.48 + 0.52 * flow_mod;
                     }
                     NoiseSpec { center_hz, q, gain }
                 });
