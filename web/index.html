@@ -437,7 +437,7 @@
     .preset-row {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
-      gap: 8px;
+      gap: 7px;
     }
 
     .preset-btn {
@@ -446,8 +446,8 @@
       background: var(--panel-elev);
       color: var(--text);
       border-radius: 10px;
-      padding: 9px 10px;
-      font-size: 0.82rem;
+      padding: 8px 6px;
+      font-size: 0.78rem;
       font-weight: 600;
       cursor: pointer;
       transition: all 0.14s ease;
@@ -462,6 +462,103 @@
       border-color: var(--accent-2);
       background: rgba(167, 139, 250, 0.18);
       color: #ede9fe;
+    }
+
+    .gas-row {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 6px;
+    }
+
+    .gas-btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--panel-elev);
+      color: var(--text);
+      border-radius: 9px;
+      padding: 6px 4px;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 1px;
+      transition: all 0.14s ease;
+    }
+
+    .gas-btn .g-name {
+      font-size: 0.75rem;
+      font-weight: 650;
+    }
+
+    .gas-btn .g-c {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.64rem;
+      color: var(--muted);
+    }
+
+    .gas-btn:hover {
+      border-color: var(--emerald);
+      background: #1a293a;
+    }
+
+    .gas-btn.active {
+      border-color: var(--emerald);
+      background: rgba(52, 211, 153, 0.15);
+      color: #d1fae5;
+      box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.25);
+    }
+
+    .gas-btn.active .g-c {
+      color: #6ee7b7;
+    }
+
+    .section-divider {
+      height: 1px;
+      background: var(--border);
+      opacity: 0.7;
+      margin: 2px 0;
+    }
+
+    .mini-controls-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px 12px;
+    }
+
+    .mini-controls-grid .slider-row {
+      gap: 4px;
+    }
+
+    .mini-controls-grid .slider-row.span-2 {
+      grid-column: 1 / -1;
+    }
+
+    .mini-controls-grid .slider-label {
+      font-size: 0.76rem;
+    }
+
+    .mini-controls-grid .slider-val {
+      font-size: 0.72rem;
+      padding: 1px 5px;
+    }
+
+    .btn-reset-mini {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--muted);
+      border-radius: 7px;
+      padding: 2px 8px;
+      font-size: 0.7rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.14s ease;
+    }
+
+    .btn-reset-mini:hover {
+      border-color: var(--accent);
+      color: var(--text);
+      background: rgba(56, 189, 248, 0.1);
     }
 
     .clone-row {
@@ -599,7 +696,7 @@
 
     .metrics {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: repeat(2, 1fr);
       gap: 8px;
       padding-top: 4px;
     }
@@ -721,6 +818,20 @@
           <button class="preset-btn active" data-preset="male" type="button">Neutral Male</button>
           <button class="preset-btn" data-preset="female" type="button">Neutral Female</button>
           <button class="preset-btn" data-preset="narrator" type="button">Crisp Narrator</button>
+          <button class="preset-btn" data-preset="veteran" type="button">Gravelly Veteran</button>
+          <button class="preset-btn" data-preset="giant" type="button">Giant Titan</button>
+          <button class="preset-btn" data-preset="syrinx" type="button">Syrinx Chorus</button>
+        </div>
+
+        <div class="card-header" style="margin-top:2px;">
+          <span class="card-title">Atmosphere / Gas Medium</span>
+          <span class="hint" id="gasHint">c = 350 m/s</span>
+        </div>
+        <div class="gas-row" id="gasRow">
+          <button class="gas-btn active" data-gas="air" type="button"><span class="g-name">Earth Air</span><span class="g-c">350 m/s</span></button>
+          <button class="gas-btn" data-gas="helium" type="button"><span class="g-name">Helium</span><span class="g-c">970 m/s</span></button>
+          <button class="gas-btn" data-gas="sf6" type="button"><span class="g-name">SF&#8326;</span><span class="g-c">134 m/s</span></button>
+          <button class="gas-btn" data-gas="trimix" type="button"><span class="g-name">Trimix</span><span class="g-c">580 m/s</span></button>
         </div>
 
         <div class="clone-row">
@@ -731,19 +842,19 @@
           <div class="clone-badge" id="cloneBadge" role="status" aria-live="polite"></div>
         </div>
 
-        <div class="card-header" style="margin-top:4px;">
+        <div class="card-header" style="margin-top:2px;">
           <span class="card-title">Physical Parameters</span>
         </div>
 
         <div class="controls-grid">
           <div class="slider-row">
             <div class="slider-label"><span>Base F0 (Hz)</span><span class="slider-val" id="valF0">118 Hz</span></div>
-            <input type="range" id="slF0" min="65" max="340" step="1" value="118" />
+            <input type="range" id="slF0" min="45" max="340" step="1" value="118" />
           </div>
 
           <div class="slider-row">
             <div class="slider-label"><span>Tract Length (cm)</span><span class="slider-val" id="valLength">17.5 cm</span></div>
-            <input type="range" id="slLength" min="13.0" max="20.0" step="0.1" value="17.5" />
+            <input type="range" id="slLength" min="12.0" max="30.0" step="0.1" value="17.5" />
           </div>
 
           <div class="slider-row">
@@ -777,6 +888,50 @@
           </div>
         </div>
 
+        <div class="section-divider"></div>
+
+        <div class="card-header">
+          <span class="card-title">ARKit Facial Rig &amp; Spatial</span>
+          <button class="btn-reset-mini" id="resetRigBtn" type="button" title="Reset facial rig, spatial, twang, and age to neutral">Reset</button>
+        </div>
+
+        <div class="mini-controls-grid">
+          <div class="slider-row">
+            <div class="slider-label"><span>Jaw Open</span><span class="slider-val" id="valJawOpen">0.00</span></div>
+            <input type="range" id="slJawOpen" min="0.00" max="1.00" step="0.01" value="0.00" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label"><span>Smile / Tract Len</span><span class="slider-val" id="valSmile">0.00</span></div>
+            <input type="range" id="slSmile" min="-1.00" max="1.00" step="0.01" value="0.00" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label"><span>Lip Pucker</span><span class="slider-val" id="valLipPucker">0.00</span></div>
+            <input type="range" id="slLipPucker" min="0.00" max="1.00" step="0.01" value="0.00" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label"><span>Epilarynx Twang</span><span class="slider-val" id="valTwang">0.20</span></div>
+            <input type="range" id="slTwang" min="0.00" max="1.00" step="0.01" value="0.20" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label"><span>Head Angle</span><span class="slider-val" id="valHeadAngle">0°</span></div>
+            <input type="range" id="slHeadAngle" min="-180" max="180" step="1" value="0" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label"><span>Mic Distance</span><span class="slider-val" id="valMicDist">0.30 m</span></div>
+            <input type="range" id="slMicDist" min="0.05" max="5.00" step="0.05" value="0.30" />
+          </div>
+
+          <div class="slider-row span-2">
+            <div class="slider-label"><span>Age (5–95 yr)</span><span class="slider-val" id="valAge">30 yr</span></div>
+            <input type="range" id="slAge" min="5" max="95" step="1" value="30" />
+          </div>
+        </div>
+
         <div class="metrics">
           <div class="metric-box">
             <div class="k">Segments</div>
@@ -785,6 +940,10 @@
           <div class="metric-box">
             <div class="k">Pharynx Ratio</div>
             <div class="v" id="metPharynx">0.48</div>
+          </div>
+          <div class="metric-box">
+            <div class="k">Gas Speed</div>
+            <div class="v" id="metGas">350 m/s</div>
           </div>
           <div class="metric-box">
             <div class="k">Sample Rate</div>
@@ -827,7 +986,11 @@
           pharynxRatio: 0.48,
           breathiness: 0.08,
           wallDamping: 0.012,
-          stiffnessHz: 11.0
+          stiffnessHz: 11.0,
+          twang: 0.20,
+          age: 32,
+          gravel: 0.02,
+          syrinxRatio: 0.0
         },
         female: {
           name: "Neutral Female",
@@ -836,7 +999,11 @@
           pharynxRatio: 0.43,
           breathiness: 0.14,
           wallDamping: 0.014,
-          stiffnessHz: 12.5
+          stiffnessHz: 12.5,
+          twang: 0.18,
+          age: 29,
+          gravel: 0.02,
+          syrinxRatio: 0.0
         },
         narrator: {
           name: "Crisp Narrator",
@@ -845,8 +1012,59 @@
           pharynxRatio: 0.50,
           breathiness: 0.05,
           wallDamping: 0.010,
-          stiffnessHz: 14.0
+          stiffnessHz: 14.0,
+          twang: 0.28,
+          age: 42,
+          gravel: 0.07,
+          syrinxRatio: 0.0
+        },
+        veteran: {
+          name: "Gravelly Veteran",
+          baseF0: 86,
+          tractLength: 18.8,
+          pharynxRatio: 0.51,
+          breathiness: 0.09,
+          wallDamping: 0.014,
+          stiffnessHz: 11.5,
+          twang: 0.24,
+          age: 56,
+          gravel: 0.42,
+          syrinxRatio: 0.0
+        },
+        giant: {
+          name: "Giant Titan",
+          baseF0: 56,
+          tractLength: 29.0,
+          pharynxRatio: 0.54,
+          breathiness: 0.11,
+          wallDamping: 0.016,
+          stiffnessHz: 8.5,
+          twang: 0.15,
+          age: 65,
+          gravel: 0.38,
+          syrinxRatio: 0.0
+        },
+        syrinx: {
+          name: "Syrinx Chorus",
+          baseF0: 185,
+          tractLength: 15.6,
+          pharynxRatio: 0.44,
+          breathiness: 0.12,
+          wallDamping: 0.012,
+          stiffnessHz: 12.5,
+          twang: 0.35,
+          age: 29,
+          gravel: 0.0,
+          syrinxRatio: 1.498
         }
+      };
+
+      // --- Atmospheric gas mediums (mirrors glottis-core/src/profile.rs::GasMedium) ---
+      const GASES = {
+        air:    { name: "Earth Air", soundSpeedCmS: 35000.0, density: 0.00114,  glowRgb: [56, 189, 248] },
+        helium: { name: "Helium",    soundSpeedCmS: 97000.0, density: 0.000178, glowRgb: [129, 140, 248] },
+        sf6:    { name: "SF₆",       soundSpeedCmS: 13400.0, density: 0.00617,  glowRgb: [249, 115, 22] },
+        trimix: { name: "Trimix",    soundSpeedCmS: 58000.0, density: 0.00052,  glowRgb: [52, 211, 153] }
       };
 
       // --- Cardinal vowel & nasal targets ---
@@ -870,7 +1088,19 @@
         velum: 0.0,
         breathiness: 0.08,
         wallDamping: 0.012,
-        stiffnessHz: 11.0
+        stiffnessHz: 11.0,
+        jawOpen: 0.0,
+        smile: 0.0,
+        lipPucker: 0.0,
+        twang: 0.20,
+        headAngle: 0.0,
+        micDist: 0.30,
+        age: 30,
+        gravel: 0.02,
+        syrinxRatio: 0.0,
+        gasKey: "air",
+        gasSpeedCmS: 35000.0,
+        gasDensity: 0.00114
       };
 
       const springs = {
@@ -887,21 +1117,34 @@
         wallDamping: new ArticulatorSpring(targets.wallDamping),
         voicing: new ArticulatorSpring(1.0),
         voiceGain: new ArticulatorSpring(1.0),
-        whisper: new ArticulatorSpring(0.0)
+        whisper: new ArticulatorSpring(0.0),
+        jawOpen: new ArticulatorSpring(targets.jawOpen),
+        smile: new ArticulatorSpring(targets.smile),
+        lipPucker: new ArticulatorSpring(targets.lipPucker),
+        twang: new ArticulatorSpring(targets.twang),
+        headAngle: new ArticulatorSpring(targets.headAngle),
+        micDist: new ArticulatorSpring(targets.micDist),
+        age: new ArticulatorSpring(targets.age),
+        gravel: new ArticulatorSpring(targets.gravel),
+        syrinxRatio: new ArticulatorSpring(targets.syrinxRatio),
+        gasSpeedCmS: new ArticulatorSpring(targets.gasSpeedCmS),
+        gasDensity: new ArticulatorSpring(targets.gasDensity)
       };
 
       // --- 1D Branched Kelly-Lochbaum Waveguide Engine ---
-      // Runs 2 internal propagation sub-steps per WebAudio sample so 44 segments ~= 17.5 cm at 44.1 kHz
-      // (and 48 segments at 48 kHz), giving physically accurate formant frequencies.
-      const MAX_TRACT = 72;
-      const NASAL_LEN = 28;
+      // Runs 2 internal propagation sub-steps per WebAudio sample so 44 segments ~= 17.5 cm in Earth air
+      // at 44.1 kHz, scaling dynamically with tract length and atmospheric gas speed of sound.
+      const MAX_TRACT = 128;
+      const MAX_NASAL = 80;
       const C_SOUND_CM_S = 35000.0;
       const SUBSTEPS_PER_SAMPLE = 2;
 
       const waveguide = {
         sampleRate: 44100,
         tractLen: 44,
+        nasalLen: 28,
         velumIndex: 20,
+        effectiveTractLenCm: 17.5,
         minDiam: 2.0,
         minSeg: -1,
         fwd: new Float32Array(MAX_TRACT),
@@ -913,17 +1156,32 @@
         refl: new Float32Array(MAX_TRACT),
         pressureVis: new Float32Array(MAX_TRACT),
 
-        nasalFwd: new Float32Array(NASAL_LEN),
-        nasalBwd: new Float32Array(NASAL_LEN),
-        nextNasalFwd: new Float32Array(NASAL_LEN),
-        nextNasalBwd: new Float32Array(NASAL_LEN),
-        nasalAreas: new Float32Array(NASAL_LEN),
-        nasalRefl: new Float32Array(NASAL_LEN),
-        nasalPressureVis: new Float32Array(NASAL_LEN),
+        nasalFwd: new Float32Array(MAX_NASAL),
+        nasalBwd: new Float32Array(MAX_NASAL),
+        nextNasalFwd: new Float32Array(MAX_NASAL),
+        nextNasalBwd: new Float32Array(MAX_NASAL),
+        nasalAreas: new Float32Array(MAX_NASAL),
+        nasalRefl: new Float32Array(MAX_NASAL),
+        nasalPressureVis: new Float32Array(MAX_NASAL),
 
         phase: 0.0,
+        syrinxPhase: 0.0,
+        tremorPhase: 0.0,
+        cycleIdx: 0,
+        cycleAmpMod: 1.0,
+        cycleF0Mod: 1.0,
         prevGlottal: 0.0,
-        prevRad: 0.0,
+        prevSyrinx: 0.0,
+        prevLipRad: 0.0,
+        prevNostrilRad: 0.0,
+        lipDirLp: 0.0,
+        nostrilDirLp: 0.0,
+        throatLp: 0.0,
+        airAbsLp: 0.0,
+        proxShelf: {
+          b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0,
+          z1: 0.0, z2: 0.0, cachedDb: -99.0, cachedSr: 0.0
+        },
         dcX: 0.0,
         dcY: 0.0,
         pinkB0: 0.0,
@@ -936,14 +1194,69 @@
         scopeIdx: 0
       };
 
-      // Initialize anatomical nasal cavity cross-sectional areas (cm^2)
-      for (let i = 0; i < NASAL_LEN; i++) {
-        const x = i / (NASAL_LEN - 1);
-        let a;
-        if (x < 0.25) a = 1.2 + x * 3.2;
-        else if (x < 0.75) a = 2.0;
-        else a = 2.0 - (x - 0.75) * 4.4;
-        waveguide.nasalAreas[i] = Math.max(0.45, a);
+      function updateNasalGeometry(nasalLen) {
+        const nM1 = Math.max(1, nasalLen - 1);
+        for (let i = 0; i < nasalLen; i++) {
+          const x = i / nM1;
+          let a;
+          if (x < 0.25) a = 1.2 + x * 3.2;
+          else if (x < 0.75) a = 2.0;
+          else a = 2.0 - (x - 0.75) * 4.4;
+          waveguide.nasalAreas[i] = Math.max(0.45, a);
+        }
+        for (let ns = 0; ns < nasalLen - 1; ns++) {
+          const aL = waveguide.nasalAreas[ns];
+          const aR = waveguide.nasalAreas[ns + 1];
+          waveguide.nasalRefl[ns] = (aL - aR) / (aL + aR);
+        }
+      }
+      updateNasalGeometry(waveguide.nasalLen);
+
+      function configureProximityShelf(shelf, gainDb, sr) {
+        const db = Math.max(0.0, Math.min(10.5, gainDb));
+        if (Math.abs(shelf.cachedDb - db) < 0.02 && Math.abs(shelf.cachedSr - sr) < 1.0) return;
+        if (db < 0.02) {
+          shelf.b0 = 1.0; shelf.b1 = 0.0; shelf.b2 = 0.0; shelf.a1 = 0.0; shelf.a2 = 0.0;
+        } else {
+          const amp = Math.pow(10.0, db / 40.0);
+          const w0 = (2.0 * Math.PI * 140.0) / Math.max(8000.0, sr);
+          const sinW = Math.sin(w0);
+          const cosW = Math.cos(w0);
+          const alpha = sinW / Math.SQRT2;
+          const twoSqrtA = 2.0 * Math.sqrt(amp) * alpha;
+          const invA0 = 1.0 / ((amp + 1.0) + (amp - 1.0) * cosW + twoSqrtA);
+          shelf.b0 = amp * ((amp + 1.0) - (amp - 1.0) * cosW + twoSqrtA) * invA0;
+          shelf.b1 = 2.0 * amp * ((amp - 1.0) - (amp + 1.0) * cosW) * invA0;
+          shelf.b2 = amp * ((amp + 1.0) - (amp - 1.0) * cosW - twoSqrtA) * invA0;
+          shelf.a1 = -2.0 * ((amp - 1.0) + (amp + 1.0) * cosW) * invA0;
+          shelf.a2 = ((amp + 1.0) + (amp - 1.0) * cosW - twoSqrtA) * invA0;
+        }
+        shelf.cachedDb = db;
+        shelf.cachedSr = sr;
+      }
+
+      function computeAgeOffsets(ageYears) {
+        const age = Math.max(5.0, Math.min(95.0, ageYears));
+        if (age < 22.0) {
+          const youth = (22.0 - age) / 17.0;
+          return {
+            tractScale: 1.0 - 0.32 * youth,
+            f0Scale: 1.0 + 0.78 * youth,
+            breathAdd: 0.0,
+            gravelAdd: 0.0,
+            tremor: 0.0
+          };
+        } else if (age > 55.0) {
+          const elder = (age - 55.0) / 40.0;
+          return {
+            tractScale: 1.0,
+            f0Scale: 1.0,
+            breathAdd: 0.10 * elder,
+            gravelAdd: 0.14 * elder,
+            tremor: 0.30 * elder
+          };
+        }
+        return { tractScale: 1.0, f0Scale: 1.0, breathAdd: 0.0, gravelAdd: 0.0, tremor: 0.0 };
       }
 
       function nextWhite() {
@@ -964,16 +1277,28 @@
         return waveguide.pinkB0 + waveguide.pinkB1 + waveguide.pinkB2;
       }
 
-      function computeTractSegments(tractLengthCm, sampleRate) {
-        const segs = Math.round((tractLengthCm * 2.0 * sampleRate) / C_SOUND_CM_S);
-        return Math.max(24, Math.min(MAX_TRACT - 2, segs));
+      function computeTractSegments(tractLengthCm, sampleRate, soundSpeedCmS = C_SOUND_CM_S) {
+        const cSafe = Math.max(8000.0, Math.min(150000.0, soundSpeedCmS));
+        const segs = Math.round((tractLengthCm * SUBSTEPS_PER_SAMPLE * sampleRate) / cSafe);
+        return Math.max(12, Math.min(MAX_TRACT - 2, segs));
       }
 
-      function updateTractAreas(tonguePos, tongueDiam, lipOpen, pharynxRatio, tractLen, tipPos = 0.84, tipDiam = 2.6) {
+      function computeNasalSegments(tractScale, sampleRate, soundSpeedCmS = C_SOUND_CM_S) {
+        const cSafe = Math.max(8000.0, Math.min(150000.0, soundSpeedCmS));
+        const nasalCm = 12.2 * Math.max(0.65, Math.min(1.7, tractScale));
+        const segs = Math.round((nasalCm * SUBSTEPS_PER_SAMPLE * sampleRate) / cSafe);
+        return Math.max(10, Math.min(MAX_NASAL - 2, segs));
+      }
+
+      function updateTractAreas(tonguePos, tongueDiam, lipOpen, pharynxRatio, tractLen, tipPos = 0.84, tipDiam = 2.6, rig = null) {
         const nF = Math.max(1, tractLen - 1);
         const split = Math.max(0.35, Math.min(0.60, pharynxRatio));
         const bodyWidth = 0.28;
         const tipWidth = 0.10;
+        const jawOpen = rig ? Math.max(0.0, Math.min(1.0, rig.jawOpen)) : 0.0;
+        const smile = rig ? Math.max(-1.0, Math.min(1.0, rig.smile)) : 0.0;
+        const lipPucker = rig ? Math.max(0.0, Math.min(1.0, rig.lipPucker)) : 0.0;
+        const twang = rig ? Math.max(0.0, Math.min(1.0, rig.twang)) : 0.2;
         let minDiam = 10.0;
         let minSeg = -1;
 
@@ -986,6 +1311,16 @@
             d = 1.9 + 0.3 * ((x - 0.12) / (split - 0.12));
           } else {
             d = 2.4;
+          }
+
+          // Epilarynx twang constriction above the glottis (singer's formant / projection ring)
+          if (x < 0.17) {
+            const distEpi = Math.abs(x - 0.085) / 0.085;
+            if (distEpi < 1.0) {
+              const w = 0.5 * (1.0 + Math.cos(Math.PI * distEpi));
+              const twangTarget = 1.38 - 0.62 * twang;
+              d = d * (1.0 - 0.72 * w) + twangTarget * (0.72 * w);
+            }
           }
 
           // Smooth raised-cosine tongue body constriction
@@ -1012,7 +1347,27 @@
             d = d * (1.0 - ws) + lipOpen * ws;
           }
 
-          d = Math.max(0.03, d);
+          // ARKit Facial Rig overlays (mirrors glottis-core::apply_facial_rig_to_areas)
+          if (jawOpen > 0.001 && x > 0.44) {
+            const distJ = Math.abs(x - 0.72) / 0.28;
+            if (distJ < 1.0) {
+              const w = 0.5 * (1.0 + Math.cos(Math.PI * distJ));
+              d *= Math.exp(0.31 * jawOpen * w);
+            }
+          }
+          if (Math.abs(smile) > 0.001 && x > 0.82) {
+            const tS = (x - 0.82) / 0.18;
+            const wS = tS * tS * (3.0 - 2.0 * tS);
+            d *= Math.exp(0.18 * smile * wS);
+          }
+          if (lipPucker > 0.001 && x > 0.85) {
+            const tP = (x - 0.85) / 0.15;
+            const wP = tP * tP * (3.0 - 2.0 * tP);
+            const blendP = lipPucker * wP * 0.88;
+            d = d * (1.0 - blendP) + 0.68 * blendP;
+          }
+
+          d = Math.max(0.03, Math.min(4.2, d));
           waveguide.diameters[i] = d;
           waveguide.areas[i] = 0.25 * Math.PI * d * d;
 
@@ -1025,22 +1380,15 @@
         waveguide.minSeg = minSeg;
       }
 
-      // Rosenberg-C glottal flow waveform (smooth, warm, realistic spectral tilt)
-      function glottalFlow(phase) {
-        const oq = 0.58; // open quotient
-        const tp = 0.40; // opening peak phase
+      // Rosenberg-C glottal flow waveform (adjustable open quotient for epilarynx twang crispness)
+      function glottalFlow(phase, oq = 0.58) {
+        const tp = oq * 0.69; // opening peak phase
         if (phase < tp) {
           return 0.5 * (1.0 - Math.cos((Math.PI * phase) / tp));
         } else if (phase < oq) {
           return Math.cos((Math.PI * (phase - tp)) / (2.0 * (oq - tp)));
         }
         return 0.0;
-      }
-
-      for (let ns = 0; ns < NASAL_LEN - 1; ns++) {
-        const aL = waveguide.nasalAreas[ns];
-        const aR = waveguide.nasalAreas[ns + 1];
-        waveguide.nasalRefl[ns] = (aL - aR) / (aL + aR);
       }
 
       // --- Shared live-mode & TTS state objects (populated below) ---
@@ -1113,7 +1461,7 @@
             const decl = 1.06 - 0.14 * prog;
             const stressBoost = ev.vowel ? (1.0 + ev.stress * 0.11) : 1.0;
             const qRise = (ttsState.isQuestion && prog > 0.78) ? (1.0 + ((prog - 0.78) / 0.22) * 0.22) : 1.0;
-            effF0 = Math.max(55.0, Math.min(520.0, targets.f0 * decl * stressBoost * qRise));
+            effF0 = Math.max(42.0, Math.min(520.0, targets.f0 * decl * stressBoost * qRise));
             effTPos = ev.tp;
             effTDiam = ev.td;
             effTipPos = ev.tip;
@@ -1158,6 +1506,17 @@
         let curVoicing = springs.voicing.pos;
         let curGain = springs.voiceGain.pos;
         let curWhisper = springs.whisper.pos;
+        let curJawOpen = springs.jawOpen.pos;
+        let curSmile = springs.smile.pos;
+        let curLipPucker = springs.lipPucker.pos;
+        let curTwang = springs.twang.pos;
+        let curHeadAngle = springs.headAngle.pos;
+        let curMicDist = springs.micDist.pos;
+        let curAge = springs.age.pos;
+        let curGravel = springs.gravel.pos;
+        let curSyrinxRatio = springs.syrinxRatio.pos;
+        let curGasSpeed = springs.gasSpeedCmS.pos;
+        let curGasDensity = springs.gasDensity.pos;
 
         for (let s = 0; s < subSteps; s++) {
           curF0 = springs.f0.step(effF0, stiff * 0.95, subDt);
@@ -1174,20 +1533,66 @@
           curVoicing = Math.max(0.0, Math.min(1.0, springs.voicing.step(effVoicing, stiff * 1.4, subDt)));
           curGain = Math.max(0.0, Math.min(1.2, springs.voiceGain.step(effGain, stiff * 1.6, subDt)));
           curWhisper = Math.max(0.0, Math.min(1.0, springs.whisper.step(effWhisper, stiff * 1.2, subDt)));
+          curJawOpen = Math.max(0.0, Math.min(1.0, springs.jawOpen.step(targets.jawOpen, stiff * 1.1, subDt)));
+          curSmile = Math.max(-1.0, Math.min(1.0, springs.smile.step(targets.smile, stiff * 1.1, subDt)));
+          curLipPucker = Math.max(0.0, Math.min(1.0, springs.lipPucker.step(targets.lipPucker, stiff * 1.1, subDt)));
+          curTwang = Math.max(0.0, Math.min(1.0, springs.twang.step(targets.twang, stiff * 0.9, subDt)));
+          curHeadAngle = Math.max(-180.0, Math.min(180.0, springs.headAngle.step(targets.headAngle, 12.0, subDt)));
+          curMicDist = Math.max(0.05, Math.min(5.0, springs.micDist.step(targets.micDist, 10.0, subDt)));
+          curAge = Math.max(5.0, Math.min(95.0, springs.age.step(targets.age, 8.0, subDt)));
+          curGravel = Math.max(0.0, Math.min(1.0, springs.gravel.step(targets.gravel, 10.0, subDt)));
+          curSyrinxRatio = Math.max(0.0, Math.min(3.0, springs.syrinxRatio.step(targets.syrinxRatio, 10.0, subDt)));
+          curGasSpeed = Math.max(8000.0, Math.min(150000.0, springs.gasSpeedCmS.step(targets.gasSpeedCmS, 8.0, subDt)));
+          curGasDensity = Math.max(0.00005, Math.min(0.02, springs.gasDensity.step(targets.gasDensity, 8.0, subDt)));
         }
 
+        // Apply physiological aging + ARKit facial rig tract length + Lombard far-field reflex
+        const ageOff = computeAgeOffsets(curAge);
+        const rigLenFactor = Math.max(0.90, Math.min(1.12, 1.0 - 0.055 * curSmile + 0.042 * curLipPucker));
+        const effTractLenCm = Math.max(9.5, Math.min(34.0, curLen * ageOff.tractScale * rigLenFactor));
+        waveguide.effectiveTractLenCm = effTractLenCm;
+
+        const lombardNorm = curMicDist > 1.5
+          ? Math.max(0.0, Math.min(1.0, Math.log(curMicDist / 1.5) / Math.log(10.0 / 1.5)))
+          : 0.0;
+        const lombardF0Mul = Math.pow(2.0, (3.2 * lombardNorm) / 12.0);
+        const effTwang = Math.min(1.0, curTwang + 0.35 * lombardNorm);
+        const effGravel = Math.min(1.0, curGravel + ageOff.gravelAdd);
+        const effBreathFinal = Math.min(0.60, curBreath + ageOff.breathAdd);
+        const effF0Base = Math.max(38.0, Math.min(580.0, curF0 * ageOff.f0Scale * lombardF0Mul));
+
         const prevTractLen = waveguide.tractLen;
-        const tractLen = computeTractSegments(curLen, sr);
+        const tractLen = computeTractSegments(effTractLenCm, sr, curGasSpeed);
         if (tractLen < prevTractLen) {
           for (let seg = tractLen; seg < prevTractLen; seg++) {
             waveguide.fwd[seg] = 0.0;
             waveguide.bwd[seg] = 0.0;
+            waveguide.pressureVis[seg] = 0.0;
           }
         }
         waveguide.tractLen = tractLen;
-        waveguide.velumIndex = Math.max(4, Math.min(tractLen - 4, Math.floor(tractLen * curPharynx)));
+        waveguide.velumIndex = Math.max(2, Math.min(tractLen - 3, Math.floor(tractLen * curPharynx)));
 
-        updateTractAreas(curTPos, curTDiam, curLip, curPharynx, tractLen, curTipPos, curTipDiam);
+        const prevNasalLen = waveguide.nasalLen;
+        const nasalLen = computeNasalSegments((effTractLenCm / 17.5), sr, curGasSpeed);
+        if (nasalLen !== prevNasalLen) {
+          if (nasalLen < prevNasalLen) {
+            for (let ns = nasalLen; ns < prevNasalLen; ns++) {
+              waveguide.nasalFwd[ns] = 0.0;
+              waveguide.nasalBwd[ns] = 0.0;
+              waveguide.nasalPressureVis[ns] = 0.0;
+            }
+          }
+          waveguide.nasalLen = nasalLen;
+          updateNasalGeometry(nasalLen);
+        }
+
+        updateTractAreas(curTPos, curTDiam, curLip, curPharynx, tractLen, curTipPos, curTipDiam, {
+          jawOpen: curJawOpen,
+          smile: curSmile,
+          lipPucker: curLipPucker,
+          twang: effTwang
+        });
 
         const damp = Math.max(0.85, Math.min(0.998, 1.0 - curDamp));
         const velum = waveguide.velumIndex;
@@ -1217,6 +1622,27 @@
           turbAmp = tightness * unvoicedBoost * curGain * 0.16;
         }
 
+        // Spatial 4-radiator directivity + cardioid proximity + far-field air absorption coefficients
+        const front = 0.5 * (1.0 + Math.cos((curHeadAngle * Math.PI) / 180.0));
+        const lipGain = 0.58 + 0.42 * front;
+        const nostrilGain = 0.72 + 0.28 * front;
+        const lipFc = front > 0.995 ? sr * 0.48 : 950.0 * Math.pow(18000.0 / 950.0, Math.pow(front, 1.4));
+        const nostrilFc = front > 0.995 ? sr * 0.48 : 1500.0 * Math.pow(14000.0 / 1500.0, front);
+        const dtS = 1.0 / sr;
+        const lipAlpha = Math.max(1e-4, Math.min(1.0, dtS / (1.0 / (2.0 * Math.PI * lipFc) + dtS)));
+        const nostrilAlpha = Math.max(1e-4, Math.min(1.0, dtS / (1.0 / (2.0 * Math.PI * nostrilFc) + dtS)));
+        const throatAlpha = Math.max(1e-4, Math.min(1.0, dtS / (1.0 / (2.0 * Math.PI * 220.0) + dtS)));
+
+        const proxDb = curMicDist < 0.30 ? Math.min(9.5, 5.0 * Math.log(0.30 / curMicDist)) : 0.0;
+        configureProximityShelf(waveguide.proxShelf, proxDb, sr);
+
+        const hasAirAbs = curMicDist > 1.0;
+        const airNorm = hasAirAbs ? Math.min(1.0, (curMicDist - 1.0) / 4.0) : 0.0;
+        const airFc = 16000.0 * Math.pow(5200.0 / 16000.0, airNorm);
+        const airAlpha = hasAirAbs
+          ? Math.max(1e-4, Math.min(1.0, dtS / (1.0 / (2.0 * Math.PI * airFc) + dtS)))
+          : 1.0;
+
         const fwd = waveguide.fwd;
         const bwd = waveguide.bwd;
         const nextFwd = waveguide.nextFwd;
@@ -1229,36 +1655,73 @@
 
         const envTarget = isAudioRunning ? 1.0 : 0.0;
         const voiceWeight = curVoicing * (1.0 - curWhisper);
-        const noiseWeight = Math.min(1.0, curBreath + curWhisper * 0.42 + (1.0 - curVoicing) * 0.24);
+        const noiseWeight = Math.min(1.0, effBreathFinal + curWhisper * 0.42 + (1.0 - curVoicing) * 0.24);
+        const glottalOq = Math.max(0.42, Math.min(0.64, 0.60 - 0.14 * effTwang));
+        const gasAeroScale = Math.pow(0.00114 / curGasDensity, 0.10);
+        const useSyrinx = curSyrinxRatio > 0.05;
+        const shelf = waveguide.proxShelf;
 
         for (let i = 0; i < nSamples; i++) {
           // Smooth master fade envelope
           waveguide.masterEnv += (envTarget - waveguide.masterEnv) * 0.0025;
 
-          // Subtle 1/f jitter & shimmer
+          // Subtle 1/f jitter, shimmer, and elderly/emotional laryngeal tremor
           const pink = nextPink();
-          const instF0 = Math.max(40.0, curF0 * (1.0 + pink * 0.008));
-          waveguide.phase += instF0 / sr;
-          if (waveguide.phase >= 1.0) waveguide.phase -= 1.0;
+          let tremorF0 = 1.0;
+          let tremorAmp = 1.0;
+          if (ageOff.tremor > 0.005) {
+            waveguide.tremorPhase += 5.6 / sr;
+            if (waveguide.tremorPhase >= 1.0) waveguide.tremorPhase -= 1.0;
+            const tSin = Math.sin(2.0 * Math.PI * waveguide.tremorPhase);
+            tremorF0 = 1.0 + tSin * 0.032 * ageOff.tremor;
+            tremorAmp = 1.0 + tSin * 0.08 * ageOff.tremor;
+          }
 
-          const flow = glottalFlow(waveguide.phase);
+          const instF0 = Math.max(36.0, effF0Base * tremorF0 * waveguide.cycleF0Mod * (1.0 + pink * (0.008 + effGravel * 0.012)));
+          waveguide.phase += instF0 / sr;
+          if (waveguide.phase >= 1.0) {
+            waveguide.phase -= 1.0;
+            waveguide.cycleIdx++;
+            if (effGravel > 0.02) {
+              const alt = (waveguide.cycleIdx & 1) === 0 ? 1.0 : -1.0;
+              waveguide.cycleAmpMod = Math.max(0.55, 1.0 + alt * effGravel * 0.24 + nextWhite() * effGravel * 0.10);
+              waveguide.cycleF0Mod = 1.0 + alt * effGravel * 0.035;
+            } else {
+              waveguide.cycleAmpMod = 1.0;
+              waveguide.cycleF0Mod = 1.0;
+            }
+          }
+
+          const flow = glottalFlow(waveguide.phase, glottalOq);
           // Differentiated glottal flow pulse + subtle shimmer
-          const dFlow = (flow - waveguide.prevGlottal) * (sr / 44100.0) * 2.2;
+          let dFlow = (flow - waveguide.prevGlottal) * (sr / 44100.0) * 2.2 * waveguide.cycleAmpMod * tremorAmp;
           waveguide.prevGlottal = flow;
 
-          // Pitch-synchronous aspiration noise (and whisper / unvoiced breathiness)
+          // Optional avian dual-source syrinx secondary oscillator
+          if (useSyrinx) {
+            const syrF0 = Math.max(40.0, Math.min(1200.0, effF0Base * curSyrinxRatio * (1.0 + pink * 0.005)));
+            waveguide.syrinxPhase += syrF0 / sr;
+            if (waveguide.syrinxPhase >= 1.0) waveguide.syrinxPhase -= 1.0;
+            const sFlow = glottalFlow(waveguide.syrinxPhase, glottalOq);
+            const dsFlow = (sFlow - waveguide.prevSyrinx) * (sr / 44100.0) * 2.2;
+            waveguide.prevSyrinx = sFlow;
+            dFlow = dFlow * 0.62 + dsFlow * 0.50;
+          }
+
+          // Pitch-synchronous aspiration noise (and whisper / unvoiced breathiness / false-fold rasp)
           const white = nextWhite();
           waveguide.aspLp = 0.62 * waveguide.aspLp + 0.38 * white;
           const aspMod = 0.25 + 0.75 * (flow * voiceWeight + (1.0 - voiceWeight));
           const aspiration = (white - waveguide.aspLp * 0.45) * noiseWeight * aspMod * 0.36;
+          const gravelRasp = effGravel > 0.04 ? waveguide.aspLp * effGravel * voiceWeight * 0.18 : 0.0;
 
-          const glottalExc = (dFlow * voiceWeight * (1.0 + pink * 0.02) + aspiration) * 0.55 * curGain;
+          const glottalExc = (dFlow * voiceWeight * (1.0 + pink * 0.02) + aspiration + gravelRasp) * 0.55 * gasAeroScale * curGain;
           const turbNoise = turbAmp > 0.0 ? (white - waveguide.aspLp * 0.65) * turbAmp : 0.0;
 
           // 2 internal Kelly-Lochbaum propagation sub-steps per WebAudio sample
-          // (dt_step = 1 / (2 * fs) -> 44 segments ~= 17.5 cm at 44.1 kHz, 48 at 48 kHz)
           let lipAccum = 0.0;
           let nostrilAccum = 0.0;
+          let throatAccum = 0.0;
           for (let sub = 0; sub < SUBSTEPS_PER_SAMPLE; sub++) {
             // Glottal boundary reflection
             nextFwd[0] = glottalExc + bwd[0] * 0.75;
@@ -1290,7 +1753,7 @@
             nextNFwd[0] = (jP - bNa) * damp;
 
             // 2-port scattering along nasal branch
-            for (let ns = 0; ns < NASAL_LEN - 1; ns++) {
+            for (let ns = 0; ns < nasalLen - 1; ns++) {
               const fW = nFwd[ns];
               const bW = nBwd[ns + 1];
               const scatter = nRefl[ns] * (fW - bW);
@@ -1300,27 +1763,53 @@
 
             // Open-end lip & nostril reflections
             const lipOut = fwd[tractLen - 1];
-            const nostrilOut = nFwd[NASAL_LEN - 1];
+            const nostrilOut = nFwd[nasalLen - 1];
             nextBwd[tractLen - 1] = lipOut * -0.82;
-            nextNBwd[NASAL_LEN - 1] = nostrilOut * -0.85;
+            nextNBwd[nasalLen - 1] = nostrilOut * -0.85;
             lipAccum += lipOut;
             nostrilAccum += nostrilOut;
+            throatAccum += fwd[0] + bwd[0];
 
             // Commit next -> current
             for (let seg = 0; seg < tractLen; seg++) {
               fwd[seg] = nextFwd[seg];
               bwd[seg] = nextBwd[seg];
             }
-            for (let ns = 0; ns < NASAL_LEN; ns++) {
+            for (let ns = 0; ns < nasalLen; ns++) {
               nFwd[ns] = nextNFwd[ns];
               nBwd[ns] = nextNBwd[ns];
             }
           }
 
-          // Average the 2 sub-steps, then apply one-pole radiation filter + DC blocker
-          const rawRad = (lipAccum * 0.5) * 0.85 + (nostrilAccum * 0.5) * 0.65;
-          const rad = rawRad - 0.92 * waveguide.prevRad;
-          waveguide.prevRad = rawRad;
+          // Differentiated lip & nostril radiation + 4-radiator spatial directivity + omnidirectional throat warmth
+          const rawLip = lipAccum * 0.5;
+          const lipRad = rawLip - 0.92 * waveguide.prevLipRad;
+          waveguide.prevLipRad = rawLip;
+
+          const rawNostril = nostrilAccum * 0.5;
+          const nostrilRad = rawNostril - 0.92 * waveguide.prevNostrilRad;
+          waveguide.prevNostrilRad = rawNostril;
+
+          waveguide.lipDirLp += (lipRad - waveguide.lipDirLp) * lipAlpha;
+          waveguide.nostrilDirLp += (nostrilRad - waveguide.nostrilDirLp) * nostrilAlpha;
+          waveguide.throatLp += ((throatAccum * 0.5) - waveguide.throatLp) * throatAlpha;
+
+          const lipSpatial = (front > 0.995 ? lipRad : waveguide.lipDirLp) * lipGain * 0.85;
+          const nostrilSpatial = (front > 0.995 ? nostrilRad : waveguide.nostrilDirLp) * nostrilGain * 0.65;
+          const throatSpatial = waveguide.throatLp * 0.085;
+          let rad = lipSpatial + nostrilSpatial + throatSpatial;
+
+          // Cardioid near-field proximity shelf (140 Hz)
+          const proxOut = shelf.b0 * rad + shelf.z1;
+          shelf.z1 = shelf.b1 * rad - shelf.a1 * proxOut + shelf.z2;
+          shelf.z2 = shelf.b2 * rad - shelf.a2 * proxOut;
+          rad = proxOut;
+
+          // Far-field air high-frequency absorption (> 1.0 m)
+          if (hasAirAbs) {
+            waveguide.airAbsLp += (rad - waveguide.airAbsLp) * airAlpha;
+            rad = waveguide.airAbsLp;
+          }
 
           const dcOut = rad - waveguide.dcX + 0.994 * waveguide.dcY;
           waveguide.dcX = rad;
@@ -1328,10 +1817,10 @@
 
           // Safe soft-clipping limiter
           const sample = Math.tanh(dcOut * 2.1) * 0.58 * waveguide.masterEnv;
-          out[i] = sample;
+          out[i] = Number.isFinite(sample) ? sample : 0.0;
 
           // Record scope buffer
-          waveguide.scopeBuf[waveguide.scopeIdx] = sample;
+          waveguide.scopeBuf[waveguide.scopeIdx] = out[i];
           waveguide.scopeIdx = (waveguide.scopeIdx + 1) & 511;
         }
 
@@ -1340,7 +1829,7 @@
           const p = Math.abs(fwd[seg] + bwd[seg]);
           waveguide.pressureVis[seg] = waveguide.pressureVis[seg] * 0.65 + p * 0.35;
         }
-        for (let ns = 0; ns < NASAL_LEN; ns++) {
+        for (let ns = 0; ns < nasalLen; ns++) {
           const p = Math.abs(nFwd[ns] + nBwd[ns]);
           waveguide.nasalPressureVis[ns] = waveguide.nasalPressureVis[ns] * 0.65 + p * 0.35;
         }
@@ -1969,6 +2458,10 @@
             targets.pharynxRatio = res.pharynxRatio;
             targets.breathiness = res.breathiness;
             targets.wallDamping = res.wallDamping;
+            targets.gravel = 0.02;
+            targets.syrinxRatio = 0.0;
+            targets.twang = 0.20;
+            targets.age = 30;
             syncSlidersFromTargets();
             document.querySelectorAll(".preset-btn").forEach((b) => b.classList.remove("active"));
 
@@ -2265,8 +2758,18 @@
         lipOpen: { el: document.getElementById("slLip"), val: document.getElementById("valLip"), fmt: (v) => `${v.toFixed(2)} cm` },
         velum: { el: document.getElementById("slVelum"), val: document.getElementById("valVelum"), fmt: (v) => v.toFixed(2) },
         breathiness: { el: document.getElementById("slBreath"), val: document.getElementById("valBreath"), fmt: (v) => v.toFixed(2) },
-        wallDamping: { el: document.getElementById("slDamp"), val: document.getElementById("valDamp"), fmt: (v) => v.toFixed(3) }
+        wallDamping: { el: document.getElementById("slDamp"), val: document.getElementById("valDamp"), fmt: (v) => v.toFixed(3) },
+        jawOpen: { el: document.getElementById("slJawOpen"), val: document.getElementById("valJawOpen"), fmt: (v) => v.toFixed(2) },
+        smile: { el: document.getElementById("slSmile"), val: document.getElementById("valSmile"), fmt: (v) => (v > 0 ? `+${v.toFixed(2)}` : v.toFixed(2)) },
+        lipPucker: { el: document.getElementById("slLipPucker"), val: document.getElementById("valLipPucker"), fmt: (v) => v.toFixed(2) },
+        twang: { el: document.getElementById("slTwang"), val: document.getElementById("valTwang"), fmt: (v) => v.toFixed(2) },
+        headAngle: { el: document.getElementById("slHeadAngle"), val: document.getElementById("valHeadAngle"), fmt: (v) => `${Math.round(v)}°` },
+        micDist: { el: document.getElementById("slMicDist"), val: document.getElementById("valMicDist"), fmt: (v) => `${v.toFixed(2)} m` },
+        age: { el: document.getElementById("slAge"), val: document.getElementById("valAge"), fmt: (v) => `${Math.round(v)} yr` }
       };
+
+      const gasHint = document.getElementById("gasHint");
+      const metGas = document.getElementById("metGas");
 
       function syncSlidersFromTargets() {
         for (const [key, ctrl] of Object.entries(controls)) {
@@ -2274,6 +2777,9 @@
           ctrl.val.textContent = ctrl.fmt(targets[key]);
         }
         document.getElementById("metPharynx").textContent = targets.pharynxRatio.toFixed(2);
+        const speedMs = Math.round(targets.gasSpeedCmS / 100.0);
+        gasHint.textContent = `c = ${speedMs} m/s`;
+        metGas.textContent = `${speedMs} m/s`;
       }
 
       for (const [key, ctrl] of Object.entries(controls)) {
@@ -2319,10 +2825,40 @@
         targets.breathiness = p.breathiness;
         targets.wallDamping = p.wallDamping;
         targets.stiffnessHz = p.stiffnessHz;
+        targets.twang = p.twang;
+        targets.age = p.age;
+        targets.gravel = p.gravel;
+        targets.syrinxRatio = p.syrinxRatio;
         syncSlidersFromTargets();
         cloneBadge.className = "clone-badge";
         document.querySelectorAll(".preset-btn").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
+      });
+
+      // Atmosphere / Gas Medium selector
+      document.getElementById("gasRow").addEventListener("click", (e) => {
+        const btn = e.target.closest(".gas-btn");
+        if (!btn) return;
+        const g = GASES[btn.dataset.gas];
+        if (!g) return;
+        targets.gasKey = btn.dataset.gas;
+        targets.gasSpeedCmS = g.soundSpeedCmS;
+        targets.gasDensity = g.density;
+        syncSlidersFromTargets();
+        document.querySelectorAll(".gas-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+      });
+
+      // Reset ARKit Facial Rig & Spatial controls
+      document.getElementById("resetRigBtn").addEventListener("click", () => {
+        targets.jawOpen = 0.0;
+        targets.smile = 0.0;
+        targets.lipPucker = 0.0;
+        targets.twang = 0.20;
+        targets.headAngle = 0.0;
+        targets.micDist = 0.30;
+        targets.age = 30;
+        syncSlidersFromTargets();
       });
 
       // --- 2D Sagittal Vocal-Tract Visualization & Interactive Dragging ---
@@ -2399,7 +2935,7 @@
 
         const w = tractCanvas.width;
         const h = tractCanvas.height;
-        const lengthScale = springs.tractLength.pos / 17.5;
+        const lengthScale = Math.max(0.68, Math.min(1.24, waveguide.effectiveTractLenCm / 17.5));
 
         // Find nearest centerline point in tongue range [0.22, 0.80]
         let bestT = targets.tonguePos;
@@ -2461,10 +2997,34 @@
           springs.voicing.step(1.0, stiff, dt);
           springs.voiceGain.step(1.0, stiff, dt);
           springs.whisper.step(0.0, stiff, dt);
+          springs.jawOpen.step(targets.jawOpen, stiff * 1.1, dt);
+          springs.smile.step(targets.smile, stiff * 1.1, dt);
+          springs.lipPucker.step(targets.lipPucker, stiff * 1.1, dt);
+          springs.twang.step(targets.twang, stiff * 0.9, dt);
+          springs.headAngle.step(targets.headAngle, 12.0, dt);
+          springs.micDist.step(targets.micDist, 10.0, dt);
+          springs.age.step(targets.age, 8.0, dt);
+          springs.gravel.step(targets.gravel, 10.0, dt);
+          springs.syrinxRatio.step(targets.syrinxRatio, 10.0, dt);
+          springs.gasSpeedCmS.step(targets.gasSpeedCmS, 8.0, dt);
+          springs.gasDensity.step(targets.gasDensity, 8.0, dt);
 
-          const len = computeTractSegments(springs.tractLength.pos, waveguide.sampleRate);
+          const ageOff = computeAgeOffsets(springs.age.pos);
+          const rigLenFactor = Math.max(0.90, Math.min(1.12, 1.0 - 0.055 * springs.smile.pos + 0.042 * springs.lipPucker.pos));
+          const effTractLenCm = Math.max(9.5, Math.min(34.0, springs.tractLength.pos * ageOff.tractScale * rigLenFactor));
+          waveguide.effectiveTractLenCm = effTractLenCm;
+
+          const curGasSpeed = Math.max(8000.0, Math.min(150000.0, springs.gasSpeedCmS.pos));
+          const len = computeTractSegments(effTractLenCm, waveguide.sampleRate, curGasSpeed);
           waveguide.tractLen = len;
-          waveguide.velumIndex = Math.max(4, Math.min(len - 4, Math.floor(len * springs.pharynxRatio.pos)));
+          waveguide.velumIndex = Math.max(2, Math.min(len - 3, Math.floor(len * springs.pharynxRatio.pos)));
+
+          const nLen = computeNasalSegments(effTractLenCm / 17.5, waveguide.sampleRate, curGasSpeed);
+          if (nLen !== waveguide.nasalLen) {
+            waveguide.nasalLen = nLen;
+            updateNasalGeometry(nLen);
+          }
+
           updateTractAreas(
             springs.tonguePos.pos,
             Math.max(0.08, springs.tongueDiam.pos),
@@ -2472,13 +3032,19 @@
             springs.pharynxRatio.pos,
             len,
             springs.tipPos.pos,
-            Math.max(0.04, springs.tipDiam.pos)
+            Math.max(0.04, springs.tipDiam.pos),
+            {
+              jawOpen: springs.jawOpen.pos,
+              smile: springs.smile.pos,
+              lipPucker: springs.lipPucker.pos,
+              twang: springs.twang.pos
+            }
           );
           for (let i = 0; i < len; i++) waveguide.pressureVis[i] *= 0.88;
-          for (let i = 0; i < NASAL_LEN; i++) waveguide.nasalPressureVis[i] *= 0.88;
+          for (let i = 0; i < waveguide.nasalLen; i++) waveguide.nasalPressureVis[i] *= 0.88;
         }
 
-        document.getElementById("metSegments").textContent = `${waveguide.tractLen} + ${NASAL_LEN}`;
+        document.getElementById("metSegments").textContent = `${waveguide.tractLen} + ${waveguide.nasalLen}`;
 
         if (ttsState.uiDirty) {
           ttsState.uiDirty = false;
@@ -2519,10 +3085,13 @@
         }
 
         const tractLen = waveguide.tractLen;
-        const lengthScale = springs.tractLength.pos / 17.5;
+        const nasalLen = waveguide.nasalLen;
+        const lengthScale = Math.max(0.68, Math.min(1.24, waveguide.effectiveTractLenCm / 17.5));
         const pxPerCm = 19.5;
         const velT = waveguide.velumIndex / Math.max(1, tractLen - 1);
         const velPt = tractCenterline(velT, w, h, lengthScale);
+        const gasMeta = GASES[targets.gasKey] || GASES.air;
+        const [gR, gG, gB] = gasMeta.glowRgb;
 
         // 1. Draw subtle head silhouette contour for spatial context
         ctx.save();
@@ -2537,8 +3106,8 @@
         const nasalUpper = [];
         const nasalLower = [];
         const velumOpen = Math.max(0, Math.min(1, springs.velum.pos));
-        for (let i = 0; i < NASAL_LEN; i++) {
-          const u = i / (NASAL_LEN - 1);
+        for (let i = 0; i < nasalLen; i++) {
+          const u = i / Math.max(1, nasalLen - 1);
           const pt = nasalCenterline(u, velPt, w, h, lengthScale);
           const diam = Math.sqrt((4.0 * waveguide.nasalAreas[i]) / Math.PI);
           const gate = i < 4 ? (0.15 + 0.85 * velumOpen) : 1.0;
@@ -2550,8 +3119,8 @@
         ctx.save();
         ctx.beginPath();
         ctx.moveTo(nasalUpper[0].x, nasalUpper[0].y);
-        for (let i = 1; i < NASAL_LEN; i++) ctx.lineTo(nasalUpper[i].x, nasalUpper[i].y);
-        for (let i = NASAL_LEN - 1; i >= 0; i--) ctx.lineTo(nasalLower[i].x, nasalLower[i].y);
+        for (let i = 1; i < nasalLen; i++) ctx.lineTo(nasalUpper[i].x, nasalUpper[i].y);
+        for (let i = nasalLen - 1; i >= 0; i--) ctx.lineTo(nasalLower[i].x, nasalLower[i].y);
         ctx.closePath();
         ctx.fillStyle = `rgba(167, 139, 250, ${0.09 + velumOpen * 0.16})`;
         ctx.fill();
@@ -2560,7 +3129,7 @@
         ctx.stroke();
 
         // Nasal acoustic pressure glow
-        for (let i = 0; i < NASAL_LEN - 1; i++) {
+        for (let i = 0; i < nasalLen - 1; i++) {
           const glow = Math.min(1.0, waveguide.nasalPressureVis[i] * 3.8);
           if (glow > 0.02) {
             ctx.beginPath();
@@ -2592,7 +3161,7 @@
         const outerWall = [];
         const innerWall = [];
         for (let i = 0; i < tractLen; i++) {
-          const t = i / (tractLen - 1);
+          const t = i / Math.max(1, tractLen - 1);
           const pt = tractCenterline(t, w, h, lengthScale);
           const d = waveguide.diameters[i];
           const outerOff = -14.0;
@@ -2616,14 +3185,14 @@
         ctx.fill();
         ctx.restore();
 
-        // Fill main airway lumen & animated acoustic pressure segments
+        // Fill main airway lumen & animated acoustic pressure segments (gas-tinted)
         ctx.save();
         ctx.beginPath();
         ctx.moveTo(outerWall[0].x, outerWall[0].y);
         for (let i = 1; i < tractLen; i++) ctx.lineTo(outerWall[i].x, outerWall[i].y);
         for (let i = tractLen - 1; i >= 0; i--) ctx.lineTo(innerWall[i].x, innerWall[i].y);
         ctx.closePath();
-        ctx.fillStyle = "rgba(14, 165, 233, 0.11)";
+        ctx.fillStyle = `rgba(${gR}, ${gG}, ${gB}, 0.11)`;
         ctx.fill();
 
         for (let i = 0; i < tractLen - 1; i++) {
@@ -2635,16 +3204,29 @@
             ctx.lineTo(innerWall[i + 1].x, innerWall[i + 1].y);
             ctx.lineTo(innerWall[i].x, innerWall[i].y);
             ctx.closePath();
-            const r = Math.round(56 + pGlow * 195);
-            const g = Math.round(189 - pGlow * 55);
-            const b = Math.round(248 - pGlow * 140);
+            const r = Math.round(gR + pGlow * (251 - gR));
+            const g = Math.round(gG + pGlow * (134 - gG));
+            const b = Math.round(gB + pGlow * (108 - gB));
             ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${0.14 + pGlow * 0.62})`;
             ctx.fill();
           }
         }
 
+        // Epilarynx twang golden projection collar highlight
+        const twangLevel = Math.max(0.0, Math.min(1.0, springs.twang.pos));
+        if (twangLevel > 0.28) {
+          const epiIdx = Math.max(1, Math.floor(tractLen * 0.08));
+          const ex = (outerWall[epiIdx].x + innerWall[epiIdx].x) * 0.5;
+          const ey = (outerWall[epiIdx].y + innerWall[epiIdx].y) * 0.5;
+          ctx.beginPath();
+          ctx.arc(ex, ey, 9 + twangLevel * 6, 0, Math.PI * 2);
+          ctx.strokeStyle = `rgba(250, 204, 21, ${(twangLevel - 0.25) * 0.85})`;
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        }
+
         // Draw crisp vocal-tract walls
-        ctx.strokeStyle = "#38bdf8";
+        ctx.strokeStyle = `rgb(${gR}, ${gG}, ${gB})`;
         ctx.lineWidth = 2.6;
         ctx.beginPath();
         ctx.moveTo(outerWall[0].x, outerWall[0].y);
@@ -2659,7 +3241,7 @@
         ctx.stroke();
         ctx.restore();
 
-        // 5. Vibrating Glottis / Vocal Folds indicator at seg 0
+        // 5. Vibrating Glottis / Vocal Folds indicator at seg 0 (dual-ring when Syrinx is active)
         const voiceActivity = Math.max(0, Math.min(1, springs.voiceGain.pos * springs.voicing.pos * (1.0 - springs.whisper.pos)));
         const gPulse = isAudioRunning ? (0.15 + 0.85 * voiceActivity * (0.5 + 0.5 * Math.sin(now * 0.055))) : 0.2;
         const gx = (outerWall[0].x + innerWall[0].x) * 0.5;
@@ -2672,9 +3254,48 @@
         ctx.strokeStyle = "#34d399";
         ctx.lineWidth = 2;
         ctx.stroke();
+        if (springs.syrinxRatio.pos > 0.05) {
+          ctx.beginPath();
+          ctx.arc(gx + 13, gy - 8, 5 + gPulse * 3, 0, Math.PI * 2);
+          ctx.fillStyle = `rgba(167, 139, 250, ${0.28 + gPulse * 0.45})`;
+          ctx.fill();
+          ctx.strokeStyle = "#a78bfa";
+          ctx.lineWidth = 1.8;
+          ctx.stroke();
+        }
         ctx.restore();
 
-        // 6. Interactive Tongue Control Handle
+        // 6. Directional Lip Radiation Beam & Mic Proximity Indicator
+        const lipTop = outerWall[tractLen - 1];
+        const lipBot = innerWall[tractLen - 1];
+        const lipMx = (lipTop.x + lipBot.x) * 0.5;
+        const lipMy = (lipTop.y + lipBot.y) * 0.5;
+        const angleRad = (springs.headAngle.pos * Math.PI) / 180.0;
+        const frontFactor = 0.5 * (1.0 + Math.cos(angleRad));
+        const micProx = springs.micDist.pos < 0.30 ? (0.30 - springs.micDist.pos) / 0.25 : 0.0;
+        const micArcDist = 26 + Math.min(82, (Math.log(Math.max(0.05, springs.micDist.pos) / 0.05) / Math.log(100.0)) * 78);
+        ctx.save();
+        for (let ring = 0; ring < 3; ring++) {
+          const radR = 16 + ring * 15 + ((now * 0.025) % 15);
+          const alpha = (0.14 + 0.32 * frontFactor) * (1.0 - ring * 0.25);
+          ctx.beginPath();
+          ctx.arc(lipMx + 6, lipMy, radR, -0.58 + angleRad * 0.35, 0.58 + angleRad * 0.35);
+          ctx.strokeStyle = `rgba(${gR}, ${gG}, ${gB}, ${alpha.toFixed(2)})`;
+          ctx.lineWidth = 1.6;
+          ctx.stroke();
+        }
+        const mx = Math.min(w - 20, lipMx + 12 + Math.cos(angleRad * 0.55) * micArcDist);
+        const my = Math.max(24, Math.min(h - 24, lipMy + Math.sin(angleRad * 0.55) * micArcDist * 0.65));
+        ctx.beginPath();
+        ctx.arc(mx, my, 5.5 + micProx * 2.5, 0, Math.PI * 2);
+        ctx.fillStyle = micProx > 0.15 ? "rgba(249, 115, 22, 0.85)" : "rgba(148, 163, 184, 0.72)";
+        ctx.fill();
+        ctx.strokeStyle = "#e2e8f0";
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+        ctx.restore();
+
+        // 7. Interactive Tongue Control Handle
         const tIdx = Math.min(tractLen - 1, Math.max(0, Math.round(springs.tonguePos.pos * (tractLen - 1))));
         const thPt = innerWall[tIdx];
         ctx.save();
@@ -2687,20 +3308,19 @@
         ctx.stroke();
         ctx.restore();
 
-        // 7. Anatomical Labels
+        // 8. Anatomical & Atmospheric Labels
         ctx.save();
         ctx.font = "600 11px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
         ctx.fillStyle = "rgba(226, 232, 240, 0.85)";
 
-        const lipTop = outerWall[tractLen - 1];
-        const lipBot = innerWall[tractLen - 1];
-        const nostTip = nasalUpper[NASAL_LEN - 1];
+        const nostTip = nasalUpper[nasalLen - 1];
+        const nasalMid = nasalUpper[Math.min(nasalLen - 1, Math.floor(nasalLen * 0.45))];
 
-        ctx.fillText("GLOTTIS", gx - 24, gy + 26);
+        ctx.fillText(springs.syrinxRatio.pos > 0.05 ? "GLOTTIS + SYRINX" : "GLOTTIS", gx - 24, gy + 26);
         ctx.fillStyle = "rgba(251, 146, 60, 0.9)";
         ctx.fillText("PIRIFORM FOSSA", pfPt.x - 118, pfPt.y + 12);
         ctx.fillStyle = "rgba(196, 181, 253, 0.9)";
-        ctx.fillText("NASAL CAVITY", nasalUpper[12].x - 36, nasalUpper[12].y - 12);
+        ctx.fillText("NASAL CAVITY", nasalMid.x - 36, nasalMid.y - 12);
         ctx.fillText("NOSTRILS", nostTip.x + 8, nostTip.y + 12);
         ctx.fillStyle = "rgba(125, 211, 252, 0.9)";
         ctx.fillText("PHARYNX", outerWall[Math.floor(tractLen * 0.28)].x - 68, outerWall[Math.floor(tractLen * 0.28)].y);
@@ -2709,6 +3329,13 @@
         ctx.fillText("LIPS", lipTop.x + 12, (lipTop.y + lipBot.y) * 0.5 + 4);
         ctx.fillStyle = "rgba(244, 114, 182, 0.95)";
         ctx.fillText("TONGUE", thPt.x - 22, thPt.y + 24);
+        ctx.fillStyle = "rgba(148, 163, 184, 0.85)";
+        ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.fillText(
+          `GAS: ${gasMeta.name.toUpperCase()} (${Math.round(springs.gasSpeedCmS.pos / 100)} m/s) · EFF TRACT: ${waveguide.effectiveTractLenCm.toFixed(1)} cm · MIC: ${springs.micDist.pos.toFixed(2)} m @ ${Math.round(springs.headAngle.pos)}°`,
+          14,
+          20
+        );
         ctx.restore();
       }
 

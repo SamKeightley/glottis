@@ -1,9 +1,10 @@
 //! GPU-accelerated (with CPU fallback) batched evolutionary anatomical vocal-tract fitter.
 //!
-//! Evolves a population of candidate [`glottis_core::Anatomy`] profiles (`tract_length_cm`,
-//! `pharynx_ratio`, `wall_damping`, `nasal_length_cm`) by evaluating batched 1D branched
-//! waveguide impulse responses in parallel and scoring their extracted formant frequencies
-//! against [`glottis_core::CloneReport::formants_hz`].
+//! Jointly evolves an 8-dimensional population of candidate [`glottis_core::Anatomy`] Voice DNA
+//! profiles (`tract_length_cm`, `pharynx_ratio`, `nasal_length_cm`, `wall_damping`, and 4-mode
+//! log-area `tract_eigenmodes[0..4]`) by evaluating batched 1D branched waveguide impulse
+//! responses in parallel and scoring their extracted formant frequencies against
+//! [`glottis_core::CloneReport::formants_hz`].
 
 use core::f32::consts::{PI, TAU};
 
@@ -34,6 +35,8 @@ const NASAL_LEN_MIN: f32 = 9.8;
 const NASAL_LEN_MAX: f32 = 13.8;
 const WALL_DAMPING_MIN: f32 = 0.008;
 const WALL_DAMPING_MAX: f32 = 0.032;
+const EIGENMODE_MIN: f32 = -0.35;
+const EIGENMODE_MAX: f32 = 0.35;
 
 /// Configuration for batched evolutionary anatomical voice fitting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,7 +127,7 @@ pub fn fit_anatomy_batched(initial: &CloneReport, config: BatchFitConfig) -> Spe
     profile
 }
 
-/// Clamps mutable anatomical dimensions into physically realistic human vocal-tract bounds.
+/// Clamps all 8 fitted anatomical Voice DNA dimensions into physically realistic bounds.
 fn clamp_anatomy(mut anatomy: Anatomy) -> Anatomy {
     anatomy.tract_length_cm = anatomy.tract_length_cm.clamp(TRACT_LEN_MIN, TRACT_LEN_MAX);
     anatomy.pharynx_ratio = anatomy
@@ -134,20 +137,50 @@ fn clamp_anatomy(mut anatomy: Anatomy) -> Anatomy {
     anatomy.wall_damping = anatomy
         .wall_damping
         .clamp(WALL_DAMPING_MIN, WALL_DAMPING_MAX);
+    for mode in &mut anatomy.tract_eigenmodes {
+        let safe = if mode.is_finite() { *mode } else { 0.0 };
+        *mode = safe.clamp(EIGENMODE_MIN, EIGENMODE_MAX);
+    }
     anatomy
 }
 
-/// Applies bounded stochastic mutations to the four fitted anatomical dimensions.
+/// Applies bounded stochastic mutations to all 8 anatomical Voice DNA dimensions
+/// (`tract_length_cm`, `pharynx_ratio`, `nasal_length_cm`, `wall_damping`, `tract_eigenmodes[0..4]`).
 fn mutate_anatomy(base: Anatomy, scale: f32, rng: &mut Rng) -> Anatomy {
     let mut cand = base;
     cand.tract_length_cm += rng.next_bipolar() * 1.1 * scale;
     cand.pharynx_ratio += rng.next_bipolar() * 0.035 * scale;
     cand.nasal_length_cm += rng.next_bipolar() * 0.85 * scale;
     cand.wall_damping += rng.next_bipolar() * 0.005 * scale;
+    for mode in &mut cand.tract_eigenmodes {
+        *mode += rng.next_bipolar() * 0.14 * scale;
+    }
     clamp_anatomy(cand)
 }
 
-/// Builds per-voice tract and nasal area arrays for a population of candidate anatomies.
+/// Applies speaker-specific 4-mode log-area cosine perturbations (`anatomy.tract_eigenmodes`)
+/// to a vocal-tract area profile (glottis -> lips) so palate arch, pharynx expansion, oral taper,
+/// and lip flare directly shape the batched waveguide impulse responses.
+fn apply_tract_eigenmodes(areas_cm2: &mut [f32], eigenmodes: [f32; 4]) {
+    let n = areas_cm2.len();
+    if n < 2 || eigenmodes.iter().all(|&m| m.abs() < 1e-6) {
+        return;
+    }
+    let denom = (n - 1) as f32;
+    for (i, area) in areas_cm2.iter_mut().enumerate() {
+        let x = (i as f32) / denom;
+        let mut log_delta = 0.0_f32;
+        for (m_idx, &coeff) in eigenmodes.iter().enumerate() {
+            let harmonic = (m_idx + 1) as f32;
+            log_delta += coeff * (harmonic * PI * x).cos();
+        }
+        let mult = log_delta.clamp(-1.2, 1.2).exp();
+        *area = (*area * mult).clamp(0.05, 16.0);
+    }
+}
+
+/// Builds per-voice tract and nasal area arrays for a population of candidate anatomies,
+/// applying each candidate's 4-mode `tract_eigenmodes` log-area cosine perturbations.
 fn build_population_areas(population: &[Anatomy]) -> (Vec<f32>, Vec<f32>) {
     let neutral = ArticulatorTarget::neutral();
     let base_nasal = default_nasal_areas(DEFAULT_NASAL_SEGMENTS);
@@ -158,6 +191,7 @@ fn build_population_areas(population: &[Anatomy]) -> (Vec<f32>, Vec<f32>) {
 
     for anatomy in population {
         build_tract_areas(&neutral, anatomy, &mut voice_areas);
+        apply_tract_eigenmodes(&mut voice_areas, anatomy.tract_eigenmodes);
         areas.extend_from_slice(&voice_areas);
 
         // Modulate nasal cavity cross-section mildly with candidate nasal length.
@@ -274,8 +308,15 @@ fn score_candidate(
     prior_anatomy: Anatomy,
 ) -> f32 {
     // Physical effective sample rate of a `DEFAULT_TRACT_SEGMENTS` waveguide of length `L`.
+    let sound_speed = if candidate.gas_sound_speed_cm_s.is_finite()
+        && candidate.gas_sound_speed_cm_s > 0.0
+    {
+        candidate.gas_sound_speed_cm_s.clamp(8_000.0, 150_000.0)
+    } else {
+        SOUND_SPEED_CM_S
+    };
     let fs_eff =
-        (SOUND_SPEED_CM_S * (DEFAULT_TRACT_SEGMENTS as f32)) / (2.0 * candidate.tract_length_cm);
+        (sound_speed * (DEFAULT_TRACT_SEGMENTS as f32)) / (2.0 * candidate.tract_length_cm);
 
     // Apply candidate wall-damping differential envelope and a smooth right-half Hann window.
     let damp_delta = (candidate.wall_damping - BASE_WALL_DAMPING).clamp(-0.025, 0.025);
@@ -305,11 +346,22 @@ fn score_candidate(
     let e2 = ((f2 - target_formants[1]) / target_formants[1].max(600.0)).abs();
     let e3 = ((f3 - target_formants[2]) / target_formants[2].max(1500.0)).abs();
 
-    // Mild anatomical regularization so nasal length stays physically coupled to tract length.
+    // Mild anatomical regularization so nasal length and eigenmodes stay physically well-behaved.
     let nasal_ratio_err = ((candidate.nasal_length_cm / candidate.tract_length_cm) - 0.70).abs();
     let damping_prior_err = ((candidate.wall_damping - prior_anatomy.wall_damping) / 0.02).abs();
+    let eigen_norm = candidate
+        .tract_eigenmodes
+        .iter()
+        .map(|&m| m * m)
+        .sum::<f32>()
+        .sqrt();
 
-    1.0 * e1 + 1.4 * e2 + 2.0 * e3 + 0.15 * nasal_ratio_err + 0.05 * damping_prior_err
+    1.0 * e1
+        + 1.4 * e2
+        + 2.0 * e3
+        + 0.15 * nasal_ratio_err
+        + 0.05 * damping_prior_err
+        + 0.06 * eigen_norm
 }
 
 /// Extracts `[F1, F2, F3]` formant peak frequencies (Hz) from a positive-frequency magnitude spectrum.
@@ -422,6 +474,7 @@ mod tests {
             harmonicity: 0.84,
             speaking_rate: 1.05,
             glottal_wavetable: None,
+            effort_wavetables: [None, None, None],
         };
 
         let config = BatchFitConfig {
@@ -440,6 +493,12 @@ mod tests {
         assert!(a.pharynx_ratio.is_finite());
         assert!(a.nasal_length_cm.is_finite());
         assert!(a.wall_damping.is_finite());
+        for &mode in &a.tract_eigenmodes {
+            assert!(
+                mode.is_finite() && (EIGENMODE_MIN..=EIGENMODE_MAX).contains(&mode),
+                "tract_eigenmode out of bounds: {mode}"
+            );
+        }
 
         assert!(
             (TRACT_LEN_MIN..=TRACT_LEN_MAX).contains(&a.tract_length_cm),
@@ -460,6 +519,67 @@ mod tests {
             (WALL_DAMPING_MIN..=WALL_DAMPING_MAX).contains(&a.wall_damping),
             "wall_damping out of bounds: {}",
             a.wall_damping
+        );
+    }
+
+    #[test]
+    fn fit_anatomy_batched_evolves_eigenmodes_and_reduces_formant_loss() {
+        let initial = CloneReport {
+            profile: SpeakerProfile::neutral_male(),
+            voiced_frames: 64,
+            median_f0_hz: 175.0,
+            f0_range_semitones: 7.0,
+            formants_hz: [640.0, 1880.0, 3020.0],
+            harmonicity: 0.85,
+            speaking_rate: 1.0,
+            glottal_wavetable: None,
+            effort_wavetables: [None, None, None],
+        };
+
+        let mut evaluator = BatchEvaluator::new(1);
+        let init_ir = evaluator.evaluate_population(&[initial.profile.anatomy]);
+        let initial_loss = score_candidate(
+            initial.profile.anatomy,
+            &init_ir[0],
+            initial.formants_hz,
+            initial.profile.anatomy,
+        );
+
+        let fitted = fit_anatomy_batched(
+            &initial,
+            BatchFitConfig {
+                population_size: 24,
+                generations: 8,
+                seed: 1337,
+            },
+        );
+
+        let fit_ir = evaluator.evaluate_population(&[fitted.anatomy]);
+        let fitted_loss = score_candidate(
+            fitted.anatomy,
+            &fit_ir[0],
+            initial.formants_hz,
+            initial.profile.anatomy,
+        );
+
+        for &mode in &fitted.anatomy.tract_eigenmodes {
+            assert!(
+                mode.is_finite() && (EIGENMODE_MIN..=EIGENMODE_MAX).contains(&mode),
+                "fitted tract_eigenmode out of bounds: {mode}"
+            );
+        }
+        assert!(
+            fitted
+                .anatomy
+                .tract_eigenmodes
+                .iter()
+                .any(|&m| m.abs() > 1e-4),
+            "expected batched fitter to evolve non-zero tract_eigenmodes: {:?}",
+            fitted.anatomy.tract_eigenmodes
+        );
+        assert!(
+            fitted_loss < initial_loss,
+            "expected batched 8D fitter to reduce formant loss ({fitted_loss} vs {initial_loss})"
         );
     }
 }

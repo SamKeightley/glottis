@@ -1,8 +1,9 @@
 // 2D staggered Yee FDTD acoustic vocal-tract solver (WGSL).
 // Two compute entry points:
 // - `step_velocity`: advances staggered particle velocities `ux`, `uy` from pressure gradients.
-// - `step_pressure`: advances acoustic pressure `p` from velocity divergence, injects glottal
-//   excitation, applies wall/PML absorption, and taps microphone pressure at `(lip_x, lip_y)`.
+// - `step_pressure`: advances acoustic pressure `p` from velocity divergence, injects primary
+//   glottal and optional secondary (syrinx/turbulence) excitation, applies wall/PML absorption,
+//   and taps microphone pressure at `(lip_x, lip_y)`.
 
 struct FdtdParams {
     width: u32,
@@ -17,6 +18,10 @@ struct FdtdParams {
     lip_y: u32,
     glottis_excitation: f32,
     _pad: f32,
+    syrinx_x: u32,
+    syrinx_y: u32,
+    syrinx_excitation: f32,
+    _pad2: f32,
 }
 
 @group(0) @binding(0) var<uniform> params: FdtdParams;
@@ -109,6 +114,11 @@ fn step_pressure(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Soft acoustic pressure source at the glottis.
         if (x == params.glottis_x && y == params.glottis_y) {
             p_next = p_next + params.glottis_excitation;
+        }
+
+        // Secondary soft acoustic source (avian dual-source syrinx or constriction turbulence).
+        if (params.syrinx_excitation != 0.0 && x == params.syrinx_x && y == params.syrinx_y) {
+            p_next = p_next + params.syrinx_excitation;
         }
 
         p[idx] = p_next;

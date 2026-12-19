@@ -1,0 +1,721 @@
+//! Automated physical speech intelligibility & acoustic conformance benchmark suite.
+//!
+//! Evaluates:
+//! 1. **All-12-Vowel Peterson–Barney (1952) Bark Accuracy**, American English `/r/` `F3`
+//!    drop, and dark coda `/ɫ/` vs. light onset `/l/` `F2` contrast through dry anechoic
+//!    [`VocalTract`] impulse responses.
+//! 2. **13-Band Byrne (1994) LTAS Conformance** (ANSI S1.11 one-third-octave band levels
+//!    via multi-probe active-frame Goertzel analysis) and `F3 - F1` spectral tilt on
+//!    synthesized running English speech across built-in [`SpeakerProfile`] voices.
+//! 3. **Active Speech Duty Cycle**, **Peak-to-RMS Crest Factor**, and **Consonant-to-Vowel
+//!    Ratio (CVR)** using [`schedule_utterance`] phoneme alignment.
+
+use std::f64::consts::TAU;
+use std::fmt::Write as _;
+
+use crate::area_tables::{MRI_SEGMENTS, resample_mri_area_with_anatomy};
+use crate::profile::SpeakerProfile;
+use crate::prosody::{Allophone, ArticulationPhase, Phoneme, ScheduledPhoneme, schedule_utterance};
+use crate::rng::Rng;
+use crate::synth::{SynthConfig, Synthesizer};
+use crate::text::text_to_utterance;
+use crate::tract::{DEFAULT_NASAL_SEGMENTS, VocalTract};
+
+/// 13 canonical one-third-octave-spaced LTAS center frequencies (Hz) from Byrne et al. (1994).
+pub const BYRNE_BANDS_HZ: [f32; 13] = [
+    100.0, 160.0, 250.0, 400.0, 630.0, 1000.0, 1600.0, 2500.0, 3150.0, 4000.0, 5000.0, 6300.0,
+    8000.0,
+];
+
+/// Canonical international human speech LTAS contour (dB, before zero-mean centering) from
+/// Byrne et al. (1994) over [`BYRNE_BANDS_HZ`].
+const BYRNE_RAW_DB: [f32; 13] = [
+    -4.0, 4.0, 7.0, 10.0, 8.5, 4.0, 1.5, -2.5, -4.5, -6.5, -8.5, -10.5, -13.0,
+];
+
+/// Standardized phonetically balanced running-speech sentence used by the profile benchmark.
+pub const BENCHMARK_SENTENCE: &str =
+    "Hello world! This is glottis speaking with calibrated vocal tract physics.";
+
+/// Canonical adult male Peterson–Barney (1952) / Fant formant targets `[F1, F2, F3]` (Hz)
+/// across all 12 English vowels.
+const CANONICAL_VOWEL_TARGETS: [(Phoneme, [f32; 3]); 12] = [
+    (Phoneme::Ah, [730.0, 1090.0, 2440.0]),
+    (Phoneme::Ae, [660.0, 1720.0, 2410.0]),
+    (Phoneme::Ee, [270.0, 2290.0, 3010.0]),
+    (Phoneme::Ih, [390.0, 1990.0, 2550.0]),
+    (Phoneme::Eh, [530.0, 1840.0, 2480.0]),
+    (Phoneme::Uh, [640.0, 1190.0, 2390.0]),
+    (Phoneme::Oo, [300.0, 870.0, 2240.0]),
+    (Phoneme::Uu, [440.0, 1020.0, 2240.0]),
+    (Phoneme::Oh, [480.0, 900.0, 2400.0]),
+    (Phoneme::Aw, [570.0, 840.0, 2410.0]),
+    (Phoneme::Er, [490.0, 1350.0, 1690.0]),
+    (Phoneme::Schwa, [500.0, 1500.0, 2500.0]),
+];
+
+/// Active-speech 20 ms frame RMS threshold used for duty-cycle and crest-factor analysis.
+const ACTIVE_FRAME_RMS_GATE: f32 = 0.025;
+
+/// Relative bandwidth of a standard ANSI S1.11 one-third-octave band: `2^(1/6) - 2^(-1/6)`.
+const ONE_THIRD_OCTAVE_BW_RATIO: f64 = 0.231_563_12;
+
+/// Number of log-spaced Goertzel probes integrated across each one-third-octave band.
+const GOERTZEL_PROBES_PER_BAND: usize = 3;
+
+/// Per-vowel formant & Bark accuracy measurement against canonical Peterson–Barney targets.
+#[derive(Debug, Clone, Copy)]
+pub struct VowelScore {
+    /// Evaluated vowel or rhotic phoneme.
+    pub phoneme: Phoneme,
+    /// Measured `[F1, F2, F3]` in Hz.
+    pub measured_hz: [f32; 3],
+    /// Canonical target `[F1, F2, F3]` in Hz.
+    pub target_hz: [f32; 3],
+    /// Mean Bark-scale perceptual formant error across `F1..F3`.
+    pub bark_error: f32,
+}
+
+/// Complete intelligibility and spectral conformance metrics for a speaker profile.
+#[derive(Debug, Clone)]
+pub struct ProfileIntelligibility {
+    /// Speaker profile label.
+    pub name: String,
+    /// 13-band LTAS RMSE (dB) against Byrne (1994) canonical human speech spectrum.
+    pub ltas_rmse_db: f32,
+    /// Spectral tilt `(F3 - F1)` in dB (2500–3150 Hz mean minus 400–630 Hz mean).
+    pub f3_minus_f1_db: f32,
+    /// Active speech duty cycle (`0.0..=1.0`, fraction of frames above activity gate).
+    pub active_duty_cycle: f32,
+    /// Peak-to-RMS crest factor in dB (studio speech target `10..15 dB`).
+    pub crest_factor_db: f32,
+    /// Consonant-to-vowel RMS ratio in dB (`-14..0 dB` intelligible range).
+    pub consonant_vowel_ratio_db: f32,
+}
+
+/// Full automated intelligibility report across all 12 vowels, `/r/`, `/l/`, and built-in voices.
+#[derive(Debug, Clone)]
+pub struct IntelligibilityReport {
+    /// Per-vowel Peterson–Barney formant scores across all 12 English vowels.
+    pub vowels: Vec<VowelScore>,
+    /// Mean Bark error across all 12 English vowels.
+    pub mean_vowel_bark_error: f32,
+    /// Measured `/r/` `F3` in Hz (unmistakable American English `/r/` targets `< 1800 Hz`).
+    pub rhotic_f3_hz: f32,
+    /// Measured dark coda `/l/` minus light onset `/l/` `F2` shift in Hz (negative = darker).
+    pub dark_light_l_f2_delta_hz: f32,
+    /// Per-profile sentence intelligibility & LTAS conformance metrics.
+    pub profiles: Vec<ProfileIntelligibility>,
+}
+
+impl IntelligibilityReport {
+    /// Formats a human-readable benchmark report table summarizing vowel formants,
+    /// rhotic/lateral acoustics, and per-profile LTAS / dynamics / CVR metrics.
+    #[must_use]
+    pub fn format_summary(&self) -> String {
+        let mut out = String::with_capacity(2048);
+        let _ = writeln!(out, "=== Glottis Automated Intelligibility Benchmark ===");
+        let _ = writeln!(
+            out,
+            "{:<7} {:>20} {:>20} {:>10}",
+            "Vowel", "Measured F1/F2/F3", "Target F1/F2/F3", "Bark Err"
+        );
+        let _ = writeln!(out, "{}", "-".repeat(61));
+        for v in &self.vowels {
+            let meas = format!(
+                "{:4.0}/{:4.0}/{:4.0}",
+                v.measured_hz[0], v.measured_hz[1], v.measured_hz[2]
+            );
+            let targ = format!(
+                "{:4.0}/{:4.0}/{:4.0}",
+                v.target_hz[0], v.target_hz[1], v.target_hz[2]
+            );
+            let _ = writeln!(
+                out,
+                "{:<7} {:>20} {:>20} {:>9.2}",
+                format!("{:?}", v.phoneme),
+                meas,
+                targ,
+                v.bark_error
+            );
+        }
+        let _ = writeln!(out, "{}", "-".repeat(61));
+        let _ = writeln!(
+            out,
+            "Mean 12-vowel Bark error : {:.3} Bark",
+            self.mean_vowel_bark_error
+        );
+        let _ = writeln!(
+            out,
+            "Rhotic /r/ F3            : {:.1} Hz (target < 1800 Hz)",
+            self.rhotic_f3_hz
+        );
+        let _ = writeln!(
+            out,
+            "Dark - Light /l/ F2      : {:+.1} Hz (target < -100 Hz)",
+            self.dark_light_l_f2_delta_hz
+        );
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "{:<18} {:>9} {:>9} {:>8} {:>9} {:>9}",
+            "Profile", "LTAS RMSE", "F3-F1 dB", "Duty %", "Crest dB", "CVR dB"
+        );
+        let _ = writeln!(out, "{}", "-".repeat(67));
+        for p in &self.profiles {
+            let _ = writeln!(
+                out,
+                "{:<18} {:>8.2}d {:>+8.2}d {:>7.1}% {:>8.2}d {:>+8.2}d",
+                p.name,
+                p.ltas_rmse_db,
+                p.f3_minus_f1_db,
+                p.active_duty_cycle * 100.0,
+                p.crest_factor_db,
+                p.consonant_vowel_ratio_db
+            );
+        }
+        out
+    }
+}
+
+/// Converts frequency in Hz to the Zwicker (1961) Bark critical-band perceptual scale.
+#[must_use]
+pub fn hz_to_bark(hz: f32) -> f32 {
+    let f = if hz.is_finite() { hz.max(0.0) } else { 0.0 };
+    13.0 * (0.00076 * f).atan() + 3.5 * ((f / 7500.0).powi(2)).atan()
+}
+
+/// Returns the zero-mean canonical Byrne (1994) human speech LTAS contour across [`BYRNE_BANDS_HZ`].
+#[must_use]
+fn byrne_zero_mean_db() -> [f32; 13] {
+    let mean = BYRNE_RAW_DB.iter().sum::<f32>() / (BYRNE_RAW_DB.len() as f32);
+    std::array::from_fn(|i| BYRNE_RAW_DB[i] - mean)
+}
+
+/// Evaluates the exact Goertzel magnitude-squared power on an already-windowed frame.
+#[inline]
+fn goertzel_power(windowed: &[f64], coeff: f64) -> f64 {
+    let mut prev1 = 0.0_f64;
+    let mut prev2 = 0.0_f64;
+    for &x in windowed {
+        let cur = x + coeff * prev1 - prev2;
+        prev2 = prev1;
+        prev1 = cur;
+    }
+    (prev1 * prev1 + prev2 * prev2 - coeff * prev1 * prev2).max(0.0)
+}
+
+/// Measures the zero-mean 13-band one-third-octave long-term average spectrum (in dB) over
+/// [`BYRNE_BANDS_HZ`].
+///
+/// Uses active 40 ms Hamming-windowed frames (50% overlap) and integrates three log-spaced
+/// Goertzel probes across each ANSI S1.11 one-third-octave band (`[f_c · 2^(-1/6), f_c · 2^(1/6)]`)
+/// weighted by constant-percentage band width (`Δf ∝ f_c`), matching Byrne et al. (1994)
+/// one-third-octave speech band levels. Subtracts the 13-band mean so the result captures
+/// relative spectral balance independent of overall playback level.
+#[must_use]
+pub fn measure_13band_ltas_db(samples: &[f32], sample_rate_hz: f32) -> [f32; 13] {
+    if samples.len() < 16 || sample_rate_hz <= 0.0 || !sample_rate_hz.is_finite() {
+        return [0.0; 13];
+    }
+
+    let max_abs = samples
+        .iter()
+        .fold(0.0_f32, |acc, &s| if s.is_finite() { acc.max(s.abs()) } else { acc });
+    if max_abs < 1e-6 {
+        return [0.0; 13];
+    }
+
+    // 40 ms frame resolves 100 Hz (4 full cycles) cleanly while tracking syllabic activity.
+    let target_len = ((sample_rate_hz * 0.040).round() as usize).clamp(32, 4096);
+    let frame_len = target_len.min(samples.len());
+    let hop_len = (frame_len / 2).max(1);
+
+    let denom = ((frame_len - 1).max(1)) as f64;
+    let window: Vec<f64> = (0..frame_len)
+        .map(|i| 0.54 - 0.46 * (TAU * (i as f64) / denom).cos())
+        .collect();
+    let mut windowed = vec![0.0_f64; frame_len];
+
+    // Three symmetric log-spaced probes inside each 1/3-octave band (-1/9, 0, +1/9 octave).
+    let probe_oct_offsets: [f64; GOERTZEL_PROBES_PER_BAND] = [-1.0 / 9.0, 0.0, 1.0 / 9.0];
+    let fs = f64::from(sample_rate_hz);
+    let mut coeffs = [[0.0_f64; GOERTZEL_PROBES_PER_BAND]; 13];
+    let mut valid_probe = [[false; GOERTZEL_PROBES_PER_BAND]; 13];
+    for b in 0..13 {
+        let fc = f64::from(BYRNE_BANDS_HZ[b]);
+        for (p, &oct_off) in probe_oct_offsets.iter().enumerate() {
+            let freq = fc * 2.0_f64.powf(oct_off);
+            if freq < 0.49 * fs {
+                coeffs[b][p] = 2.0 * (TAU * freq / fs).cos();
+                valid_probe[b][p] = true;
+            }
+        }
+    }
+
+    let rms_threshold = f64::from((max_abs * 0.03).max(1e-4));
+    let mut power_accum = [0.0_f64; 13];
+    let mut active_frames = 0_usize;
+
+    let mut start = 0_usize;
+    while start + frame_len <= samples.len() {
+        let frame = &samples[start..start + frame_len];
+        let mut energy = 0.0_f64;
+        for &s in frame {
+            let v = if s.is_finite() { f64::from(s) } else { 0.0 };
+            energy += v * v;
+        }
+        let rms = (energy / (frame_len as f64)).sqrt();
+
+        if rms >= rms_threshold {
+            for ((dst, &s), &w) in windowed.iter_mut().zip(frame).zip(&window) {
+                let x = if s.is_finite() { f64::from(s) } else { 0.0 };
+                *dst = x * w;
+            }
+            for b in 0..13 {
+                let mut band_psd = 0.0_f64;
+                let mut count = 0_usize;
+                for p in 0..GOERTZEL_PROBES_PER_BAND {
+                    if valid_probe[b][p] {
+                        band_psd += goertzel_power(&windowed, coeffs[b][p]);
+                        count += 1;
+                    }
+                }
+                if count > 0 {
+                    let bw_hz = f64::from(BYRNE_BANDS_HZ[b]) * ONE_THIRD_OCTAVE_BW_RATIO;
+                    power_accum[b] += (band_psd / (count as f64)) * bw_hz;
+                }
+            }
+            active_frames += 1;
+        }
+        start += hop_len;
+    }
+
+    if active_frames == 0 {
+        return [0.0; 13];
+    }
+
+    let inv_frames = 1.0 / (active_frames as f64);
+    let mut ltas_db = [0.0_f64; 13];
+    let mut sum_db = 0.0_f64;
+    for b in 0..13 {
+        let mean_power = (power_accum[b] * inv_frames).max(1e-18);
+        ltas_db[b] = 10.0 * mean_power.log10();
+        sum_db += ltas_db[b];
+    }
+
+    let mean_db = sum_db / 13.0;
+    std::array::from_fn(|b| (ltas_db[b] - mean_db) as f32)
+}
+
+/// Measures `[F1, F2, F3]` (Hz) from the dry anechoic impulse response of a 44-segment
+/// [`VocalTract`] loaded with `areas`, matching `area_tables.rs`'s formant extractor.
+fn measure_formants_for_areas(areas: &[f32; MRI_SEGMENTS]) -> [f32; 3] {
+    const SR: f64 = 44_100.0;
+    const N: usize = 2048;
+    const MIN_BIN: usize = 15; // 150 Hz
+    const MAX_BIN: usize = 380; // 3800 Hz
+    const NUM_FREQS: usize = MAX_BIN - MIN_BIN + 1;
+
+    let mut tract = VocalTract::new(MRI_SEGMENTS, DEFAULT_NASAL_SEGMENTS);
+    // Dry anechoic vocal tract without chest EQ or vocal-booth comb ripples.
+    tract.set_acoustic_env(2.1, 0.0, 0.0);
+    tract.areas_mut().copy_from_slice(areas);
+    let mut rng = Rng::new(12345);
+
+    let mut windowed_ir = [0.0_f64; N];
+    let denom = (N - 1) as f64;
+    for (n, slot) in windowed_ir.iter_mut().enumerate() {
+        let exc = if n == 0 { 1.0 } else { 0.0 };
+        let sample = tract.step_audio(exc, 0.0, 0.0, 0.012, &mut rng);
+        let hann = 0.5 - 0.5 * (TAU * (n as f64) / denom).cos();
+        *slot = f64::from(sample) * hann;
+    }
+
+    // Fine 10 Hz spectral grid from 150 Hz to 3800 Hz via exact Goertzel magnitude evaluation.
+    let mut mag = [0.0_f32; NUM_FREQS];
+    for (idx, m_slot) in mag.iter_mut().enumerate() {
+        let freq_hz = ((idx + MIN_BIN) as f64) * 10.0;
+        let coeff = 2.0 * (TAU * freq_hz / SR).cos();
+        *m_slot = goertzel_power(&windowed_ir, coeff).sqrt() as f32;
+    }
+
+    let max_mag = mag.iter().copied().fold(0.0_f32, f32::max).max(1e-12);
+    let mut peaks: Vec<f32> = Vec::with_capacity(8);
+    for i in 1..(NUM_FREQS - 1) {
+        if mag[i] > mag[i - 1] && mag[i] >= mag[i + 1] && mag[i] > max_mag * 0.005 {
+            let freq = ((i + MIN_BIN) as f32) * 10.0;
+            // Enforce at least 250 Hz separation between distinct formants (keep stronger peak).
+            if let Some(&last_f) = peaks.last()
+                && freq - last_f < 250.0
+            {
+                let last_idx = ((last_f / 10.0).round() as usize).saturating_sub(MIN_BIN);
+                if mag[i] > mag[last_idx] {
+                    peaks.pop();
+                    peaks.push(freq);
+                }
+                continue;
+            }
+            peaks.push(freq);
+        }
+    }
+
+    [
+        peaks.first().copied().unwrap_or(0.0),
+        peaks.get(1).copied().unwrap_or(0.0),
+        peaks.get(2).copied().unwrap_or(0.0),
+    ]
+}
+
+/// Evaluates `[F1, F2, F3]` (Hz) for `phoneme` using `SpeakerProfile::neutral_male().anatomy`.
+fn measure_neutral_male_formants(phoneme: Phoneme, dark_l: bool) -> [f32; 3] {
+    let anatomy = SpeakerProfile::neutral_male().anatomy;
+    let mut areas = [0.0_f32; MRI_SEGMENTS];
+    resample_mri_area_with_anatomy(phoneme, &anatomy, dark_l, &mut areas);
+    measure_formants_for_areas(&areas)
+}
+
+/// Computes active speech duty cycle (fraction of 20 ms frames with RMS >= `0.025`)
+/// and peak-to-active-RMS crest factor (dB).
+fn measure_duty_cycle_and_crest(samples: &[f32], sample_rate_hz: f32) -> (f32, f32) {
+    if samples.is_empty() || sample_rate_hz <= 0.0 || !sample_rate_hz.is_finite() {
+        return (0.0, 0.0);
+    }
+
+    let peak = samples
+        .iter()
+        .fold(0.0_f32, |acc, &s| if s.is_finite() { acc.max(s.abs()) } else { acc });
+    if peak < 1e-7 {
+        return (0.0, 0.0);
+    }
+
+    let frame_len = ((sample_rate_hz * 0.020).round() as usize).max(1);
+    let mut total_frames = 0_usize;
+    let mut active_frames = 0_usize;
+    let mut active_energy = 0.0_f64;
+    let mut active_samples = 0_usize;
+    let mut all_energy = 0.0_f64;
+
+    for chunk in samples.chunks_exact(frame_len) {
+        let mut frame_energy = 0.0_f64;
+        for &s in chunk {
+            let v = if s.is_finite() { f64::from(s) } else { 0.0 };
+            frame_energy += v * v;
+        }
+        all_energy += frame_energy;
+        let frame_rms = (frame_energy / (frame_len as f64)).sqrt() as f32;
+        total_frames += 1;
+        if frame_rms >= ACTIVE_FRAME_RMS_GATE {
+            active_frames += 1;
+            active_energy += frame_energy;
+            active_samples += frame_len;
+        }
+    }
+
+    if total_frames == 0 {
+        return (0.0, 0.0);
+    }
+
+    let duty_cycle = (active_frames as f32) / (total_frames as f32);
+    let active_rms = if active_samples > 0 {
+        (active_energy / (active_samples as f64)).sqrt() as f32
+    } else {
+        (all_energy / ((total_frames * frame_len) as f64)).sqrt() as f32
+    };
+    let crest_factor_db = 20.0 * (peak / active_rms.max(1e-7)).log10();
+
+    (duty_cycle, crest_factor_db)
+}
+
+/// Computes consonant-to-vowel RMS ratio (dB) comparing scheduled obstruent consonant frames
+/// (`S, Sh, F, T, K, P`, excluding silent stop closures and unreleased seals) against scheduled
+/// vowel frames (`Ah, Eh, Ee, Oh, Oo, Ih, Uh, Ae`).
+fn measure_consonant_vowel_ratio_db(
+    samples: &[f32],
+    scheduled: &[ScheduledPhoneme],
+    sample_rate_hz: f32,
+) -> f32 {
+    if samples.is_empty() || scheduled.is_empty() || sample_rate_hz <= 0.0 {
+        return 0.0;
+    }
+
+    let mut cons_rms_sum = 0.0_f64;
+    let mut cons_count = 0_usize;
+    let mut vowel_rms_sum = 0.0_f64;
+    let mut vowel_count = 0_usize;
+
+    for ev in scheduled {
+        let is_consonant = matches!(
+            ev.phoneme,
+            Phoneme::S | Phoneme::Sh | Phoneme::F | Phoneme::T | Phoneme::K | Phoneme::P
+        ) && ev.phase != ArticulationPhase::Closure
+            && ev.allophone != Allophone::Unreleased;
+
+        let is_vowel = matches!(
+            ev.phoneme,
+            Phoneme::Ah
+                | Phoneme::Eh
+                | Phoneme::Ee
+                | Phoneme::Oh
+                | Phoneme::Oo
+                | Phoneme::Ih
+                | Phoneme::Uh
+                | Phoneme::Ae
+        );
+
+        if !is_consonant && !is_vowel {
+            continue;
+        }
+
+        let start_idx = ((ev.start_s * sample_rate_hz).round().max(0.0) as usize).min(samples.len());
+        let end_idx = ((ev.end_s * sample_rate_hz).round().max(0.0) as usize).min(samples.len());
+        if end_idx <= start_idx {
+            continue;
+        }
+
+        let slice = &samples[start_idx..end_idx];
+        let mut energy = 0.0_f64;
+        for &s in slice {
+            let v = if s.is_finite() { f64::from(s) } else { 0.0 };
+            energy += v * v;
+        }
+        let rms = (energy / (slice.len() as f64)).sqrt();
+
+        if is_consonant {
+            cons_rms_sum += rms;
+            cons_count += 1;
+        } else {
+            vowel_rms_sum += rms;
+            vowel_count += 1;
+        }
+    }
+
+    if cons_count == 0 || vowel_count == 0 {
+        return 0.0;
+    }
+
+    let mean_cons_rms = (cons_rms_sum / (cons_count as f64)).max(1e-7);
+    let mean_vowel_rms = (vowel_rms_sum / (vowel_count as f64)).max(1e-7);
+    (20.0 * (mean_cons_rms / mean_vowel_rms).log10()) as f32
+}
+
+/// Evaluates sentence intelligibility & LTAS conformance for a single [`SpeakerProfile`].
+#[must_use]
+pub fn evaluate_profile_intelligibility(profile: &SpeakerProfile) -> ProfileIntelligibility {
+    let utterance = text_to_utterance(BENCHMARK_SENTENCE);
+    let config = SynthConfig::default();
+    let sample_rate_hz = config.sample_rate as f32;
+    let samples = Synthesizer::new(profile.clone(), config).synthesize(&utterance);
+    let scheduled = schedule_utterance(&utterance, &profile.habits);
+
+    let ltas = measure_13band_ltas_db(&samples, sample_rate_hz);
+    let byrne = byrne_zero_mean_db();
+    let ltas_mse = ltas
+        .iter()
+        .zip(byrne.iter())
+        .map(|(&measured, &target)| {
+            let diff = measured - target;
+            diff * diff
+        })
+        .sum::<f32>()
+        / (BYRNE_BANDS_HZ.len() as f32);
+    let ltas_rmse_db = ltas_mse.sqrt();
+
+    // Average of 2500–3150 Hz (bands 7, 8) minus average of 400–630 Hz (bands 3, 4).
+    let f3_minus_f1_db = f32::midpoint(ltas[7], ltas[8]) - f32::midpoint(ltas[3], ltas[4]);
+    let (active_duty_cycle, crest_factor_db) =
+        measure_duty_cycle_and_crest(&samples, sample_rate_hz);
+    let consonant_vowel_ratio_db =
+        measure_consonant_vowel_ratio_db(&samples, &scheduled, sample_rate_hz);
+
+    ProfileIntelligibility {
+        name: profile.name.clone(),
+        ltas_rmse_db,
+        f3_minus_f1_db,
+        active_duty_cycle,
+        crest_factor_db,
+        consonant_vowel_ratio_db,
+    }
+}
+
+/// Runs the full automated intelligibility & acoustic conformance benchmark across all 12 vowels,
+/// `/r/`, dark/light `/l/`, and built-in speaker profiles.
+#[must_use]
+pub fn run_intelligibility_benchmark() -> IntelligibilityReport {
+    let mut vowels = Vec::with_capacity(CANONICAL_VOWEL_TARGETS.len());
+    let mut bark_sum = 0.0_f32;
+
+    for (phoneme, target_hz) in CANONICAL_VOWEL_TARGETS {
+        let measured_hz = measure_neutral_male_formants(phoneme, false);
+        let bark_error = ((hz_to_bark(measured_hz[0]) - hz_to_bark(target_hz[0])).abs()
+            + (hz_to_bark(measured_hz[1]) - hz_to_bark(target_hz[1])).abs()
+            + (hz_to_bark(measured_hz[2]) - hz_to_bark(target_hz[2])).abs())
+            / 3.0;
+        bark_sum += bark_error;
+        vowels.push(VowelScore {
+            phoneme,
+            measured_hz,
+            target_hz,
+            bark_error,
+        });
+    }
+
+    let mean_vowel_bark_error = bark_sum / (vowels.len() as f32);
+    let rhotic_f3_hz = measure_neutral_male_formants(Phoneme::R, false)[2];
+    let light_l_f2 = measure_neutral_male_formants(Phoneme::L, false)[1];
+    let dark_l_f2 = measure_neutral_male_formants(Phoneme::L, true)[1];
+    let dark_light_l_f2_delta_hz = dark_l_f2 - light_l_f2;
+
+    let builtin_profiles = [
+        SpeakerProfile::neutral_male(),
+        SpeakerProfile::neutral_female(),
+        SpeakerProfile::crisp_narrator(),
+        SpeakerProfile::gravelly_veteran(),
+    ];
+    let profiles = builtin_profiles
+        .iter()
+        .map(evaluate_profile_intelligibility)
+        .collect();
+
+    IntelligibilityReport {
+        vowels,
+        mean_vowel_bark_error,
+        rhotic_f3_hz,
+        dark_light_l_f2_delta_hz,
+        profiles,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hz_to_bark_is_monotonic_and_matches_zwicker_anchor_points() {
+        assert!((hz_to_bark(0.0) - 0.0).abs() < 1e-6);
+        assert!((hz_to_bark(-100.0) - 0.0).abs() < 1e-6);
+        assert!((hz_to_bark(f32::NAN) - 0.0).abs() < 1e-6);
+        let b500 = hz_to_bark(500.0);
+        let b1000 = hz_to_bark(1000.0);
+        let b2000 = hz_to_bark(2000.0);
+        let b4000 = hz_to_bark(4000.0);
+        assert!((4.5..=5.1).contains(&b500), "500 Hz Bark = {b500}");
+        assert!((8.2..=8.8).contains(&b1000), "1000 Hz Bark = {b1000}");
+        assert!((12.7..=13.5).contains(&b2000), "2000 Hz Bark = {b2000}");
+        assert!(b500 < b1000 && b1000 < b2000 && b2000 < b4000);
+    }
+
+    #[test]
+    fn measure_13band_ltas_is_zero_mean_tracks_pure_tones_and_handles_edge_cases() {
+        // Silence & invalid inputs return zeroed spectrum.
+        assert_eq!(measure_13band_ltas_db(&[], 44_100.0), [0.0; 13]);
+        assert_eq!(measure_13band_ltas_db(&[0.0; 2048], 44_100.0), [0.0; 13]);
+        assert_eq!(measure_13band_ltas_db(&[0.5; 2048], 0.0), [0.0; 13]);
+
+        // Pure tones at lowest, mid, and highest Byrne bands dominate their respective band.
+        let sr = 44_100.0_f32;
+        for (expected_idx, freq_hz) in [(0_usize, 100.0_f32), (5, 1000.0), (12, 8000.0)] {
+            let samples: Vec<f32> = (0..17_640)
+                .map(|i| (std::f32::consts::TAU * freq_hz * (i as f32) / sr).sin())
+                .collect();
+            let ltas = measure_13band_ltas_db(&samples, sr);
+            let mean = ltas.iter().sum::<f32>() / 13.0;
+            assert!(
+                mean.abs() < 1e-3,
+                "expected zero-mean LTAS at {freq_hz} Hz, got {mean}"
+            );
+            let peak_idx = ltas
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map_or(0, |(idx, _)| idx);
+            assert_eq!(
+                peak_idx, expected_idx,
+                "expected band {expected_idx} ({freq_hz} Hz) to dominate, got {ltas:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn intelligibility_benchmark_verifies_vowels_rhotic_dark_l_and_ltas() {
+        let report = run_intelligibility_benchmark();
+        let summary = report.format_summary();
+        println!("{summary}");
+        assert!(summary.contains("neutral-male"));
+        assert!(summary.contains("Mean 12-vowel Bark error"));
+
+        assert_eq!(report.vowels.len(), 12);
+        for v in &report.vowels {
+            assert!(
+                v.measured_hz.iter().all(|f| f.is_finite() && *f > 0.0),
+                "invalid measured formants for {:?}: {:?}",
+                v.phoneme,
+                v.measured_hz
+            );
+            assert!(
+                v.bark_error.is_finite() && v.bark_error >= 0.0,
+                "invalid Bark error for {:?}: {}",
+                v.phoneme,
+                v.bark_error
+            );
+        }
+        assert!(
+            report.mean_vowel_bark_error < 1.6,
+            "mean 12-vowel Bark error too high: {:.3}",
+            report.mean_vowel_bark_error
+        );
+        assert!(
+            report.rhotic_f3_hz > 900.0 && report.rhotic_f3_hz < 1800.0,
+            "rhotic /r/ F3 out of range: {:.1} Hz",
+            report.rhotic_f3_hz
+        );
+        assert!(
+            report.dark_light_l_f2_delta_hz < -100.0,
+            "dark /l/ F2 shift not dark enough: {:+.1} Hz",
+            report.dark_light_l_f2_delta_hz
+        );
+
+        assert_eq!(report.profiles.len(), 4);
+        for p in &report.profiles {
+            assert!(
+                p.ltas_rmse_db.is_finite()
+                    && p.f3_minus_f1_db.is_finite()
+                    && p.active_duty_cycle.is_finite()
+                    && p.crest_factor_db.is_finite()
+                    && p.consonant_vowel_ratio_db.is_finite(),
+                "non-finite metrics in profile `{}`: {p:?}",
+                p.name
+            );
+            assert!(
+                p.active_duty_cycle >= 0.45,
+                "profile `{}` active duty cycle too low: {:.3}",
+                p.name,
+                p.active_duty_cycle
+            );
+            assert!(
+                p.crest_factor_db <= 18.0,
+                "profile `{}` crest factor too high: {:.2} dB",
+                p.name,
+                p.crest_factor_db
+            );
+            assert!(
+                p.f3_minus_f1_db < 0.0,
+                "profile `{}` expected negative F3-F1 spectral tilt, got {:+.2} dB",
+                p.name,
+                p.f3_minus_f1_db
+            );
+            assert!(
+                p.ltas_rmse_db < 8.5,
+                "profile `{}` 13-band Byrne LTAS RMSE too high: {:.2} dB",
+                p.name,
+                p.ltas_rmse_db
+            );
+            assert!(
+                (-16.0..=2.0).contains(&p.consonant_vowel_ratio_db),
+                "profile `{}` CVR out of intelligible range: {:+.2} dB",
+                p.name,
+                p.consonant_vowel_ratio_db
+            );
+        }
+    }
+}

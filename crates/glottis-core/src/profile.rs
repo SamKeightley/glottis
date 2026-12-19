@@ -1,9 +1,69 @@
-//! Physical speaker anatomy and motor-habit profile definitions.
+//! Physical speaker anatomy, gas-medium acoustics, motor habits, and orthogonal Voice Algebra.
+
+/// Acoustic gas medium inside the vocal tract (speed of sound `c` and density `ρ`).
+///
+/// Changing the gas medium physically shifts formant resonances (`∝ c`) and aerodynamic
+/// vocal-fold driving resistance (`∝ √ρ`) without artificial pitch-shifting.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GasMedium {
+    /// Warm humid terrestrial air (`c = 35_000 cm/s`, `ρ = 0.00114 g/cm³`).
+    Air,
+    /// Pure helium (`c = 97_000 cm/s`, `ρ = 0.000178 g/cm³`): dramatic upward formant shift.
+    Helium,
+    /// Sulfur hexafluoride SF₆ (`c = 13_400 cm/s`, `ρ = 0.00617 g/cm³`): deep booming formants.
+    Sf6,
+    /// Deep-sea heliox/trimix diving gas (`c = 58_000 cm/s`, `ρ = 0.00052 g/cm³`).
+    Trimix,
+    /// Freezing alpine air (`c = 32_600 cm/s`, `ρ = 0.00134 g/cm³`).
+    ColdAlpine,
+    /// Arbitrary planetary or synthetic atmosphere.
+    Custom {
+        /// Speed of sound in cm/s (clamped to `8_000..=150_000`).
+        sound_speed_cm_s: f32,
+        /// Gas density in g/cm³ (clamped to `0.00005..=0.02`).
+        density_g_cm3: f32,
+    },
+}
+
+impl GasMedium {
+    /// Returns `(sound_speed_cm_s, density_g_cm3)` for this gas medium.
+    #[must_use]
+    pub const fn physical_constants(self) -> (f32, f32) {
+        match self {
+            Self::Air => (35_000.0, 0.001_14),
+            Self::Helium => (97_000.0, 0.000_178),
+            Self::Sf6 => (13_400.0, 0.006_17),
+            Self::Trimix => (58_000.0, 0.000_52),
+            Self::ColdAlpine => (32_600.0, 0.001_34),
+            Self::Custom {
+                sound_speed_cm_s,
+                density_g_cm3,
+            } => (
+                sound_speed_cm_s.clamp(8_000.0, 150_000.0),
+                density_g_cm3.clamp(0.000_05, 0.02),
+            ),
+        }
+    }
+
+    /// Parses a gas name (`air`, `helium`, `sf6`, `trimix`, `alpine`).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "air" | "earth" => Some(Self::Air),
+            "helium" | "he" => Some(Self::Helium),
+            "sf6" | "sulfur" => Some(Self::Sf6),
+            "trimix" | "heliox" | "diving" => Some(Self::Trimix),
+            "alpine" | "cold" | "cold-alpine" => Some(Self::ColdAlpine),
+            _ => None,
+        }
+    }
+}
 
 /// Physical dimensions and tissue properties of a speaker's vocal apparatus.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Anatomy {
-    /// Total vocal tract length from glottis to lips in centimeters (typically 13.0–19.5 cm).
+    /// Total vocal tract length from glottis to lips in centimeters (typically 13.0–19.5 cm,
+    /// up to 34.0 cm for mythical/giant vocal tracts).
     pub tract_length_cm: f32,
     /// Fraction of the tract occupied by the pharynx vs. oral cavity (typically 0.40–0.55).
     pub pharynx_ratio: f32,
@@ -25,6 +85,27 @@ pub struct Anatomy {
     pub room_mix: f32,
     /// 8-band long-term average spectrum (LTAS) timbre EQ offsets in dB.
     pub timbre_eq_db: [f32; 8],
+    /// Speaker-specific 4-mode log-area vocal-tract eigenmode offsets (palate arch, pharynx
+    /// expansion, oral taper, lip flare) in `[-0.5, 0.5]`.
+    pub tract_eigenmodes: [f32; 4],
+    /// Epilaryngeal tube narrowing / "twang" projection (`0.0` = relaxed conversational ~1.3 cm²,
+    /// `1.0` = strong shouting/singer's-formant constriction ~0.48 cm²).
+    pub epilarynx_twang: f32,
+    /// Dynamic larynx height offset (`-1.0` = deeply lowered/dark authority, `0.0` = neutral,
+    /// `+1.0` = raised/bright youth).
+    pub larynx_height: f32,
+    /// Left/right vocal-fold mass/tension asymmetry (`0.0` = symmetric, `0.0..=0.5` triggers
+    /// physical period-doubling bifurcations, voice cracks, and subharmonic growl).
+    pub asymmetry: f32,
+    /// Physiological speaker age in years (`5.0..=95.0`; `30.0` = neutral adult baseline).
+    pub age_years: f32,
+    /// Speed of sound of the vocal-tract gas medium in cm/s (default `35_000.0` warm air).
+    pub gas_sound_speed_cm_s: f32,
+    /// Density of the vocal-tract gas medium in g/cm³ (default `0.00114` warm air).
+    pub gas_density_g_cm3: f32,
+    /// Optional avian dual-source syrinx secondary oscillator frequency ratio (`0.0` = disabled;
+    /// e.g. `1.5` = fifth, `1.25` = major third, `0.75` = eerie sub-fourth).
+    pub syrinx_ratio: f32,
 }
 
 /// Speaker-specific motor control and prosodic habits.
@@ -52,6 +133,14 @@ pub struct SpeakingHabits {
     pub gravel: f32,
     /// Period-doubling diplophonia at `F0/2` and `F0/3` common in deep gravelly voices (0.0–1.0).
     pub subharmonic: f32,
+    /// Overall vocal effort (`0.0` = intimate whisper-soft, `0.5` = conversational, `1.0` = shouting).
+    pub vocal_effort: f32,
+    /// Emotional laryngeal/respiratory micro-tremor (`4–8 Hz`, `0.0..=1.0`).
+    pub tremor_amount: f32,
+    /// Singing cricothyroid vibrato depth in semitones (`0.0` = speech, `0.4..=1.2` = singing).
+    pub vibrato_depth: f32,
+    /// Rate of progressive vocal-fold mucosal fatigue accumulation under loud phonation (`0.0..=1.0`).
+    pub fatigue_rate: f32,
 }
 
 /// Complete parametric identity of a speaker: physical anatomy + motor habits.
@@ -83,6 +172,14 @@ impl SpeakerProfile {
                 chest_resonance: 0.35,
                 room_mix: 0.05,
                 timbre_eq_db: [0.0; 8],
+                tract_eigenmodes: [0.0; 4],
+                epilarynx_twang: 0.20,
+                larynx_height: 0.0,
+                asymmetry: 0.0,
+                age_years: 32.0,
+                gas_sound_speed_cm_s: 35_000.0,
+                gas_density_g_cm3: 0.001_14,
+                syrinx_ratio: 0.0,
             },
             habits: SpeakingHabits {
                 base_f0_hz: 118.0,
@@ -96,6 +193,10 @@ impl SpeakerProfile {
                 glottal_rd: 0.92,
                 gravel: 0.02,
                 subharmonic: 0.01,
+                vocal_effort: 0.50,
+                tremor_amount: 0.0,
+                vibrato_depth: 0.0,
+                fatigue_rate: 0.0,
             },
         }
     }
@@ -117,6 +218,14 @@ impl SpeakerProfile {
                 chest_resonance: 0.20,
                 room_mix: 0.05,
                 timbre_eq_db: [0.0; 8],
+                tract_eigenmodes: [0.0; 4],
+                epilarynx_twang: 0.18,
+                larynx_height: 0.05,
+                asymmetry: 0.0,
+                age_years: 29.0,
+                gas_sound_speed_cm_s: 35_000.0,
+                gas_density_g_cm3: 0.001_14,
+                syrinx_ratio: 0.0,
             },
             habits: SpeakingHabits {
                 base_f0_hz: 210.0,
@@ -130,6 +239,10 @@ impl SpeakerProfile {
                 glottal_rd: 0.98,
                 gravel: 0.02,
                 subharmonic: 0.01,
+                vocal_effort: 0.50,
+                tremor_amount: 0.0,
+                vibrato_depth: 0.0,
+                fatigue_rate: 0.0,
             },
         }
     }
@@ -148,9 +261,17 @@ impl SpeakerProfile {
                 glottal_rest_area_cm2: 0.010,
                 wall_damping: 0.015,
                 piriform_length_cm: 2.3,
-                chest_resonance: 0.30,
+                chest_resonance: 0.38,
                 room_mix: 0.05,
                 timbre_eq_db: [0.0; 8],
+                tract_eigenmodes: [0.0; 4],
+                epilarynx_twang: 0.28,
+                larynx_height: -0.18,
+                asymmetry: 0.02,
+                age_years: 42.0,
+                gas_sound_speed_cm_s: 35_000.0,
+                gas_density_g_cm3: 0.001_14,
+                syrinx_ratio: 0.0,
             },
             habits: SpeakingHabits {
                 base_f0_hz: 96.0,
@@ -164,12 +285,16 @@ impl SpeakerProfile {
                 glottal_rd: 0.82,
                 gravel: 0.07,
                 subharmonic: 0.04,
+                vocal_effort: 0.55,
+                tremor_amount: 0.0,
+                vibrato_depth: 0.0,
+                fatigue_rate: 0.0,
             },
         }
     }
 
     /// Deep, gravelly veteran profile (~18.8 cm tract, ~86 Hz base `F0`) with strong chest
-    /// resonance, chaotic false-fold gravel, and period-doubling sub-harmonic diplophonia.
+    /// resonance, asymmetric vocal folds, false-fold gravel, and sub-harmonic diplophonia.
     #[must_use]
     pub fn gravelly_veteran() -> Self {
         Self {
@@ -183,9 +308,17 @@ impl SpeakerProfile {
                 glottal_rest_area_cm2: 0.014,
                 wall_damping: 0.014,
                 piriform_length_cm: 2.35,
-                chest_resonance: 0.58,
+                chest_resonance: 0.62,
                 room_mix: 0.05,
                 timbre_eq_db: [0.0; 8],
+                tract_eigenmodes: [0.08, 0.10, -0.04, 0.0],
+                epilarynx_twang: 0.24,
+                larynx_height: -0.35,
+                asymmetry: 0.14,
+                age_years: 56.0,
+                gas_sound_speed_cm_s: 35_000.0,
+                gas_density_g_cm3: 0.001_14,
+                syrinx_ratio: 0.0,
             },
             habits: SpeakingHabits {
                 base_f0_hz: 86.0,
@@ -199,8 +332,176 @@ impl SpeakerProfile {
                 glottal_rd: 0.78,
                 gravel: 0.42,
                 subharmonic: 0.26,
+                vocal_effort: 0.58,
+                tremor_amount: 0.04,
+                vibrato_depth: 0.0,
+                fatigue_rate: 0.05,
             },
         }
+    }
+
+    /// Mythical 29 cm giant / titan vocal apparatus with cavernous sub-60 Hz chest resonance.
+    #[must_use]
+    pub fn giant_titan() -> Self {
+        Self {
+            name: String::from("giant-titan"),
+            anatomy: Anatomy {
+                tract_length_cm: 29.0,
+                pharynx_ratio: 0.54,
+                nasal_length_cm: 19.5,
+                fold_mass_scale: 2.40,
+                fold_stiffness_scale: 0.72,
+                glottal_rest_area_cm2: 0.020,
+                wall_damping: 0.016,
+                piriform_length_cm: 2.8,
+                chest_resonance: 0.92,
+                room_mix: 0.14,
+                timbre_eq_db: [0.0; 8],
+                tract_eigenmodes: [0.22, 0.25, 0.12, 0.15],
+                epilarynx_twang: 0.15,
+                larynx_height: -0.85,
+                asymmetry: 0.18,
+                age_years: 65.0,
+                gas_sound_speed_cm_s: 35_000.0,
+                gas_density_g_cm3: 0.001_14,
+                syrinx_ratio: 0.0,
+            },
+            habits: SpeakingHabits {
+                base_f0_hz: 56.0,
+                f0_range_semitones: 5.5,
+                speaking_rate: 0.78,
+                articulator_stiffness_hz: 19.0,
+                jitter_amount: 0.009,
+                shimmer_amount: 0.020,
+                breathiness: 0.11,
+                fry_tendency: 0.32,
+                glottal_rd: 0.76,
+                gravel: 0.38,
+                subharmonic: 0.34,
+                vocal_effort: 0.70,
+                tremor_amount: 0.03,
+                vibrato_depth: 0.0,
+                fatigue_rate: 0.0,
+            },
+        }
+    }
+
+    /// Bio-inspired dual-source avian syrinx voice speaking with two simultaneous harmonic pitches.
+    #[must_use]
+    pub fn syrinx_chorus() -> Self {
+        let mut p = Self::neutral_female();
+        p.name = String::from("syrinx-chorus");
+        p.anatomy.syrinx_ratio = 1.498; // Pure musical fifth dual-source vocalization
+        p.anatomy.tract_length_cm = 15.6;
+        p.anatomy.epilarynx_twang = 0.35;
+        p.habits.base_f0_hz = 185.0;
+        p.habits.vibrato_depth = 0.25;
+        p
+    }
+
+    /// Orthogonal **Voice Algebra**: grafts `tract_source`'s skull/cavity geometry,
+    /// `glottis_source`'s vocal-fold mass/grit/`Rd`/asymmetry, and `habits_source`'s prosodic
+    /// cadence & articulator crispness into a brand-new composite speaker identity.
+    #[must_use]
+    pub fn graft(tract_source: &Self, glottis_source: &Self, habits_source: &Self) -> Self {
+        Self {
+            name: format!(
+                "graft({}+{}+{})",
+                tract_source.name, glottis_source.name, habits_source.name
+            ),
+            anatomy: Anatomy {
+                tract_length_cm: tract_source.anatomy.tract_length_cm,
+                pharynx_ratio: tract_source.anatomy.pharynx_ratio,
+                nasal_length_cm: tract_source.anatomy.nasal_length_cm,
+                piriform_length_cm: tract_source.anatomy.piriform_length_cm,
+                wall_damping: tract_source.anatomy.wall_damping,
+                chest_resonance: tract_source.anatomy.chest_resonance,
+                room_mix: tract_source.anatomy.room_mix,
+                timbre_eq_db: tract_source.anatomy.timbre_eq_db,
+                tract_eigenmodes: tract_source.anatomy.tract_eigenmodes,
+                epilarynx_twang: tract_source.anatomy.epilarynx_twang,
+                larynx_height: tract_source.anatomy.larynx_height,
+                gas_sound_speed_cm_s: tract_source.anatomy.gas_sound_speed_cm_s,
+                gas_density_g_cm3: tract_source.anatomy.gas_density_g_cm3,
+                // Vocal-fold source properties grafted from `glottis_source`
+                fold_mass_scale: glottis_source.anatomy.fold_mass_scale,
+                fold_stiffness_scale: glottis_source.anatomy.fold_stiffness_scale,
+                glottal_rest_area_cm2: glottis_source.anatomy.glottal_rest_area_cm2,
+                asymmetry: glottis_source.anatomy.asymmetry,
+                age_years: glottis_source.anatomy.age_years,
+                syrinx_ratio: glottis_source.anatomy.syrinx_ratio,
+            },
+            habits: SpeakingHabits {
+                // Source phonation habits from `glottis_source`
+                base_f0_hz: glottis_source.habits.base_f0_hz,
+                glottal_rd: glottis_source.habits.glottal_rd,
+                breathiness: glottis_source.habits.breathiness,
+                gravel: glottis_source.habits.gravel,
+                subharmonic: glottis_source.habits.subharmonic,
+                fry_tendency: glottis_source.habits.fry_tendency,
+                jitter_amount: glottis_source.habits.jitter_amount,
+                shimmer_amount: glottis_source.habits.shimmer_amount,
+                fatigue_rate: glottis_source.habits.fatigue_rate,
+                // Motor & prosodic delivery from `habits_source`
+                f0_range_semitones: habits_source.habits.f0_range_semitones,
+                speaking_rate: habits_source.habits.speaking_rate,
+                articulator_stiffness_hz: habits_source.habits.articulator_stiffness_hz,
+                vocal_effort: habits_source.habits.vocal_effort,
+                tremor_amount: habits_source.habits.tremor_amount,
+                vibrato_depth: habits_source.habits.vibrato_depth,
+            },
+        }
+    }
+
+    /// Returns a copy of this profile physiologically aged to `target_age_years` (`5.0..=95.0`).
+    ///
+    /// Models pediatric vocal-tract growth (`5..20`), adult stability, and presbyphonia
+    /// (`55..95`: vocal-fold bowing/chink, slight tissue stiffening/tremor, slower articulation).
+    #[must_use]
+    pub fn with_age(&self, target_age_years: f32) -> Self {
+        let age = target_age_years.clamp(5.0, 95.0);
+        let mut out = self.clone();
+        out.name = format!("{}-age{}", self.name, age.round() as u32);
+        out.anatomy.age_years = age;
+
+        if age < 22.0 {
+            // Pediatric growth curve: shorter vocal tract and lighter folds -> higher formants & F0.
+            let youth = (22.0 - age) / 17.0; // 0 at 22y -> 1 at 5y
+            out.anatomy.tract_length_cm =
+                (self.anatomy.tract_length_cm * (1.0 - 0.32 * youth)).clamp(10.5, 34.0);
+            out.anatomy.nasal_length_cm =
+                (self.anatomy.nasal_length_cm * (1.0 - 0.30 * youth)).clamp(7.5, 24.0);
+            out.anatomy.fold_mass_scale =
+                (self.anatomy.fold_mass_scale * (1.0 - 0.45 * youth)).clamp(0.4, 3.0);
+            out.habits.base_f0_hz =
+                (self.habits.base_f0_hz * (1.0 + 0.78 * youth)).clamp(50.0, 420.0);
+            out.anatomy.larynx_height = (self.anatomy.larynx_height + 0.45 * youth).clamp(-1.0, 1.0);
+        } else if age > 55.0 {
+            // Presbyphonia: glottal bowing/chink, subtle tremor, micro-asymmetry, slower articulators.
+            let elder = (age - 55.0) / 40.0; // 0 at 55y -> 1 at 95y
+            out.anatomy.glottal_rest_area_cm2 =
+                (self.anatomy.glottal_rest_area_cm2 + 0.016 * elder).clamp(0.005, 0.065);
+            out.anatomy.asymmetry = (self.anatomy.asymmetry + 0.14 * elder).clamp(0.0, 0.5);
+            out.habits.breathiness = (self.habits.breathiness + 0.10 * elder).clamp(0.02, 0.45);
+            out.habits.jitter_amount = (self.habits.jitter_amount + 0.007 * elder).clamp(0.002, 0.028);
+            out.habits.shimmer_amount =
+                (self.habits.shimmer_amount + 0.012 * elder).clamp(0.005, 0.05);
+            out.habits.tremor_amount = (self.habits.tremor_amount + 0.30 * elder).clamp(0.0, 1.0);
+            out.habits.speaking_rate = (self.habits.speaking_rate * (1.0 - 0.16 * elder)).clamp(0.55, 1.5);
+            out.habits.articulator_stiffness_hz =
+                (self.habits.articulator_stiffness_hz * (1.0 - 0.25 * elder)).clamp(10.0, 40.0);
+        }
+        out
+    }
+
+    /// Returns a copy of this profile breathing the specified [`GasMedium`].
+    #[must_use]
+    pub fn with_gas(&self, gas: GasMedium) -> Self {
+        let (c, rho) = gas.physical_constants();
+        let mut out = self.clone();
+        out.anatomy.gas_sound_speed_cm_s = c;
+        out.anatomy.gas_density_g_cm3 = rho;
+        out
     }
 
     /// Linearly interpolates between two speaker profiles (`t` in `[0.0, 1.0]`).
@@ -233,6 +534,25 @@ impl SpeakerProfile {
                 timbre_eq_db: std::array::from_fn(|i| {
                     mix(self.anatomy.timbre_eq_db[i], other.anatomy.timbre_eq_db[i])
                 }),
+                tract_eigenmodes: std::array::from_fn(|i| {
+                    mix(
+                        self.anatomy.tract_eigenmodes[i],
+                        other.anatomy.tract_eigenmodes[i],
+                    )
+                }),
+                epilarynx_twang: mix(self.anatomy.epilarynx_twang, other.anatomy.epilarynx_twang),
+                larynx_height: mix(self.anatomy.larynx_height, other.anatomy.larynx_height),
+                asymmetry: mix(self.anatomy.asymmetry, other.anatomy.asymmetry),
+                age_years: mix(self.anatomy.age_years, other.anatomy.age_years),
+                gas_sound_speed_cm_s: mix(
+                    self.anatomy.gas_sound_speed_cm_s,
+                    other.anatomy.gas_sound_speed_cm_s,
+                ),
+                gas_density_g_cm3: mix(
+                    self.anatomy.gas_density_g_cm3,
+                    other.anatomy.gas_density_g_cm3,
+                ),
+                syrinx_ratio: mix(self.anatomy.syrinx_ratio, other.anatomy.syrinx_ratio),
             },
             habits: SpeakingHabits {
                 base_f0_hz: mix(self.habits.base_f0_hz, other.habits.base_f0_hz),
@@ -252,11 +572,16 @@ impl SpeakerProfile {
                 glottal_rd: mix(self.habits.glottal_rd, other.habits.glottal_rd),
                 gravel: mix(self.habits.gravel, other.habits.gravel),
                 subharmonic: mix(self.habits.subharmonic, other.habits.subharmonic),
+                vocal_effort: mix(self.habits.vocal_effort, other.habits.vocal_effort),
+                tremor_amount: mix(self.habits.tremor_amount, other.habits.tremor_amount),
+                vibrato_depth: mix(self.habits.vibrato_depth, other.habits.vibrato_depth),
+                fatigue_rate: mix(self.habits.fatigue_rate, other.habits.fatigue_rate),
             },
         }
     }
 
-    /// Serializes this profile into a human-readable, zero-dependency key-value text format.
+    /// Serializes this profile into a compact (`< 1 KB`), human-readable, zero-dependency
+    /// Voice DNA key-value format.
     #[must_use]
     pub fn to_profile_text(&self) -> String {
         format!(
@@ -271,6 +596,13 @@ impl SpeakerProfile {
              piriform_length_cm={:.4}\n\
              chest_resonance={:.4}\n\
              room_mix={:.4}\n\
+             epilarynx_twang={:.4}\n\
+             larynx_height={:.4}\n\
+             asymmetry={:.4}\n\
+             age_years={:.2}\n\
+             gas_sound_speed_cm_s={:.2}\n\
+             gas_density_g_cm3={:.6}\n\
+             syrinx_ratio={:.4}\n\
              base_f0_hz={:.2}\n\
              f0_range_semitones={:.3}\n\
              speaking_rate={:.4}\n\
@@ -282,6 +614,11 @@ impl SpeakerProfile {
              glottal_rd={:.4}\n\
              gravel={:.4}\n\
              subharmonic={:.4}\n\
+             vocal_effort={:.4}\n\
+             tremor_amount={:.4}\n\
+             vibrato_depth={:.4}\n\
+             fatigue_rate={:.4}\n\
+             tract_eigenmodes={:.4},{:.4},{:.4},{:.4}\n\
              timbre_eq_db={:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}\n",
             self.name,
             self.anatomy.tract_length_cm,
@@ -294,6 +631,13 @@ impl SpeakerProfile {
             self.anatomy.piriform_length_cm,
             self.anatomy.chest_resonance,
             self.anatomy.room_mix,
+            self.anatomy.epilarynx_twang,
+            self.anatomy.larynx_height,
+            self.anatomy.asymmetry,
+            self.anatomy.age_years,
+            self.anatomy.gas_sound_speed_cm_s,
+            self.anatomy.gas_density_g_cm3,
+            self.anatomy.syrinx_ratio,
             self.habits.base_f0_hz,
             self.habits.f0_range_semitones,
             self.habits.speaking_rate,
@@ -305,6 +649,14 @@ impl SpeakerProfile {
             self.habits.glottal_rd,
             self.habits.gravel,
             self.habits.subharmonic,
+            self.habits.vocal_effort,
+            self.habits.tremor_amount,
+            self.habits.vibrato_depth,
+            self.habits.fatigue_rate,
+            self.anatomy.tract_eigenmodes[0],
+            self.anatomy.tract_eigenmodes[1],
+            self.anatomy.tract_eigenmodes[2],
+            self.anatomy.tract_eigenmodes[3],
             self.anatomy.timbre_eq_db[0],
             self.anatomy.timbre_eq_db[1],
             self.anatomy.timbre_eq_db[2],
@@ -322,6 +674,7 @@ impl SpeakerProfile {
     ///
     /// # Errors
     /// Returns an error string if a numeric field cannot be parsed.
+    #[allow(clippy::too_many_lines)]
     pub fn from_profile_text(text: &str) -> Result<Self, String> {
         let mut profile = Self::neutral_male();
         for (line_no, raw_line) in text.lines().enumerate() {
@@ -350,6 +703,13 @@ impl SpeakerProfile {
                 "piriform_length_cm" => profile.anatomy.piriform_length_cm = parse_f32(val)?,
                 "chest_resonance" => profile.anatomy.chest_resonance = parse_f32(val)?,
                 "room_mix" => profile.anatomy.room_mix = parse_f32(val)?,
+                "epilarynx_twang" => profile.anatomy.epilarynx_twang = parse_f32(val)?,
+                "larynx_height" => profile.anatomy.larynx_height = parse_f32(val)?,
+                "asymmetry" => profile.anatomy.asymmetry = parse_f32(val)?,
+                "age_years" => profile.anatomy.age_years = parse_f32(val)?,
+                "gas_sound_speed_cm_s" => profile.anatomy.gas_sound_speed_cm_s = parse_f32(val)?,
+                "gas_density_g_cm3" => profile.anatomy.gas_density_g_cm3 = parse_f32(val)?,
+                "syrinx_ratio" => profile.anatomy.syrinx_ratio = parse_f32(val)?,
                 "base_f0_hz" => profile.habits.base_f0_hz = parse_f32(val)?,
                 "f0_range_semitones" => profile.habits.f0_range_semitones = parse_f32(val)?,
                 "speaking_rate" => profile.habits.speaking_rate = parse_f32(val)?,
@@ -363,6 +723,23 @@ impl SpeakerProfile {
                 "glottal_rd" => profile.habits.glottal_rd = parse_f32(val)?,
                 "gravel" => profile.habits.gravel = parse_f32(val)?,
                 "subharmonic" => profile.habits.subharmonic = parse_f32(val)?,
+                "vocal_effort" => profile.habits.vocal_effort = parse_f32(val)?,
+                "tremor_amount" => profile.habits.tremor_amount = parse_f32(val)?,
+                "vibrato_depth" => profile.habits.vibrato_depth = parse_f32(val)?,
+                "fatigue_rate" => profile.habits.fatigue_rate = parse_f32(val)?,
+                "tract_eigenmodes" => {
+                    let parts: Vec<&str> = val.split(',').collect();
+                    if parts.len() != 4 {
+                        return Err(format!(
+                            "line {}: expected 4 comma-separated floats for `tract_eigenmodes`, got {}",
+                            line_no + 1,
+                            parts.len()
+                        ));
+                    }
+                    for (slot, part) in profile.anatomy.tract_eigenmodes.iter_mut().zip(parts) {
+                        *slot = parse_f32(part.trim())?;
+                    }
+                }
                 "timbre_eq_db" => {
                     let parts: Vec<&str> = val.split(',').collect();
                     if parts.len() != 8 {

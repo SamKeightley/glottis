@@ -9,8 +9,9 @@
 
 use glottis_core::wav::decode_wav;
 use glottis_core::{
-    Phoneme, SpeakerProfile, StreamingSynthesizer, SynthConfig, Synthesizer,
-    clone_voice_from_samples, text_to_utterance,
+    DirectorState, DirectorTrack, EmotionPreset, FacialRig, GasMedium, Phoneme, SpatialConfig,
+    SpeakerProfile, StreamingSynthesizer, SynthConfig, Synthesizer, clone_voice_from_samples,
+    text_to_utterance,
 };
 #[cfg(feature = "wasm-bindings")]
 use wasm_bindgen::prelude::wasm_bindgen;
@@ -18,14 +19,18 @@ use wasm_bindgen::prelude::wasm_bindgen;
 /// Stateful speech synthesis engine tailored for WebAssembly and Web Audio hosts.
 ///
 /// Combines offline text-to-speech synthesis ([`Self::synthesize_text`]) with a real-time
-/// zero-allocation streaming vocal-tract synthesizer ([`Self::render_chunk`]) and live
-/// voice-profile morphing via [`Self::set_preset`], [`Self::set_profile_params`], and
+/// zero-allocation streaming vocal-tract synthesizer ([`Self::render_chunk`]), `ARKit` facial-rig
+/// puppeteering ([`Self::set_facial_rig`]), physical acting/spatial/atmosphere controls, Voice
+/// Algebra grafting ([`Self::graft_presets`]), and live voice cloning via
 /// [`Self::clone_from_wav_bytes`].
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "wasm-bindings", wasm_bindgen)]
 pub struct WasmEngine {
     config: SynthConfig,
+    base_profile: SpeakerProfile,
     profile: SpeakerProfile,
+    director: DirectorState,
+    spatial: SpatialConfig,
     streaming: StreamingSynthesizer,
 }
 
@@ -44,7 +49,10 @@ impl WasmEngine {
         let streaming = StreamingSynthesizer::new(profile.clone(), config);
         Self {
             config,
+            base_profile: profile.clone(),
             profile,
+            director: DirectorState::neutral(),
+            spatial: SpatialConfig::default(),
             streaming,
         }
     }
@@ -71,8 +79,8 @@ impl WasmEngine {
     ) {
         self.profile.anatomy.tract_length_cm = clamp_finite(
             tract_length_cm,
-            12.0,
-            22.0,
+            10.5,
+            34.0,
             self.profile.anatomy.tract_length_cm,
         );
         self.profile.anatomy.fold_mass_scale = clamp_finite(
@@ -93,6 +101,7 @@ impl WasmEngine {
             60.0,
             self.profile.habits.articulator_stiffness_hz,
         );
+        self.base_profile = self.profile.clone();
         self.streaming.set_profile(self.profile.clone());
     }
 
@@ -100,24 +109,149 @@ impl WasmEngine {
     /// smoothly toward it.
     ///
     /// Supported presets (case-insensitive): `male` (`neutral-male`), `female` (`neutral-female`),
-    /// `narrator` (`crisp-narrator`), and `morph` (50/50 blend of male and female).
+    /// `narrator` (`crisp-narrator`), `veteran` (`gravelly-veteran`), `giant` (`giant-titan`),
+    /// `syrinx` (`syrinx-chorus`), and `morph` (50/50 blend of male and female).
     ///
     /// # Errors
     /// Returns an error message if `preset` does not match a known preset name.
     pub fn set_preset(&mut self, preset: &str) -> Result<(), String> {
-        let normalized = preset.trim().to_ascii_lowercase();
-        let profile = match normalized.as_str() {
-            "male" | "neutral-male" | "neutral_male" => SpeakerProfile::neutral_male(),
-            "female" | "neutral-female" | "neutral_female" => SpeakerProfile::neutral_female(),
-            "narrator" | "crisp-narrator" | "crisp_narrator" => SpeakerProfile::crisp_narrator(),
-            "morph" => SpeakerProfile::neutral_male().lerp(&SpeakerProfile::neutral_female(), 0.5),
-            other => {
-                return Err(format!(
-                    "unknown preset `{other}` (expected: male, female, narrator, morph)"
-                ));
-            }
-        };
+        let profile = parse_preset(preset)?;
         self.apply_profile(profile);
+        Ok(())
+    }
+
+    /// Updates the live `ARKit`-compatible [`FacialRig`] `BlendShape` overlay for zero-latency
+    /// vocal-tract puppeteering.
+    ///
+    /// Oral `BlendShape` weights are clamped to `[0.0, 1.0]`; `larynx_height` is clamped to
+    /// `[-1.0, 1.0]`. Non-finite inputs default to `0.0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_facial_rig(
+        &mut self,
+        jaw_open: f32,
+        lip_funnel: f32,
+        lip_pucker: f32,
+        lip_close: f32,
+        mouth_smile: f32,
+        tongue_out: f32,
+        larynx_height: f32,
+    ) {
+        let rig = FacialRig {
+            jaw_open: clamp_finite(jaw_open, 0.0, 1.0, 0.0),
+            lip_funnel: clamp_finite(lip_funnel, 0.0, 1.0, 0.0),
+            lip_pucker: clamp_finite(lip_pucker, 0.0, 1.0, 0.0),
+            lip_close: clamp_finite(lip_close, 0.0, 1.0, 0.0),
+            mouth_smile: clamp_finite(mouth_smile, 0.0, 1.0, 0.0),
+            tongue_out: clamp_finite(tongue_out, 0.0, 1.0, 0.0),
+            larynx_height: clamp_finite(larynx_height, -1.0, 1.0, 0.0),
+        };
+        self.streaming.set_facial_rig(Some(rig));
+    }
+
+    /// Disables the live `ARKit` [`FacialRig`] overlay, returning to pure phoneme articulation.
+    pub fn clear_facial_rig(&mut self) {
+        self.streaming.set_facial_rig(None);
+    }
+
+    /// Updates physical acting & vocal-delivery director controls from an emotion preset name
+    /// (`neutral`, `authority`, `whisper`, `shout`, `exhausted`, `terrified`, `singing`) and
+    /// continuous overrides.
+    ///
+    /// Pass `sing_f0_hz <= 0.0` (or non-finite) to disable singing pitch lock.
+    ///
+    /// # Errors
+    /// Returns an error message if `emotion` does not match a known [`EmotionPreset`].
+    pub fn set_director_params(
+        &mut self,
+        emotion: &str,
+        effort: f32,
+        twang: f32,
+        tremor: f32,
+        vibrato_depth: f32,
+        sing_f0_hz: f32,
+    ) -> Result<(), String> {
+        let preset = EmotionPreset::from_name(emotion).ok_or_else(|| {
+            format!(
+                "unknown emotion `{}` (expected: neutral, authority, whisper, shout, exhausted, terrified, singing)",
+                emotion.trim()
+            )
+        })?;
+        let mut state = preset.to_state();
+        state.effort = clamp_finite(effort, 0.0, 1.0, state.effort);
+        state.epilarynx_twang_offset =
+            clamp_finite(twang, -0.5, 1.0, state.epilarynx_twang_offset);
+        state.tremor = clamp_finite(tremor, 0.0, 1.0, state.tremor);
+        state.vibrato_depth = clamp_finite(vibrato_depth, 0.0, 1.5, state.vibrato_depth);
+        state.sing_f0_hz = if sing_f0_hz.is_finite() && sing_f0_hz > 0.0 {
+            Some(sing_f0_hz.clamp(45.0, 1200.0))
+        } else {
+            None
+        };
+        let clamped = state.clamped();
+        self.director = clamped;
+        self.streaming.set_director(clamped);
+        Ok(())
+    }
+
+    /// Updates 4-radiator spatial positioning (`head_angle_deg` in `[-180, 180]`, `mic_distance_m`
+    /// in `[0.03, 25.0]`) for directional beaming, cardioid near-field proximity, and far-field
+    /// air absorption.
+    pub fn set_spatial_params(&mut self, head_angle_deg: f32, mic_distance_m: f32) {
+        self.spatial.head_angle_deg =
+            clamp_finite(head_angle_deg, -180.0, 180.0, self.spatial.head_angle_deg);
+        self.spatial.mic_distance_m =
+            clamp_finite(mic_distance_m, 0.03, 25.0, self.spatial.mic_distance_m);
+        self.streaming.set_spatial(self.spatial);
+    }
+
+    /// Switches the vocal-tract atmospheric gas medium (`air`, `helium`, `sf6`, `trimix`, `alpine`),
+    /// shifting physical waveguide sound speed and aerodynamic gas density live.
+    ///
+    /// # Errors
+    /// Returns an error message if `gas_name` does not match a known [`GasMedium`].
+    pub fn set_gas_medium(&mut self, gas_name: &str) -> Result<(), String> {
+        let gas = GasMedium::from_name(gas_name).ok_or_else(|| {
+            format!(
+                "unknown gas medium `{}` (expected: air, helium, sf6, trimix, alpine)",
+                gas_name.trim()
+            )
+        })?;
+        self.base_profile = self.base_profile.with_gas(gas);
+        self.profile = self.profile.with_gas(gas);
+        self.streaming.set_gas(gas);
+        Ok(())
+    }
+
+    /// Applies physiological vocal-tract aging (`5.0..=95.0` years) relative to the active base
+    /// speaker profile (pediatric growth below 22, presbyphonia above 55).
+    ///
+    /// Non-finite inputs are ignored.
+    pub fn set_age(&mut self, age_years: f32) {
+        if !age_years.is_finite() {
+            return;
+        }
+        let aged = self.base_profile.with_age(age_years);
+        self.streaming.set_profile(aged.clone());
+        self.profile = aged;
+    }
+
+    /// Orthogonal Voice Algebra: grafts `tract_preset`'s vocal-tract geometry, `glottis_preset`'s
+    /// vocal-fold source physics, and `habits_preset`'s motor/prosodic delivery into a composite
+    /// speaker profile and morphs smoothly toward it.
+    ///
+    /// # Errors
+    /// Returns an error message if any preset name is not recognized.
+    pub fn graft_presets(
+        &mut self,
+        tract_preset: &str,
+        glottis_preset: &str,
+        habits_preset: &str,
+    ) -> Result<(), String> {
+        let tract = parse_preset(tract_preset)?;
+        let glottis = parse_preset(glottis_preset)?;
+        let habits = parse_preset(habits_preset)?;
+        let grafted = SpeakerProfile::graft(&tract, &glottis, &habits);
+        self.apply_profile(grafted);
         Ok(())
     }
 
@@ -146,7 +280,25 @@ impl WasmEngine {
     #[must_use]
     pub fn synthesize_text(&self, text: &str) -> Vec<f32> {
         let utterance = text_to_utterance(text);
-        Synthesizer::new(self.profile.clone(), self.config).synthesize(&utterance)
+        let director = if self.director == DirectorState::neutral() {
+            None
+        } else {
+            let mut state = self.director;
+            if self.spatial.head_angle_deg.abs() > 1e-3 {
+                state.head_angle_deg = self.spatial.head_angle_deg;
+            }
+            if (self.spatial.mic_distance_m - SpatialConfig::default().mic_distance_m).abs() > 1e-3
+            {
+                state.mic_distance_m = self.spatial.mic_distance_m;
+            }
+            Some(DirectorTrack::constant(state))
+        };
+        Synthesizer::new(self.profile.clone(), self.config).synthesize_directed(
+            &utterance,
+            director.as_ref(),
+            self.spatial,
+            None,
+        )
     }
 
     /// Updates the live streaming articulatory target by phoneme name (case-insensitive, e.g.
@@ -194,6 +346,7 @@ impl WasmEngine {
 
     fn apply_profile(&mut self, profile: SpeakerProfile) {
         self.streaming.set_profile(profile.clone());
+        self.base_profile = profile.clone();
         self.profile = profile;
     }
 }
@@ -201,6 +354,24 @@ impl WasmEngine {
 impl Default for WasmEngine {
     fn default() -> Self {
         Self::new(SynthConfig::default().sample_rate)
+    }
+}
+
+fn parse_preset(preset: &str) -> Result<SpeakerProfile, String> {
+    let normalized = preset.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "male" | "neutral-male" | "neutral_male" => Ok(SpeakerProfile::neutral_male()),
+        "female" | "neutral-female" | "neutral_female" => Ok(SpeakerProfile::neutral_female()),
+        "narrator" | "crisp-narrator" | "crisp_narrator" => Ok(SpeakerProfile::crisp_narrator()),
+        "veteran" | "gravelly-veteran" | "gravelly_veteran" => {
+            Ok(SpeakerProfile::gravelly_veteran())
+        }
+        "giant" | "giant-titan" | "giant_titan" | "titan" => Ok(SpeakerProfile::giant_titan()),
+        "syrinx" | "syrinx-chorus" | "syrinx_chorus" => Ok(SpeakerProfile::syrinx_chorus()),
+        "morph" => Ok(SpeakerProfile::neutral_male().lerp(&SpeakerProfile::neutral_female(), 0.5)),
+        other => Err(format!(
+            "unknown preset `{other}` (expected: male, female, narrator, veteran, giant, syrinx, morph)"
+        )),
     }
 }
 
@@ -362,5 +533,171 @@ mod tests {
                 .set_target_phoneme("not_a_phoneme", 120.0, false)
                 .is_err()
         );
+    }
+
+    fn render_stream(engine: &mut WasmEngine, chunks: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(chunks * 128);
+        let mut buf = [0.0_f32; 128];
+        for _ in 0..chunks {
+            engine.render_chunk(&mut buf);
+            out.extend_from_slice(&buf);
+        }
+        out
+    }
+
+    fn assert_finite_bounded(samples: &[f32], label: &str) {
+        assert!(!samples.is_empty(), "{label}: expected non-empty audio");
+        assert!(
+            samples
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+            "{label}: audio contained non-finite or out-of-range samples"
+        );
+        let rms = (samples.iter().map(|s| s * s).sum::<f32>() / (samples.len() as f32)).sqrt();
+        assert!(rms > 0.001, "{label}: expected audible RMS, got {rms}");
+    }
+
+    #[test]
+    fn phase_b_presets_veteran_giant_syrinx_render_cleanly() {
+        for (preset, expected_name) in [
+            ("veteran", "gravelly-veteran"),
+            ("giant", "giant-titan"),
+            ("syrinx", "syrinx-chorus"),
+        ] {
+            let mut engine = WasmEngine::new(44_100);
+            engine.set_preset(preset).expect("valid Phase B preset");
+            assert_eq!(engine.profile().name, expected_name);
+            engine.set_target(Phoneme::Ah, engine.profile().habits.base_f0_hz, false);
+            let streamed = render_stream(&mut engine, 40);
+            assert_finite_bounded(&streamed, preset);
+        }
+    }
+
+    #[test]
+    fn facial_rig_and_clear_modulate_streaming_audio() {
+        let mut base = WasmEngine::new(44_100);
+        base.set_target(Phoneme::Ah, 125.0, false);
+        let base_out = render_stream(&mut base, 32);
+        assert_finite_bounded(&base_out, "facial_rig_base");
+
+        let mut rigged = WasmEngine::new(44_100);
+        rigged.set_target(Phoneme::Ah, 125.0, false);
+        rigged.set_facial_rig(0.85, 0.1, 0.0, 0.0, 0.8, 0.25, 0.4);
+        let rigged_out = render_stream(&mut rigged, 32);
+        assert_finite_bounded(&rigged_out, "facial_rig_active");
+
+        let diff_rms = (base_out
+            .iter()
+            .zip(&rigged_out)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f32>()
+            / (base_out.len() as f32))
+            .sqrt();
+        assert!(
+            diff_rms > 0.005,
+            "expected facial rig to audibly modulate stream, got diff_rms={diff_rms}"
+        );
+
+        // Non-finite BlendShapes clamp safely and clear_facial_rig restores clean rendering.
+        rigged.set_facial_rig(f32::NAN, f32::INFINITY, -1.0, 2.0, 0.0, 0.0, f32::NEG_INFINITY);
+        let safe_out = render_stream(&mut rigged, 16);
+        assert!(
+            safe_out
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
+        rigged.clear_facial_rig();
+        let cleared_out = render_stream(&mut rigged, 32);
+        assert_finite_bounded(&cleared_out, "facial_rig_cleared");
+    }
+
+    #[test]
+    fn director_and_spatial_params_produce_bounded_audio() {
+        let mut engine = WasmEngine::new(44_100);
+        assert!(
+            engine
+                .set_director_params("nonexistent", 0.5, 0.0, 0.0, 0.0, 0.0)
+                .is_err()
+        );
+
+        engine
+            .set_director_params("singing", 0.72, 0.45, 0.05, 0.65, 246.94)
+            .expect("valid singing director");
+        engine.set_spatial_params(65.0, 0.10);
+        engine.set_target(Phoneme::Ah, 125.0, false);
+        let singing_stream = render_stream(&mut engine, 40);
+        assert_finite_bounded(&singing_stream, "director_singing_stream");
+
+        let singing_tts = engine.synthesize_text("ah");
+        assert_finite_bounded(&singing_tts, "director_singing_tts");
+
+        // `sing_f0_hz <= 0.0` disables singing pitch lock cleanly.
+        engine
+            .set_director_params("authority", 0.7, 0.25, 0.0, 0.0, 0.0)
+            .expect("valid authority director");
+        engine.set_spatial_params(-45.0, 3.0);
+        let auth_stream = render_stream(&mut engine, 40);
+        assert_finite_bounded(&auth_stream, "director_authority_far");
+    }
+
+    #[test]
+    fn gas_medium_and_age_modulate_profile_and_render_cleanly() {
+        let mut engine = WasmEngine::new(44_100);
+        assert!(engine.set_gas_medium("kryptonite").is_err());
+
+        for gas in ["air", "helium", "sf6", "trimix", "alpine"] {
+            engine.set_gas_medium(gas).expect("valid gas medium");
+            engine.set_target(Phoneme::Ah, 130.0, false);
+            let samples = render_stream(&mut engine, 32);
+            assert_finite_bounded(&samples, gas);
+        }
+
+        // Verify helium speed of sound is applied.
+        engine.set_gas_medium("helium").expect("helium");
+        assert!((engine.profile().anatomy.gas_sound_speed_cm_s - 97_000.0).abs() < 1.0);
+
+        // Verify physiological aging (pediatric -> elder -> idempotent) preserves finite audio.
+        engine.set_gas_medium("air").expect("reset to air");
+        engine.set_age(8.0);
+        let child_len = engine.profile().anatomy.tract_length_cm;
+        assert!(child_len < 15.0, "expected shorter child tract, got {child_len}");
+        let child_stream = render_stream(&mut engine, 32);
+        assert_finite_bounded(&child_stream, "age_child");
+
+        // Repeated call is idempotent relative to base profile.
+        engine.set_age(8.0);
+        assert!((engine.profile().anatomy.tract_length_cm - child_len).abs() < 1e-4);
+
+        // Non-finite age is ignored.
+        engine.set_age(f32::NAN);
+        assert!((engine.profile().anatomy.tract_length_cm - child_len).abs() < 1e-4);
+
+        engine.set_age(82.0);
+        assert!(engine.profile().habits.tremor_amount > 0.1);
+        let elder_stream = render_stream(&mut engine, 32);
+        assert_finite_bounded(&elder_stream, "age_elder");
+    }
+
+    #[test]
+    fn graft_presets_combines_orthogonal_traits_and_renders() {
+        let mut engine = WasmEngine::new(44_100);
+        assert!(engine.graft_presets("female", "unknown", "narrator").is_err());
+
+        engine
+            .graft_presets("female", "veteran", "narrator")
+            .expect("valid voice algebra graft");
+
+        let female = SpeakerProfile::neutral_female();
+        let veteran = SpeakerProfile::gravelly_veteran();
+        let narrator = SpeakerProfile::crisp_narrator();
+
+        assert!((engine.profile().anatomy.tract_length_cm - female.anatomy.tract_length_cm).abs() < 1e-4);
+        assert!((engine.profile().habits.base_f0_hz - veteran.habits.base_f0_hz).abs() < 1e-4);
+        assert!((engine.profile().habits.gravel - veteran.habits.gravel).abs() < 1e-4);
+        assert!((engine.profile().habits.speaking_rate - narrator.habits.speaking_rate).abs() < 1e-4);
+
+        engine.set_target(Phoneme::Ah, engine.profile().habits.base_f0_hz, false);
+        let streamed = render_stream(&mut engine, 40);
+        assert_finite_bounded(&streamed, "graft_presets_stream");
     }
 }

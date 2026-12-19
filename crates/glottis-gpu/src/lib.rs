@@ -5,10 +5,12 @@
 //!   vocal-tract scattering (pharynx + oral + 3-port velopharyngeal nasal branch) across batched voices.
 //! - [`FDTD_2D_WGSL`]: WGSL compute shader implementing a 2D staggered Yee FDTD acoustic solver
 //!   with smooth PML/wall absorption and lip microphone tapping.
-//! - [`GpuTractConfig`] and [`GpuFdtd2dConfig`]: Host-side dispatch parameters shared between CPU
-//!   staging and WGSL uniform buffers.
-//! - [`build_sagittal_mask`]: Procedural 2D vocal-tract geometry builder with optional piriform fossa
-//!   side-branch recess and open PML radiation region beyond the lips.
+//! - [`GpuTractConfig`] and [`GpuFdtd2dConfig`] (aliased as [`Fdtd2dConfig`]): Host-side dispatch
+//!   parameters shared between CPU staging and WGSL uniform buffers, including atmospheric gas
+//!   physics and dual-source syrinx excitation.
+//! - [`build_sagittal_mask`] and [`build_anatomical_sagittal_mask`]: Procedural 2D vocal-tract
+//!   geometry builders with piriform fossa side-branch recess, dental incisor diffraction baffle,
+//!   cheek-pouch cavities, giant scaling, and open PML radiation region beyond the lips.
 //! - When compiled with `--features wgpu-backend`, provides `wgpu` device/pipeline/buffer setup in
 //!   [`backend`].
 
@@ -17,6 +19,8 @@
 pub mod fitter;
 
 use core::f32::consts::{PI, SQRT_2};
+
+use glottis_core::GasMedium;
 
 /// WGSL compute shader source for batched 1D branched Kelly–Lochbaum vocal-tract scattering.
 pub const WAVEGUIDE_1D_WGSL: &str = include_str!("shaders/waveguide_1d.wgsl");
@@ -90,36 +94,54 @@ pub struct GpuFdtd2dConfig {
     pub dx: f32,
     /// Time step in seconds (must satisfy the 2D CFL condition `dt <= dx / (c * sqrt(2))`).
     pub dt: f32,
-    /// Speed of sound in warm vocal-tract air (m/s, typically `350.0`).
+    /// Speed of sound in m/s (synchronized with `gas_sound_speed_cm_s` by [`Self::for_gas`]).
     pub sound_speed: f32,
-    /// Air density (kg/m³, typically `1.14`).
+    /// Gas density in kg/m³ (synchronized with `gas_density_g_cm3` by [`Self::for_gas`]).
     pub air_density: f32,
+    /// Speed of sound of the vocal-tract gas medium in cm/s (default `35_000.0` warm air).
+    pub gas_sound_speed_cm_s: f32,
+    /// Density of the vocal-tract gas medium in g/cm³ (default `0.001_14` warm air).
+    pub gas_density_g_cm3: f32,
     /// X grid coordinate of the glottal pressure source.
     pub glottis_x: u32,
     /// Y grid coordinate of the glottal pressure source.
     pub glottis_y: u32,
+    /// X grid coordinate of the secondary acoustic source (avian syrinx or turbulence).
+    pub syrinx_x: u32,
+    /// Y grid coordinate of the secondary acoustic source (avian syrinx or turbulence).
+    pub syrinx_y: u32,
     /// X grid coordinate of the lip/radiation microphone tap.
     pub lip_x: u32,
     /// Y grid coordinate of the lip/radiation microphone tap.
     pub lip_y: u32,
 }
 
+/// Type alias for [`GpuFdtd2dConfig`].
+pub type Fdtd2dConfig = GpuFdtd2dConfig;
+
 impl Default for GpuFdtd2dConfig {
     fn default() -> Self {
         let width = 128_u32;
         let height = 64_u32;
         let dx = 0.002_f32;
-        let sound_speed = 350.0_f32;
-        let dt = (0.9 * dx) / (sound_speed * SQRT_2);
+        let gas_sound_speed_cm_s = 35_000.0_f32;
+        let gas_density_g_cm3 = 0.001_14_f32;
+        let sound_speed = gas_sound_speed_cm_s * 0.01;
+        let air_density = gas_density_g_cm3 * 1_000.0;
+        let dt = (0.45 * dx) / (sound_speed * SQRT_2);
         Self {
             width,
             height,
             dx,
             dt,
             sound_speed,
-            air_density: 1.14,
+            air_density,
+            gas_sound_speed_cm_s,
+            gas_density_g_cm3,
             glottis_x: 8,
             glottis_y: height / 2,
+            syrinx_x: 10,
+            syrinx_y: (height / 2).saturating_add(2),
             lip_x: (width * 72) / 100,
             lip_y: height / 2,
         }
@@ -127,23 +149,70 @@ impl Default for GpuFdtd2dConfig {
 }
 
 impl GpuFdtd2dConfig {
-    /// Returns the pressure update coefficient `rho * c^2 * dt / dx` used in `step_pressure`.
+    /// Constructs a 2D FDTD configuration for the specified atmospheric [`GasMedium`],
+    /// automatically computing a CFL-stable time step `dt = 0.45 * dx / (c * sqrt(2))`.
     #[must_use]
-    pub fn c2_dt_over_dx(&self) -> f32 {
-        self.air_density * self.sound_speed * self.sound_speed * self.dt / self.dx.max(1e-6)
+    pub fn for_gas(gas: GasMedium) -> Self {
+        Self::default().with_gas(gas)
     }
 
-    /// Returns the velocity update coefficient `dt / (rho * dx)` used in `step_velocity`.
+    /// Returns a copy of this configuration updated for `gas` with a recomputed CFL-stable
+    /// time step `dt = 0.45 * dx / (c * sqrt(2))`.
+    #[must_use]
+    pub fn with_gas(mut self, gas: GasMedium) -> Self {
+        let (gas_speed_cm_s, rho_g_cm3) = gas.physical_constants();
+        let speed_m_s = (gas_speed_cm_s * 0.01).clamp(10.0, 5_000.0);
+        let rho_kg_m3 = (rho_g_cm3 * 1_000.0).clamp(0.01, 50.0);
+        self.gas_sound_speed_cm_s = gas_speed_cm_s;
+        self.gas_density_g_cm3 = rho_g_cm3;
+        self.sound_speed = speed_m_s;
+        self.air_density = rho_kg_m3;
+        self.dt = (0.45 * self.dx.max(1e-6)) / (speed_m_s * SQRT_2);
+        self
+    }
+
+    /// Returns the 2D Courant–Friedrichs–Lewy stability ratio `c * dt * sqrt(2) / dx`.
+    /// Values `<= 1.0` are stable for the 2D staggered Yee scheme.
+    #[must_use]
+    pub fn cfl_number(&self) -> f32 {
+        let c_m_s = (self.gas_sound_speed_cm_s * 0.01).clamp(10.0, 5_000.0);
+        (c_m_s * self.dt * SQRT_2) / self.dx.max(1e-6)
+    }
+
+    /// Returns the pressure update coefficient `rho * c^2 * dt / dx` used in `step_pressure`,
+    /// derived from [`Self::gas_sound_speed_cm_s`] and [`Self::gas_density_g_cm3`].
+    #[must_use]
+    pub fn c2_dt_over_dx(&self) -> f32 {
+        let c_m_s = (self.gas_sound_speed_cm_s * 0.01).clamp(10.0, 5_000.0);
+        let rho_kg_m3 = (self.gas_density_g_cm3 * 1_000.0).clamp(0.01, 50.0);
+        rho_kg_m3 * c_m_s * c_m_s * self.dt / self.dx.max(1e-6)
+    }
+
+    /// Returns the velocity update coefficient `dt / (rho * dx)` used in `step_velocity`,
+    /// derived from [`Self::gas_density_g_cm3`].
     #[must_use]
     pub fn dt_over_rho_dx(&self) -> f32 {
-        self.dt / (self.air_density * self.dx).max(1e-6)
+        let rho_kg_m3 = (self.gas_density_g_cm3 * 1_000.0).clamp(0.01, 50.0);
+        self.dt / (rho_kg_m3 * self.dx).max(1e-6)
     }
 
     /// Serializes this configuration and the current `glottis_excitation` sample into the
-    /// 48-byte WGSL uniform layout for `fdtd_2d.wgsl`.
+    /// 64-byte WGSL uniform layout for `fdtd_2d.wgsl` (with secondary syrinx excitation `0.0`).
     #[must_use]
-    pub fn to_uniform_bytes(&self, glottis_excitation: f32) -> [u8; 48] {
-        let mut bytes = [0_u8; 48];
+    pub fn to_uniform_bytes(&self, glottis_excitation: f32) -> [u8; 64] {
+        self.to_uniform_bytes_dual(glottis_excitation, 0.0)
+    }
+
+    /// Serializes this configuration with both primary `glottis_excitation` and secondary
+    /// `syrinx_excitation` samples into the 64-byte (16-byte aligned) WGSL uniform layout
+    /// for `fdtd_2d.wgsl`.
+    #[must_use]
+    pub fn to_uniform_bytes_dual(
+        &self,
+        glottis_excitation: f32,
+        syrinx_excitation: f32,
+    ) -> [u8; 64] {
+        let mut bytes = [0_u8; 64];
         bytes[0..4].copy_from_slice(&self.width.to_le_bytes());
         bytes[4..8].copy_from_slice(&self.height.to_le_bytes());
         bytes[8..12].copy_from_slice(&self.dx.to_le_bytes());
@@ -156,7 +225,39 @@ impl GpuFdtd2dConfig {
         bytes[36..40].copy_from_slice(&self.lip_y.to_le_bytes());
         bytes[40..44].copy_from_slice(&glottis_excitation.to_le_bytes());
         bytes[44..48].copy_from_slice(&0.0_f32.to_le_bytes());
+        bytes[48..52].copy_from_slice(&self.syrinx_x.to_le_bytes());
+        bytes[52..56].copy_from_slice(&self.syrinx_y.to_le_bytes());
+        bytes[56..60].copy_from_slice(&syrinx_excitation.to_le_bytes());
+        bytes[60..64].copy_from_slice(&0.0_f32.to_le_bytes());
         bytes
+    }
+}
+
+/// Anatomical cavity and diffraction options for [`build_anatomical_sagittal_mask`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SagittalMaskOptions {
+    /// Depth of the piriform fossa side-branch recess in centimeters (`0.0` disables;
+    /// `2.1` cm = adult baseline producing the 4–5 kHz spectral antiresonance).
+    pub piriform_depth_cm: f32,
+    /// Places upper and lower dental incisor baffles just behind the lips to physically diffract
+    /// >4 kHz turbulent jets for `/s, sh, f/` fricatives.
+    pub dental_incisor_baffle: bool,
+    /// Depth factor for buccal cheek-pouch side cavities along the mid-to-anterior oral tract
+    /// (`0.0` disables, `0.25` = subtle human buccal cavity, up to `1.5` = exaggerated pouches).
+    pub cheek_pouch_depth: f32,
+    /// Global anatomical lumen and pocket scaling multiplier (`1.0` = adult human baseline,
+    /// `> 1.0` = mythical giant/titan airway).
+    pub giant_scale: f32,
+}
+
+impl Default for SagittalMaskOptions {
+    fn default() -> Self {
+        Self {
+            piriform_depth_cm: 2.1,
+            dental_incisor_baffle: true,
+            cheek_pouch_depth: 0.25,
+            giant_scale: 1.0,
+        }
     }
 }
 
@@ -227,6 +328,268 @@ pub fn build_sagittal_mask(
     }
 
     // 3. Carve the open acoustic radiation region beyond the lips with a smooth outer PML border.
+    carve_radiation_pml(&mut mask, width, height, lip_x, pml_margin);
+
+    mask
+}
+
+/// Builds a physically detailed 2D sagittal vocal-tract wall/PML mask of length
+/// `cfg.width * cfg.height` (row-major) with configurable piriform fossa depth, dental incisor
+/// diffraction obstacles near the lips, buccal cheek-pouch side cavities, and giant scaling.
+///
+/// Mask values lie in `[0.0, 1.0]`:
+/// - `0.0`: open air (vocal-tract lumen, side cavities, and interior radiation field).
+/// - `(0.0, 1.0)`: smooth quadratic PML absorption ramp along the outer radiation boundary.
+/// - `1.0`: solid vocal-tract tissue or enamel incisor baffle.
+#[must_use]
+pub fn build_anatomical_sagittal_mask(
+    cfg: &Fdtd2dConfig,
+    areas_cm2: &[f32],
+    options: SagittalMaskOptions,
+) -> Vec<f32> {
+    let width = cfg.width as usize;
+    let height = cfg.height as usize;
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+
+    let mut mask = vec![1.0_f32; width * height];
+    let pml_margin = (width.min(height) / 10).clamp(2, 8);
+    let center_y = height / 2;
+    let min_x = pml_margin.min(width.saturating_sub(1));
+    let tract_start_x = (cfg.glottis_x as usize)
+        .saturating_sub(2)
+        .clamp(min_x, width.saturating_sub(1));
+    let default_lip_x = (width * 70) / 100;
+    let lip_x = default_lip_x
+        .min(cfg.lip_x as usize)
+        .max(tract_start_x.saturating_add(1))
+        .min(width.saturating_sub(pml_margin.max(1)));
+    let tract_span = lip_x.saturating_sub(tract_start_x).max(1);
+    let max_half = ((height / 2).saturating_sub(pml_margin).max(1)) as f32;
+    let scale = options.giant_scale.clamp(0.5, 2.5);
+
+    // 1. Carve the main vocal-tract air corridor from glottis to lips with giant scaling.
+    for x in tract_start_x..lip_x {
+        let area = sample_area(areas_cm2, x - tract_start_x, tract_span);
+        let radius_cm = (area.max(0.05) / PI).sqrt();
+        let half_h = (radius_cm * (height as f32) * 0.14 * scale).clamp(1.0, max_half);
+
+        for y in pml_margin..height.saturating_sub(pml_margin) {
+            if ((y as f32) - (center_y as f32)).abs() <= half_h {
+                mask[y * width + x] = 0.0;
+            }
+        }
+    }
+
+    // 2. Carve piriform fossa side-branch recess above the larynx scaled to physical `cfg.dx`.
+    if options.piriform_depth_cm > 0.05 {
+        carve_piriform_pocket(
+            &mut mask,
+            width,
+            height,
+            pml_margin,
+            center_y,
+            tract_start_x,
+            lip_x,
+            tract_span,
+            cfg.dx,
+            options.piriform_depth_cm * scale,
+        );
+    }
+
+    // 3. Carve smooth buccal cheek-pouch side cavities in the mid-to-anterior oral region.
+    if options.cheek_pouch_depth > 0.01 {
+        carve_cheek_pouches(
+            &mut mask,
+            width,
+            height,
+            pml_margin,
+            tract_start_x,
+            lip_x,
+            tract_span,
+            options.cheek_pouch_depth * scale,
+        );
+    }
+
+    // 4. Place upper and lower dental incisor obstacles just behind the lips for >4 kHz diffraction.
+    if options.dental_incisor_baffle {
+        place_dental_incisor_baffle(
+            &mut mask,
+            width,
+            height,
+            pml_margin,
+            center_y,
+            tract_start_x,
+            lip_x,
+            tract_span,
+        );
+    }
+
+    // 5. Carve the open acoustic radiation field beyond the lips with a smooth outer PML border.
+    carve_radiation_pml(&mut mask, width, height, lip_x, pml_margin);
+
+    mask
+}
+
+/// Carves a physically sized piriform fossa pharyngeal recess just above the larynx.
+#[allow(clippy::too_many_arguments)]
+fn carve_piriform_pocket(
+    mask: &mut [f32],
+    width: usize,
+    height: usize,
+    pml_margin: usize,
+    center_y: usize,
+    tract_start_x: usize,
+    lip_x: usize,
+    tract_span: usize,
+    cell_spacing_m: f32,
+    depth_cm: f32,
+) {
+    let cell_cm = (cell_spacing_m.max(1e-4) * 100.0).max(0.05);
+    let fossa_depth = ((depth_cm / cell_cm).round() as usize).clamp(1, (height / 4).max(2));
+    let fossa_start = tract_start_x + (tract_span * 10) / 100;
+    let fossa_end = (tract_start_x + (tract_span * 24) / 100)
+        .max(fossa_start + 1)
+        .min(lip_x);
+    let y_limit = height.saturating_sub(pml_margin);
+
+    for x in fossa_start..fossa_end {
+        let mut airway_bottom = center_y;
+        for y in center_y..y_limit {
+            if mask[y * width + x] == 0.0 {
+                airway_bottom = y;
+            }
+        }
+        let pocket_end = (airway_bottom + 1 + fossa_depth).min(y_limit);
+        for y in airway_bottom..pocket_end {
+            mask[y * width + x] = 0.0;
+        }
+    }
+}
+
+/// Carves curved buccal cheek-pouch side cavities along the mid-to-anterior oral tract.
+#[allow(clippy::too_many_arguments)]
+fn carve_cheek_pouches(
+    mask: &mut [f32],
+    width: usize,
+    height: usize,
+    pml_margin: usize,
+    tract_start_x: usize,
+    lip_x: usize,
+    tract_span: usize,
+    scaled_depth: f32,
+) {
+    let pouch_start = tract_start_x + (tract_span * 54) / 100;
+    let pouch_end = (tract_start_x + (tract_span * 82) / 100)
+        .max(pouch_start + 2)
+        .min(lip_x.saturating_sub(2));
+    if pouch_end <= pouch_start {
+        return;
+    }
+
+    let max_cells = ((scaled_depth.clamp(0.0, 3.0) * (height as f32) * 0.12).round() as usize)
+        .clamp(1, (height / 5).max(1));
+    let y_min = pml_margin;
+    let y_max = height.saturating_sub(pml_margin);
+    let span_f = (pouch_end - pouch_start).max(1) as f32;
+
+    for x in pouch_start..pouch_end {
+        let u = ((x - pouch_start) as f32 + 0.5) / span_f;
+        let extra = ((PI * u).sin() * (max_cells as f32)).round() as usize;
+        if extra == 0 {
+            continue;
+        }
+        let mut airway_top = y_max;
+        let mut airway_bottom = y_min;
+        for y in y_min..y_max {
+            if mask[y * width + x] == 0.0 {
+                airway_top = airway_top.min(y);
+                airway_bottom = airway_bottom.max(y);
+            }
+        }
+        if airway_top > airway_bottom {
+            continue;
+        }
+        let top_start = airway_top.saturating_sub(extra).max(y_min);
+        for y in top_start..airway_top {
+            mask[y * width + x] = 0.0;
+        }
+        let bot_end = (airway_bottom + 1 + extra).min(y_max);
+        for y in (airway_bottom + 1)..bot_end {
+            mask[y * width + x] = 0.0;
+        }
+    }
+}
+
+/// Places solid upper and lower dental incisor baffles just behind the lips while keeping a
+/// central acoustic jet aperture around `center_y` unobstructed.
+#[allow(clippy::too_many_arguments)]
+fn place_dental_incisor_baffle(
+    mask: &mut [f32],
+    width: usize,
+    height: usize,
+    pml_margin: usize,
+    center_y: usize,
+    tract_start_x: usize,
+    lip_x: usize,
+    tract_span: usize,
+) {
+    let tooth_start = tract_start_x + (tract_span * 86) / 100;
+    let tooth_width = (tract_span / 26).clamp(2, 4);
+    let tooth_end = (tooth_start + tooth_width).min(lip_x.saturating_sub(2));
+    if tooth_end <= tooth_start {
+        return;
+    }
+
+    let y_min = pml_margin;
+    let y_max = height.saturating_sub(pml_margin);
+    let gap_half = 1_usize;
+
+    for x in tooth_start..tooth_end {
+        let mut airway_top = y_max;
+        let mut airway_bottom = y_min;
+        for y in y_min..y_max {
+            if mask[y * width + x] == 0.0 {
+                airway_top = airway_top.min(y);
+                airway_bottom = airway_bottom.max(y);
+            }
+        }
+        if airway_top >= airway_bottom {
+            continue;
+        }
+
+        let upper_limit = center_y.saturating_sub(gap_half);
+        if upper_limit > airway_top + 1 {
+            let tooth_len = (upper_limit - airway_top).div_ceil(2).max(1);
+            let upper_end = (airway_top + tooth_len).min(upper_limit);
+            for y in airway_top..upper_end {
+                mask[y * width + x] = 1.0;
+            }
+        }
+
+        let lower_limit = center_y.saturating_add(gap_half);
+        if airway_bottom > lower_limit + 1 {
+            let tooth_len = (airway_bottom - lower_limit).div_ceil(2).max(1);
+            let lower_start = airway_bottom
+                .saturating_add(1)
+                .saturating_sub(tooth_len)
+                .max(lower_limit + 1);
+            for y in lower_start..=airway_bottom {
+                mask[y * width + x] = 1.0;
+            }
+        }
+    }
+}
+
+/// Carves the open radiation field beyond `lip_x` with a smooth outer quadratic PML absorption ramp.
+fn carve_radiation_pml(
+    mask: &mut [f32],
+    width: usize,
+    height: usize,
+    lip_x: usize,
+    pml_margin: usize,
+) {
     for y in 0..height {
         for x in lip_x..width {
             let dist_right = (width - 1).saturating_sub(x);
@@ -242,8 +605,6 @@ pub fn build_sagittal_mask(
             }
         }
     }
-
-    mask
 }
 
 /// Samples a vocal-tract area profile (cm²) at segment offset `offset` out of `span`.
@@ -850,7 +1211,7 @@ pub mod backend {
             let params_buffer = create_buffer(
                 &device,
                 "fdtd_2d_params",
-                48,
+                64,
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             );
             queue.write_buffer(&params_buffer, 0, &config.to_uniform_bytes(0.0));
@@ -967,12 +1328,19 @@ pub mod backend {
             })
         }
 
-        /// Updates the uniform buffer with the latest glottal excitation sample.
+        /// Updates the uniform buffer with the latest primary glottal excitation sample.
         pub fn update_excitation(&self, glottis_excitation: f32) {
+            self.update_excitations(glottis_excitation, 0.0);
+        }
+
+        /// Updates the uniform buffer with both primary glottal and secondary syrinx excitation samples.
+        pub fn update_excitations(&self, glottis_excitation: f32, syrinx_excitation: f32) {
             self.queue.write_buffer(
                 &self.params_buffer,
                 0,
-                &self.config.to_uniform_bytes(glottis_excitation),
+                &self
+                    .config
+                    .to_uniform_bytes_dual(glottis_excitation, syrinx_excitation),
             );
         }
 
@@ -1000,24 +1368,63 @@ pub mod backend {
             }
         }
 
-        /// Runs `excitations.len()` 2D Yee FDTD time steps on the GPU and reads back the
-        /// `mic_out` acoustic pressure waveform.
+        /// Runs `excitations.len()` single-source 2D Yee FDTD time steps on the GPU and reads
+        /// back the `mic_out` acoustic pressure waveform.
+        ///
+        /// # Errors
+        /// Returns an error if GPU readback buffer mapping fails.
+        pub fn run_steps(&mut self, excitations: &[f32]) -> Result<Vec<f32>, String> {
+            self.run_steps_impl(excitations, None)
+        }
+
+        /// Runs `glottis_exc.len()` dual-source 2D Yee FDTD time steps on the GPU (driving both
+        /// the glottal source and the secondary avian syrinx / constriction source) and reads
+        /// back the `mic_out` acoustic pressure waveform.
+        ///
+        /// # Errors
+        /// Returns an error if `glottis_exc.len() != syrinx_exc.len()` or if GPU readback
+        /// buffer mapping fails.
+        pub fn run_steps_dual_source(
+            &mut self,
+            glottis_exc: &[f32],
+            syrinx_exc: &[f32],
+        ) -> Result<Vec<f32>, String> {
+            if glottis_exc.len() != syrinx_exc.len() {
+                return Err(format!(
+                    "glottis_exc length ({}) must match syrinx_exc length ({})",
+                    glottis_exc.len(),
+                    syrinx_exc.len()
+                ));
+            }
+            self.run_steps_impl(glottis_exc, Some(syrinx_exc))
+        }
+
+        /// Alias for [`Self::run_steps`], retained for backwards compatibility.
         ///
         /// # Errors
         /// Returns an error if GPU readback buffer mapping fails.
         pub fn synthesize_steps(&mut self, excitations: &[f32]) -> Result<Vec<f32>, String> {
-            if excitations.is_empty() {
+            self.run_steps(excitations)
+        }
+
+        fn run_steps_impl(
+            &mut self,
+            glottis_exc: &[f32],
+            syrinx_exc: Option<&[f32]>,
+        ) -> Result<Vec<f32>, String> {
+            if glottis_exc.is_empty() {
                 return Ok(Vec::new());
             }
 
-            let num_steps = excitations.len();
-            let params_stride = 48_u64;
+            let num_steps = glottis_exc.len();
+            let params_stride = 64_u64;
             let params_staging_bytes = (num_steps as u64) * params_stride;
             let readback_bytes = (num_steps as u64) * 4;
 
-            let mut packed_params = Vec::with_capacity(num_steps * 48);
-            for &exc in excitations {
-                packed_params.extend_from_slice(&self.config.to_uniform_bytes(exc));
+            let mut packed_params = Vec::with_capacity(num_steps * 64);
+            for (idx, &g_exc) in glottis_exc.iter().enumerate() {
+                let s_exc = syrinx_exc.map_or(0.0, |slice| slice[idx]);
+                packed_params.extend_from_slice(&self.config.to_uniform_bytes_dual(g_exc, s_exc));
             }
             let params_staging = create_buffer(
                 &self.device,
@@ -1091,6 +1498,9 @@ mod tests {
         assert!(FDTD_2D_WGSL.contains("mic_out"));
         assert!(FDTD_2D_WGSL.contains("c2_dt_over_dx"));
         assert!(FDTD_2D_WGSL.contains("dt_over_rho_dx"));
+        assert!(FDTD_2D_WGSL.contains("syrinx_x"));
+        assert!(FDTD_2D_WGSL.contains("syrinx_y"));
+        assert!(FDTD_2D_WGSL.contains("syrinx_excitation"));
     }
 
     #[test]
@@ -1144,10 +1554,179 @@ mod tests {
         let tract_cfg = GpuTractConfig::default();
         assert_eq!(tract_cfg.to_uniform_bytes().len(), 32);
 
-        let fdtd_cfg = GpuFdtd2dConfig::default();
-        assert_eq!(fdtd_cfg.to_uniform_bytes(0.5).len(), 48);
+        let fdtd_cfg = Fdtd2dConfig::default();
+        assert_eq!(fdtd_cfg.to_uniform_bytes(0.5).len(), 64);
+        assert_eq!(fdtd_cfg.to_uniform_bytes_dual(0.5, -0.25).len(), 64);
         assert!(fdtd_cfg.c2_dt_over_dx() > 0.0);
         assert!(fdtd_cfg.dt_over_rho_dx() > 0.0);
+        assert!(fdtd_cfg.cfl_number() <= 0.5);
+    }
+
+    #[test]
+    fn fdtd_2d_config_for_gas_enforces_cfl_and_physical_constants() {
+        let air = Fdtd2dConfig::for_gas(GasMedium::Air);
+        let helium = Fdtd2dConfig::for_gas(GasMedium::Helium);
+        let sf6 = Fdtd2dConfig::for_gas(GasMedium::Sf6);
+        let trimix = Fdtd2dConfig::for_gas(GasMedium::Trimix);
+        let alpine = Fdtd2dConfig::for_gas(GasMedium::ColdAlpine);
+
+        for cfg in [air, helium, sf6, trimix, alpine] {
+            let cfl = cfg.cfl_number();
+            assert!(
+                (cfl - 0.45).abs() < 1e-4,
+                "expected CFL ≈ 0.45 for {:?}, got {cfl}",
+                cfg.gas_sound_speed_cm_s
+            );
+            assert!(cfg.c2_dt_over_dx().is_finite() && cfg.c2_dt_over_dx() > 0.0);
+            assert!(cfg.dt_over_rho_dx().is_finite() && cfg.dt_over_rho_dx() > 0.0);
+        }
+
+        // Helium has much faster speed of sound (smaller CFL dt) and much lower density than SF6.
+        assert!((helium.gas_sound_speed_cm_s - 97_000.0).abs() < 1e-2);
+        assert!((sf6.gas_sound_speed_cm_s - 13_400.0).abs() < 1e-2);
+        assert!(helium.dt < air.dt && air.dt < sf6.dt);
+        assert!(
+            helium.dt_over_rho_dx() > air.dt_over_rho_dx()
+                && air.dt_over_rho_dx() > sf6.dt_over_rho_dx(),
+            "expected helium velocity response > air > SF6"
+        );
+    }
+
+    #[test]
+    fn anatomical_sagittal_mask_supports_teeth_cheeks_piriform_and_giant_scale() {
+        let cfg = Fdtd2dConfig::default();
+        let width = cfg.width as usize;
+        let height = cfg.height as usize;
+        let center_y = height / 2;
+        let areas = vec![2.4_f32; 44];
+
+        let base_opts = SagittalMaskOptions {
+            piriform_depth_cm: 0.0,
+            dental_incisor_baffle: false,
+            cheek_pouch_depth: 0.0,
+            giant_scale: 1.0,
+        };
+        let base = build_anatomical_sagittal_mask(&cfg, &areas, base_opts);
+        let with_piriform = build_anatomical_sagittal_mask(
+            &cfg,
+            &areas,
+            SagittalMaskOptions {
+                piriform_depth_cm: 2.2,
+                ..base_opts
+            },
+        );
+        let with_cheeks = build_anatomical_sagittal_mask(
+            &cfg,
+            &areas,
+            SagittalMaskOptions {
+                cheek_pouch_depth: 0.55,
+                ..base_opts
+            },
+        );
+        let with_teeth = build_anatomical_sagittal_mask(
+            &cfg,
+            &areas,
+            SagittalMaskOptions {
+                dental_incisor_baffle: true,
+                ..base_opts
+            },
+        );
+        let giant = build_anatomical_sagittal_mask(
+            &cfg,
+            &areas,
+            SagittalMaskOptions {
+                giant_scale: 1.65,
+                ..base_opts
+            },
+        );
+        let default_mask =
+            build_anatomical_sagittal_mask(&cfg, &areas, SagittalMaskOptions::default());
+
+        assert_eq!(default_mask.len(), width * height);
+        assert!(default_mask.iter().all(|&v| v.is_finite() && (0.0..=1.0).contains(&v)));
+
+        // Acoustic centerline remains strictly open air through the dental baffle and lips.
+        for x in (cfg.glottis_x as usize)..=(cfg.lip_x as usize) {
+            assert_eq!(
+                default_mask[center_y * width + x],
+                0.0,
+                "expected unobstructed centerline at x={x}"
+            );
+        }
+
+        let count_air = |m: &[f32]| m.iter().filter(|&&v| v == 0.0).count();
+        assert!(count_air(&with_piriform) > count_air(&base));
+        assert!(count_air(&with_cheeks) > count_air(&base));
+        assert!(count_air(&giant) > count_air(&base));
+        // Dental incisor baffle protrudes solid enamel obstacles into the anterior airway.
+        assert!(
+            count_air(&with_teeth) < count_air(&base),
+            "expected dental incisor baffle to add solid diffraction cells ({} vs {})",
+            count_air(&with_teeth),
+            count_air(&base)
+        );
+    }
+
+    #[cfg(feature = "wgpu-backend")]
+    #[test]
+    fn gpu_fdtd_2d_dual_source_and_gas_medium_execute_cleanly() {
+        let mut cfg = Fdtd2dConfig::for_gas(GasMedium::Helium);
+        cfg.width = 64;
+        cfg.height = 32;
+        cfg.dx = 0.004;
+        cfg.glottis_x = 5;
+        cfg.glottis_y = 16;
+        cfg.syrinx_x = 7;
+        cfg.syrinx_y = 17;
+        cfg.lip_x = 46;
+        cfg.lip_y = 16;
+        cfg = cfg.with_gas(GasMedium::Helium);
+
+        let areas = vec![2.4_f32; 44];
+        let mask = build_anatomical_sagittal_mask(&cfg, &areas, SagittalMaskOptions::default());
+
+        let Ok(mut engine_single) = backend::GpuFdtd2dEngine::new_headless(cfg, &mask) else {
+            return;
+        };
+        let Ok(mut engine_dual) = backend::GpuFdtd2dEngine::new_headless(cfg, &mask) else {
+            return;
+        };
+
+        let steps = 240_usize;
+        let mut glottis_exc = vec![0.0_f32; steps];
+        let mut syrinx_exc = vec![0.0_f32; steps];
+        glottis_exc[0] = 1.0;
+        syrinx_exc[2] = 0.75;
+
+        let out_single = engine_single
+            .run_steps(&glottis_exc)
+            .expect("single-source GPU 2D FDTD should succeed");
+        let out_dual = engine_dual
+            .run_steps_dual_source(&glottis_exc, &syrinx_exc)
+            .expect("dual-source GPU 2D FDTD should succeed");
+
+        assert_eq!(out_single.len(), steps);
+        assert_eq!(out_dual.len(), steps);
+        assert!(out_single.iter().all(|v| v.is_finite()));
+        assert!(out_dual.iter().all(|v| v.is_finite()));
+
+        let single_energy: f32 = out_single.iter().map(|&v| v * v).sum();
+        let max_diff = out_single
+            .iter()
+            .zip(&out_dual)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            single_energy > 1e-8,
+            "expected radiated acoustic energy at lip mic, got {single_energy}"
+        );
+        assert!(
+            max_diff > 1e-5,
+            "expected dual-source syrinx excitation to alter radiated pressure, max_diff={max_diff}"
+        );
+
+        // Verify length mismatch returns an error cleanly.
+        assert!(engine_dual.run_steps_dual_source(&glottis_exc, &[0.0; 4]).is_err());
     }
 
     #[cfg(feature = "wgpu-backend")]

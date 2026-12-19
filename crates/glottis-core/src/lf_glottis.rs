@@ -1,10 +1,16 @@
-//! Fant's (1995/1997) `Rd`-parameterized Liljencrants–Fant (LF) glottal source model.
+//! Fant's (1995/1997) `Rd`-parameterized Liljencrants–Fant (LF) glottal source model
+//! with two-way inertive source–tract coupling, multi-effort wavetable crossfading,
+//! left/right asymmetry bifurcations, emotional tremor, singing vibrato, vocal fatigue,
+//! gas-density aerodynamics, and dual-source avian syrinx synthesis.
 
 use std::f32::consts::{PI, TAU};
 
 use crate::glottis::{GlottalControl, GlottalOutput};
 use crate::profile::{Anatomy, SpeakingHabits};
 use crate::rng::{PinkNoise, Rng};
+
+/// Reference warm humid air density (g/cm³) for gas-density aerodynamic flow scaling.
+const RHO_AIR: f32 = 0.001_14;
 
 /// Precomputed exact analytical Fant LF glottal-cycle coefficients cached per pitch period.
 ///
@@ -183,21 +189,100 @@ impl Default for GlottalWavetable {
     }
 }
 
+/// Multi-effort bank of inverse-filtered single-cycle glottal wavetables (`soft`, `modal`,
+/// `pressed`) crossfaded smoothly by dynamic vocal effort and lung pressure.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct GlottalWavetableBank {
+    /// Soft / breathy phonation glottal pulse (`effort ≈ 0.0`).
+    pub soft: GlottalWavetable,
+    /// Conversational modal glottal pulse (`effort ≈ 0.5`).
+    pub modal: GlottalWavetable,
+    /// Pressed / shouted glottal pulse (`effort ≈ 1.0`).
+    pub pressed: GlottalWavetable,
+}
+
+impl GlottalWavetableBank {
+    /// Smoothly crossfades `soft`, `modal`, and `pressed` glottal pulses for `effort` in
+    /// `[0.0, 1.0]` at normalized glottal `phase` in `[0.0, 1.0)`.
+    ///
+    /// Returns `Some((pulse_sample, effective_blend))` when at least one active table contributes
+    /// positive blend weight, or `None` if all contributing tables have zero blend.
+    #[must_use]
+    pub fn blend_for_effort(&self, effort: f32, phase: f32) -> Option<(f32, f32)> {
+        let e = if effort.is_finite() {
+            effort.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+
+        let (low_tab, high_tab, frac) = if e <= 0.5 {
+            (&self.soft, &self.modal, e * 2.0)
+        } else {
+            (&self.modal, &self.pressed, (e - 0.5) * 2.0)
+        };
+
+        let low_blend = if low_tab.blend.is_finite() {
+            low_tab.blend.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let high_blend = if high_tab.blend.is_finite() {
+            high_tab.blend.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let w_low = (1.0 - frac) * low_blend;
+        let w_high = frac * high_blend;
+        let total_blend = (w_low + w_high).clamp(0.0, 1.0);
+        if total_blend <= 1e-6 {
+            return None;
+        }
+
+        let s_low = sample_wavetable(&low_tab.samples, phase);
+        let s_high = sample_wavetable(&high_tab.samples, phase);
+        let blended = ((s_low * w_low + s_high * w_high) / total_blend).clamp(0.0, 1.0);
+        Some((blended, total_blend))
+    }
+
+    /// Sanitizes blend weights in-place, returning `true` if any table has positive blend.
+    fn sanitize(&mut self) -> bool {
+        for tab in [&mut self.soft, &mut self.modal, &mut self.pressed] {
+            tab.blend = if tab.blend.is_finite() {
+                tab.blend.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+        }
+        self.soft.blend > 0.0 || self.modal.blend > 0.0 || self.pressed.blend > 0.0
+    }
+}
+
 /// Parametric LF glottal pulse generator with exact phase accumulation and biological modulation.
 #[derive(Debug, Clone)]
 pub struct LfGlottis {
     /// Instantaneous glottal cycle phase in `[0.0, 1.0)`.
     phase: f32,
+    /// Secondary avian syrinx phase accumulator in `[0.0, 1.0)`.
+    syrinx_phase: f32,
     /// Low-frequency sub-harmonic phase for phrase-final vocal fry.
     fry_phase: f32,
+    /// Emotional laryngeal micro-tremor phase (`4–8 Hz`).
+    tremor_phase: f32,
+    /// Singing cricothyroid vibrato phase (`5.5 Hz`).
+    vibrato_phase: f32,
     /// Smoothed voicing gain (`0.0` = abducted/unvoiced, `1.0` = modal voicing).
     smooth_voicing: f32,
+    /// Dynamic vocal-fold fatigue accumulator (`0.0` = fresh, `1.0` = fatigued).
+    fatigue_level: f32,
     /// Pink ($1/f$) noise filter for biological fundamental-frequency jitter.
     jitter_noise: PinkNoise,
     /// Pink ($1/f$) noise filter for biological amplitude shimmer.
     shimmer_noise: PinkNoise,
     /// Pink ($1/f$) noise filter for low-frequency cycle-level gravel perturbation.
     gravel_noise: PinkNoise,
+    /// Pink ($1/f$) noise filter gently drifting emotional tremor rate across `4–8 Hz`.
+    tremor_noise: PinkNoise,
     /// One-pole low-pass filter smoothing glottal aspiration (warm breath, no ultrasonic static).
     asp_lpf: f32,
     /// One-pole low-pass filter (~1.4 kHz) for false-fold ventricular rasp noise.
@@ -208,19 +293,23 @@ pub struct LfGlottis {
     lf_coeffs: LfCycleCoeffs,
     /// Completed glottal cycle counter driving sub-harmonic diplophonia.
     cycle_index: u64,
-    /// Per-cycle amplitude multiplier from diplophonia and chaotic gravel.
+    /// Per-cycle amplitude multiplier from diplophonia, asymmetry, and chaotic gravel.
     cycle_amp_mod: f32,
-    /// Per-cycle additive `Rd` offset from diplophonia and chaotic gravel.
+    /// Per-cycle additive `Rd` offset from diplophonia, asymmetry, and chaotic gravel.
     cycle_rd_mod: f32,
-    /// Per-cycle `F0` multiplier from diplophonia and chaotic gravel.
+    /// Per-cycle `F0` multiplier from diplophonia, asymmetry, and chaotic gravel.
     cycle_f0_mod: f32,
     /// Per-cycle closing-skew offset modulating glottal closure sharpness.
     cycle_skew_mod: f32,
     /// Deterministic logistic-map chaos state (`r = 3.82`) updated once per glottal cycle.
     chaos_state: f32,
-    /// Optional real inverse-filtered glottal pulse wavetable blended with the LF pulse.
+    /// Dedicated bifurcation chaos state driven by left/right vocal-fold `anatomy.asymmetry`.
+    asym_chaos_state: f32,
+    /// Optional single inverse-filtered glottal pulse wavetable blended with the LF pulse.
     /// Boxed to keep `LfGlottis` compact when no wavetable is attached.
     wavetable: Option<Box<GlottalWavetable>>,
+    /// Optional multi-effort wavetable bank (`soft`/`modal`/`pressed`) crossfaded by vocal effort.
+    wavetable_bank: Option<Box<GlottalWavetableBank>>,
 }
 
 impl Default for LfGlottis {
@@ -235,11 +324,16 @@ impl LfGlottis {
     pub const fn new() -> Self {
         Self {
             phase: 0.0,
+            syrinx_phase: 0.0,
             fry_phase: 0.0,
+            tremor_phase: 0.0,
+            vibrato_phase: 0.0,
             smooth_voicing: 0.0,
+            fatigue_level: 0.0,
             jitter_noise: PinkNoise::new(),
             shimmer_noise: PinkNoise::new(),
             gravel_noise: PinkNoise::new(),
+            tremor_noise: PinkNoise::new(),
             asp_lpf: 0.0,
             rumble_lpf: 0.0,
             rumble_hpf: 0.0,
@@ -250,12 +344,21 @@ impl LfGlottis {
             cycle_f0_mod: 1.0,
             cycle_skew_mod: 0.0,
             chaos_state: 0.37,
+            asym_chaos_state: 0.41,
             wavetable: None,
+            wavetable_bank: None,
         }
+    }
+
+    /// Returns the current accumulated vocal-fold fatigue level in `[0.0, 1.0]`.
+    #[must_use]
+    pub const fn fatigue_level(&self) -> f32 {
+        self.fatigue_level
     }
 
     /// Sets the optional inverse-filtered glottal pulse wavetable (clamping `blend` to `[0.0, 1.0]`).
     pub fn set_wavetable(&mut self, mut table: GlottalWavetable) {
+        self.wavetable_bank = None;
         if table.blend <= 0.0 || !table.blend.is_finite() {
             self.wavetable = None;
             return;
@@ -264,13 +367,49 @@ impl LfGlottis {
         self.wavetable = Some(Box::new(table));
     }
 
-    /// Updates cycle-level diplophonia (`F0/2`, `F0/3`) and chaotic gravel modulation on phase wrap.
-    fn update_cycle_modulation(&mut self, habits: &SpeakingHabits, rng: &mut Rng) {
-        self.cycle_index = self.cycle_index.wrapping_add(1);
-        let gravel = habits.gravel.clamp(0.0, 1.0);
-        let sub = habits.subharmonic.clamp(0.0, 1.0);
+    /// Sets a multi-effort [`GlottalWavetableBank`] crossfaded dynamically by vocal effort and
+    /// subglottal pressure.
+    pub fn set_wavetable_bank(&mut self, mut bank: GlottalWavetableBank) {
+        if !bank.sanitize() {
+            self.wavetable_bank = None;
+            return;
+        }
+        self.wavetable = None;
+        self.wavetable_bank = Some(Box::new(bank));
+    }
 
-        if gravel <= 1e-6 && sub <= 1e-6 {
+    /// Updates dynamic mucosal fatigue under sustained loud phonation and recovers during silence.
+    fn update_fatigue(&mut self, lung_pressure_pa: f32, habits: &SpeakingHabits, dt: f32) {
+        let fatigue_rate = habits.fatigue_rate.clamp(0.0, 1.0);
+        let effort = habits.vocal_effort.clamp(0.0, 1.0);
+        let loud_drive = ((lung_pressure_pa - 600.0).max(0.0) / 800.0).clamp(0.0, 2.0)
+            * self.smooth_voicing
+            * (0.5 + 0.8 * effort);
+
+        if fatigue_rate > 0.0 && loud_drive > 0.05 {
+            let growth = 0.10 * fatigue_rate * loud_drive * (1.0 - self.fatigue_level) * dt;
+            self.fatigue_level = (self.fatigue_level + growth).clamp(0.0, 1.0);
+        } else if loud_drive <= 0.05 {
+            self.fatigue_level = (self.fatigue_level - 0.015 * dt).max(0.0);
+        }
+    }
+
+    /// Updates cycle-level diplophonia (`F0/2`, `F0/3`), left/right vocal-fold asymmetry
+    /// bifurcations, ventricular collision occlusion, and chaotic gravel modulation on phase wrap.
+    fn update_cycle_modulation(
+        &mut self,
+        anatomy: &Anatomy,
+        habits: &SpeakingHabits,
+        eff_gravel: f32,
+        vent_engage: f32,
+        rng: &mut Rng,
+    ) {
+        self.cycle_index = self.cycle_index.wrapping_add(1);
+        let gravel = eff_gravel.clamp(0.0, 1.0);
+        let sub = habits.subharmonic.clamp(0.0, 1.0);
+        let asym = anatomy.asymmetry.clamp(0.0, 0.5);
+
+        if gravel <= 1e-6 && sub <= 1e-6 && asym <= 1e-6 && vent_engage <= 1e-6 {
             self.cycle_amp_mod = 1.0;
             self.cycle_rd_mod = 0.0;
             self.cycle_f0_mod = 1.0;
@@ -297,16 +436,72 @@ impl LfGlottis {
         let pink = self.gravel_noise.next_sample(rng).clamp(-1.0, 1.0);
         let rough = 0.55 * chaos + 0.45 * pink;
 
-        // Keep pitch wobble subtle (avoids robotic FM warble) while giving authentic pulse
-        // amplitude and glottal closure-sharpness (`Rd`) irregularity for gritty voices.
-        self.cycle_amp_mod =
-            (1.0 + sub * 0.14 * sub_signal + gravel * 0.13 * rough).clamp(0.76, 1.24);
+        // Left/right vocal-fold asymmetry drives Feigenbaum period-doubling & voice-crack chaos.
+        let (asym_amp, asym_f0, asym_rd, asym_skew) = if asym > 1e-6 {
+            let asym_norm = asym * 2.0; // 0..1
+            let bif_r = (3.48 + 0.49 * asym_norm).clamp(3.48, 3.97);
+            self.asym_chaos_state =
+                (bif_r * self.asym_chaos_state * (1.0 - self.asym_chaos_state)).clamp(0.02, 0.98);
+            let bif = ((self.asym_chaos_state - 0.58) * 2.0).clamp(-1.0, 1.0);
+            // Brief voice-crack bifurcation spikes at higher asymmetry (> 0.20).
+            let crack = if asym > 0.20 && self.asym_chaos_state > 0.87 {
+                ((asym - 0.20) / 0.30).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (
+                asym_norm * (0.14 * sub2 + 0.14 * bif) - crack * 0.16,
+                asym_norm * (0.025 * sub2 + 0.040 * bif) + crack * 0.065,
+                asym_norm * (0.16 * bif - 0.08 * sub2) + crack * 0.24,
+                asym_norm * 0.06 * bif,
+            )
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
+
+        // Coupled ventricular false-fold partial occlusion reinforces period-2 subharmonic grit.
+        let vent_occlude = if vent_engage > 1e-4 {
+            let alt = if self.cycle_index.is_multiple_of(2) {
+                -0.11
+            } else {
+                0.05
+            };
+            vent_engage * alt
+        } else {
+            0.0
+        };
+
+        self.cycle_amp_mod = (1.0
+            + sub * 0.14 * sub_signal
+            + gravel * 0.13 * rough
+            + asym_amp
+            + vent_occlude)
+            .clamp(0.62, 1.32);
         self.cycle_f0_mod =
-            (1.0 + sub * 0.016 * sub_signal + gravel * 0.014 * rough).clamp(0.96, 1.04);
+            (1.0 + sub * 0.016 * sub_signal + gravel * 0.014 * rough + asym_f0).clamp(0.88, 1.14);
         self.cycle_rd_mod =
-            (sub * 0.11 * (-sub_signal) + gravel * 0.18 * rough).clamp(-0.28, 0.34);
+            (sub * 0.11 * (-sub_signal) + gravel * 0.18 * rough + asym_rd).clamp(-0.35, 0.55);
         self.cycle_skew_mod =
-            (sub * 0.05 * sub_signal + gravel * 0.07 * rough).clamp(-0.12, 0.12);
+            (sub * 0.05 * sub_signal + gravel * 0.07 * rough + asym_skew).clamp(-0.14, 0.14);
+    }
+
+    /// Evaluates the primary glottal pulse (exact LF blended with wavetable bank or single table)
+    /// at the inertively skewed phase `phase_eff`.
+    fn eval_primary_pulse(&self, phase_eff: f32, dynamic_effort: f32) -> f32 {
+        let lf_pulse = self.lf_coeffs.eval(phase_eff);
+        if let Some(bank) = self.wavetable_bank.as_deref()
+            && let Some((wt, blend)) = bank.blend_for_effort(dynamic_effort, phase_eff)
+        {
+            return (lf_pulse * (1.0 - blend) + wt * blend).clamp(0.0, 1.0);
+        }
+        match self.wavetable.as_deref() {
+            Some(table) if table.blend > 0.0 => {
+                let blend = table.blend.clamp(0.0, 1.0);
+                let wt = sample_wavetable(&table.samples, phase_eff);
+                (lf_pulse * (1.0 - blend) + wt * blend).clamp(0.0, 1.0)
+            }
+            _ => lf_pulse,
+        }
     }
 
     /// Advances the LF glottal source by one sample (`dt = 1 / sample_rate`).
@@ -325,7 +520,19 @@ impl LfGlottis {
             lung_pressure_pa,
             voicing,
             phrase_end_factor,
+            supraglottal_pressure_pa,
         } = control;
+
+        // Smooth voicing envelope (~2 ms time constant) so transitions never click.
+        let voice_alpha = if dt > 0.0 {
+            (dt / (0.002 + dt)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.smooth_voicing += (voicing.clamp(0.0, 1.0) - self.smooth_voicing) * voice_alpha;
+
+        // Dynamic vocal-fold fatigue accumulator.
+        self.update_fatigue(lung_pressure_pa, habits, dt);
 
         // Biological 1/f micro-jitter (F0) and shimmer (amplitude).
         let jitter =
@@ -344,63 +551,149 @@ impl LfGlottis {
             (1.0, 1.0)
         };
 
-        let effective_f0 =
-            (target_f0_hz * jitter * fry_f0_mod * self.cycle_f0_mod).clamp(45.0, 600.0);
+        // 4–8 Hz emotional laryngeal micro-tremor (frequency gently drifts with 1/f noise).
+        let tremor = habits.tremor_amount.clamp(0.0, 1.0);
+        let (tremor_f0_mod, tremor_amp_mod) = if tremor > 1e-4 {
+            let drift = self.tremor_noise.next_sample(rng).clamp(-1.0, 1.0);
+            let tremor_hz = (5.8 + 1.8 * drift).clamp(4.0, 8.0);
+            self.tremor_phase = (self.tremor_phase + tremor_hz * dt).fract();
+            let wave = (self.tremor_phase * TAU).sin();
+            let f0_mod = 2.0_f32.powf((tremor * 0.65 * wave) / 12.0);
+            let amp_mod = (1.0 + tremor * 0.18 * wave).clamp(0.75, 1.25);
+            (f0_mod, amp_mod)
+        } else {
+            (1.0, 1.0)
+        };
 
-        // Smooth voicing envelope (~2 ms time constant) so transitions never click.
-        let voice_alpha = if dt > 0.0 {
-            (dt / (0.002 + dt)).clamp(0.0, 1.0)
+        // 5.5 Hz singing cricothyroid vibrato (`habits.vibrato_depth` in semitones).
+        let vib_depth = habits.vibrato_depth.clamp(0.0, 2.5);
+        let (vib_f0_mod, vib_amp_mod) = if vib_depth > 1e-4 {
+            self.vibrato_phase = (self.vibrato_phase + 5.5 * dt).fract();
+            let wave = (self.vibrato_phase * TAU).sin();
+            let f0_mod = 2.0_f32.powf((vib_depth * wave) / 12.0);
+            let amp_mod = (1.0 + (vib_depth * 0.06).min(0.12) * wave).clamp(0.85, 1.15);
+            (f0_mod, amp_mod)
+        } else {
+            (1.0, 1.0)
+        };
+
+        let effective_f0 = (target_f0_hz
+            * jitter
+            * fry_f0_mod
+            * self.cycle_f0_mod
+            * tremor_f0_mod
+            * vib_f0_mod)
+            .clamp(45.0, 600.0);
+
+        // Effective fatigue-augmented Rd, breathiness, gravel, and ventricular false-fold engagement.
+        let eff_gravel = (habits.gravel + self.fatigue_level * 0.25).clamp(0.0, 1.0);
+        let effort = habits.vocal_effort.clamp(0.0, 1.0);
+        let vent_engage = (((eff_gravel - 0.15).max(0.0) / 0.85)
+            .max((effort - 0.70).max(0.0) / 0.30))
+        .clamp(0.0, 1.0);
+        let rd = (habits.glottal_rd + self.cycle_rd_mod + self.fatigue_level * 0.45).clamp(0.3, 2.7);
+        self.lf_coeffs.update(rd, self.cycle_skew_mod);
+
+        // Two-way inertive source–tract coupling:
+        // Positive supraglottal back-pressure impedes early opening and skews/sharpens closing
+        // via a strictly monotonic C∞ diffeomorphism `phi_eff = phi - beta * phi * (1 - phi)`.
+        let pressure_pos = lung_pressure_pa.max(0.0);
+        let p_supra = if supraglottal_pressure_pa.is_finite() {
+            supraglottal_pressure_pa.clamp(-1_200.0, 1_200.0)
         } else {
             0.0
         };
-        self.smooth_voicing += (voicing.clamp(0.0, 1.0) - self.smooth_voicing) * voice_alpha;
+        let supra_ratio = (p_supra / pressure_pos.max(400.0)).clamp(-0.65, 0.65);
+        let inertive_beta = (supra_ratio * 0.35).clamp(-0.35, 0.35);
 
-        // Evaluate exact C¹-continuous Fant LF volume-velocity pulse U_g(phase), optionally blended
-        // with an inverse-filtered real glottal wavetable.
-        let rd = (habits.glottal_rd + self.cycle_rd_mod).clamp(0.3, 2.7);
-        self.lf_coeffs.update(rd, self.cycle_skew_mod);
-        let lf_pulse = self.lf_coeffs.eval(self.phase);
-        let pulse = match self.wavetable.as_deref() {
-            Some(table) if table.blend > 0.0 => {
-                let blend = table.blend.clamp(0.0, 1.0);
-                let wt = sample_wavetable(&table.samples, self.phase);
-                (lf_pulse * (1.0 - blend) + wt * blend).clamp(0.0, 1.0)
-            }
-            _ => lf_pulse,
+        let phase_now = self.phase;
+        let phase_eff = (phase_now - inertive_beta * phase_now * (1.0 - phase_now)).clamp(0.0, 1.0);
+
+        // Dynamic effort combining habitual effort and instantaneous lung pressure for wavetable bank.
+        let pressure_effort = ((pressure_pos - 350.0) / 1_100.0).clamp(0.0, 1.0);
+        let dynamic_effort = (0.65 * effort + 0.35 * pressure_effort).clamp(0.0, 1.0);
+        let pulse = self.eval_primary_pulse(phase_eff, dynamic_effort);
+
+        // Dual-source avian syrinx: secondary phase accumulator at `effective_f0 * syrinx_ratio`.
+        let syrinx_active = anatomy.syrinx_ratio.is_finite() && anatomy.syrinx_ratio > 0.05;
+        let syrinx_pulse = if syrinx_active {
+            let sp = self.syrinx_phase;
+            let sp_eff = (sp - inertive_beta * sp * (1.0 - sp)).clamp(0.0, 1.0);
+            self.lf_coeffs.eval(sp_eff)
+        } else {
+            0.0
         };
 
         // Advance exact phase accumulators after evaluating at current phase.
-        let phase_now = self.phase;
         self.phase += effective_f0 * dt;
         if self.phase >= 1.0 {
             self.phase -= self.phase.floor();
-            self.update_cycle_modulation(habits, rng);
+            self.update_cycle_modulation(anatomy, habits, eff_gravel, vent_engage, rng);
+        }
+        if syrinx_active {
+            let syrinx_f0 = (effective_f0 * anatomy.syrinx_ratio.clamp(0.05, 4.0)).clamp(35.0, 1_600.0);
+            self.syrinx_phase = (self.syrinx_phase + syrinx_f0 * dt).fract();
+        } else {
+            self.syrinx_phase = 0.0;
         }
         self.fry_phase = (self.fry_phase + (target_f0_hz.max(0.0) * 0.5) * dt).fract();
 
-        // Scale glottal volume velocity realistically (0..550 cm³/s) proportional to sqrt(P_lung).
-        let pressure_pos = lung_pressure_pa.max(0.0);
-        let pressure_norm = (pressure_pos / 1000.0).sqrt();
-        let peak_flow =
-            (420.0 * pressure_norm * shimmer * fry_amp_mod * self.cycle_amp_mod).clamp(0.0, 550.0);
+        // Gas-density aerodynamic flow scaling (`1.0` for warm air; higher in helium, lower in SF₆).
+        let rho = if anatomy.gas_density_g_cm3.is_finite() {
+            anatomy.gas_density_g_cm3.clamp(0.000_05, 0.02)
+        } else {
+            RHO_AIR
+        };
+        let gas_flow_scale = (RHO_AIR / rho).sqrt().clamp(0.45, 2.2);
+        let aero_flow_factor = 0.75 + 0.25 * gas_flow_scale;
+        let aero_asp_factor = 0.70 + 0.30 * gas_flow_scale;
 
-        let voiced_flow = pulse * peak_flow * self.smooth_voicing;
-        let unvoiced_flow = (1.0 - self.smooth_voicing) * 320.0 * pressure_norm;
+        // Effective transglottal pressure modulated by supraglottal back-pressure / rarefaction.
+        let effective_delta_p =
+            (pressure_pos - p_supra * 0.45).clamp(pressure_pos * 0.25, pressure_pos * 1.45);
+        let pressure_norm = (effective_delta_p / 1_000.0).sqrt();
+        let peak_flow = (420.0
+            * pressure_norm
+            * aero_flow_factor
+            * shimmer
+            * fry_amp_mod
+            * self.cycle_amp_mod
+            * tremor_amp_mod
+            * vib_amp_mod)
+            .clamp(0.0, 550.0);
+
+        let primary_voiced_flow = pulse * peak_flow * self.smooth_voicing;
+        let voiced_flow = if syrinx_active {
+            let syrinx_voiced_flow = syrinx_pulse * peak_flow * self.smooth_voicing;
+            0.62 * primary_voiced_flow + 0.38 * syrinx_voiced_flow
+        } else {
+            primary_voiced_flow
+        };
+        let unvoiced_flow =
+            (1.0 - self.smooth_voicing) * 320.0 * pressure_norm * aero_flow_factor;
         let volume_velocity_cm3_s = (voiced_flow + unvoiced_flow).clamp(0.0, 550.0);
+
+        // Presbyphonic age-related bowing (> 55 y) adds subtle posterior chink & breathiness.
+        let elder_bow = ((anatomy.age_years - 55.0).max(0.0) / 40.0).clamp(0.0, 1.0);
 
         // Pitch-synchronous aspiration during voicing + open-glottis aspiration when abducted.
         let rd_breath_boost = ((rd - 1.0).max(0.0) / 1.7) * 0.14;
-        let chink_boost = (anatomy.glottal_rest_area_cm2 / 0.05).clamp(0.0, 1.0) * 0.04;
-        let voiced_asp_gain = (habits.breathiness + rd_breath_boost + chink_boost)
+        let chink_boost = ((anatomy.glottal_rest_area_cm2 + elder_bow * 0.008) / 0.05)
+            .clamp(0.0, 1.0)
+            * 0.04;
+        let eff_breathiness = habits.breathiness + self.fatigue_level * 0.12;
+        let voiced_asp_gain = (eff_breathiness + rd_breath_boost + chink_boost)
             * (0.25 + 0.75 * pulse)
             * pressure_norm
+            * aero_asp_factor
             * self.smooth_voicing
             * 0.13;
-        let unvoiced_asp_gain = 0.85 * pressure_norm * (1.0 - self.smooth_voicing);
+        let unvoiced_asp_gain =
+            0.28 * pressure_norm * aero_asp_factor * (1.0 - self.smooth_voicing);
         let raw_asp = rng.next_bipolar() * (voiced_asp_gain + unvoiced_asp_gain);
         // Open aspiration bandwidth during unvoiced whispers (4.2 kHz) so F2/F3 remain readable,
         // while keeping voiced breath warm (2.0 kHz).
-        let asp_cutoff_hz = 2000.0 + (1.0 - self.smooth_voicing) * 2200.0;
+        let asp_cutoff_hz = 2_000.0 + (1.0 - self.smooth_voicing) * 2_200.0;
         let asp_alpha = if dt > 0.0 {
             let rc = 1.0 / (TAU * asp_cutoff_hz);
             (dt / (rc + dt)).clamp(0.0, 1.0)
@@ -411,23 +704,24 @@ impl LfGlottis {
         let aspiration = self.asp_lpf;
 
         // Band-shaped (320–1400 Hz) epilaryngeal / false-fold friction noise peaking near the
-        // high-velocity closing phase, injected into the vocal tract so vowel formants color it.
-        let gravel = habits.gravel.clamp(0.0, 1.0);
-        let closing_focus = if phase_now >= self.lf_coeffs.tp && phase_now <= self.lf_coeffs.te + 0.08
+        // high-velocity closing phase, enhanced when ventricular false folds engage.
+        let closing_focus = if phase_eff >= self.lf_coeffs.tp && phase_eff <= self.lf_coeffs.te + 0.08
         {
             1.0_f32
         } else {
             0.35_f32
         };
+        let rasp_drive = (eff_gravel + vent_engage * 0.35).clamp(0.0, 1.35);
         let raw_rumble = rng.next_bipolar()
-            * gravel
+            * rasp_drive
             * (0.25 + 0.75 * pulse)
             * closing_focus
             * self.smooth_voicing
             * pressure_norm
+            * aero_asp_factor
             * 0.11;
         let lowpass_alpha = if dt > 0.0 {
-            let rc = 1.0 / (TAU * 1400.0);
+            let rc = 1.0 / (TAU * 1_400.0);
             (dt / (rc + dt)).clamp(0.0, 1.0)
         } else {
             1.0
@@ -446,8 +740,11 @@ impl LfGlottis {
         let excitation = (voiced_flow_norm * 1.5 + aspiration + throat_rasp).clamp(-2.5, 2.5);
 
         let abduction_area = (1.0 - self.smooth_voicing) * 0.28;
-        let glottal_area_cm2 =
-            anatomy.glottal_rest_area_cm2 + abduction_area + pulse * self.smooth_voicing * 0.18;
+        let glottal_area_cm2 = anatomy.glottal_rest_area_cm2
+            + elder_bow * 0.008
+            + self.fatigue_level * 0.012
+            + abduction_area
+            + pulse * self.smooth_voicing * 0.18;
 
         GlottalOutput {
             excitation,
@@ -512,6 +809,7 @@ mod tests {
                     lung_pressure_pa: 900.0,
                     voicing: 1.0,
                     phrase_end_factor: 0.0,
+                    supraglottal_pressure_pa: 0.0,
                 },
                 &profile.anatomy,
                 &profile.habits,
@@ -547,6 +845,19 @@ mod tests {
         let closed_frac = (near_zero as f32) / (flows.len() as f32);
 
         (measured_f0, closed_frac)
+    }
+
+    fn dft_magnitude(signal: &[f32], freq_hz: f32, sample_rate_hz: f32) -> f32 {
+        let mut re = 0.0_f64;
+        let mut im = 0.0_f64;
+        let omega = f64::from(TAU) * f64::from(freq_hz) / f64::from(sample_rate_hz);
+        for (n, &s) in signal.iter().enumerate() {
+            let angle = omega * (n as f64);
+            let (sin_a, cos_a) = angle.sin_cos();
+            re += f64::from(s) * cos_a;
+            im -= f64::from(s) * sin_a;
+        }
+        ((re * re + im * im).sqrt() / (signal.len().max(1) as f64)) as f32
     }
 
     #[test]
@@ -589,6 +900,7 @@ mod tests {
                     lung_pressure_pa: 800.0,
                     voicing: 0.0,
                     phrase_end_factor: 0.0,
+                    supraglottal_pressure_pa: 0.0,
                 },
                 &profile.anatomy,
                 &profile.habits,
@@ -621,6 +933,7 @@ mod tests {
                     lung_pressure_pa: 950.0,
                     voicing: 1.0,
                     phrase_end_factor: 0.0,
+                    supraglottal_pressure_pa: 0.0,
                 },
                 &profile.anatomy,
                 &profile.habits,
@@ -663,9 +976,10 @@ mod tests {
         let dt = 1.0 / 44_100.0;
         let ctrl = GlottalControl {
             target_f0_hz: 120.0,
-            lung_pressure_pa: 1000.0,
+            lung_pressure_pa: 1_000.0,
             voicing: 1.0,
             phrase_end_factor: 0.0,
+            supraglottal_pressure_pa: 0.0,
         };
         let mut max_diff = 0.0_f32;
         for _ in 0..2_000 {
@@ -709,5 +1023,348 @@ mod tests {
                 "Rd={rd}: C1 slope mismatch across te: left={slope_left:.2}, right={slope_right:.2}"
             );
         }
+    }
+
+    #[test]
+    fn wavetable_bank_crossfades_smoothly_across_effort() {
+        let bank = GlottalWavetableBank {
+            soft: GlottalWavetable {
+                samples: [0.2; 128],
+                blend: 1.0,
+            },
+            modal: GlottalWavetable {
+                samples: [0.5; 128],
+                blend: 1.0,
+            },
+            pressed: GlottalWavetable {
+                samples: [0.9; 128],
+                blend: 1.0,
+            },
+        };
+
+        let (v_soft, b_soft) = bank.blend_for_effort(0.0, 0.25).expect("soft blend");
+        let (v_mid, b_mid) = bank.blend_for_effort(0.5, 0.25).expect("modal blend");
+        let (v_hi, b_hi) = bank.blend_for_effort(1.0, 0.25).expect("pressed blend");
+        let (v_qtr, _) = bank.blend_for_effort(0.25, 0.25).expect("quarter blend");
+
+        assert!((v_soft - 0.2).abs() < 1e-4 && (b_soft - 1.0).abs() < 1e-4);
+        assert!((v_mid - 0.5).abs() < 1e-4 && (b_mid - 1.0).abs() < 1e-4);
+        assert!((v_hi - 0.9).abs() < 1e-4 && (b_hi - 1.0).abs() < 1e-4);
+        assert!((v_qtr - 0.35).abs() < 1e-4);
+        assert!(GlottalWavetableBank::default().blend_for_effort(0.5, 0.25).is_none());
+
+        // Verify `set_wavetable_bank` alters synthesized flow as vocal effort increases.
+        let mut soft_profile = SpeakerProfile::neutral_male();
+        soft_profile.habits.jitter_amount = 0.0;
+        soft_profile.habits.shimmer_amount = 0.0;
+        soft_profile.habits.gravel = 0.0;
+        soft_profile.habits.subharmonic = 0.0;
+        soft_profile.habits.breathiness = 0.0;
+        soft_profile.habits.vocal_effort = 0.0;
+
+        let mut pressed_profile = soft_profile.clone();
+        pressed_profile.habits.vocal_effort = 1.0;
+
+        let mut g_soft = LfGlottis::new();
+        let mut g_pressed = LfGlottis::new();
+        g_soft.set_wavetable_bank(bank);
+        g_pressed.set_wavetable_bank(bank);
+        let mut rng_s = Rng::new(5);
+        let mut rng_p = Rng::new(5);
+        let dt = 1.0 / 44_100.0;
+        let ctrl = GlottalControl {
+            target_f0_hz: 120.0,
+            lung_pressure_pa: 900.0,
+            voicing: 1.0,
+            phrase_end_factor: 0.0,
+            supraglottal_pressure_pa: 0.0,
+        };
+        let mut mean_soft = 0.0_f64;
+        let mut mean_pressed = 0.0_f64;
+        for _ in 0..2_000 {
+            let os = g_soft.step(ctrl, &soft_profile.anatomy, &soft_profile.habits, &mut rng_s, dt);
+            let op = g_pressed.step(
+                ctrl,
+                &pressed_profile.anatomy,
+                &pressed_profile.habits,
+                &mut rng_p,
+                dt,
+            );
+            mean_soft += f64::from(os.volume_velocity_cm3_s);
+            mean_pressed += f64::from(op.volume_velocity_cm3_s);
+        }
+        assert!(
+            mean_pressed > mean_soft * 1.6,
+            "pressed effort should crossfade toward pressed wavetable: soft={mean_soft}, pressed={mean_pressed}"
+        );
+    }
+
+    #[test]
+    fn lf_glottis_two_way_inertive_coupling_skews_pulse() {
+        let mut profile = SpeakerProfile::neutral_male();
+        profile.habits.jitter_amount = 0.0;
+        profile.habits.shimmer_amount = 0.0;
+        profile.habits.gravel = 0.0;
+        profile.habits.subharmonic = 0.0;
+        profile.habits.breathiness = 0.0;
+
+        let sample_rate = 44_100.0_f32;
+        let dt = 1.0 / sample_rate;
+        let f0 = 120.0_f32;
+        let period_samples = (sample_rate / f0).round() as usize;
+
+        let mut g_base = LfGlottis::new();
+        let mut g_back = LfGlottis::new();
+        let mut rng_a = Rng::new(11);
+        let mut rng_b = Rng::new(11);
+
+        let base_ctrl = GlottalControl {
+            target_f0_hz: f0,
+            lung_pressure_pa: 900.0,
+            voicing: 1.0,
+            phrase_end_factor: 0.0,
+            supraglottal_pressure_pa: 0.0,
+        };
+        let back_ctrl = GlottalControl {
+            supraglottal_pressure_pa: 360.0,
+            ..base_ctrl
+        };
+
+        // Warm up voicing smoother, then capture one full glottal cycle.
+        for _ in 0..(period_samples * 4) {
+            let _ = g_base.step(base_ctrl, &profile.anatomy, &profile.habits, &mut rng_a, dt);
+            let _ = g_back.step(back_ctrl, &profile.anatomy, &profile.habits, &mut rng_b, dt);
+        }
+
+        let mut cyc_base = Vec::with_capacity(period_samples);
+        let mut cyc_back = Vec::with_capacity(period_samples);
+        for _ in 0..period_samples {
+            let a = g_base.step(base_ctrl, &profile.anatomy, &profile.habits, &mut rng_a, dt);
+            let b = g_back.step(back_ctrl, &profile.anatomy, &profile.habits, &mut rng_b, dt);
+            assert!(b.excitation.is_finite());
+            cyc_base.push(a.volume_velocity_cm3_s);
+            cyc_back.push(b.volume_velocity_cm3_s);
+        }
+
+        let peak_idx = |xs: &[f32]| -> (usize, f32) {
+            xs.iter()
+                .enumerate()
+                .fold((0usize, 0.0_f32), |(bi, bv), (i, &v)| {
+                    if v > bv { (i, v) } else { (bi, bv) }
+                })
+        };
+        let (idx_base, max_base) = peak_idx(&cyc_base);
+        let (idx_back, max_back) = peak_idx(&cyc_back);
+
+        assert!(
+            max_back < max_base * 0.96,
+            "positive supraglottal back-pressure should lower peak flow: base={max_base:.1}, back={max_back:.1}"
+        );
+        assert!(
+            idx_back > idx_base,
+            "positive supraglottal back-pressure should delay/skew flow peak rightward: base_idx={idx_base}, back_idx={idx_back}"
+        );
+    }
+
+    #[test]
+    fn lf_glottis_syrinx_produces_harmonic_dual_pitch_chord() {
+        let mut profile = SpeakerProfile::syrinx_chorus();
+        profile.habits.jitter_amount = 0.0;
+        profile.habits.shimmer_amount = 0.0;
+        profile.habits.vibrato_depth = 0.0;
+        profile.habits.tremor_amount = 0.0;
+        profile.habits.breathiness = 0.0;
+        profile.habits.gravel = 0.0;
+        profile.habits.subharmonic = 0.0;
+        profile.anatomy.syrinx_ratio = 1.5; // Exact musical fifth
+
+        let sample_rate = 44_100.0_f32;
+        let dt = 1.0 / sample_rate;
+        let f0 = 160.0_f32;
+        let mut glottis = LfGlottis::new();
+        let mut rng = Rng::new(23);
+
+        let warmup = 2_205;
+        let len = 22_050;
+        let mut flows = Vec::with_capacity(len);
+        for i in 0..(warmup + len) {
+            let out = glottis.step(
+                GlottalControl {
+                    target_f0_hz: f0,
+                    lung_pressure_pa: 950.0,
+                    voicing: 1.0,
+                    phrase_end_factor: 0.0,
+                    supraglottal_pressure_pa: 0.0,
+                },
+                &profile.anatomy,
+                &profile.habits,
+                &mut rng,
+                dt,
+            );
+            assert!(out.excitation.is_finite());
+            if i >= warmup {
+                flows.push(out.volume_velocity_cm3_s);
+            }
+        }
+
+        let mag_primary = dft_magnitude(&flows, f0, sample_rate);
+        let mag_fifth = dft_magnitude(&flows, f0 * 1.5, sample_rate);
+        let mag_off = dft_magnitude(&flows, f0 * 1.23, sample_rate);
+
+        assert!(
+            mag_primary > mag_off * 10.0,
+            "expected strong primary F0 spectral peak: f0={mag_primary:.2}, off={mag_off:.2}"
+        );
+        assert!(
+            mag_fifth > mag_off * 8.0 && mag_fifth > mag_primary * 0.25,
+            "expected strong syrinx dual-pitch peak at 1.5*F0: fifth={mag_fifth:.2}, f0={mag_primary:.2}, off={mag_off:.2}"
+        );
+    }
+
+    #[test]
+    fn lf_glottis_tremor_and_vibrato_modulate_pitch_and_amplitude() {
+        let sample_rate = 44_100.0_f32;
+        let dt = 1.0 / sample_rate;
+
+        let measure_period_spread = |tremor: f32, vibrato: f32| -> (f32, f32) {
+            let mut profile = SpeakerProfile::neutral_female();
+            profile.habits.jitter_amount = 0.0;
+            profile.habits.shimmer_amount = 0.0;
+            profile.habits.gravel = 0.0;
+            profile.habits.subharmonic = 0.0;
+            profile.habits.fry_tendency = 0.0;
+            profile.habits.tremor_amount = tremor;
+            profile.habits.vibrato_depth = vibrato;
+
+            let mut glottis = LfGlottis::new();
+            let mut rng = Rng::new(31);
+            let warmup = 2_205;
+            let len = 26_460; // 600 ms (~3.3 cycles at 5.5 Hz)
+            let mut flows = Vec::with_capacity(len);
+
+            for i in 0..(warmup + len) {
+                let out = glottis.step(
+                    GlottalControl {
+                        target_f0_hz: 200.0,
+                        lung_pressure_pa: 900.0,
+                        voicing: 1.0,
+                        phrase_end_factor: 0.0,
+                        supraglottal_pressure_pa: 0.0,
+                    },
+                    &profile.anatomy,
+                    &profile.habits,
+                    &mut rng,
+                    dt,
+                );
+                assert!(out.excitation.is_finite());
+                if i >= warmup {
+                    flows.push(out.volume_velocity_cm3_s);
+                }
+            }
+
+            let mut periods = Vec::new();
+            let mut peaks = Vec::new();
+            let thresh = 140.0_f32;
+            let mut last_cross = None;
+            let mut cycle_peak = 0.0_f32;
+            for i in 1..flows.len() {
+                cycle_peak = cycle_peak.max(flows[i]);
+                if flows[i - 1] < thresh && flows[i] >= thresh {
+                    let frac = (thresh - flows[i - 1]) / (flows[i] - flows[i - 1]).max(1e-6);
+                    let pos = (i as f32) - 1.0 + frac;
+                    if let Some(prev) = last_cross {
+                        periods.push(pos - prev);
+                        peaks.push(cycle_peak);
+                    }
+                    last_cross = Some(pos);
+                    cycle_peak = 0.0;
+                }
+            }
+            let min_p = periods.iter().copied().fold(f32::INFINITY, f32::min);
+            let max_p = periods.iter().copied().fold(0.0_f32, f32::max);
+            let min_a = peaks.iter().copied().fold(f32::INFINITY, f32::min);
+            let max_a = peaks.iter().copied().fold(0.0_f32, f32::max);
+            (max_p - min_p, max_a - min_a)
+        };
+
+        let (plain_p, plain_a) = measure_period_spread(0.0, 0.0);
+        let (vib_p, vib_a) = measure_period_spread(0.0, 0.8);
+        let (trem_p, trem_a) = measure_period_spread(0.7, 0.0);
+
+        assert!(
+            vib_p > plain_p + 12.0,
+            "5.5 Hz vibrato should clearly modulate F0 period: plain={plain_p:.2}, vib={vib_p:.2}"
+        );
+        assert!(
+            vib_a > plain_a + 10.0,
+            "vibrato should gently modulate amplitude: plain={plain_a:.2}, vib={vib_a:.2}"
+        );
+        assert!(
+            trem_p > plain_p + 6.0 && trem_a > plain_a + 25.0,
+            "4-8 Hz emotional tremor should modulate F0 & amplitude: trem_p={trem_p:.2}, trem_a={trem_a:.2}"
+        );
+    }
+
+    #[test]
+    fn lf_glottis_asymmetry_and_fatigue_behave_physically() {
+        let mut clean = SpeakerProfile::neutral_male();
+        clean.habits.jitter_amount = 0.0;
+        clean.habits.shimmer_amount = 0.0;
+        clean.habits.gravel = 0.0;
+        clean.habits.subharmonic = 0.0;
+        clean.anatomy.asymmetry = 0.0;
+
+        let mut asym = clean.clone();
+        asym.anatomy.asymmetry = 0.35;
+        asym.habits.fatigue_rate = 0.9;
+        asym.habits.vocal_effort = 0.9;
+
+        let mut g_clean = LfGlottis::new();
+        let mut g_asym = LfGlottis::new();
+        let mut rng_a = Rng::new(19);
+        let mut rng_b = Rng::new(19);
+        let dt = 1.0 / 44_100.0;
+        let ctrl = GlottalControl {
+            target_f0_hz: 110.0,
+            lung_pressure_pa: 1_300.0,
+            voicing: 1.0,
+            phrase_end_factor: 0.0,
+            supraglottal_pressure_pa: 0.0,
+        };
+
+        let mut clean_mods = Vec::new();
+        let mut asym_mods = Vec::new();
+        let mut last_c = 0;
+        let mut last_a = 0;
+
+        for _ in 0..44_100 {
+            let _ = g_clean.step(ctrl, &clean.anatomy, &clean.habits, &mut rng_a, dt);
+            let _ = g_asym.step(ctrl, &asym.anatomy, &asym.habits, &mut rng_b, dt);
+            if g_clean.cycle_index != last_c {
+                last_c = g_clean.cycle_index;
+                clean_mods.push(g_clean.cycle_amp_mod);
+            }
+            if g_asym.cycle_index != last_a {
+                last_a = g_asym.cycle_index;
+                asym_mods.push(g_asym.cycle_amp_mod);
+            }
+        }
+
+        let range = |xs: &[f32]| -> f32 {
+            let lo = xs.iter().copied().fold(f32::INFINITY, f32::min);
+            let hi = xs.iter().copied().fold(0.0_f32, f32::max);
+            hi - lo
+        };
+        assert!(range(&clean_mods) < 1e-4, "symmetric clean modal speech should stay steady");
+        assert!(
+            range(&asym_mods) > 0.12,
+            "asymmetry should drive bifurcation perturbations: range={:.3}",
+            range(&asym_mods)
+        );
+        assert!(
+            g_asym.fatigue_level() > 0.04,
+            "sustained loud phonation should build fatigue: {:.4}",
+            g_asym.fatigue_level()
+        );
     }
 }
