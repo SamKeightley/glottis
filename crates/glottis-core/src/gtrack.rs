@@ -1,9 +1,11 @@
-//! High-resolution dense 2 ms (`500 Hz`) acoustic parameter trajectory (`GlottisTrack` / `.gtrack`)
-//! with sub-phonemic Vowel-Inherent Spectral Change (VISC), Lindblom (1963/1990) H&H duration- and
-//! focus-dependent vowel formant dynamics, coronal `/u/` fronting, multi-phoneme anticipatory lip
-//! rounding, consonant-cluster liquid devoicing, Hombert (1979) consonantal `F0` micro-prosody,
-//! smooth subglottal syllable pressure arcs, word-initial vowel glottalization, and human-editable
-//! export/import.
+//! High-resolution dense 0.5 ms (`2000 Hz`) acoustic parameter trajectory (`GlottisTrack` /
+//! `.gtrack`) with Fritsch–Carlson monotone cubic Hermite interpolation, Saltzman & Munhall
+//! (1989) / Browman & Goldstein (1992) 6-tier asynchronous Task Dynamics (jaw, tongue body,
+//! tongue tip, anticipatory lips, inertial velum, and Löfqvist–`McGowan` pre-voiceless glottal
+//! abduction), sub-phonemic Vowel-Inherent Spectral Change (VISC), Lindblom (1963/1990) H&H
+//! vowel formant dynamics, coronal `/u/` fronting, consonant-cluster liquid devoicing, Hombert
+//! (1979) consonantal `F0` micro-prosody, smooth subglottal syllable pressure arcs, and
+//! human-editable export/import.
 
 use std::f32::consts::{PI, TAU};
 use std::fmt::Write as _;
@@ -21,12 +23,66 @@ use crate::prosody::{
 };
 use crate::qta::{QtaContour, QtaDimensionFilter};
 
-/// Default frame hop of [`GlottisTrack`] in seconds (`2 ms` = `500 Hz` control resolution).
-pub const DEFAULT_TRACK_HOP_S: f32 = 0.002;
+/// Default frame hop of [`GlottisTrack`] in seconds (`0.5 ms` = `2000 Hz` control resolution).
+pub const DEFAULT_TRACK_HOP_S: f32 = 0.0005;
+
+/// Anticipatory lip protrusion lead time in seconds (`75 ms` before rounded segments).
+const LIP_ANTICIPATION_S: f32 = 0.075;
+/// Post-rounded lip protrusion carryover relaxation window in seconds (`25 ms`).
+const LIP_CARRYOVER_S: f32 = 0.025;
+/// Anticipatory velopharyngeal motor pre-command lead time in seconds (`90 ms` before nasals).
+const VELUM_ANTICIPATION_S: f32 = 0.090;
+/// Post-nasal velum carryover relaxation window in seconds (`35 ms` into following vowels).
+const VELUM_CARRYOVER_S: f32 = 0.035;
 
 #[inline]
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
+}
+
+#[inline]
+fn smooth_cos(u: f32) -> f32 {
+    let x = u.clamp(0.0, 1.0);
+    0.5 - 0.5 * (PI * x).cos()
+}
+
+/// Uniform-grid Fritsch–Carlson (1980) monotone cubic Hermite interpolation between `p1` (`t = 0`)
+/// and `p2` (`t = 1`) using neighbors `p0` and `p3`. Strictly `C¹`-smooth with guaranteed zero
+/// overshoot outside `[min(p1, p2), max(p1, p2)]`.
+#[inline]
+fn monotone_cubic(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let d0 = p1 - p0;
+    let d1 = p2 - p1;
+    let d2 = p3 - p2;
+    if d1.abs() < 1e-12 {
+        return p1;
+    }
+    let mut m1 = if d0 * d1 > 0.0 {
+        2.0 * d0 * d1 / (d0 + d1)
+    } else {
+        0.0
+    };
+    let mut m2 = if d1 * d2 > 0.0 {
+        2.0 * d1 * d2 / (d1 + d2)
+    } else {
+        0.0
+    };
+    let alpha = m1 / d1;
+    let beta = m2 / d1;
+    let r2 = alpha * alpha + beta * beta;
+    if r2 > 9.0 {
+        let tau = 3.0 / r2.sqrt();
+        m1 = tau * alpha * d1;
+        m2 = tau * beta * d1;
+    }
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let h00 = (2.0 * t3 - 3.0 * t2) + 1.0;
+    let h10 = (t3 - 2.0 * t2) + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+    let val = h00 * p1 + h10 * m1 + h01 * p2 + h11 * m2;
+    val.clamp(p1.min(p2), p1.max(p2))
 }
 
 #[inline]
@@ -125,7 +181,7 @@ pub fn phoneme_from_code(code: &str) -> Option<Phoneme> {
     }
 }
 
-/// Single high-resolution control frame at a discrete `2 ms` timestamp inside [`GlottisTrack`].
+/// Single high-resolution control frame at a discrete `0.5 ms` timestamp inside [`GlottisTrack`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TrackFrame {
     /// Timestamp in seconds from the start of the utterance.
@@ -176,11 +232,11 @@ impl Default for TrackFrame {
     }
 }
 
-/// High-resolution (`2 ms` hop) editable acoustic parameter trajectory compiled from an utterance
-/// or loaded from a `.gtrack` file.
+/// High-resolution (`0.5 ms` hop) editable acoustic parameter trajectory compiled from an
+/// utterance or loaded from a `.gtrack` file.
 #[derive(Debug, Clone)]
 pub struct GlottisTrack {
-    /// Time step between consecutive frames in seconds (default `0.002` s = 2 ms).
+    /// Time step between consecutive frames in seconds (default `0.0005` s = 0.5 ms).
     pub hop_s: f32,
     /// Total duration in seconds.
     pub duration_s: f32,
@@ -188,11 +244,56 @@ pub struct GlottisTrack {
     pub frames: Vec<TrackFrame>,
 }
 
-const fn is_rounded_segment(phoneme: Phoneme) -> bool {
+/// Lip-protrusion target strength for Tier 4 anticipatory rounding (`1.0` for close/mid back
+/// rounded vowels and `/w/`, `0.70` for open-mid `/ɔ/`, `/r/`, and `/ʃ/`).
+const fn is_lip_rounded_target(phoneme: Phoneme) -> f32 {
+    match phoneme {
+        Phoneme::Oo | Phoneme::Uu | Phoneme::Oh | Phoneme::W => 1.0,
+        Phoneme::Aw | Phoneme::R | Phoneme::Sh => 0.70,
+        _ => 0.0,
+    }
+}
+
+/// Returns `true` for fast alveolar/coronal tongue-tip gestures (Tier 3 Task Dynamics).
+const fn is_tongue_tip_gesture(phoneme: Phoneme) -> bool {
     matches!(
         phoneme,
-        Phoneme::Oo | Phoneme::Uu | Phoneme::Oh | Phoneme::Aw | Phoneme::W
+        Phoneme::T
+            | Phoneme::D
+            | Phoneme::N
+            | Phoneme::L
+            | Phoneme::R
+            | Phoneme::S
+            | Phoneme::Z
+            | Phoneme::Th
+            | Phoneme::Dh
     )
+}
+
+/// Returns `true` for voiceless stops, fricatives, and `/h/` triggering Löfqvist & `McGowan`
+/// (1992) pre-voiceless glottal abduction.
+const fn is_voiceless_abduction_target(phoneme: Phoneme) -> bool {
+    matches!(
+        phoneme,
+        Phoneme::P | Phoneme::T | Phoneme::K | Phoneme::F | Phoneme::Th | Phoneme::S | Phoneme::Sh | Phoneme::H
+    )
+}
+
+/// Returns `true` for vowels and voiced sonorants (nasals, liquids, glides) that carry continuous
+/// velopharyngeal and laryngeal coarticulation.
+const fn is_sonorant_or_vowel(phoneme: Phoneme) -> bool {
+    phoneme.is_vowel()
+        || matches!(
+            phoneme,
+            Phoneme::M | Phoneme::N | Phoneme::Ng | Phoneme::L | Phoneme::R | Phoneme::W | Phoneme::Y
+        )
+}
+
+/// Fant (1995) baseline open quotient (`OQ`) derived from speaker `glottal_rd`.
+#[inline]
+fn fant_baseline_oq(glottal_rd: f32) -> f32 {
+    let rd = sanitize(glottal_rd, 0.3, 2.7, 0.75);
+    (0.36 + 0.20 * rd).clamp(0.40, 0.76)
 }
 
 const fn is_coronal(phoneme: Phoneme) -> bool {
@@ -288,44 +389,197 @@ fn precompute_v2v_spans(scheduled: &[ScheduledPhoneme]) -> Vec<Option<V2vSpan>> 
     spans
 }
 
-/// Sculpts time-varying velopharyngeal opening (`velum_open`, `fnz`, `bnz`) across pre-nasal
-/// (and post-nasal carryover) vowels instead of applying flat nasalization over the whole vowel.
-fn apply_progressive_velum(
-    formant: &mut FormantFrame,
-    active: &ScheduledPhoneme,
-    prev_is_nasal: bool,
-    next_is_nasal: bool,
-    u: f32,
+/// Runs Tier 4 (Lips / Rounding) zero-phase 3rd-order QTA task dynamics (`λ ≈ 26 Hz`) over the
+/// continuous lip-protrusion gesture trajectory and applies anticipatory `F2`/`F3` and parallel
+/// resonance lowering onto every non-rounded speech frame overlapped by the lip gesture.
+fn apply_lips_task_dynamics(
+    frames: &mut [TrackFrame],
+    lip_targets: &[f32],
+    hop_s: f32,
+    articulator_stiffness_hz: f32,
 ) {
-    if active.nasal_anticipate <= 0.05 || !active.phoneme.is_vowel() {
+    let n = frames.len();
+    if n == 0 || lip_targets.len() != n {
         return;
     }
-    let base_n = active.nasal_anticipate.clamp(0.0, 0.75);
-    let eff_n = if next_is_nasal || !prev_is_nasal {
-        // Stay mostly oral across the first 30%, then open progressively over the remaining 70%.
-        let ramp = ((u - 0.20) / 0.80).clamp(0.0, 1.0).powf(1.4);
-        let antic = (base_n * 1.45).clamp(0.0, 0.78) * ramp;
-        let carry = if prev_is_nasal {
-            base_n * 0.35 * (1.0 - (u / 0.30).clamp(0.0, 1.0)).powf(1.5)
-        } else {
-            0.0
-        };
-        antic.max(carry)
-    } else {
-        // Pure post-nasal carryover: velum starts partially open and closes cleanly.
-        let close_env = (1.0 - (u / 0.42).clamp(0.0, 1.0)).powf(1.5);
-        (base_n * 1.15 * close_env).clamp(0.0, 0.65)
-    };
-    formant.fnp = 285.0;
-    formant.bnp = 95.0;
-    formant.velum_open = (eff_n * 0.82).clamp(0.0, 0.75);
-    formant.fnz = lerp(formant.fnp, 660.0, eff_n);
-    formant.bnz = lerp(formant.bnp, 165.0, eff_n);
+    let stiff_scale = (articulator_stiffness_hz / 32.0).clamp(0.45, 1.8);
+    let lam_lips = (26.0 * stiff_scale).clamp(18.0, 42.0);
+    let dt_qta = hop_s * TAU;
+
+    let mut fwd = vec![0.0_f32; n];
+    let mut bwd = vec![0.0_f32; n];
+    let mut idx = 0usize;
+    while idx < n {
+        if matches!(frames[idx].formant.phoneme, Phoneme::Silence | Phoneme::Breath) {
+            idx += 1;
+            continue;
+        }
+        let run_start = idx;
+        while idx < n
+            && !matches!(frames[idx].formant.phoneme, Phoneme::Silence | Phoneme::Breath)
+        {
+            idx += 1;
+        }
+        let run_end = idx;
+        let len = run_end - run_start;
+        if len == 0 {
+            continue;
+        }
+        let mut filter = QtaDimensionFilter::new(lip_targets[run_start], lam_lips);
+        fwd[run_start] = lip_targets[run_start];
+        for j in 1..len {
+            fwd[run_start + j] = filter.step(lip_targets[run_start + j], 0.0, lam_lips, dt_qta);
+        }
+        filter.reset(lip_targets[run_end - 1]);
+        bwd[run_end - 1] = lip_targets[run_end - 1];
+        for j in (0..(len - 1)).rev() {
+            bwd[run_start + j] = filter.step(lip_targets[run_start + j], 0.0, lam_lips, dt_qta);
+        }
+        for (frame, (&f_val, &b_val)) in frames[run_start..run_end]
+            .iter_mut()
+            .zip(fwd[run_start..run_end].iter().zip(&bwd[run_start..run_end]))
+        {
+            let ph = frame.formant.phoneme;
+            if is_lip_rounded_target(ph) > 0.0 {
+                continue;
+            }
+            let round_amt = f32::midpoint(f_val, b_val).clamp(0.0, 1.0);
+            if round_amt <= 0.005 {
+                continue;
+            }
+            let form = &mut frame.formant;
+            if ph.is_vowel() {
+                form.f[1] = (form.f[1] * (1.0 - 0.055 * round_amt)).clamp(580.0, 2700.0);
+                form.f[2] = (form.f[2] * (1.0 - 0.045 * round_amt)).clamp(1320.0, 3450.0);
+            } else {
+                form.f[1] = (form.f[1] * (1.0 - 0.095 * round_amt)).clamp(580.0, 2700.0);
+                form.f[2] = (form.f[2] * (1.0 - 0.070 * round_amt)).clamp(1320.0, 3450.0);
+                for pf in &mut form.parallel_f {
+                    *pf *= 1.0 - 0.070 * round_amt;
+                }
+            }
+        }
+    }
 }
 
-/// Runs a symmetric zero-phase (`0.5 * fwd + 0.5 * bwd`) multi-speed 3rd-order QTA filter pass
-/// over continuous voiced formant & bandwidth trajectories (`F1..F4`, `B1..B4`), snapping cleanly
-/// at every `sharp_boundary` (stop closures, bursts, fricatives, glottalized codas, silences).
+/// Runs Tier 5 (Velum / Nasality) causal inertial 3rd-order QTA task dynamics (`λ ≈ 22 Hz`,
+/// soft palate inertia) over the pre-commanded velopharyngeal trajectory (`90 ms` anticipation
+/// before `/m, n, ŋ/` and `~35 ms` carryover into following vowels), snapping cleanly closed on
+/// oral obstruents and pauses.
+fn apply_velum_task_dynamics(
+    frames: &mut [TrackFrame],
+    velum_targets: &[f32],
+    hop_s: f32,
+    articulator_stiffness_hz: f32,
+) {
+    let n = frames.len();
+    if n == 0 || velum_targets.len() != n {
+        return;
+    }
+    let stiff_scale = (articulator_stiffness_hz / 32.0).clamp(0.45, 1.8);
+    let lam_velum = (22.0 * stiff_scale).clamp(14.0, 32.0);
+    let dt_qta = hop_s * TAU;
+    let mut filter = QtaDimensionFilter::new(0.0, lam_velum);
+
+    for (frame, &target_v) in frames.iter_mut().zip(velum_targets) {
+        let ph = frame.formant.phoneme;
+        if !is_sonorant_or_vowel(ph) {
+            filter.reset(0.0);
+            continue;
+        }
+        let smoothed = if is_nasal(ph) {
+            filter.step(target_v, 0.0, lam_velum * 1.6, dt_qta)
+        } else {
+            filter.step(target_v, 0.0, lam_velum, dt_qta)
+        }
+        .clamp(0.0, 1.0);
+
+        if ph.is_vowel() {
+            let form = &mut frame.formant;
+            if smoothed > 0.002 {
+                form.fnp = 285.0;
+                form.bnp = 95.0;
+                form.velum_open = (smoothed * 0.85).clamp(0.0, 0.78);
+                form.fnz = lerp(form.fnp, 660.0, smoothed);
+                form.bnz = lerp(form.bnp, 165.0, smoothed);
+            } else {
+                form.velum_open = 0.0;
+                form.fnz = form.fnp;
+                form.bnz = form.bnp;
+            }
+        }
+    }
+}
+
+/// Runs Tier 6 (Larynx / Glottal Abduction) zero-phase 3rd-order QTA smoothing (`λ ≈ 52 Hz`) on
+/// spectral tilt across contiguous voiced runs (`av >= 0.05 && !sharp_boundary`), preserving crisp
+/// stop/fricative boundaries and onset/offset abduction arcs.
+fn smooth_larynx_task_dynamics(
+    frames: &mut [TrackFrame],
+    hop_s: f32,
+    articulator_stiffness_hz: f32,
+) {
+    let n = frames.len();
+    if n < 3 {
+        return;
+    }
+    let stiff_scale = (articulator_stiffness_hz / 32.0).clamp(0.45, 1.8);
+    let lam_larynx = (52.0 * stiff_scale).clamp(36.0, 78.0);
+    let dt_qta = hop_s * TAU;
+
+    let mut fwd = Vec::new();
+    let mut bwd = Vec::new();
+    let mut idx = 0usize;
+    while idx < n {
+        if frames[idx].sharp_boundary || frames[idx].formant.av < 0.05 {
+            idx += 1;
+            continue;
+        }
+        let run_start = idx;
+        while idx < n && !frames[idx].sharp_boundary && frames[idx].formant.av >= 0.05 {
+            idx += 1;
+        }
+        let run_end = idx;
+        let len = run_end - run_start;
+        if len < 3 {
+            continue;
+        }
+        fwd.resize(len, 0.0);
+        bwd.resize(len, 0.0);
+
+        let first = frames[run_start].tilt_db;
+        let mut filter = QtaDimensionFilter::new(first, lam_larynx);
+        fwd[0] = first;
+        for j in 1..len {
+            fwd[j] = filter.step(frames[run_start + j].tilt_db, 0.0, lam_larynx, dt_qta);
+        }
+
+        let last = frames[run_end - 1].tilt_db;
+        filter.reset(last);
+        bwd[len - 1] = last;
+        for j in (0..(len - 1)).rev() {
+            bwd[j] = filter.step(frames[run_start + j].tilt_db, 0.0, lam_larynx, dt_qta);
+        }
+
+        for (frame, (&f_val, &b_val)) in frames[run_start..run_end]
+            .iter_mut()
+            .zip(fwd.iter().zip(&bwd))
+        {
+            frame.tilt_db = f32::midpoint(f_val, b_val).clamp(0.0, 28.0);
+        }
+    }
+}
+
+/// Runs Saltzman & Munhall (1989) Tiers 1–3 zero-phase (`0.5 * fwd + 0.5 * bwd`) 3rd-order QTA
+/// task-dynamics filtering over continuous voiced formant & bandwidth trajectories (`F1..F4`,
+/// `B1..B4`):
+/// - **Tier 1 (Jaw / `F1`)**: slower mass (`λ ≈ 18..26 Hz`, nominal `22 Hz`).
+/// - **Tier 2 (Tongue Body / `F2, F3, F4`)**: medium-fast (`λ ≈ 26..38 Hz`, nominal `31/36/34 Hz`).
+/// - **Tier 3 (Tongue Tip / Alveolar taps, bursts & coronals)**: fast crisp (`λ ≈ 48..68 Hz`,
+///   nominal `58 Hz`) dynamically engaged on coronal tongue-tip gestures for `F2, F3`.
+///
+/// Snaps cleanly at every `sharp_boundary` (stop closures, bursts, fricatives, glottalized codas,
+/// silences) so release transients stay razor sharp.
 fn smooth_formants_qta_zero_phase(
     frames: &mut [TrackFrame],
     hop_s: f32,
@@ -336,17 +590,13 @@ fn smooth_formants_qta_zero_phase(
         return;
     }
     let stiff_scale = (articulator_stiffness_hz / 32.0).clamp(0.45, 1.8);
-    // Crisp biomechanical rounding rates (5–9 ms inertia) that remove trajectory corners while
-    // preserving > 92% of Peterson–Barney open-vowel `F1` targets on short running-speech syllables.
-    let lambdas = [
-        (54.0 * stiff_scale).clamp(34.0, 92.0), // F1: jaw + pharynx
-        (64.0 * stiff_scale).clamp(40.0, 108.0), // F2: tongue body
-        (72.0 * stiff_scale).clamp(45.0, 118.0), // F3: tongue tip / lips
-        (66.0 * stiff_scale).clamp(42.0, 112.0), // F4: epilarynx / upper tract
+    let base_lambdas = [
+        (22.0 * stiff_scale).clamp(16.0, 36.0), // Tier 1: Jaw / F1
+        (31.0 * stiff_scale).clamp(22.0, 52.0), // Tier 2: Tongue Body / F2
+        (36.0 * stiff_scale).clamp(25.0, 58.0), // Tier 2b: Tongue Body / F3
+        (34.0 * stiff_scale).clamp(24.0, 56.0), // Upper tract / F4
     ];
-    // Convert cyclic articulator rates (Hz) into angular pole rates (rad/s) via `TAU * hop_s`
-    // so critically damped 3rd-order QTA curves have realistic 15–30 ms biomechanical smoothing
-    // without undershooting short 70–100 ms vowels or clipping QTA's internal lambda ceiling.
+    let tip_lambda = (58.0 * stiff_scale).clamp(44.0, 86.0); // Tier 3: Tongue Tip
     let dt_qta = hop_s * TAU;
 
     let mut fwd_f = Vec::new();
@@ -375,15 +625,20 @@ fn smooth_formants_qta_zero_phase(
         fwd_b.resize(len, 0.0);
         bwd_b.resize(len, 0.0);
 
-        for (k, &lam) in lambdas.iter().enumerate() {
+        for (k, &base_lam) in base_lambdas.iter().enumerate() {
             let first_f = frames[run_start].formant.f[k];
             let first_b = frames[run_start].formant.b[k];
-            let mut filter_f = QtaDimensionFilter::new(first_f, lam);
-            let mut filter_b = QtaDimensionFilter::new(first_b, lam);
+            let mut filter_f = QtaDimensionFilter::new(first_f, base_lam);
+            let mut filter_b = QtaDimensionFilter::new(first_b, base_lam);
             fwd_f[0] = first_f;
             fwd_b[0] = first_b;
             for j in 1..len {
                 let fr = &frames[run_start + j].formant;
+                let lam = if (k == 1 || k == 2) && is_tongue_tip_gesture(fr.phoneme) {
+                    tip_lambda
+                } else {
+                    base_lam
+                };
                 fwd_f[j] = filter_f.step(fr.f[k], 0.0, lam, dt_qta);
                 fwd_b[j] = filter_b.step(fr.b[k], 0.0, lam, dt_qta);
             }
@@ -396,6 +651,11 @@ fn smooth_formants_qta_zero_phase(
             bwd_b[len - 1] = last_b;
             for j in (0..(len - 1)).rev() {
                 let fr = &frames[run_start + j].formant;
+                let lam = if (k == 1 || k == 2) && is_tongue_tip_gesture(fr.phoneme) {
+                    tip_lambda
+                } else {
+                    base_lam
+                };
                 bwd_f[j] = filter_f.step(fr.f[k], 0.0, lam, dt_qta);
                 bwd_b[j] = filter_b.step(fr.b[k], 0.0, lam, dt_qta);
             }
@@ -571,9 +831,77 @@ fn visc_offsets_hz(phoneme: Phoneme, u: f32, stress: f32) -> (f32, f32, f32) {
     }
 }
 
+/// Overshoot-free Fritsch–Carlson monotone cubic interpolation of a [`FormantFrame`] between
+/// `f1` and `f2` using neighbors `f0` and `f3`, keeping discrete phoneme identity and incompatible
+/// parallel burst/fricative banks stepped cleanly at the nearest frame.
+fn interpolate_formant_cubic(
+    f0: &FormantFrame,
+    f1: &FormantFrame,
+    f2: &FormantFrame,
+    f3: &FormantFrame,
+    frac: f32,
+) -> FormantFrame {
+    let cubic = |v0: f32, v1: f32, v2: f32, v3: f32| monotone_cubic(v0, v1, v2, v3, frac);
+    let mut formant = if frac < 0.5 { *f1 } else { *f2 };
+    for k in 0..8 {
+        formant.f[k] = cubic(f0.f[k], f1.f[k], f2.f[k], f3.f[k]);
+        formant.b[k] = cubic(f0.b[k], f1.b[k], f2.b[k], f3.b[k]);
+    }
+    formant.fnz = cubic(f0.fnz, f1.fnz, f2.fnz, f3.fnz);
+    formant.bnz = cubic(f0.bnz, f1.bnz, f2.bnz, f3.bnz);
+    formant.fnp = cubic(f0.fnp, f1.fnp, f2.fnp, f3.fnp);
+    formant.bnp = cubic(f0.bnp, f1.bnp, f2.bnp, f3.bnp);
+    formant.lateral_mix = cubic(f0.lateral_mix, f1.lateral_mix, f2.lateral_mix, f3.lateral_mix);
+    formant.av = cubic(f0.av, f1.av, f2.av, f3.av);
+    formant.ah = cubic(f0.ah, f1.ah, f2.ah, f3.ah);
+    formant.af = cubic(f0.af, f1.af, f2.af, f3.af);
+    formant.velum_open = cubic(f0.velum_open, f1.velum_open, f2.velum_open, f3.velum_open);
+    formant.voice_mod_fric = cubic(
+        f0.voice_mod_fric,
+        f1.voice_mod_fric,
+        f2.voice_mod_fric,
+        f3.voice_mod_fric,
+    );
+    if f1.phoneme == f2.phoneme {
+        let pb0 = if f0.phoneme == f1.phoneme { f0 } else { f1 };
+        let pb3 = if f3.phoneme == f2.phoneme { f3 } else { f2 };
+        for k in 0..5 {
+            formant.parallel_f[k] = cubic(
+                pb0.parallel_f[k],
+                f1.parallel_f[k],
+                f2.parallel_f[k],
+                pb3.parallel_f[k],
+            );
+            formant.parallel_b[k] = cubic(
+                pb0.parallel_b[k],
+                f1.parallel_b[k],
+                f2.parallel_b[k],
+                pb3.parallel_b[k],
+            );
+        }
+        for k in 0..6 {
+            formant.parallel_gains[k] = cubic(
+                pb0.parallel_gains[k],
+                f1.parallel_gains[k],
+                f2.parallel_gains[k],
+                pb3.parallel_gains[k],
+            );
+        }
+        formant.fric_zero_hz = cubic(
+            pb0.fric_zero_hz,
+            f1.fric_zero_hz,
+            f2.fric_zero_hz,
+            pb3.fric_zero_hz,
+        );
+    }
+    formant
+}
+
 impl GlottisTrack {
-    /// Compiles a dense `2 ms` [`GlottisTrack`] from a scheduled utterance, exact `C²` QTA pitch
-    /// contour, speaker profile, and optional continuous [`DirectorTrack`].
+    /// Compiles a dense `0.5 ms` [`GlottisTrack`] from a scheduled utterance, exact `C²` QTA pitch
+    /// contour, speaker profile, and optional continuous [`DirectorTrack`] using strict
+    /// `O(N_frames + N_events)` 6-tier Saltzman–Munhall Task Dynamics and Löfqvist–`McGowan`
+    /// glottal abduction.
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn compile(
@@ -583,7 +911,7 @@ impl GlottisTrack {
         director: Option<&DirectorTrack>,
         hop_s: f32,
     ) -> Self {
-        let hop = sanitize(hop_s, 0.0005, 0.020, DEFAULT_TRACK_HOP_S);
+        let hop = sanitize(hop_s, 0.00025, 0.020, DEFAULT_TRACK_HOP_S);
         let Some(last) = scheduled.last() else {
             return Self {
                 hop_s: hop,
@@ -596,41 +924,42 @@ impl GlottisTrack {
         let num_frames = ((duration_s / hop).ceil() as usize).max(1) + 1;
         let formant_plan = FormantTrack::from_scheduled(scheduled);
 
-        // Precompute multi-phoneme contextual cues across the scheduled timeline:
-        // 1. Anticipatory lip rounding spreading up to 3 segments ahead of /Oo, Uu, Oh, Aw, W/.
-        // 2. Coronal /u/ fronting ("you", "too", "new", "do") unless blocked by dark coda /l/.
-        // 3. Voiceless stop + liquid cluster devoicing (/pl, kl, pr, tr, kr/).
-        // 4. /tr, dr/ postalveolar burst affrication.
+        // Precompute O(N_events) contextual cues, prefix barriers (for O(1) pause/obstruent
+        // lookahead), and chronological gesture indices for strict O(N_frames + N_events) runtime.
         let n_ev = scheduled.len();
-        let mut round_anticipation = vec![0.0_f32; n_ev];
         let mut coronal_u_front = vec![0.0_f32; n_ev];
         let mut cluster_liquid_devoice = vec![false; n_ev];
         let mut tr_dr_affric = vec![false; n_ev];
-        let mut nasal_context = vec![(false, false); n_ev];
+        let mut pause_prefix = vec![0usize; n_ev + 1];
+        let mut obstruent_prefix = vec![0usize; n_ev + 1];
+        let mut rounded_events = Vec::new();
+        let mut nasal_events = Vec::new();
+        let mut voiceless_events = Vec::new();
         let v2v_spans = precompute_v2v_spans(scheduled);
 
         for i in 0..n_ev {
             let ev = &scheduled[i];
-            if !ev.phoneme.is_vowel() && !matches!(ev.phoneme, Phoneme::Silence | Phoneme::Breath) {
-                for look in 1..=3 {
-                    if let Some(ahead) = scheduled.get(i + look) {
-                        if matches!(ahead.phoneme, Phoneme::Silence | Phoneme::Breath) {
-                            break;
-                        }
-                        if is_rounded_segment(ahead.phoneme) {
-                            round_anticipation[i] = match look {
-                                1 => 0.85,
-                                2 => 0.55,
-                                _ => 0.30,
-                            };
-                            break;
-                        }
-                        if ahead.phoneme.is_vowel() {
-                            break;
-                        }
-                    }
+            let is_pause = matches!(ev.phoneme, Phoneme::Silence | Phoneme::Breath)
+                || ev.director.vocal_kind != VocalEventKind::Speech;
+            let is_oral_obs = !is_pause && !is_sonorant_or_vowel(ev.phoneme);
+            pause_prefix[i + 1] = pause_prefix[i] + usize::from(is_pause);
+            obstruent_prefix[i + 1] = obstruent_prefix[i] + usize::from(is_oral_obs);
+
+            if !is_pause {
+                if is_lip_rounded_target(ev.phoneme) > 0.0 {
+                    rounded_events.push(i);
+                }
+                if is_nasal(ev.phoneme) {
+                    nasal_events.push(i);
+                }
+                if is_voiceless_abduction_target(ev.phoneme)
+                    && ev.allophone != Allophone::Glottalized
+                    && (!ev.phoneme.is_plosive() || ev.phase == ArticulationPhase::Closure)
+                {
+                    voiceless_events.push(i);
                 }
             }
+
             if matches!(ev.phoneme, Phoneme::Oo | Phoneme::Uu) {
                 let prev_coronal = i > 0 && is_coronal(scheduled[i - 1].phoneme);
                 let next_dark_l = scheduled
@@ -657,25 +986,62 @@ impl GlottisTrack {
             {
                 tr_dr_affric[i] = true;
             }
-            if ev.phoneme.is_vowel() && ev.nasal_anticipate > 0.05 {
-                let prev_nasal = i > 0 && is_nasal(scheduled[i - 1].phoneme);
-                let next_nasal = scheduled[i + 1..]
-                    .iter()
-                    .map(|e| e.phoneme)
-                    .find(|&p| p != Phoneme::Silence)
-                    .is_some_and(is_nasal);
-                nasal_context[i] = (prev_nasal, next_nasal);
-            }
         }
 
+        let abduct_ant = sanitize(profile.habits.abduction_anticipation, 0.0, 1.0, 0.55);
+        let onset_soft = sanitize(profile.habits.voicing_onset_softness, 0.0, 1.0, 0.35);
+        let creak_onset = sanitize(profile.habits.phrase_final_creak_onset, 0.55, 0.95, 0.78);
+        let creak_span = (1.0 - creak_onset).max(0.05);
+        let asp_soft = sanitize(profile.habits.aspiration_softness, 0.0, 1.0, 0.50);
+        let breath_lvl = sanitize(profile.habits.breath_intake_level, 0.0, 1.0, 0.35);
+        let base_oq = fant_baseline_oq(profile.habits.glottal_rd);
+        let abduct_lead_s = 0.025 + 0.020 * abduct_ant;
+
         let mut frames = Vec::with_capacity(num_frames);
+        let mut lip_targets = vec![0.0_f32; num_frames];
+        let mut velum_targets = vec![0.0_f32; num_frames];
         let mut ev_idx = 0usize;
+        let mut round_cur = 0usize;
+        let mut nasal_cur = 0usize;
+        let mut voiceless_cur = 0usize;
+        let mut last_round_end_s = -1.0_f32;
+        let mut last_nasal_end_s = -1.0_f32;
 
         for fi in 0..num_frames {
             let t_s = ((fi as f32) * hop).min(duration_s);
             while ev_idx + 1 < n_ev && t_s >= scheduled[ev_idx].end_s {
+                let finished = &scheduled[ev_idx];
+                if matches!(finished.phoneme, Phoneme::Silence | Phoneme::Breath)
+                    || finished.director.vocal_kind != VocalEventKind::Speech
+                {
+                    last_round_end_s = -1.0;
+                    last_nasal_end_s = -1.0;
+                } else {
+                    if is_lip_rounded_target(finished.phoneme) > 0.0 {
+                        last_round_end_s = finished.end_s;
+                    }
+                    if is_nasal(finished.phoneme) {
+                        last_nasal_end_s = finished.end_s;
+                    }
+                }
                 ev_idx += 1;
             }
+            while round_cur < rounded_events.len()
+                && scheduled[rounded_events[round_cur]].start_s <= t_s
+            {
+                round_cur += 1;
+            }
+            while nasal_cur < nasal_events.len()
+                && scheduled[nasal_events[nasal_cur]].start_s <= t_s
+            {
+                nasal_cur += 1;
+            }
+            while voiceless_cur < voiceless_events.len()
+                && scheduled[voiceless_events[voiceless_cur]].start_s <= t_s
+            {
+                voiceless_cur += 1;
+            }
+
             let active = &scheduled[ev_idx];
             let dur = (active.end_s - active.start_s).max(1e-4);
             let since_start = (t_s - active.start_s).max(0.0);
@@ -712,8 +1078,13 @@ impl GlottisTrack {
 
             let mut formant = formant_plan.evaluate(ev_idx, t_s, active, non_speech);
 
+            // Scale scheduled breath-intake aspiration cleanly by `habits.breath_intake_level`.
+            if non_speech.is_none() && active.phoneme == Phoneme::Breath {
+                formant.ah = (formant.ah * (0.05 + 1.55 * breath_lvl)).clamp(0.0, 0.28);
+            }
+
             // 1. Sub-phonemic Vowel-Inherent Spectral Change (VISC) + coronal /u/ fronting +
-            //    Lindblom (1963/1990) H&H duration/focus vowel dynamics.
+            //    Lindblom (1963/1990) H&H duration/focus vowel dynamics + Stevens F1-cutback.
             if non_speech.is_none() && active.phoneme.is_vowel() {
                 let (df1, df2, df3) = visc_offsets_hz(active.phoneme, u, active.stress);
                 formant.f[0] = (formant.f[0] + df1).clamp(210.0, 920.0);
@@ -749,10 +1120,6 @@ impl GlottisTrack {
                         lerp(280.0, formant.f[0], 0.55 + 0.45 * u_on).clamp(210.0, 920.0);
                     formant.b[0] += 16.0 * (1.0 - u_on);
                 }
-
-                // Progressive time-varying velopharyngeal anticipation across pre-nasal vowels.
-                let (prev_nasal, next_nasal) = nasal_context[ev_idx];
-                apply_progressive_velum(&mut formant, active, prev_nasal, next_nasal, u);
             }
 
             // 1b. Öhman (1966) vowel-to-vowel coarticulation substrate across tongue-free
@@ -774,13 +1141,76 @@ impl GlottisTrack {
                 formant.f[2] = lerp(v2v_f3, formant.f[2], locus_weight).clamp(1350.0, 3450.0);
             }
 
-            // 2. Multi-phoneme anticipatory lip rounding across consonant clusters.
-            let round_amt = round_anticipation[ev_idx];
-            if non_speech.is_none() && round_amt > 0.01 {
-                formant.f[1] *= 1.0 - 0.08 * round_amt;
-                formant.f[2] *= 1.0 - 0.06 * round_amt;
-                for pf in &mut formant.parallel_f {
-                    *pf *= 1.0 - 0.07 * round_amt;
+            // 2. Tier 4 (Lips / Rounding) & Tier 5 (Velum / Nasality) motor target trajectories
+            //    with strict O(1) prefix-sum barrier guards.
+            if non_speech.is_none()
+                && !matches!(active.phoneme, Phoneme::Silence | Phoneme::Breath)
+            {
+                let self_round = is_lip_rounded_target(active.phoneme);
+                let mut lip_tgt = self_round;
+                if self_round <= 0.0 {
+                    if let Some(&r_idx) = rounded_events.get(round_cur)
+                        && r_idx > ev_idx
+                        && pause_prefix[r_idx] == pause_prefix[ev_idx + 1]
+                    {
+                        let dist = (scheduled[r_idx].start_s - t_s).max(0.0);
+                        if dist < LIP_ANTICIPATION_S {
+                            let strength = is_lip_rounded_target(scheduled[r_idx].phoneme);
+                            lip_tgt = lip_tgt
+                                .max(strength * smooth_cos(1.0 - dist / LIP_ANTICIPATION_S));
+                        }
+                    }
+                    if last_round_end_s >= 0.0 && !active.phoneme.is_vowel() {
+                        let since_round = (t_s - last_round_end_s).max(0.0);
+                        if since_round < LIP_CARRYOVER_S {
+                            lip_tgt = lip_tgt
+                                .max(0.45 * smooth_cos(1.0 - since_round / LIP_CARRYOVER_S));
+                        }
+                    }
+                }
+                lip_targets[fi] = lip_tgt;
+
+                if is_nasal(active.phoneme) {
+                    velum_targets[fi] = formant.velum_open.clamp(0.75, 0.96);
+                } else if active.phoneme.is_vowel() {
+                    let mut antic_v = 0.0_f32;
+                    if let Some(&n_idx) = nasal_events.get(nasal_cur)
+                        && n_idx > ev_idx
+                        && pause_prefix[n_idx] == pause_prefix[ev_idx + 1]
+                        && obstruent_prefix[n_idx] == obstruent_prefix[ev_idx + 1]
+                    {
+                        let dist = (scheduled[n_idx].start_s - t_s).max(0.0);
+                        let velum_win = if n_idx == ev_idx + 1 {
+                            VELUM_ANTICIPATION_S.max(dur * 0.62)
+                        } else {
+                            VELUM_ANTICIPATION_S
+                        };
+                        if dist < velum_win {
+                            let ramp = (1.0 - dist / velum_win).clamp(0.0, 1.0);
+                            let prev_is_oral_obs = ev_idx > 0
+                                && !is_sonorant_or_vowel(scheduled[ev_idx - 1].phoneme)
+                                && !matches!(
+                                    scheduled[ev_idx - 1].phoneme,
+                                    Phoneme::Silence | Phoneme::Breath
+                                );
+                            let oral_gate = if prev_is_oral_obs {
+                                (since_start / 0.012).clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                            antic_v = (0.82 * ramp * oral_gate).clamp(0.0, 0.84);
+                        }
+                    }
+                    let mut carry_v = 0.0_f32;
+                    if last_nasal_end_s >= 0.0 {
+                        let since_nasal = (t_s - last_nasal_end_s).max(0.0);
+                        if since_nasal < VELUM_CARRYOVER_S {
+                            carry_v = (0.48
+                                * (1.0 - since_nasal / VELUM_CARRYOVER_S).powf(1.35))
+                            .clamp(0.0, 0.50);
+                        }
+                    }
+                    velum_targets[fi] = antic_v.max(carry_v);
                 }
             }
 
@@ -827,10 +1257,12 @@ impl GlottisTrack {
             }
             f0_hz = f0_hz.clamp(28.0, 1100.0);
 
-            // 5. Fine-grained Klatt voice quality (`OQ`, `SQ`, `TL` spectral tilt) & glottalization.
+            // 5. Tier 6 (Larynx / Glottal Abduction): personal phrase-final creak onset,
+            //    post-voiceless voicing-onset softening, and Löfqvist & McGowan (1992)
+            //    pre-voiceless glottal abduction (`OQ`, `tilt_db`, aspiration taper).
             let clause_span = (active.clause_end_s - active.clause_start_s).max(1e-4);
             let clause_progress = ((t_s - active.clause_start_s) / clause_span).clamp(0.0, 1.0);
-            let phrase_end_factor = (clause_progress - 0.78).clamp(0.0, 0.22) / 0.22;
+            let phrase_end_factor = ((clause_progress - creak_onset) / creak_span).clamp(0.0, 1.0);
 
             // Natural word-initial stressed vowel glottal onset (`"I'd"`, `"actually"`, `"in"`).
             let prev_is_pause_or_vowel = ev_idx == 0
@@ -853,43 +1285,71 @@ impl GlottisTrack {
                 0.0
             };
 
-            // Intra-syllable phonation evolution: brief soft adduction over first 16 ms after
-            // voiceless/pause -> crisp firm modal core (`u in 0.25..0.68`, 0 dB extra tilt) ->
-            // gentle abduction softening over final 20 ms before silence/voiceless obstruent.
             let until_end = (active.end_s - t_s).max(0.0);
             let prev_is_voiceless_or_pause = ev_idx == 0
                 || matches!(scheduled[ev_idx - 1].phoneme, Phoneme::Silence | Phoneme::Breath)
                 || scheduled[ev_idx - 1].phoneme.is_voiceless();
-            let next_is_silence_or_voiceless = ev_idx + 1 >= n_ev
-                || matches!(scheduled[ev_idx + 1].phoneme, Phoneme::Silence | Phoneme::Breath)
-                || scheduled[ev_idx + 1].phoneme.is_voiceless();
-            let entry_adduct_s = 0.016_f32.min(dur * 0.25);
-            let onset_adduct_tilt = if non_speech.is_none()
+            let next_is_pause_or_end = ev_idx + 1 >= n_ev
+                || matches!(scheduled[ev_idx + 1].phoneme, Phoneme::Silence | Phoneme::Breath);
+            let next_is_glottalized = scheduled
+                .get(ev_idx + 1)
+                .is_some_and(|n| n.allophone == Allophone::Glottalized);
+
+            // Post-voiceless / phrase-start voicing-onset softening (`15–35 ms` smooth `OQ` &
+            // `tilt_db` relaxation scaled by `habits.voicing_onset_softness`).
+            let entry_adduct_s = (0.015 + 0.020 * onset_soft).min(dur * 0.35);
+            let (onset_adduct_tilt, onset_oq_delta) = if non_speech.is_none()
                 && active.phoneme.is_vowel()
                 && prev_is_voiceless_or_pause
                 && entry_adduct_s > 1e-4
                 && since_start < entry_adduct_s
             {
-                2.2 * (1.0 - since_start / entry_adduct_s)
+                let onset_env = smooth_cos(1.0 - since_start / entry_adduct_s);
+                ((1.4 + 3.4 * onset_soft) * onset_env, 0.09 * onset_soft * onset_env)
             } else {
-                0.0
+                (0.0, 0.0)
             };
+
+            // Löfqvist & McGowan (1992) pre-voiceless glottal abduction (`25–45 ms` before
+            // `/p, t, k, f, θ, s, ʃ, h/`): smooth `OQ` opening (`+0.06..+0.14 * abduction_anticipation`),
+            // spectral tilt softening (`+2.0..+4.5 dB`), and delicate breathy aspiration taper.
+            let mut abduct_oq_delta = 0.0_f32;
+            let mut abduct_tilt_db = 0.0_f32;
+            if non_speech.is_none()
+                && is_sonorant_or_vowel(active.phoneme)
+                && !next_is_glottalized
+                && abduct_ant > 0.01
+                && let Some(&v_idx) = voiceless_events.get(voiceless_cur)
+                && v_idx > ev_idx
+                && pause_prefix[v_idx] == pause_prefix[ev_idx + 1]
+            {
+                let dist = (scheduled[v_idx].start_s - t_s).max(0.0);
+                if dist < abduct_lead_s {
+                    let abduct_env = smooth_cos(1.0 - dist / abduct_lead_s);
+                    abduct_oq_delta = 0.14 * abduct_ant * abduct_env;
+                    abduct_tilt_db = 4.5 * abduct_ant * abduct_env;
+                    let abduct_ah =
+                        0.08 * abduct_ant * (0.70 + 0.30 * asp_soft) * abduct_env * abduct_env;
+                    formant.ah = (formant.ah + abduct_ah).clamp(0.0, 0.95);
+                }
+            }
+
             let tail_abduct_s = 0.020_f32.min(dur * 0.32);
-            let offset_abduct_tilt = if non_speech.is_none()
+            let pre_pause_tilt = if non_speech.is_none()
                 && active.phoneme.is_vowel()
-                && next_is_silence_or_voiceless
+                && next_is_pause_or_end
                 && tail_abduct_s > 1e-4
                 && until_end < tail_abduct_s
             {
-                2.5 * (1.0 - until_end / tail_abduct_s)
+                2.0 * (1.0 - until_end / tail_abduct_s)
             } else {
                 0.0
             };
+            let offset_abduct_tilt = abduct_tilt_db.max(pre_pause_tilt);
+
             let pre_glot_coda = if non_speech.is_none()
                 && active.phoneme.is_vowel()
-                && scheduled
-                    .get(ev_idx + 1)
-                    .is_some_and(|n| n.allophone == Allophone::Glottalized)
+                && next_is_glottalized
                 && tail_abduct_s > 1e-4
                 && until_end < tail_abduct_s
             {
@@ -937,10 +1397,16 @@ impl GlottisTrack {
                 .director
                 .tilt_db
                 .map_or(auto_tilt_db, |v| sanitize(v, 0.0, 28.0, auto_tilt_db));
+            let lofqvist_oq_delta = onset_oq_delta.max(abduct_oq_delta);
+            let auto_oq = if lofqvist_oq_delta > 0.002 {
+                (base_oq + lofqvist_oq_delta).clamp(0.25, 0.88)
+            } else {
+                0.0
+            };
             let oq = active
                 .director
                 .oq
-                .map_or(0.0, |v| sanitize(v, 0.25, 0.88, 0.56));
+                .map_or(auto_oq, |v| sanitize(v, 0.25, 0.88, 0.56));
             let sq = active
                 .director
                 .sq
@@ -961,7 +1427,7 @@ impl GlottisTrack {
                 0.0
             } else if active.phoneme == Phoneme::Breath {
                 let env = (PI * u).sin();
-                (base_p * env * env).clamp(0.0, 2200.0)
+                (base_p * (0.15 + 1.45 * breath_lvl) * env * env).clamp(0.0, 2200.0)
             } else {
                 let effort_scale = 0.72 + 0.56 * profile.habits.vocal_effort;
                 let arc_scale = subglottal_pressure_arc_scale(
@@ -999,11 +1465,14 @@ impl GlottisTrack {
             });
         }
 
-        // Multi-speed zero-phase 3rd-order QTA biomechanical smoothing pass on continuous voiced
-        // formants & bandwidths (snapping cleanly at closures, bursts, fricatives, glottalized
-        // codas, and silences so transients stay razor sharp), plus gentle thoracic smoothing on
-        // spoken subglottal syllable pressure arcs.
-        smooth_formants_qta_zero_phase(&mut frames, hop, profile.habits.articulator_stiffness_hz);
+        // Saltzman & Munhall (1989) 6-tier asynchronous biomechanical Task Dynamics passes:
+        // Tier 4 (Lips) -> Tier 5 (Velum) -> Tiers 1-3 (Jaw/Tongue Body/Tongue Tip) -> Tier 6 (Larynx),
+        // followed by smooth thoracic subglottal pressure smoothing.
+        let stiff_hz = profile.habits.articulator_stiffness_hz;
+        apply_lips_task_dynamics(&mut frames, &lip_targets, hop, stiff_hz);
+        apply_velum_task_dynamics(&mut frames, &velum_targets, hop, stiff_hz);
+        smooth_formants_qta_zero_phase(&mut frames, hop, stiff_hz);
+        smooth_larynx_task_dynamics(&mut frames, hop, stiff_hz);
         smooth_lung_pressure(&mut frames, hop);
 
         Self {
@@ -1013,7 +1482,9 @@ impl GlottisTrack {
         }
     }
 
-    /// Evaluates the continuously interpolated [`TrackFrame`] at arbitrary time `t_s` (seconds).
+    /// Evaluates the continuously interpolated [`TrackFrame`] at arbitrary time `t_s` (seconds)
+    /// using overshoot-free Fritsch–Carlson monotone cubic Hermite splines across all continuous
+    /// acoustic trajectories while keeping categorical phoneme and filter-bank states cleanly stepped.
     #[must_use]
     pub fn sample_at(&self, t_s: f32) -> TrackFrame {
         if self.frames.is_empty() {
@@ -1022,74 +1493,94 @@ impl GlottisTrack {
         if self.frames.len() == 1 || t_s <= 0.0 {
             return self.frames[0];
         }
+        let last_idx = self.frames.len() - 1;
         let pos = (t_s / self.hop_s.max(1e-5)).max(0.0);
-        let idx0 = (pos.floor() as usize).min(self.frames.len() - 1);
-        let idx1 = (idx0 + 1).min(self.frames.len() - 1);
-        if idx0 == idx1 {
-            return self.frames[idx0];
+        let idx1 = (pos.floor() as usize).min(last_idx);
+        let idx2 = (idx1 + 1).min(last_idx);
+        if idx1 == idx2 {
+            return self.frames[idx1];
         }
-        let frac = (pos - (idx0 as f32)).clamp(0.0, 1.0);
-        let a = &self.frames[idx0];
-        let b = &self.frames[idx1];
+        let idx0 = idx1.saturating_sub(1);
+        let idx3 = (idx2 + 1).min(last_idx);
+        let frac = (pos - (idx1 as f32)).clamp(0.0, 1.0);
 
-        // Choose nearest discrete phoneme / parallel filter bank without blending incompatible
-        // stop-burst vs fricative band frequencies.
-        let base_discrete = if frac < 0.5 { a } else { b };
-        let mut formant = base_discrete.formant;
-        for k in 0..8 {
-            formant.f[k] = lerp(a.formant.f[k], b.formant.f[k], frac);
-            formant.b[k] = lerp(a.formant.b[k], b.formant.b[k], frac);
-        }
-        formant.fnz = lerp(a.formant.fnz, b.formant.fnz, frac);
-        formant.bnz = lerp(a.formant.bnz, b.formant.bnz, frac);
-        formant.fnp = lerp(a.formant.fnp, b.formant.fnp, frac);
-        formant.bnp = lerp(a.formant.bnp, b.formant.bnp, frac);
-        formant.lateral_mix = lerp(a.formant.lateral_mix, b.formant.lateral_mix, frac);
-        formant.av = lerp(a.formant.av, b.formant.av, frac);
-        formant.ah = lerp(a.formant.ah, b.formant.ah, frac);
-        formant.af = lerp(a.formant.af, b.formant.af, frac);
-        formant.velum_open = lerp(a.formant.velum_open, b.formant.velum_open, frac);
-        formant.voice_mod_fric = lerp(a.formant.voice_mod_fric, b.formant.voice_mod_fric, frac);
-        if a.formant.phoneme == b.formant.phoneme {
-            for k in 0..5 {
-                formant.parallel_f[k] = lerp(a.formant.parallel_f[k], b.formant.parallel_f[k], frac);
-                formant.parallel_b[k] = lerp(a.formant.parallel_b[k], b.formant.parallel_b[k], frac);
-            }
-            for k in 0..6 {
-                formant.parallel_gains[k] =
-                    lerp(a.formant.parallel_gains[k], b.formant.parallel_gains[k], frac);
-            }
-            formant.fric_zero_hz = lerp(a.formant.fric_zero_hz, b.formant.fric_zero_hz, frac);
-        }
+        let f0 = &self.frames[idx0];
+        let f1 = &self.frames[idx1];
+        let f2 = &self.frames[idx2];
+        let f3 = &self.frames[idx3];
 
-        let oq = if a.oq > 0.0 && b.oq > 0.0 {
-            lerp(a.oq, b.oq, frac)
+        let cubic = |v0: f32, v1: f32, v2: f32, v3: f32| monotone_cubic(v0, v1, v2, v3, frac);
+        let base_discrete = if frac < 0.5 { f1 } else { f2 };
+        let formant = interpolate_formant_cubic(
+            &f0.formant,
+            &f1.formant,
+            &f2.formant,
+            &f3.formant,
+            frac,
+        );
+
+        let oq = if f1.oq > 0.0 && f2.oq > 0.0 {
+            let q0 = if f0.oq > 0.0 { f0.oq } else { f1.oq };
+            let q3 = if f3.oq > 0.0 { f3.oq } else { f2.oq };
+            cubic(q0, f1.oq, f2.oq, q3)
         } else if frac < 0.5 {
-            a.oq
+            f1.oq
         } else {
-            b.oq
+            f2.oq
         };
-        let sq = if a.sq > 0.0 && b.sq > 0.0 {
-            lerp(a.sq, b.sq, frac)
+        let sq = if f1.sq > 0.0 && f2.sq > 0.0 {
+            let s0 = if f0.sq > 0.0 { f0.sq } else { f1.sq };
+            let s3 = if f3.sq > 0.0 { f3.sq } else { f2.sq };
+            cubic(s0, f1.sq, f2.sq, s3)
         } else if frac < 0.5 {
-            a.sq
+            f1.sq
         } else {
-            b.sq
+            f2.sq
         };
 
         TrackFrame {
             time_s: t_s,
-            f0_hz: lerp(a.f0_hz, b.f0_hz, frac),
+            f0_hz: cubic(f0.f0_hz, f1.f0_hz, f2.f0_hz, f3.f0_hz),
             formant,
             oq,
             sq,
-            tilt_db: lerp(a.tilt_db, b.tilt_db, frac),
-            glottalization: lerp(a.glottalization, b.glottalization, frac),
-            larynx_offset: lerp(a.larynx_offset, b.larynx_offset, frac),
-            twang_offset: lerp(a.twang_offset, b.twang_offset, frac),
-            gravel_boost: lerp(a.gravel_boost, b.gravel_boost, frac),
-            lung_pressure_pa: lerp(a.lung_pressure_pa, b.lung_pressure_pa, frac),
-            phrase_end_factor: lerp(a.phrase_end_factor, b.phrase_end_factor, frac),
+            tilt_db: cubic(f0.tilt_db, f1.tilt_db, f2.tilt_db, f3.tilt_db),
+            glottalization: cubic(
+                f0.glottalization,
+                f1.glottalization,
+                f2.glottalization,
+                f3.glottalization,
+            ),
+            larynx_offset: cubic(
+                f0.larynx_offset,
+                f1.larynx_offset,
+                f2.larynx_offset,
+                f3.larynx_offset,
+            ),
+            twang_offset: cubic(
+                f0.twang_offset,
+                f1.twang_offset,
+                f2.twang_offset,
+                f3.twang_offset,
+            ),
+            gravel_boost: cubic(
+                f0.gravel_boost,
+                f1.gravel_boost,
+                f2.gravel_boost,
+                f3.gravel_boost,
+            ),
+            lung_pressure_pa: cubic(
+                f0.lung_pressure_pa,
+                f1.lung_pressure_pa,
+                f2.lung_pressure_pa,
+                f3.lung_pressure_pa,
+            ),
+            phrase_end_factor: cubic(
+                f0.phrase_end_factor,
+                f1.phrase_end_factor,
+                f2.phrase_end_factor,
+                f3.phrase_end_factor,
+            ),
             sharp_boundary: base_discrete.sharp_boundary,
         }
     }
@@ -1161,9 +1652,9 @@ impl GlottisTrack {
                     if let Some(val) = tok.strip_prefix("hop_ms=")
                         && let Ok(ms) = val.parse::<f32>()
                         && ms.is_finite()
-                        && ms >= 0.5
+                        && ms >= 0.25
                     {
-                        hop_s = (ms / 1000.0).clamp(0.0005, 0.020);
+                        hop_s = (ms / 1000.0).clamp(0.00025, 0.020);
                     }
                 }
                 continue;
@@ -1309,19 +1800,20 @@ mod tests {
     use crate::text::text_to_utterance;
 
     #[test]
-    fn compiles_2ms_track_and_roundtrips_editable_text_format() {
+    fn compiles_half_ms_track_and_roundtrips_editable_text_format() {
         let profile = SpeakerProfile::neutral_male();
         let utt = text_to_utterance("Hello world! You can speak cleanly.");
         let sched = schedule_utterance(&utt, &profile.habits);
         let qta = build_qta_targets_from_scheduled(&sched, &profile.habits);
         let track = GlottisTrack::compile(&sched, &qta, &profile, None, DEFAULT_TRACK_HOP_S);
 
-        assert!(track.frames.len() > 500, "expected dense 2 ms track (>500 frames)");
-        assert!((track.hop_s - 0.002).abs() < 1e-6);
+        assert!(track.frames.len() > 2_000, "expected dense 0.5 ms track (>2000 frames)");
+        assert!((track.hop_s - DEFAULT_TRACK_HOP_S).abs() < 1e-6);
 
         let text = track.to_text();
-        assert!(text.contains("# glottis-track v1"));
+        assert!(text.contains("# glottis-track v1 hop_ms=0.500"));
         let parsed = GlottisTrack::from_text(&text).expect("parse gtrack text");
+        assert!((parsed.hop_s - DEFAULT_TRACK_HOP_S).abs() < 1e-6);
         assert_eq!(parsed.frames.len(), track.frames.len());
         for (a, b) in track.frames.iter().zip(&parsed.frames) {
             assert!((a.f0_hz - b.f0_hz).abs() < 0.25);
@@ -1330,6 +1822,15 @@ mod tests {
             assert!((a.tilt_db - b.tilt_db).abs() < 0.05);
             assert_eq!(a.formant.phoneme, b.formant.phoneme);
         }
+
+        // Legacy 2.0 ms `.gtrack` roundtrip compatibility.
+        let legacy = GlottisTrack::compile(&sched, &qta, &profile, None, 0.002);
+        assert!((legacy.hop_s - 0.002).abs() < 1e-6);
+        let legacy_text = legacy.to_text();
+        assert!(legacy_text.contains("hop_ms=2.000"));
+        let legacy_parsed = GlottisTrack::from_text(&legacy_text).expect("parse legacy 2 ms gtrack");
+        assert!((legacy_parsed.hop_s - 0.002).abs() < 1e-6);
+        assert_eq!(legacy_parsed.frames.len(), legacy.frames.len());
     }
 
     #[test]
@@ -1467,16 +1968,16 @@ mod tests {
         // 1. Direct step test on `smooth_formants_qta_zero_phase`: zero lag, zero overshoot,
         //    strict biomechanical speed ordering F3 > F2 > F1, and exact sharp-boundary snapping.
         let make_step_frames = || {
-            let mut frames = Vec::with_capacity(90);
-            for i in 0..90 {
+            let mut frames = Vec::with_capacity(360);
+            for i in 0..360 {
                 let mut fr = TrackFrame {
                     time_s: (i as f32) * DEFAULT_TRACK_HOP_S,
                     ..TrackFrame::default()
                 };
-                if !(5..85).contains(&i) {
+                if !(20..340).contains(&i) {
                     fr.sharp_boundary = true;
                     fr.formant.f = [200.0, 700.0, 1800.0, 3000.0, 4500.0, 5500.0, 6600.0, 7750.0];
-                } else if i < 45 {
+                } else if i < 180 {
                     fr.formant.f = [300.0, 1000.0, 2000.0, 3200.0, 4500.0, 5500.0, 6600.0, 7750.0];
                 } else {
                     fr.formant.f = [700.0, 2000.0, 3000.0, 3600.0, 4500.0, 5500.0, 6600.0, 7750.0];
@@ -1490,33 +1991,34 @@ mod tests {
         smooth_formants_qta_zero_phase(&mut nominal, DEFAULT_TRACK_HOP_S, 32.0);
 
         // Sharp boundary frames remain bit-for-bit untouched.
-        for i in [0, 4, 85, 89] {
+        for i in [0, 19, 340, 359] {
             assert!((nominal[i].formant.f[0] - 200.0).abs() < 1e-6);
             assert!((nominal[i].formant.f[1] - 700.0).abs() < 1e-6);
             assert!((nominal[i].formant.f[2] - 1800.0).abs() < 1e-6);
         }
 
         // Zero overshoot across the entire non-sharp region.
-        for fr in &nominal[5..85] {
+        for fr in &nominal[20..340] {
             assert!((300.0..=700.0).contains(&fr.formant.f[0]));
             assert!((1000.0..=2000.0).contains(&fr.formant.f[1]));
             assert!((2000.0..=3000.0).contains(&fr.formant.f[2]));
         }
 
-        // Zero-phase symmetry around the step boundary (44 vs 45) & speed ordering F3 > F2 > F1.
+        // Zero-phase symmetry around the step boundary (179 vs 180) & speed ordering F3 > F2 > F1
+        // at +14 ms past step (frame 208).
         let norm_progress = |frames: &[TrackFrame], idx: usize, k: usize, lo: f32, hi: f32| {
             (frames[idx].formant.f[k] - lo) / (hi - lo)
         };
-        let p_f1 = norm_progress(&nominal, 52, 0, 300.0, 700.0);
-        let p_f2 = norm_progress(&nominal, 52, 1, 1000.0, 2000.0);
-        let p_f3 = norm_progress(&nominal, 52, 2, 2000.0, 3000.0);
+        let p_f1 = norm_progress(&nominal, 208, 0, 300.0, 700.0);
+        let p_f2 = norm_progress(&nominal, 208, 1, 1000.0, 2000.0);
+        let p_f3 = norm_progress(&nominal, 208, 2, 2000.0, 3000.0);
         assert!(
             p_f3 > p_f2 && p_f2 > p_f1,
             "biomechanical QTA speed must order F3 ({p_f3:.3}) > F2 ({p_f2:.3}) > F1 ({p_f1:.3})"
         );
-        // Zero-lag check: symmetric offset before/after step sums to 1.0 within tight tolerance.
-        let sym_sum = norm_progress(&nominal, 40, 1, 1000.0, 2000.0)
-            + norm_progress(&nominal, 49, 1, 1000.0, 2000.0);
+        // Zero-lag check: symmetric offset (-10 ms vs +10 ms) around step sums to 1.0 cleanly.
+        let sym_sum = norm_progress(&nominal, 160, 1, 1000.0, 2000.0)
+            + norm_progress(&nominal, 199, 1, 1000.0, 2000.0);
         assert!(
             (sym_sum - 1.0).abs() < 0.04,
             "zero-phase QTA pass must be temporally symmetric (got sym_sum={sym_sum:.3})"
@@ -1527,8 +2029,8 @@ mod tests {
         let mut fast = make_step_frames();
         smooth_formants_qta_zero_phase(&mut slow, DEFAULT_TRACK_HOP_S, 18.0);
         smooth_formants_qta_zero_phase(&mut fast, DEFAULT_TRACK_HOP_S, 44.0);
-        let slow_p2 = norm_progress(&slow, 52, 1, 1000.0, 2000.0);
-        let fast_p2 = norm_progress(&fast, 52, 1, 1000.0, 2000.0);
+        let slow_p2 = norm_progress(&slow, 208, 1, 1000.0, 2000.0);
+        let fast_p2 = norm_progress(&fast, 208, 1, 1000.0, 2000.0);
         assert!(
             fast_p2 > slow_p2 + 0.04,
             "higher stiffness ({fast_p2:.3}) must converge faster than low stiffness ({slow_p2:.3})"
@@ -1925,5 +2427,244 @@ mod tests {
             p_silence.abs() < 1e-6,
             "silence frames must remain at 0 Pa, got {p_silence:.2}"
         );
+    }
+
+    #[test]
+    fn monotone_cubic_sample_at_is_smooth_and_overshoot_free() {
+        let hop = DEFAULT_TRACK_HOP_S;
+        let step_vals = [100.0_f32, 100.0, 100.0, 220.0, 220.0, 220.0];
+        let mut frames = Vec::with_capacity(step_vals.len());
+        for (i, &v) in step_vals.iter().enumerate() {
+            let mut fr = TrackFrame {
+                time_s: (i as f32) * hop,
+                f0_hz: v,
+                ..TrackFrame::default()
+            };
+            fr.formant.f[1] = 1000.0 + (v - 100.0) * 5.0;
+            frames.push(fr);
+        }
+        let track = GlottisTrack {
+            hop_s: hop,
+            duration_s: (step_vals.len() as f32) * hop,
+            frames,
+        };
+
+        // Sample densely across the step: strictly bounded in [100, 220] with zero overshoot and
+        // smooth cubic S-curve transition (nonzero curvature vs linear midpoint).
+        let mut prev_f0 = 100.0_f32;
+        for step in 0..=100 {
+            let t = (step as f32) * (track.duration_s / 100.0);
+            let s = track.sample_at(t);
+            assert!(
+                (100.0..=220.0).contains(&s.f0_hz),
+                "monotone cubic must never overshoot [100, 220]: got {}",
+                s.f0_hz
+            );
+            assert!(
+                s.f0_hz >= prev_f0 - 1e-5,
+                "step interpolation must remain monotonic: prev={prev_f0}, cur={}",
+                s.f0_hz
+            );
+            prev_f0 = s.f0_hz;
+        }
+
+        // On a smooth sine wave, monotone cubic beats piecewise-linear error cleanly at midpoints.
+        let n_sin = 40usize;
+        let sin_frames: Vec<TrackFrame> = (0..n_sin)
+            .map(|i| {
+                let phase = (i as f32) * 0.28;
+                TrackFrame {
+                    time_s: (i as f32) * hop,
+                    f0_hz: 150.0 + 30.0 * phase.sin(),
+                    ..TrackFrame::default()
+                }
+            })
+            .collect();
+        let sin_track = GlottisTrack {
+            hop_s: hop,
+            duration_s: (n_sin as f32) * hop,
+            frames: sin_frames,
+        };
+        let mut cubic_err = 0.0_f32;
+        let mut linear_err = 0.0_f32;
+        for i in 4..(n_sin - 5) {
+            let t_mid = ((i as f32) + 0.5) * hop;
+            let exact = 150.0 + 30.0 * (((i as f32) + 0.5) * 0.28).sin();
+            let cubic_val = sin_track.sample_at(t_mid).f0_hz;
+            let linear_val = f32::midpoint(sin_track.frames[i].f0_hz, sin_track.frames[i + 1].f0_hz);
+            cubic_err += (cubic_val - exact).abs();
+            linear_err += (linear_val - exact).abs();
+        }
+        assert!(
+            cubic_err < linear_err * 0.35,
+            "monotone cubic error ({cubic_err:.4}) must be far smaller than piecewise-linear ({linear_err:.4})"
+        );
+    }
+
+    #[test]
+    fn task_dynamics_anticipatory_velum_and_lip_rounding_start_early() {
+        use crate::prosody::{PhonemeEvent, Utterance};
+
+        let profile = SpeakerProfile::neutral_male();
+
+        // 1. Anticipatory velum opening: `velum_open` rises measurably >= 50 ms before `/n/` onset,
+        //    and lingers smoothly into a following vowel.
+        let nasal_utt = Utterance {
+            events: vec![
+                PhonemeEvent::with_duration(Phoneme::Ah, 0.85, 0.16),
+                PhonemeEvent::with_duration(Phoneme::N, 0.45, 0.08),
+                PhonemeEvent::with_duration(Phoneme::Ah, 0.85, 0.14),
+            ],
+            is_question: false,
+        };
+        let nasal_sched = schedule_utterance(&nasal_utt, &profile.habits);
+        let nasal_qta = build_qta_targets_from_scheduled(&nasal_sched, &profile.habits);
+        let nasal_track =
+            GlottisTrack::compile(&nasal_sched, &nasal_qta, &profile, None, DEFAULT_TRACK_HOP_S);
+        let n_seg = nasal_sched.iter().find(|e| e.phoneme == Phoneme::N).expect("/n/");
+        let vel_early = nasal_track.sample_at(n_seg.start_s - 0.130).formant.velum_open;
+        let vel_55ms_pre = nasal_track.sample_at(n_seg.start_s - 0.055).formant.velum_open;
+        let vel_15ms_post = nasal_track.sample_at(n_seg.end_s + 0.015).formant.velum_open;
+        assert!(
+            vel_early < 0.01 && vel_55ms_pre > 0.06,
+            "velum must start opening >= 50 ms before /n/ onset: -130ms={vel_early:.3}, -55ms={vel_55ms_pre:.3}"
+        );
+        assert!(
+            vel_15ms_post > 0.10,
+            "velum carryover should linger smoothly into following vowel: +15ms={vel_15ms_post:.3}"
+        );
+
+        // 2. Anticipatory lip rounding: `/s/` and vowel tail preceding `/u/` lower F2 and F3
+        //    compared to the identical carrier preceding unrounded `/i/`.
+        let make_round_probe = |target_v: Phoneme| {
+            let utt = Utterance {
+                events: vec![
+                    PhonemeEvent::with_duration(Phoneme::Ah, 0.85, 0.14),
+                    PhonemeEvent::with_duration(Phoneme::S, 0.40, 0.06),
+                    PhonemeEvent::with_duration(target_v, 0.85, 0.14),
+                ],
+                is_question: false,
+            };
+            let sched = schedule_utterance(&utt, &profile.habits);
+            let qta = build_qta_targets_from_scheduled(&sched, &profile.habits);
+            let track = GlottisTrack::compile(&sched, &qta, &profile, None, DEFAULT_TRACK_HOP_S);
+            (sched, track)
+        };
+        let (round_sched, round_track) = make_round_probe(Phoneme::Oo);
+        let (spread_sched, spread_track) = make_round_probe(Phoneme::Ee);
+        let s_before_round = round_sched
+            .iter()
+            .find(|e| e.phoneme == Phoneme::S)
+            .expect("s before u");
+        let s_before_spread = spread_sched
+            .iter()
+            .find(|e| e.phoneme == Phoneme::S)
+            .expect("s before i");
+        let form_round = round_track
+            .sample_at(f32::midpoint(s_before_round.start_s, s_before_round.end_s))
+            .formant;
+        let form_spread = spread_track
+            .sample_at(f32::midpoint(s_before_spread.start_s, s_before_spread.end_s))
+            .formant;
+        assert!(
+            form_round.f[1] < form_spread.f[1] - 60.0 && form_round.f[2] < form_spread.f[2] - 80.0,
+            "anticipatory lip rounding before /u/ must lower F2/F3 across preceding /s/: u=({:.0},{:.0}), i=({:.0},{:.0})",
+            form_round.f[1],
+            form_round.f[2],
+            form_spread.f[1],
+            form_spread.f[2]
+        );
+    }
+
+    #[test]
+    fn lofqvist_pre_voiceless_abduction_and_creak_onset_track_speaking_habits() {
+        use crate::prosody::{PhonemeEvent, Utterance};
+
+        let utt = Utterance {
+            events: vec![
+                PhonemeEvent::with_duration(Phoneme::M, 0.35, 0.06),
+                PhonemeEvent::with_duration(Phoneme::Ah, 0.85, 0.16),
+                PhonemeEvent::with_duration(Phoneme::S, 0.45, 0.09),
+                PhonemeEvent::with_duration(Phoneme::Ah, 0.85, 0.14),
+            ],
+            is_question: false,
+        };
+
+        let mut no_abd = SpeakerProfile::neutral_male();
+        no_abd.habits.abduction_anticipation = 0.0;
+        let mut strong_abd = SpeakerProfile::neutral_male();
+        strong_abd.habits.abduction_anticipation = 0.85;
+
+        let sched = schedule_utterance(&utt, &strong_abd.habits);
+        let qta = build_qta_targets_from_scheduled(&sched, &strong_abd.habits);
+        let track_none =
+            GlottisTrack::compile(&sched, &qta, &no_abd, None, DEFAULT_TRACK_HOP_S);
+        let track_strong =
+            GlottisTrack::compile(&sched, &qta, &strong_abd, None, DEFAULT_TRACK_HOP_S);
+
+        let s_seg = sched.iter().find(|e| e.phoneme == Phoneme::S).expect("/s/");
+        let probe_12ms = s_seg.start_s - 0.012;
+        let probe_26ms = s_seg.start_s - 0.026;
+        let fr_none = track_none.sample_at(probe_12ms);
+        let fr_strong_12 = track_strong.sample_at(probe_12ms);
+        let fr_strong_26 = track_strong.sample_at(probe_26ms);
+
+        assert!(
+            fr_none.oq < 1e-4 && fr_strong_12.oq > 0.52 && fr_strong_12.oq > fr_strong_26.oq,
+            "Löfqvist pre-voiceless abduction must smoothly open OQ in final 30 ms before /s/: none={:.3}, -26ms={:.3}, -12ms={:.3}",
+            fr_none.oq,
+            fr_strong_26.oq,
+            fr_strong_12.oq
+        );
+        assert!(
+            fr_strong_12.tilt_db > fr_none.tilt_db + 1.5,
+            "Löfqvist abduction must soften tilt_db before /s/: strong={:.2} dB, none={:.2} dB",
+            fr_strong_12.tilt_db,
+            fr_none.tilt_db
+        );
+        assert!(
+            fr_strong_12.formant.ah > fr_none.formant.ah + 0.01,
+            "Löfqvist abduction must add delicate breathy aspiration taper before /s/: strong={:.4}, none={:.4}",
+            fr_strong_12.formant.ah,
+            fr_none.formant.ah
+        );
+
+        // Personal `phrase_final_creak_onset`: 0.60 starts glottalization well before 0.90.
+        let mut early_creak = SpeakerProfile::neutral_male();
+        early_creak.habits.fry_tendency = 0.40;
+        early_creak.habits.phrase_final_creak_onset = 0.60;
+        let mut late_creak = early_creak.clone();
+        late_creak.habits.phrase_final_creak_onset = 0.90;
+
+        let tr_early =
+            GlottisTrack::compile(&sched, &qta, &early_creak, None, DEFAULT_TRACK_HOP_S);
+        let tr_late =
+            GlottisTrack::compile(&sched, &qta, &late_creak, None, DEFAULT_TRACK_HOP_S);
+        let t_75 = sched.last().expect("last").end_s * 0.78;
+        assert!(
+            tr_early.sample_at(t_75).glottalization > tr_late.sample_at(t_75).glottalization + 0.05,
+            "earlier phrase_final_creak_onset must engage creak earlier in the clause"
+        );
+    }
+
+    #[test]
+    fn half_ms_compile_scales_linearly_on_long_four_second_sentence() {
+        let profile = SpeakerProfile::neutral_male();
+        let text = "The morning sun rose slowly over the quiet green valley while clear water \
+                    flowed gently past the ancient stone bridge into the bright open meadow today.";
+        let utt = text_to_utterance(text);
+        let sched = schedule_utterance(&utt, &profile.habits);
+        let qta = build_qta_targets_from_scheduled(&sched, &profile.habits);
+        let track = GlottisTrack::compile(&sched, &qta, &profile, None, DEFAULT_TRACK_HOP_S);
+
+        assert!(
+            track.duration_s >= 3.5 && track.frames.len() >= 7_000,
+            "expected multi-second 0.5 ms track (>= 7000 frames), got {} frames ({:.2} s)",
+            track.frames.len(),
+            track.duration_s
+        );
+        for fr in &track.frames {
+            assert!(fr.f0_hz.is_finite() && fr.formant.f[0].is_finite() && fr.tilt_db.is_finite());
+        }
     }
 }

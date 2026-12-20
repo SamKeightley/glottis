@@ -18,10 +18,11 @@ use glottis_core::wav::{
 use glottis_core::{
     AccentPreset, ArticulatorySetting, BinauralConfig, BiometricState, CharacterGender,
     DirectorState, DirectorTrack, EmotionPreset, GasMedium, GlottalVoiceQuality, GlottalWavetable,
-    GlottalWavetableBank, GlottisKind, GlottisTrack, Phoneme, PhonemeEvent, SpatialConfig,
-    SpeakerProfile, StreamingConverter, StreamingSynthesizer, SynthConfig, Synthesizer, TractModel,
-    Utterance, WallMaterial, clone_voice_from_samples, compare_to_reference_audio, convert_voice,
-    optimize_cloned_profile, run_intelligibility_benchmark, text_to_utterance,
+    GlottalWavetableBank, GlottisKind, GlottisTrack, MicProfile, Phoneme, PhonemeEvent,
+    SpatialConfig, SpeakerProfile, StreamingConverter, StreamingSynthesizer, SynthConfig,
+    Synthesizer, TractModel, Utterance, WallMaterial, clone_voice_from_samples,
+    compare_to_reference_audio, convert_voice, optimize_cloned_profile,
+    run_intelligibility_benchmark, text_to_utterance,
 };
 
 const STREAM_CHUNK_SIZE: usize = 512;
@@ -119,6 +120,18 @@ struct CliArgs {
     nasality: Option<f32>,
     prosody_dynamics: Option<f32>,
     drift: Option<f32>,
+    mic_profile: Option<MicProfile>,
+    mucosal_ripple: Option<f32>,
+    glottal_skew: Option<f32>,
+    trachea_length_cm: Option<f32>,
+    vowel_space: Option<f32>,
+    tongue_fronting: Option<f32>,
+    incisor_gap_mm: Option<f32>,
+    tempo_elasticity: Option<f32>,
+    onset_softness: Option<f32>,
+    abduction: Option<f32>,
+    declination: Option<f32>,
+    breath_intake: Option<f32>,
     export_track: Option<String>,
     compare_ref: Option<String>,
     compare_wav: Option<String>,
@@ -174,6 +187,7 @@ fn print_usage() {
     eprintln!("  --nasality <-0.5..0.5>      Baseline velopharyngeal coupling bias (-0.5 = denasal, +0.5 = warm mask nasality)");
     eprintln!("  --prosody-dynamics <0.4..1.8> Stress-timed rhythmic contrast & metrical dynamics multiplier (default: 1.0)");
     eprintln!("  --drift <0.0..1.0>          Slow 1-3 Hz neuromuscular motor-unit drift & return-phase micro-variation");
+    print_dna_usage();
     eprintln!();
     eprintln!("MODE:");
     eprintln!("  --text <sentence>           Synthesize English text with inline physics/acting tags:");
@@ -211,6 +225,22 @@ fn print_usage() {
     eprintln!("  --wav-i24                   Write 24-bit studio PCM WAV (mono or stereo binaural)");
     eprintln!("  --wav-f32                   Write 32-bit IEEE float WAV instead of 16-bit PCM (mono modes)");
     eprintln!("  --help                      Show this help message");
+}
+
+fn print_dna_usage() {
+    eprintln!("  --mic <flat|condenser|broadcast|intimate|stage>");
+    eprintln!("                              Studio microphone & acoustic voicing profile (overrides anatomy.mic_profile)");
+    eprintln!("  --mucosal-ripple <0..1>     Superior-inferior vocal-fold mucosal-wave ripple amplitude");
+    eprintln!("  --glottal-skew <-0.25..0.25> Glottal pulse opening-vs-closing skew bias (Rothenberg/Alku NAQ)");
+    eprintln!("  --trachea <9..18>           Subglottal tracheal airway length in cm (shifts Sg1/Sg2 resonances)");
+    eprintln!("  --vowel-space <0.75..1.25>  Articulatory vowel-space expansion multiplier (compact vs hyper-articulate)");
+    eprintln!("  --tongue-fronting <-1..1>   Habitual tongue fronting/backing posture bias (-1 backed, +1 fronted)");
+    eprintln!("  --incisor-gap <0.5..4.0>    Upper-to-lower incisor jet gap in mm (shapes /s, z, sh/ frication)");
+    eprintln!("  --tempo-elasticity <0..1>   Foot-level stressed vs unstressed rhythm push/pull elasticity");
+    eprintln!("  --onset-softness <0..1>     Voicing onset softness (0 crisp glottal attack, 1 soft breathy onset)");
+    eprintln!("  --abduction <0..1>          Pre-voiceless glottal abduction anticipation strength");
+    eprintln!("  --declination <0.4..1.8>    Declarative F0 declination slope multiplier across clauses");
+    eprintln!("  --breath-intake <0..1>      Natural phrase-start respiratory inhalation level");
 }
 
 fn parse_f32_range(flag: &str, raw: &str, min: f32, max: f32) -> Result<f32, String> {
@@ -308,6 +338,18 @@ where
         nasality: None,
         prosody_dynamics: None,
         drift: None,
+        mic_profile: None,
+        mucosal_ripple: None,
+        glottal_skew: None,
+        trachea_length_cm: None,
+        vowel_space: None,
+        tongue_fronting: None,
+        incisor_gap_mm: None,
+        tempo_elasticity: None,
+        onset_softness: None,
+        abduction: None,
+        declination: None,
+        breath_intake: None,
         export_track: None,
         compare_ref: None,
         compare_wav: None,
@@ -319,6 +361,9 @@ where
 
     let mut args = iter.into_iter().map(Into::into);
     while let Some(arg) = args.next() {
+        if try_parse_dna_flag(arg.as_str(), &mut args, &mut cli)? {
+            continue;
+        }
         let mut next_val = |flag: &str| {
             args.next()
                 .ok_or_else(|| format!("error: {flag} requires a value"))
@@ -565,6 +610,63 @@ where
     Ok(cli)
 }
 
+fn try_parse_dna_flag(
+    flag: &str,
+    args: &mut impl Iterator<Item = String>,
+    cli: &mut CliArgs,
+) -> Result<bool, String> {
+    let mut next_val = || {
+        args.next()
+            .ok_or_else(|| format!("error: {flag} requires a value"))
+    };
+    match flag {
+        "--mic" => {
+            let raw = next_val()?;
+            let parsed = MicProfile::from_name(&raw).ok_or_else(|| {
+                format!(
+                    "error: unknown --mic `{raw}` (expected: flat, condenser, broadcast, intimate, stage)"
+                )
+            })?;
+            cli.mic_profile = Some(parsed);
+        }
+        "--mucosal-ripple" => {
+            cli.mucosal_ripple = Some(parse_f32_range(flag, &next_val()?, 0.0, 1.0)?);
+        }
+        "--glottal-skew" => {
+            cli.glottal_skew = Some(parse_f32_range(flag, &next_val()?, -0.25, 0.25)?);
+        }
+        "--trachea" => {
+            cli.trachea_length_cm = Some(parse_f32_range(flag, &next_val()?, 9.0, 18.0)?);
+        }
+        "--vowel-space" => {
+            cli.vowel_space = Some(parse_f32_range(flag, &next_val()?, 0.75, 1.25)?);
+        }
+        "--tongue-fronting" => {
+            cli.tongue_fronting = Some(parse_f32_range(flag, &next_val()?, -1.0, 1.0)?);
+        }
+        "--incisor-gap" => {
+            cli.incisor_gap_mm = Some(parse_f32_range(flag, &next_val()?, 0.5, 4.0)?);
+        }
+        "--tempo-elasticity" => {
+            cli.tempo_elasticity = Some(parse_f32_range(flag, &next_val()?, 0.0, 1.0)?);
+        }
+        "--onset-softness" => {
+            cli.onset_softness = Some(parse_f32_range(flag, &next_val()?, 0.0, 1.0)?);
+        }
+        "--abduction" => {
+            cli.abduction = Some(parse_f32_range(flag, &next_val()?, 0.0, 1.0)?);
+        }
+        "--declination" => {
+            cli.declination = Some(parse_f32_range(flag, &next_val()?, 0.4, 1.8)?);
+        }
+        "--breath-intake" => {
+            cli.breath_intake = Some(parse_f32_range(flag, &next_val()?, 0.0, 1.0)?);
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 fn parse_named_preset(name: &str, allow_morph: bool) -> Result<SpeakerProfile, String> {
     let normalized = name.trim().to_ascii_lowercase();
     if !allow_morph && normalized == "morph" {
@@ -586,13 +688,13 @@ fn parse_named_preset(name: &str, allow_morph: bool) -> Result<SpeakerProfile, S
 }
 
 fn run_list_profiles() {
-    let rule = "-".repeat(82);
+    let rule = "-".repeat(102);
     println!("=== glottis Speaker Profiles ===");
     println!();
     println!("Core Presets (6 + `morph` 50/50 male/female blend):");
     println!(
-        "  {:<12} {:<8} {:>4} {:>9} {:>8}  Description",
-        "ID", "Gender", "Age", "Base F0", "Tract"
+        "  {:<12} {:<8} {:>4} {:>9} {:>8}  {:<18}  Description",
+        "ID", "Gender", "Age", "Base F0", "Tract", "Mic Profile"
     );
     println!("  {rule}");
     let core: [(&str, &str, SpeakerProfile, &str); 6] = [
@@ -635,10 +737,11 @@ fn run_list_profiles() {
     ];
     for (id, kind, prof, desc) in &core {
         println!(
-            "  {id:<12} {kind:<8} {:>4.0} {:>6.0} Hz {:>5.1} cm  {desc}",
+            "  {id:<12} {kind:<8} {:>4.0} {:>6.0} Hz {:>5.1} cm  {:<18}  {desc}",
             prof.anatomy.age_years,
             prof.habits.base_f0_hz,
             prof.anatomy.tract_length_cm,
+            prof.anatomy.mic_profile.label(),
         );
     }
 
@@ -656,18 +759,19 @@ fn run_list_profiles() {
         println!();
         println!("{heading}");
         println!(
-            "  {:<12} {:<8} {:>4} {:>9} {:>8}  Archetype",
-            "ID", "Gender", "Age", "Base F0", "Tract"
+            "  {:<12} {:<8} {:>4} {:>9} {:>8}  {:<18}  Archetype",
+            "ID", "Gender", "Age", "Base F0", "Tract", "Mic Profile"
         );
         println!("  {rule}");
         for info in catalog.iter().filter(|c| c.gender == gender) {
             println!(
-                "  {:<12} {:<8} {:>4} {:>6.0} Hz {:>5.1} cm  {}",
+                "  {:<12} {:<8} {:>4} {:>6.0} Hz {:>5.1} cm  {:<18}  {}",
                 info.id,
                 info.gender,
                 info.age_years,
                 info.profile.habits.base_f0_hz,
                 info.profile.anatomy.tract_length_cm,
+                info.profile.anatomy.mic_profile.label(),
                 info.archetype,
             );
         }
@@ -854,8 +958,48 @@ fn resolve_profile(
     if let Some(drift) = cli.drift {
         profile.habits.neuromuscular_drift = drift.clamp(0.0, 1.0);
     }
+    apply_dna_overrides(cli, &mut profile);
 
     Ok((profile, bank))
+}
+
+fn apply_dna_overrides(cli: &CliArgs, profile: &mut SpeakerProfile) {
+    if let Some(mic) = cli.mic_profile {
+        profile.anatomy.mic_profile = mic;
+    }
+    if let Some(ripple) = cli.mucosal_ripple {
+        profile.anatomy.mucosal_ripple = ripple.clamp(0.0, 1.0);
+    }
+    if let Some(skew) = cli.glottal_skew {
+        profile.anatomy.glottal_skew_bias = skew.clamp(-0.25, 0.25);
+    }
+    if let Some(trachea) = cli.trachea_length_cm {
+        profile.anatomy.trachea_length_cm = trachea.clamp(9.0, 18.0);
+    }
+    if let Some(vowel_space) = cli.vowel_space {
+        profile.anatomy.vowel_space_expansion = vowel_space.clamp(0.75, 1.25);
+    }
+    if let Some(fronting) = cli.tongue_fronting {
+        profile.anatomy.tongue_fronting_bias = fronting.clamp(-1.0, 1.0);
+    }
+    if let Some(gap) = cli.incisor_gap_mm {
+        profile.anatomy.incisor_gap_mm = gap.clamp(0.5, 4.0);
+    }
+    if let Some(elasticity) = cli.tempo_elasticity {
+        profile.habits.tempo_elasticity = elasticity.clamp(0.0, 1.0);
+    }
+    if let Some(softness) = cli.onset_softness {
+        profile.habits.voicing_onset_softness = softness.clamp(0.0, 1.0);
+    }
+    if let Some(abduction) = cli.abduction {
+        profile.habits.abduction_anticipation = abduction.clamp(0.0, 1.0);
+    }
+    if let Some(declination) = cli.declination {
+        profile.habits.declination_slope = declination.clamp(0.4, 1.8);
+    }
+    if let Some(breath_intake) = cli.breath_intake {
+        profile.habits.breath_intake_level = breath_intake.clamp(0.0, 1.0);
+    }
 }
 
 fn build_biometrics(cli: &CliArgs) -> BiometricState {
@@ -2274,8 +2418,8 @@ mod tests {
         let chloe_cli = parse_args_from(["--profile", "chloe"]).expect("parse --profile chloe");
         let (chloe, _) = resolve_profile(&chloe_cli).expect("resolve chloe");
         assert_eq!(chloe.name, "chloe");
-        assert!((chloe.habits.base_f0_hz - 238.0).abs() < 1e-4);
-        assert!((chloe.anatomy.tract_length_cm - 14.1).abs() < 1e-4);
+        assert!((chloe.habits.base_f0_hz - 224.0).abs() < 1e-4);
+        assert!((chloe.anatomy.tract_length_cm - 14.2).abs() < 1e-4);
 
         let walter_cli = parse_args_from(["--profile", "WALTER"]).expect("parse --profile WALTER");
         let (walter, _) = resolve_profile(&walter_cli).expect("resolve walter");
@@ -2300,6 +2444,79 @@ mod tests {
             let parsed = parse_named_preset(info.id, false).expect("character valid for morph");
             assert_eq!(parsed, info.profile);
         }
+    }
+
+    #[test]
+    fn parse_and_clamp_voice_dna_and_mic_profile_flags() {
+        let cli = parse_args_from([
+            "--profile",
+            "male",
+            "--mic",
+            "broadcast",
+            "--mucosal-ripple",
+            "0.42",
+            "--glottal-skew",
+            "-0.15",
+            "--trachea",
+            "15.2",
+            "--vowel-space",
+            "1.16",
+            "--tongue-fronting",
+            "0.35",
+            "--incisor-gap",
+            "2.4",
+            "--tempo-elasticity",
+            "0.78",
+            "--onset-softness",
+            "0.64",
+            "--abduction",
+            "0.81",
+            "--declination",
+            "1.35",
+            "--breath-intake",
+            "0.52",
+        ])
+        .expect("parse all 12 Voice DNA and mic flags");
+
+        let (profile, _) = resolve_profile(&cli).expect("resolve DNA profile");
+        assert_eq!(profile.anatomy.mic_profile, MicProfile::BroadcastDynamic);
+        assert!((profile.anatomy.mucosal_ripple - 0.42).abs() < 1e-6);
+        assert!((profile.anatomy.glottal_skew_bias + 0.15).abs() < 1e-6);
+        assert!((profile.anatomy.trachea_length_cm - 15.2).abs() < 1e-6);
+        assert!((profile.anatomy.vowel_space_expansion - 1.16).abs() < 1e-6);
+        assert!((profile.anatomy.tongue_fronting_bias - 0.35).abs() < 1e-6);
+        assert!((profile.anatomy.incisor_gap_mm - 2.4).abs() < 1e-6);
+        assert!((profile.habits.tempo_elasticity - 0.78).abs() < 1e-6);
+        assert!((profile.habits.voicing_onset_softness - 0.64).abs() < 1e-6);
+        assert!((profile.habits.abduction_anticipation - 0.81).abs() < 1e-6);
+        assert!((profile.habits.declination_slope - 1.35).abs() < 1e-6);
+        assert!((profile.habits.breath_intake_level - 0.52).abs() < 1e-6);
+
+        // Verify all 5 short --mic names resolve cleanly.
+        for (name, expected) in [
+            ("flat", MicProfile::FlatReference),
+            ("condenser", MicProfile::StudioCondenser),
+            ("broadcast", MicProfile::BroadcastDynamic),
+            ("intimate", MicProfile::CloseIntimate),
+            ("stage", MicProfile::StageRoom),
+        ] {
+            let parsed = parse_args_from(["--mic", name]).expect("valid mic");
+            assert_eq!(parsed.mic_profile, Some(expected));
+        }
+
+        // Reject invalid mic name and out-of-range DNA values.
+        assert!(parse_args_from(["--mic", "megaphone"]).is_err());
+        assert!(parse_args_from(["--mucosal-ripple", "1.2"]).is_err());
+        assert!(parse_args_from(["--glottal-skew", "0.35"]).is_err());
+        assert!(parse_args_from(["--trachea", "22.0"]).is_err());
+        assert!(parse_args_from(["--vowel-space", "0.5"]).is_err());
+        assert!(parse_args_from(["--tongue-fronting", "-1.5"]).is_err());
+        assert!(parse_args_from(["--incisor-gap", "5.0"]).is_err());
+        assert!(parse_args_from(["--tempo-elasticity", "-0.1"]).is_err());
+        assert!(parse_args_from(["--onset-softness", "1.4"]).is_err());
+        assert!(parse_args_from(["--abduction", "-0.2"]).is_err());
+        assert!(parse_args_from(["--declination", "2.2"]).is_err());
+        assert!(parse_args_from(["--breath-intake", "1.5"]).is_err());
     }
 
     #[cfg(feature = "gpu")]

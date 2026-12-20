@@ -110,6 +110,93 @@ impl WallMaterial {
     }
 }
 
+/// Physical studio microphone and acoustic space voicing applied at the output radiation stage.
+///
+/// Models real-world microphone proximity warmth, presence contour, and gentle high-frequency
+/// transducer rolloff without altering underlying vocal-tract or glottal physics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MicProfile {
+    /// Pure anechoic reference with exact unity EQ (used for canonical core presets).
+    #[default]
+    FlatReference,
+    /// Large-diaphragm studio condenser: warm `125 Hz` proximity richness, silky `2.5–4 kHz`
+    /// presence, and smooth `7.5 kHz` air rolloff.
+    StudioCondenser,
+    /// Broadcast dynamic vocal microphone (`SM7B`/`RE20` character): rich `145 Hz` radio-host
+    /// warmth, crisp `2.8 kHz` clarity, and smooth `6.2 kHz` natural de-ess rolloff.
+    BroadcastDynamic,
+    /// Near-field intimate voicing: `110 Hz` close-mic warmth and velvety `5.8 kHz` top-end
+    /// rolloff.
+    CloseIntimate,
+    /// Stage and room voicing: projected presence with lively natural early-reflection room sense.
+    StageRoom,
+}
+
+impl MicProfile {
+    /// Canonical lowercase key name used in `.glottis` profiles and CLI flags.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FlatReference => "flat-reference",
+            Self::StudioCondenser => "studio-condenser",
+            Self::BroadcastDynamic => "broadcast-dynamic",
+            Self::CloseIntimate => "close-intimate",
+            Self::StageRoom => "stage-room",
+        }
+    }
+
+    /// Human-readable display label for this microphone and space voicing profile.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FlatReference => "Flat Reference",
+            Self::StudioCondenser => "Studio Condenser",
+            Self::BroadcastDynamic => "Broadcast Dynamic",
+            Self::CloseIntimate => "Close Intimate",
+            Self::StageRoom => "Stage Room",
+        }
+    }
+
+    /// Returns all available [`MicProfile`] variants in canonical catalog order.
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[
+            Self::FlatReference,
+            Self::StudioCondenser,
+            Self::BroadcastDynamic,
+            Self::CloseIntimate,
+            Self::StageRoom,
+        ]
+    }
+
+    /// Parses a microphone profile name (case-insensitive; supports short names, kebab-case,
+    /// `snake_case`, and display labels).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "flat" | "flat-reference" | "flat_reference" | "flatreference" | "flat reference"
+            | "reference" | "anechoic" | "unity" | "default" => Some(Self::FlatReference),
+            "studio" | "condenser" | "studio-condenser" | "studio_condenser"
+            | "studiocondenser" | "studio condenser" => Some(Self::StudioCondenser),
+            "broadcast" | "dynamic" | "broadcast-dynamic" | "broadcast_dynamic"
+            | "broadcastdynamic" | "broadcast dynamic" | "sm7b" | "re20" | "radio" => {
+                Some(Self::BroadcastDynamic)
+            }
+            "close" | "intimate" | "close-intimate" | "close_intimate" | "closeintimate"
+            | "close intimate" | "nearfield" | "near-field" => Some(Self::CloseIntimate),
+            "stage" | "room" | "stage-room" | "stage_room" | "stageroom" | "stage room"
+            | "live" => Some(Self::StageRoom),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for MicProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
 /// Physical dimensions and tissue properties of a speaker's vocal apparatus.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Anatomy {
@@ -177,6 +264,92 @@ pub struct Anatomy {
     pub syrinx_ratio: f32,
     /// Physical vocal-tract wall impedance material (default [`WallMaterial::LivingMucosa`]).
     pub wall_material: WallMaterial,
+    /// Subglottal tracheal length in centimeters (`9.0..=18.0`, default `12.5`; Lulich 2010
+    /// airway length shifting individual subglottal resonances `Sg1`/`Sg2`).
+    pub trachea_length_cm: f32,
+    /// Subglottal tracheal acoustic coupling depth (`0.0..=1.0`, default `0.30`).
+    pub subglottal_coupling: f32,
+    /// Maxillary sinus Helmholtz anti-resonance frequency in Hz (`500.0..=1100.0`, default
+    /// `720.0`; speaker-unique cranial sinus spectral notch).
+    pub maxillary_sinus_hz: f32,
+    /// Nasal tract formant bandwidth / mask-resonance damping multiplier (`0.5..=2.0`, default
+    /// `1.0`).
+    pub nasal_tract_damping: f32,
+    /// Articulatory vowel-space expansion multiplier (`0.75..=1.25`, default `1.0`; casual
+    /// compact vs. hyper-articulate vowel dispersion).
+    pub vowel_space_expansion: f32,
+    /// Habitual tongue fronting/backing posture bias (`-1.0..=1.0`, default `0.0`; fronted bright
+    /// vs. backed dark oral posture).
+    pub tongue_fronting_bias: f32,
+    /// Upper-to-lower incisor obstacle-jet gap in millimeters (`0.5..=4.0`, default `1.5`;
+    /// Shadle dental-jet spacing shaping `/s, z, sh/` frication).
+    pub incisor_gap_mm: f32,
+    /// Superior–inferior vocal-fold mucosal-wave ripple amplitude (`0.0..=1.0`, default `0.18`;
+    /// Titze 1988 mucosal-wave texture breaking uniform `LF` periodicity).
+    pub mucosal_ripple: f32,
+    /// Glottal pulse opening-vs-closing skew bias (`-0.25..=0.25`, default `0.0`; Rothenberg 1981
+    /// / Alku `NAQ` waveshape signature).
+    pub glottal_skew_bias: f32,
+    /// Output studio microphone and acoustic space voicing (default [`MicProfile::FlatReference`]).
+    pub mic_profile: MicProfile,
+}
+
+impl Default for Anatomy {
+    fn default() -> Self {
+        Self {
+            tract_length_cm: 17.5,
+            pharynx_ratio: 0.50,
+            nasal_length_cm: 12.2,
+            fold_mass_scale: 1.15,
+            fold_stiffness_scale: 1.0,
+            glottal_rest_area_cm2: 0.015,
+            wall_damping: 0.011,
+            piriform_length_cm: 2.1,
+            piriform_asymmetry_cm: 0.34,
+            vallecula_depth_cm: 1.30,
+            palatal_vault: 0.0,
+            sibilant_sharpness: 0.0,
+            nasal_coupling_bias: 0.0,
+            lip_protrusion_bias: 0.04,
+            chest_resonance: 0.28,
+            room_mix: 0.04,
+            timbre_eq_db: [0.0; 8],
+            tract_eigenmodes: [0.0; 4],
+            epilarynx_twang: 0.24,
+            larynx_height: 0.0,
+            asymmetry: 0.0,
+            age_years: 32.0,
+            gas_sound_speed_cm_s: 35_000.0,
+            gas_density_g_cm3: 0.001_14,
+            syrinx_ratio: 0.0,
+            wall_material: WallMaterial::LivingMucosa,
+            trachea_length_cm: 12.5,
+            subglottal_coupling: 0.30,
+            maxillary_sinus_hz: 720.0,
+            nasal_tract_damping: 1.0,
+            vowel_space_expansion: 1.0,
+            tongue_fronting_bias: 0.0,
+            incisor_gap_mm: 1.5,
+            mucosal_ripple: 0.18,
+            glottal_skew_bias: 0.0,
+            mic_profile: MicProfile::FlatReference,
+        }
+    }
+}
+
+impl Anatomy {
+    /// Clamps the orthogonal Voice DNA anatomical fields to their valid physical bounds.
+    pub fn clamp_dna(&mut self) {
+        self.trachea_length_cm = self.trachea_length_cm.clamp(9.0, 18.0);
+        self.subglottal_coupling = self.subglottal_coupling.clamp(0.0, 1.0);
+        self.maxillary_sinus_hz = self.maxillary_sinus_hz.clamp(500.0, 1100.0);
+        self.nasal_tract_damping = self.nasal_tract_damping.clamp(0.5, 2.0);
+        self.vowel_space_expansion = self.vowel_space_expansion.clamp(0.75, 1.25);
+        self.tongue_fronting_bias = self.tongue_fronting_bias.clamp(-1.0, 1.0);
+        self.incisor_gap_mm = self.incisor_gap_mm.clamp(0.5, 4.0);
+        self.mucosal_ripple = self.mucosal_ripple.clamp(0.0, 1.0);
+        self.glottal_skew_bias = self.glottal_skew_bias.clamp(-0.25, 0.25);
+    }
 }
 
 /// Speaker-specific motor control and prosodic habits.
@@ -221,6 +394,77 @@ pub struct SpeakingHabits {
     /// Slow `1–3 Hz` neuromuscular motor-unit drift & return-phase micro-perturbation (`0.0..=1.0`)
     /// breaking synthetic periodic uniformity organically across glottal cycles.
     pub neuromuscular_drift: f32,
+    /// Voicing onset softness (`0.0..=1.0`, default `0.35`; crisp glottal attack vs. soft breathy
+    /// adduction onset).
+    pub voicing_onset_softness: f32,
+    /// Clause progress fraction where phrase-final creak/fry begins (`0.55..=0.95`, default
+    /// `0.78`).
+    pub phrase_final_creak_onset: f32,
+    /// Pre-voiceless glottal abduction anticipation strength (`0.0..=1.0`, default `0.55`;
+    /// Löfqvist & `McGowan` 1992 laryngeal devoicing overlap).
+    pub abduction_anticipation: f32,
+    /// Glottal aspiration spectral softness (`0.0..=1.0`, default `0.50`; velvety dark vs. crisp
+    /// bright aspiration contour).
+    pub aspiration_softness: f32,
+    /// Natural phrase-start respiratory breath intake level (`0.0..=1.0`, default `0.35`; quiet
+    /// vs. audible natural inhalation).
+    pub breath_intake_level: f32,
+    /// Declarative `F0` declination slope multiplier (`0.4..=1.8`, default `1.0`; steady vs.
+    /// steep phrase-level pitch downtrend).
+    pub declination_slope: f32,
+    /// Pitch-accent peak temporal alignment (`-1.0..=1.0`, default `0.0`; early punchy vs. late
+    /// relaxed peak timing).
+    pub accent_peak_alignment: f32,
+    /// Elastic rhythm push/pull across stressed vs. unstressed syllable runs (`0.0..=1.0`,
+    /// default `0.55`; Campbell 1992 foot-level timing elasticity).
+    pub tempo_elasticity: f32,
+}
+
+impl Default for SpeakingHabits {
+    fn default() -> Self {
+        Self {
+            base_f0_hz: 118.0,
+            f0_range_semitones: 6.8,
+            speaking_rate: 1.0,
+            articulator_stiffness_hz: 32.0,
+            jitter_amount: 0.004,
+            shimmer_amount: 0.011,
+            breathiness: 0.05,
+            fry_tendency: 0.10,
+            glottal_rd: 0.69,
+            gravel: 0.01,
+            subharmonic: 0.0,
+            vocal_effort: 0.50,
+            tremor_amount: 0.0,
+            vibrato_depth: 0.0,
+            fatigue_rate: 0.0,
+            phonation_tension: 0.04,
+            prosodic_dynamics: 1.0,
+            neuromuscular_drift: 0.22,
+            voicing_onset_softness: 0.35,
+            phrase_final_creak_onset: 0.78,
+            abduction_anticipation: 0.55,
+            aspiration_softness: 0.50,
+            breath_intake_level: 0.35,
+            declination_slope: 1.0,
+            accent_peak_alignment: 0.0,
+            tempo_elasticity: 0.55,
+        }
+    }
+}
+
+impl SpeakingHabits {
+    /// Clamps the orthogonal Voice DNA motor and prosodic habit fields to valid physical bounds.
+    pub fn clamp_dna(&mut self) {
+        self.voicing_onset_softness = self.voicing_onset_softness.clamp(0.0, 1.0);
+        self.phrase_final_creak_onset = self.phrase_final_creak_onset.clamp(0.55, 0.95);
+        self.abduction_anticipation = self.abduction_anticipation.clamp(0.0, 1.0);
+        self.aspiration_softness = self.aspiration_softness.clamp(0.0, 1.0);
+        self.breath_intake_level = self.breath_intake_level.clamp(0.0, 1.0);
+        self.declination_slope = self.declination_slope.clamp(0.4, 1.8);
+        self.accent_peak_alignment = self.accent_peak_alignment.clamp(-1.0, 1.0);
+        self.tempo_elasticity = self.tempo_elasticity.clamp(0.0, 1.0);
+    }
 }
 
 /// Complete parametric identity of a speaker: physical anatomy + motor habits.
@@ -292,54 +536,8 @@ impl SpeakerProfile {
     pub fn neutral_male() -> Self {
         Self {
             name: String::from("neutral-male"),
-            anatomy: Anatomy {
-                tract_length_cm: 17.5,
-                pharynx_ratio: 0.50,
-                nasal_length_cm: 12.2,
-                fold_mass_scale: 1.15,
-                fold_stiffness_scale: 1.0,
-                glottal_rest_area_cm2: 0.015,
-                wall_damping: 0.011,
-                piriform_length_cm: 2.1,
-                piriform_asymmetry_cm: 0.34,
-                vallecula_depth_cm: 1.30,
-                palatal_vault: 0.0,
-                sibilant_sharpness: 0.0,
-                nasal_coupling_bias: 0.0,
-                lip_protrusion_bias: 0.04,
-                chest_resonance: 0.28,
-                room_mix: 0.04,
-                timbre_eq_db: [0.0; 8],
-                tract_eigenmodes: [0.0; 4],
-                epilarynx_twang: 0.24,
-                larynx_height: 0.0,
-                asymmetry: 0.0,
-                age_years: 32.0,
-                gas_sound_speed_cm_s: 35_000.0,
-                gas_density_g_cm3: 0.001_14,
-                syrinx_ratio: 0.0,
-                wall_material: WallMaterial::LivingMucosa,
-            },
-            habits: SpeakingHabits {
-                base_f0_hz: 118.0,
-                f0_range_semitones: 6.8,
-                speaking_rate: 1.0,
-                articulator_stiffness_hz: 32.0,
-                jitter_amount: 0.004,
-                shimmer_amount: 0.011,
-                breathiness: 0.05,
-                fry_tendency: 0.10,
-                glottal_rd: 0.69,
-                gravel: 0.01,
-                subharmonic: 0.0,
-                vocal_effort: 0.50,
-                tremor_amount: 0.0,
-                vibrato_depth: 0.0,
-                fatigue_rate: 0.0,
-                phonation_tension: 0.04,
-                prosodic_dynamics: 1.0,
-                neuromuscular_drift: 0.22,
-            },
+            anatomy: Anatomy::default(),
+            habits: SpeakingHabits::default(),
         }
     }
 
@@ -375,6 +573,16 @@ impl SpeakerProfile {
                 gas_density_g_cm3: 0.001_14,
                 syrinx_ratio: 0.0,
                 wall_material: WallMaterial::LivingMucosa,
+                trachea_length_cm: 11.2,
+                subglottal_coupling: 0.28,
+                maxillary_sinus_hz: 760.0,
+                nasal_tract_damping: 1.0,
+                vowel_space_expansion: 1.0,
+                tongue_fronting_bias: 0.0,
+                incisor_gap_mm: 1.4,
+                mucosal_ripple: 0.18,
+                glottal_skew_bias: 0.0,
+                mic_profile: MicProfile::FlatReference,
             },
             habits: SpeakingHabits {
                 base_f0_hz: 210.0,
@@ -395,6 +603,14 @@ impl SpeakerProfile {
                 phonation_tension: -0.06,
                 prosodic_dynamics: 1.08,
                 neuromuscular_drift: 0.22,
+                voicing_onset_softness: 0.38,
+                phrase_final_creak_onset: 0.80,
+                abduction_anticipation: 0.55,
+                aspiration_softness: 0.50,
+                breath_intake_level: 0.35,
+                declination_slope: 1.0,
+                accent_peak_alignment: 0.0,
+                tempo_elasticity: 0.55,
             },
         }
     }
@@ -431,6 +647,16 @@ impl SpeakerProfile {
                 gas_density_g_cm3: 0.001_14,
                 syrinx_ratio: 0.0,
                 wall_material: WallMaterial::LivingMucosa,
+                trachea_length_cm: 13.2,
+                subglottal_coupling: 0.32,
+                maxillary_sinus_hz: 700.0,
+                nasal_tract_damping: 1.0,
+                vowel_space_expansion: 1.04,
+                tongue_fronting_bias: 0.0,
+                incisor_gap_mm: 1.5,
+                mucosal_ripple: 0.16,
+                glottal_skew_bias: 0.0,
+                mic_profile: MicProfile::FlatReference,
             },
             habits: SpeakingHabits {
                 base_f0_hz: 96.0,
@@ -451,6 +677,14 @@ impl SpeakerProfile {
                 phonation_tension: 0.10,
                 prosodic_dynamics: 1.14,
                 neuromuscular_drift: 0.20,
+                voicing_onset_softness: 0.30,
+                phrase_final_creak_onset: 0.78,
+                abduction_anticipation: 0.52,
+                aspiration_softness: 0.48,
+                breath_intake_level: 0.35,
+                declination_slope: 1.0,
+                accent_peak_alignment: 0.0,
+                tempo_elasticity: 0.55,
             },
         }
     }
@@ -488,6 +722,16 @@ impl SpeakerProfile {
                 gas_density_g_cm3: 0.001_14,
                 syrinx_ratio: 0.0,
                 wall_material: WallMaterial::LivingMucosa,
+                trachea_length_cm: 13.6,
+                subglottal_coupling: 0.36,
+                maxillary_sinus_hz: 680.0,
+                nasal_tract_damping: 1.05,
+                vowel_space_expansion: 0.98,
+                tongue_fronting_bias: -0.05,
+                incisor_gap_mm: 1.7,
+                mucosal_ripple: 0.28,
+                glottal_skew_bias: 0.04,
+                mic_profile: MicProfile::FlatReference,
             },
             habits: SpeakingHabits {
                 base_f0_hz: 86.0,
@@ -508,6 +752,14 @@ impl SpeakerProfile {
                 phonation_tension: 0.20,
                 prosodic_dynamics: 1.20,
                 neuromuscular_drift: 0.28,
+                voicing_onset_softness: 0.32,
+                phrase_final_creak_onset: 0.72,
+                abduction_anticipation: 0.50,
+                aspiration_softness: 0.55,
+                breath_intake_level: 0.38,
+                declination_slope: 1.0,
+                accent_peak_alignment: 0.0,
+                tempo_elasticity: 0.55,
             },
         }
     }
@@ -544,6 +796,16 @@ impl SpeakerProfile {
                 gas_density_g_cm3: 0.001_14,
                 syrinx_ratio: 0.0,
                 wall_material: WallMaterial::LivingMucosa,
+                trachea_length_cm: 18.0,
+                subglottal_coupling: 0.50,
+                maxillary_sinus_hz: 520.0,
+                nasal_tract_damping: 1.15,
+                vowel_space_expansion: 0.95,
+                tongue_fronting_bias: -0.15,
+                incisor_gap_mm: 2.8,
+                mucosal_ripple: 0.34,
+                glottal_skew_bias: 0.06,
+                mic_profile: MicProfile::FlatReference,
             },
             habits: SpeakingHabits {
                 base_f0_hz: 56.0,
@@ -564,6 +826,14 @@ impl SpeakerProfile {
                 phonation_tension: 0.24,
                 prosodic_dynamics: 1.08,
                 neuromuscular_drift: 0.45,
+                voicing_onset_softness: 0.35,
+                phrase_final_creak_onset: 0.70,
+                abduction_anticipation: 0.50,
+                aspiration_softness: 0.62,
+                breath_intake_level: 0.45,
+                declination_slope: 1.0,
+                accent_peak_alignment: 0.0,
+                tempo_elasticity: 0.55,
             },
         }
     }
@@ -647,6 +917,14 @@ impl SpeakerProfile {
                 gas_sound_speed_cm_s: tract_source.anatomy.gas_sound_speed_cm_s,
                 gas_density_g_cm3: tract_source.anatomy.gas_density_g_cm3,
                 wall_material: tract_source.anatomy.wall_material,
+                trachea_length_cm: tract_source.anatomy.trachea_length_cm,
+                subglottal_coupling: tract_source.anatomy.subglottal_coupling,
+                maxillary_sinus_hz: tract_source.anatomy.maxillary_sinus_hz,
+                nasal_tract_damping: tract_source.anatomy.nasal_tract_damping,
+                vowel_space_expansion: tract_source.anatomy.vowel_space_expansion,
+                tongue_fronting_bias: tract_source.anatomy.tongue_fronting_bias,
+                incisor_gap_mm: tract_source.anatomy.incisor_gap_mm,
+                mic_profile: tract_source.anatomy.mic_profile,
                 // Vocal-fold source properties grafted from `glottis_source`
                 fold_mass_scale: glottis_source.anatomy.fold_mass_scale,
                 fold_stiffness_scale: glottis_source.anatomy.fold_stiffness_scale,
@@ -654,6 +932,8 @@ impl SpeakerProfile {
                 asymmetry: glottis_source.anatomy.asymmetry,
                 age_years: glottis_source.anatomy.age_years,
                 syrinx_ratio: glottis_source.anatomy.syrinx_ratio,
+                mucosal_ripple: glottis_source.anatomy.mucosal_ripple,
+                glottal_skew_bias: glottis_source.anatomy.glottal_skew_bias,
             },
             habits: SpeakingHabits {
                 // Source phonation habits from `glottis_source`
@@ -667,6 +947,9 @@ impl SpeakerProfile {
                 shimmer_amount: glottis_source.habits.shimmer_amount,
                 fatigue_rate: glottis_source.habits.fatigue_rate,
                 phonation_tension: glottis_source.habits.phonation_tension,
+                voicing_onset_softness: glottis_source.habits.voicing_onset_softness,
+                abduction_anticipation: glottis_source.habits.abduction_anticipation,
+                aspiration_softness: glottis_source.habits.aspiration_softness,
                 // Motor & prosodic delivery from `habits_source`
                 f0_range_semitones: habits_source.habits.f0_range_semitones,
                 speaking_rate: habits_source.habits.speaking_rate,
@@ -676,6 +959,11 @@ impl SpeakerProfile {
                 vibrato_depth: habits_source.habits.vibrato_depth,
                 prosodic_dynamics: habits_source.habits.prosodic_dynamics,
                 neuromuscular_drift: habits_source.habits.neuromuscular_drift,
+                phrase_final_creak_onset: habits_source.habits.phrase_final_creak_onset,
+                breath_intake_level: habits_source.habits.breath_intake_level,
+                declination_slope: habits_source.habits.declination_slope,
+                accent_peak_alignment: habits_source.habits.accent_peak_alignment,
+                tempo_elasticity: habits_source.habits.tempo_elasticity,
             },
         }
     }
@@ -702,6 +990,8 @@ impl SpeakerProfile {
                 (self.anatomy.vallecula_depth_cm * (1.0 - 0.30 * youth)).clamp(0.6, 2.4);
             out.anatomy.nasal_length_cm =
                 (self.anatomy.nasal_length_cm * (1.0 - 0.30 * youth)).clamp(7.5, 24.0);
+            out.anatomy.trachea_length_cm =
+                (self.anatomy.trachea_length_cm * (1.0 - 0.28 * youth)).clamp(9.0, 18.0);
             out.anatomy.fold_mass_scale =
                 (self.anatomy.fold_mass_scale * (1.0 - 0.45 * youth)).clamp(0.4, 3.0);
             out.habits.base_f0_hz =
@@ -713,7 +1003,10 @@ impl SpeakerProfile {
             out.anatomy.glottal_rest_area_cm2 =
                 (self.anatomy.glottal_rest_area_cm2 + 0.016 * elder).clamp(0.005, 0.065);
             out.anatomy.asymmetry = (self.anatomy.asymmetry + 0.14 * elder).clamp(0.0, 0.5);
+            out.anatomy.mucosal_ripple = (self.anatomy.mucosal_ripple + 0.10 * elder).clamp(0.0, 1.0);
             out.habits.breathiness = (self.habits.breathiness + 0.10 * elder).clamp(0.02, 0.45);
+            out.habits.voicing_onset_softness =
+                (self.habits.voicing_onset_softness + 0.12 * elder).clamp(0.0, 1.0);
             out.habits.jitter_amount = (self.habits.jitter_amount + 0.007 * elder).clamp(0.002, 0.028);
             out.habits.shimmer_amount =
                 (self.habits.shimmer_amount + 0.012 * elder).clamp(0.005, 0.05);
@@ -740,6 +1033,23 @@ impl SpeakerProfile {
     pub fn with_wall_material(&self, material: WallMaterial) -> Self {
         let mut out = self.clone();
         out.anatomy.wall_material = material;
+        out
+    }
+
+    /// Returns a copy of this profile voiced through the specified studio [`MicProfile`].
+    #[must_use]
+    pub fn with_mic_profile(&self, mic_profile: MicProfile) -> Self {
+        let mut out = self.clone();
+        out.anatomy.mic_profile = mic_profile;
+        out
+    }
+
+    /// Returns a copy of this profile with all orthogonal Voice DNA fields clamped to valid bounds.
+    #[must_use]
+    pub fn clamped(&self) -> Self {
+        let mut out = self.clone();
+        out.anatomy.clamp_dna();
+        out.habits.clamp_dna();
         out
     }
 
@@ -819,6 +1129,50 @@ impl SpeakerProfile {
                 } else {
                     other.anatomy.wall_material
                 },
+                trachea_length_cm: mix(
+                    self.anatomy.trachea_length_cm,
+                    other.anatomy.trachea_length_cm,
+                )
+                .clamp(9.0, 18.0),
+                subglottal_coupling: mix(
+                    self.anatomy.subglottal_coupling,
+                    other.anatomy.subglottal_coupling,
+                )
+                .clamp(0.0, 1.0),
+                maxillary_sinus_hz: mix(
+                    self.anatomy.maxillary_sinus_hz,
+                    other.anatomy.maxillary_sinus_hz,
+                )
+                .clamp(500.0, 1100.0),
+                nasal_tract_damping: mix(
+                    self.anatomy.nasal_tract_damping,
+                    other.anatomy.nasal_tract_damping,
+                )
+                .clamp(0.5, 2.0),
+                vowel_space_expansion: mix(
+                    self.anatomy.vowel_space_expansion,
+                    other.anatomy.vowel_space_expansion,
+                )
+                .clamp(0.75, 1.25),
+                tongue_fronting_bias: mix(
+                    self.anatomy.tongue_fronting_bias,
+                    other.anatomy.tongue_fronting_bias,
+                )
+                .clamp(-1.0, 1.0),
+                incisor_gap_mm: mix(self.anatomy.incisor_gap_mm, other.anatomy.incisor_gap_mm)
+                    .clamp(0.5, 4.0),
+                mucosal_ripple: mix(self.anatomy.mucosal_ripple, other.anatomy.mucosal_ripple)
+                    .clamp(0.0, 1.0),
+                glottal_skew_bias: mix(
+                    self.anatomy.glottal_skew_bias,
+                    other.anatomy.glottal_skew_bias,
+                )
+                .clamp(-0.25, 0.25),
+                mic_profile: if t < 0.5 {
+                    self.anatomy.mic_profile
+                } else {
+                    other.anatomy.mic_profile
+                },
             },
             habits: SpeakingHabits {
                 base_f0_hz: mix(self.habits.base_f0_hz, other.habits.base_f0_hz),
@@ -854,11 +1208,51 @@ impl SpeakerProfile {
                     self.habits.neuromuscular_drift,
                     other.habits.neuromuscular_drift,
                 ),
+                voicing_onset_softness: mix(
+                    self.habits.voicing_onset_softness,
+                    other.habits.voicing_onset_softness,
+                )
+                .clamp(0.0, 1.0),
+                phrase_final_creak_onset: mix(
+                    self.habits.phrase_final_creak_onset,
+                    other.habits.phrase_final_creak_onset,
+                )
+                .clamp(0.55, 0.95),
+                abduction_anticipation: mix(
+                    self.habits.abduction_anticipation,
+                    other.habits.abduction_anticipation,
+                )
+                .clamp(0.0, 1.0),
+                aspiration_softness: mix(
+                    self.habits.aspiration_softness,
+                    other.habits.aspiration_softness,
+                )
+                .clamp(0.0, 1.0),
+                breath_intake_level: mix(
+                    self.habits.breath_intake_level,
+                    other.habits.breath_intake_level,
+                )
+                .clamp(0.0, 1.0),
+                declination_slope: mix(
+                    self.habits.declination_slope,
+                    other.habits.declination_slope,
+                )
+                .clamp(0.4, 1.8),
+                accent_peak_alignment: mix(
+                    self.habits.accent_peak_alignment,
+                    other.habits.accent_peak_alignment,
+                )
+                .clamp(-1.0, 1.0),
+                tempo_elasticity: mix(
+                    self.habits.tempo_elasticity,
+                    other.habits.tempo_elasticity,
+                )
+                .clamp(0.0, 1.0),
             },
         }
     }
 
-    /// Serializes this profile into a compact (`< 1 KB`), human-readable, zero-dependency
+    /// Serializes this profile into a compact (`< 2 KB`), human-readable, zero-dependency
     /// Voice DNA key-value format.
     #[must_use]
     #[allow(clippy::too_many_lines)]
@@ -889,6 +1283,16 @@ impl SpeakerProfile {
              gas_density_g_cm3={:.6}\n\
              syrinx_ratio={:.4}\n\
              wall_material={}\n\
+             trachea_length_cm={:.4}\n\
+             subglottal_coupling={:.4}\n\
+             maxillary_sinus_hz={:.2}\n\
+             nasal_tract_damping={:.4}\n\
+             vowel_space_expansion={:.4}\n\
+             tongue_fronting_bias={:.4}\n\
+             incisor_gap_mm={:.4}\n\
+             mucosal_ripple={:.4}\n\
+             glottal_skew_bias={:.4}\n\
+             mic_profile={}\n\
              base_f0_hz={:.2}\n\
              f0_range_semitones={:.3}\n\
              speaking_rate={:.4}\n\
@@ -907,6 +1311,14 @@ impl SpeakerProfile {
              phonation_tension={:.4}\n\
              prosodic_dynamics={:.4}\n\
              neuromuscular_drift={:.4}\n\
+             voicing_onset_softness={:.4}\n\
+             phrase_final_creak_onset={:.4}\n\
+             abduction_anticipation={:.4}\n\
+             aspiration_softness={:.4}\n\
+             breath_intake_level={:.4}\n\
+             declination_slope={:.4}\n\
+             accent_peak_alignment={:.4}\n\
+             tempo_elasticity={:.4}\n\
              tract_eigenmodes={:.4},{:.4},{:.4},{:.4}\n\
              timbre_eq_db={:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}\n",
             self.name,
@@ -934,6 +1346,16 @@ impl SpeakerProfile {
             self.anatomy.gas_density_g_cm3,
             self.anatomy.syrinx_ratio,
             self.anatomy.wall_material.as_str(),
+            self.anatomy.trachea_length_cm,
+            self.anatomy.subglottal_coupling,
+            self.anatomy.maxillary_sinus_hz,
+            self.anatomy.nasal_tract_damping,
+            self.anatomy.vowel_space_expansion,
+            self.anatomy.tongue_fronting_bias,
+            self.anatomy.incisor_gap_mm,
+            self.anatomy.mucosal_ripple,
+            self.anatomy.glottal_skew_bias,
+            self.anatomy.mic_profile.as_str(),
             self.habits.base_f0_hz,
             self.habits.f0_range_semitones,
             self.habits.speaking_rate,
@@ -952,6 +1374,14 @@ impl SpeakerProfile {
             self.habits.phonation_tension,
             self.habits.prosodic_dynamics,
             self.habits.neuromuscular_drift,
+            self.habits.voicing_onset_softness,
+            self.habits.phrase_final_creak_onset,
+            self.habits.abduction_anticipation,
+            self.habits.aspiration_softness,
+            self.habits.breath_intake_level,
+            self.habits.declination_slope,
+            self.habits.accent_peak_alignment,
+            self.habits.tempo_elasticity,
             self.anatomy.tract_eigenmodes[0],
             self.anatomy.tract_eigenmodes[1],
             self.anatomy.tract_eigenmodes[2],
@@ -987,8 +1417,16 @@ impl SpeakerProfile {
             let key = key.trim();
             let val = val.trim();
             let parse_f32 = |v: &str| {
-                v.parse::<f32>()
-                    .map_err(|err| format!("line {}: invalid float for `{key}`: {err}", line_no + 1))
+                let parsed = v.parse::<f32>().map_err(|err| {
+                    format!("line {}: invalid float for `{key}`: {err}", line_no + 1)
+                })?;
+                if !parsed.is_finite() {
+                    return Err(format!(
+                        "line {}: non-finite float for `{key}`",
+                        line_no + 1
+                    ));
+                }
+                Ok(parsed)
             };
             match key {
                 "name" => val.clone_into(&mut profile.name),
@@ -1021,6 +1459,21 @@ impl SpeakerProfile {
                     profile.anatomy.wall_material = WallMaterial::from_name(val)
                         .unwrap_or(WallMaterial::LivingMucosa);
                 }
+                "trachea_length_cm" => profile.anatomy.trachea_length_cm = parse_f32(val)?,
+                "subglottal_coupling" => profile.anatomy.subglottal_coupling = parse_f32(val)?,
+                "maxillary_sinus_hz" => profile.anatomy.maxillary_sinus_hz = parse_f32(val)?,
+                "nasal_tract_damping" => profile.anatomy.nasal_tract_damping = parse_f32(val)?,
+                "vowel_space_expansion" => {
+                    profile.anatomy.vowel_space_expansion = parse_f32(val)?;
+                }
+                "tongue_fronting_bias" => profile.anatomy.tongue_fronting_bias = parse_f32(val)?,
+                "incisor_gap_mm" => profile.anatomy.incisor_gap_mm = parse_f32(val)?,
+                "mucosal_ripple" => profile.anatomy.mucosal_ripple = parse_f32(val)?,
+                "glottal_skew_bias" => profile.anatomy.glottal_skew_bias = parse_f32(val)?,
+                "mic_profile" => {
+                    profile.anatomy.mic_profile =
+                        MicProfile::from_name(val).unwrap_or(MicProfile::FlatReference);
+                }
                 "base_f0_hz" => profile.habits.base_f0_hz = parse_f32(val)?,
                 "f0_range_semitones" => profile.habits.f0_range_semitones = parse_f32(val)?,
                 "speaking_rate" => profile.habits.speaking_rate = parse_f32(val)?,
@@ -1041,6 +1494,22 @@ impl SpeakerProfile {
                 "phonation_tension" => profile.habits.phonation_tension = parse_f32(val)?,
                 "prosodic_dynamics" => profile.habits.prosodic_dynamics = parse_f32(val)?,
                 "neuromuscular_drift" => profile.habits.neuromuscular_drift = parse_f32(val)?,
+                "voicing_onset_softness" => {
+                    profile.habits.voicing_onset_softness = parse_f32(val)?;
+                }
+                "phrase_final_creak_onset" => {
+                    profile.habits.phrase_final_creak_onset = parse_f32(val)?;
+                }
+                "abduction_anticipation" => {
+                    profile.habits.abduction_anticipation = parse_f32(val)?;
+                }
+                "aspiration_softness" => profile.habits.aspiration_softness = parse_f32(val)?,
+                "breath_intake_level" => profile.habits.breath_intake_level = parse_f32(val)?,
+                "declination_slope" => profile.habits.declination_slope = parse_f32(val)?,
+                "accent_peak_alignment" => {
+                    profile.habits.accent_peak_alignment = parse_f32(val)?;
+                }
+                "tempo_elasticity" => profile.habits.tempo_elasticity = parse_f32(val)?,
                 "tract_eigenmodes" => {
                     let parts: Vec<&str> = val.split(',').collect();
                     if parts.len() != 4 {
@@ -1070,6 +1539,8 @@ impl SpeakerProfile {
                 _ => {}
             }
         }
+        profile.anatomy.clamp_dna();
+        profile.habits.clamp_dna();
         Ok(profile)
     }
 
@@ -1117,6 +1588,16 @@ struct CharacterSpec {
     epilarynx_twang: f32,
     larynx_height: f32,
     asymmetry: f32,
+    trachea_length_cm: f32,
+    subglottal_coupling: f32,
+    maxillary_sinus_hz: f32,
+    nasal_tract_damping: f32,
+    vowel_space_expansion: f32,
+    tongue_fronting_bias: f32,
+    incisor_gap_mm: f32,
+    mucosal_ripple: f32,
+    glottal_skew_bias: f32,
+    mic_profile: MicProfile,
     base_f0_hz: f32,
     f0_range_semitones: f32,
     speaking_rate: f32,
@@ -1134,6 +1615,14 @@ struct CharacterSpec {
     phonation_tension: f32,
     prosodic_dynamics: f32,
     neuromuscular_drift: f32,
+    voicing_onset_softness: f32,
+    phrase_final_creak_onset: f32,
+    abduction_anticipation: f32,
+    aspiration_softness: f32,
+    breath_intake_level: f32,
+    declination_slope: f32,
+    accent_peak_alignment: f32,
+    tempo_elasticity: f32,
 }
 
 impl CharacterSpec {
@@ -1167,6 +1656,16 @@ impl CharacterSpec {
                 gas_density_g_cm3: 0.001_14,
                 syrinx_ratio: 0.0,
                 wall_material: WallMaterial::LivingMucosa,
+                trachea_length_cm: self.trachea_length_cm,
+                subglottal_coupling: self.subglottal_coupling,
+                maxillary_sinus_hz: self.maxillary_sinus_hz,
+                nasal_tract_damping: self.nasal_tract_damping,
+                vowel_space_expansion: self.vowel_space_expansion,
+                tongue_fronting_bias: self.tongue_fronting_bias,
+                incisor_gap_mm: self.incisor_gap_mm,
+                mucosal_ripple: self.mucosal_ripple,
+                glottal_skew_bias: self.glottal_skew_bias,
+                mic_profile: self.mic_profile,
             },
             habits: SpeakingHabits {
                 base_f0_hz: self.base_f0_hz,
@@ -1187,6 +1686,14 @@ impl CharacterSpec {
                 phonation_tension: self.phonation_tension,
                 prosodic_dynamics: self.prosodic_dynamics,
                 neuromuscular_drift: self.neuromuscular_drift,
+                voicing_onset_softness: self.voicing_onset_softness,
+                phrase_final_creak_onset: self.phrase_final_creak_onset,
+                abduction_anticipation: self.abduction_anticipation,
+                aspiration_softness: self.aspiration_softness,
+                breath_intake_level: self.breath_intake_level,
+                declination_slope: self.declination_slope,
+                accent_peak_alignment: self.accent_peak_alignment,
+                tempo_elasticity: self.tempo_elasticity,
             },
         }
     }
@@ -1211,42 +1718,60 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         gender: CharacterGender::Female,
         age_years: 18,
         archetype: "Bright energetic young soprano",
-        tract_length_cm: 14.1,
+        tract_length_cm: 14.2,
         pharynx_ratio: 0.40,
         nasal_length_cm: 10.3,
-        fold_mass_scale: 0.62,
-        fold_stiffness_scale: 1.20,
+        fold_mass_scale: 0.64,
+        fold_stiffness_scale: 1.18,
         glottal_rest_area_cm2: 0.020,
-        wall_damping: 0.010,
+        wall_damping: 0.011,
         piriform_length_cm: 1.52,
         piriform_asymmetry_cm: 0.19,
         vallecula_depth_cm: 0.90,
         palatal_vault: 0.18,
-        sibilant_sharpness: 0.06,
+        sibilant_sharpness: -0.04,
         nasal_coupling_bias: 0.02,
         lip_protrusion_bias: -0.09,
-        chest_resonance: 0.13,
+        chest_resonance: 0.22,
         tract_eigenmodes: [0.07, -0.04, 0.05, 0.06],
-        epilarynx_twang: 0.25,
-        larynx_height: 0.14,
+        epilarynx_twang: 0.21,
+        larynx_height: 0.08,
         asymmetry: 0.0,
-        base_f0_hz: 238.0,
-        f0_range_semitones: 9.4,
-        speaking_rate: 1.07,
+        trachea_length_cm: 10.2,
+        subglottal_coupling: 0.21,
+        maxillary_sinus_hz: 935.0,
+        nasal_tract_damping: 0.86,
+        vowel_space_expansion: 1.05,
+        tongue_fronting_bias: 0.24,
+        incisor_gap_mm: 1.48,
+        mucosal_ripple: 0.13,
+        glottal_skew_bias: 0.03,
+        mic_profile: MicProfile::StudioCondenser,
+        base_f0_hz: 224.0,
+        f0_range_semitones: 7.4,
+        speaking_rate: 1.06,
         articulator_stiffness_hz: 34.5,
         jitter_amount: 0.0036,
         shimmer_amount: 0.010,
         breathiness: 0.065,
         fry_tendency: 0.03,
-        glottal_rd: 0.78,
+        glottal_rd: 0.77,
         gravel: 0.005,
         subharmonic: 0.0,
-        vocal_effort: 0.53,
+        vocal_effort: 0.52,
         tremor_amount: 0.0,
         fatigue_rate: 0.0,
         phonation_tension: -0.02,
-        prosodic_dynamics: 1.18,
+        prosodic_dynamics: 1.12,
         neuromuscular_drift: 0.21,
+        voicing_onset_softness: 0.32,
+        phrase_final_creak_onset: 0.90,
+        abduction_anticipation: 0.52,
+        aspiration_softness: 0.48,
+        breath_intake_level: 0.36,
+        declination_slope: 0.82,
+        accent_peak_alignment: -0.24,
+        tempo_elasticity: 0.68,
     },
     CharacterSpec {
         id: "maya",
@@ -1259,37 +1784,55 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         nasal_length_cm: 10.6,
         fold_mass_scale: 0.74,
         fold_stiffness_scale: 1.09,
-        glottal_rest_area_cm2: 0.025,
+        glottal_rest_area_cm2: 0.024,
         wall_damping: 0.012,
         piriform_length_cm: 1.66,
         piriform_asymmetry_cm: 0.22,
         vallecula_depth_cm: 1.02,
         palatal_vault: 0.06,
-        sibilant_sharpness: -0.09,
+        sibilant_sharpness: -0.16,
         nasal_coupling_bias: 0.03,
         lip_protrusion_bias: 0.05,
-        chest_resonance: 0.19,
+        chest_resonance: 0.27,
         tract_eigenmodes: [-0.04, 0.05, -0.03, 0.04],
-        epilarynx_twang: 0.17,
-        larynx_height: 0.02,
+        epilarynx_twang: 0.15,
+        larynx_height: 0.01,
         asymmetry: 0.0,
-        base_f0_hz: 198.0,
-        f0_range_semitones: 7.6,
+        trachea_length_cm: 10.6,
+        subglottal_coupling: 0.31,
+        maxillary_sinus_hz: 815.0,
+        nasal_tract_damping: 1.12,
+        vowel_space_expansion: 0.91,
+        tongue_fronting_bias: -0.14,
+        incisor_gap_mm: 1.92,
+        mucosal_ripple: 0.22,
+        glottal_skew_bias: -0.09,
+        mic_profile: MicProfile::CloseIntimate,
+        base_f0_hz: 194.0,
+        f0_range_semitones: 6.8,
         speaking_rate: 0.99,
         articulator_stiffness_hz: 31.2,
         jitter_amount: 0.0040,
         shimmer_amount: 0.011,
-        breathiness: 0.09,
+        breathiness: 0.085,
         fry_tendency: 0.09,
-        glottal_rd: 0.86,
+        glottal_rd: 0.83,
         gravel: 0.01,
         subharmonic: 0.0,
-        vocal_effort: 0.46,
+        vocal_effort: 0.47,
         tremor_amount: 0.0,
         fatigue_rate: 0.0,
-        phonation_tension: -0.10,
+        phonation_tension: -0.08,
         prosodic_dynamics: 1.02,
         neuromuscular_drift: 0.25,
+        voicing_onset_softness: 0.56,
+        phrase_final_creak_onset: 0.67,
+        abduction_anticipation: 0.66,
+        aspiration_softness: 0.68,
+        breath_intake_level: 0.44,
+        declination_slope: 1.08,
+        accent_peak_alignment: 0.28,
+        tempo_elasticity: 0.62,
     },
     CharacterSpec {
         id: "zoe",
@@ -1300,24 +1843,34 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         tract_length_cm: 14.4,
         pharynx_ratio: 0.41,
         nasal_length_cm: 10.5,
-        fold_mass_scale: 0.67,
-        fold_stiffness_scale: 1.16,
+        fold_mass_scale: 0.68,
+        fold_stiffness_scale: 1.15,
         glottal_rest_area_cm2: 0.018,
-        wall_damping: 0.010,
+        wall_damping: 0.011,
         piriform_length_cm: 1.58,
         piriform_asymmetry_cm: 0.25,
         vallecula_depth_cm: 0.96,
         palatal_vault: 0.15,
-        sibilant_sharpness: 0.08,
+        sibilant_sharpness: -0.02,
         nasal_coupling_bias: -0.01,
         lip_protrusion_bias: -0.06,
-        chest_resonance: 0.16,
+        chest_resonance: 0.23,
         tract_eigenmodes: [0.06, -0.02, 0.07, -0.03],
-        epilarynx_twang: 0.28,
-        larynx_height: 0.09,
+        epilarynx_twang: 0.23,
+        larynx_height: 0.05,
         asymmetry: 0.0,
-        base_f0_hz: 222.0,
-        f0_range_semitones: 8.6,
+        trachea_length_cm: 10.4,
+        subglottal_coupling: 0.24,
+        maxillary_sinus_hz: 890.0,
+        nasal_tract_damping: 0.90,
+        vowel_space_expansion: 1.13,
+        tongue_fronting_bias: 0.20,
+        incisor_gap_mm: 1.42,
+        mucosal_ripple: 0.15,
+        glottal_skew_bias: 0.07,
+        mic_profile: MicProfile::BroadcastDynamic,
+        base_f0_hz: 214.0,
+        f0_range_semitones: 7.1,
         speaking_rate: 1.04,
         articulator_stiffness_hz: 35.4,
         jitter_amount: 0.0033,
@@ -1330,9 +1883,17 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         vocal_effort: 0.54,
         tremor_amount: 0.0,
         fatigue_rate: 0.0,
-        phonation_tension: 0.04,
-        prosodic_dynamics: 1.15,
+        phonation_tension: 0.03,
+        prosodic_dynamics: 1.12,
         neuromuscular_drift: 0.20,
+        voicing_onset_softness: 0.22,
+        phrase_final_creak_onset: 0.87,
+        abduction_anticipation: 0.45,
+        aspiration_softness: 0.44,
+        breath_intake_level: 0.27,
+        declination_slope: 0.90,
+        accent_peak_alignment: -0.32,
+        tempo_elasticity: 0.46,
     },
     CharacterSpec {
         id: "aria",
@@ -1343,39 +1904,57 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         tract_length_cm: 14.7,
         pharynx_ratio: 0.43,
         nasal_length_cm: 10.7,
-        fold_mass_scale: 0.70,
-        fold_stiffness_scale: 1.11,
-        glottal_rest_area_cm2: 0.026,
+        fold_mass_scale: 0.71,
+        fold_stiffness_scale: 1.10,
+        glottal_rest_area_cm2: 0.025,
         wall_damping: 0.012,
         piriform_length_cm: 1.69,
         piriform_asymmetry_cm: 0.17,
         vallecula_depth_cm: 1.04,
         palatal_vault: 0.12,
-        sibilant_sharpness: -0.11,
+        sibilant_sharpness: -0.19,
         nasal_coupling_bias: 0.05,
         lip_protrusion_bias: 0.02,
-        chest_resonance: 0.17,
+        chest_resonance: 0.24,
         tract_eigenmodes: [0.03, 0.02, -0.05, 0.07],
-        epilarynx_twang: 0.16,
-        larynx_height: 0.04,
+        epilarynx_twang: 0.14,
+        larynx_height: 0.02,
         asymmetry: 0.0,
-        base_f0_hz: 212.0,
-        f0_range_semitones: 8.5,
+        trachea_length_cm: 10.8,
+        subglottal_coupling: 0.22,
+        maxillary_sinus_hz: 855.0,
+        nasal_tract_damping: 1.06,
+        vowel_space_expansion: 0.96,
+        tongue_fronting_bias: 0.09,
+        incisor_gap_mm: 2.04,
+        mucosal_ripple: 0.24,
+        glottal_skew_bias: -0.12,
+        mic_profile: MicProfile::CloseIntimate,
+        base_f0_hz: 204.0,
+        f0_range_semitones: 6.9,
         speaking_rate: 0.98,
         articulator_stiffness_hz: 31.8,
         jitter_amount: 0.0042,
         shimmer_amount: 0.0115,
-        breathiness: 0.11,
+        breathiness: 0.095,
         fry_tendency: 0.05,
-        glottal_rd: 0.90,
+        glottal_rd: 0.84,
         gravel: 0.005,
         subharmonic: 0.0,
-        vocal_effort: 0.44,
+        vocal_effort: 0.45,
         tremor_amount: 0.0,
         fatigue_rate: 0.0,
-        phonation_tension: -0.14,
-        prosodic_dynamics: 1.12,
+        phonation_tension: -0.11,
+        prosodic_dynamics: 1.08,
         neuromuscular_drift: 0.24,
+        voicing_onset_softness: 0.68,
+        phrase_final_creak_onset: 0.81,
+        abduction_anticipation: 0.72,
+        aspiration_softness: 0.74,
+        breath_intake_level: 0.54,
+        declination_slope: 0.86,
+        accent_peak_alignment: 0.36,
+        tempo_elasticity: 0.76,
     },
     CharacterSpec {
         id: "elena",
@@ -1386,24 +1965,34 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         tract_length_cm: 14.9,
         pharynx_ratio: 0.43,
         nasal_length_cm: 10.9,
-        fold_mass_scale: 0.73,
-        fold_stiffness_scale: 1.12,
+        fold_mass_scale: 0.74,
+        fold_stiffness_scale: 1.11,
         glottal_rest_area_cm2: 0.019,
         wall_damping: 0.011,
         piriform_length_cm: 1.74,
         piriform_asymmetry_cm: 0.28,
         vallecula_depth_cm: 1.08,
         palatal_vault: 0.17,
-        sibilant_sharpness: 0.04,
+        sibilant_sharpness: -0.05,
         nasal_coupling_bias: 0.01,
         lip_protrusion_bias: -0.02,
-        chest_resonance: 0.22,
+        chest_resonance: 0.28,
         tract_eigenmodes: [0.05, 0.04, 0.03, -0.02],
-        epilarynx_twang: 0.30,
-        larynx_height: 0.01,
+        epilarynx_twang: 0.24,
+        larynx_height: 0.0,
         asymmetry: 0.0,
-        base_f0_hz: 204.0,
-        f0_range_semitones: 8.1,
+        trachea_length_cm: 11.0,
+        subglottal_coupling: 0.33,
+        maxillary_sinus_hz: 795.0,
+        nasal_tract_damping: 0.94,
+        vowel_space_expansion: 1.11,
+        tongue_fronting_bias: 0.12,
+        incisor_gap_mm: 1.54,
+        mucosal_ripple: 0.18,
+        glottal_skew_bias: 0.06,
+        mic_profile: MicProfile::BroadcastDynamic,
+        base_f0_hz: 196.0,
+        f0_range_semitones: 6.3,
         speaking_rate: 1.01,
         articulator_stiffness_hz: 35.0,
         jitter_amount: 0.0034,
@@ -1413,12 +2002,20 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         glottal_rd: 0.76,
         gravel: 0.01,
         subharmonic: 0.0,
-        vocal_effort: 0.55,
+        vocal_effort: 0.54,
         tremor_amount: 0.0,
         fatigue_rate: 0.0,
-        phonation_tension: 0.05,
-        prosodic_dynamics: 1.16,
+        phonation_tension: 0.04,
+        prosodic_dynamics: 1.11,
         neuromuscular_drift: 0.21,
+        voicing_onset_softness: 0.28,
+        phrase_final_creak_onset: 0.85,
+        abduction_anticipation: 0.48,
+        aspiration_softness: 0.51,
+        breath_intake_level: 0.29,
+        declination_slope: 1.04,
+        accent_peak_alignment: -0.14,
+        tempo_elasticity: 0.50,
     },
     CharacterSpec {
         id: "nadia",
@@ -1437,31 +2034,49 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         piriform_asymmetry_cm: 0.31,
         vallecula_depth_cm: 1.15,
         palatal_vault: -0.04,
-        sibilant_sharpness: -0.13,
+        sibilant_sharpness: -0.21,
         nasal_coupling_bias: -0.02,
         lip_protrusion_bias: 0.09,
-        chest_resonance: 0.28,
+        chest_resonance: 0.32,
         tract_eigenmodes: [-0.06, 0.08, -0.02, 0.05],
-        epilarynx_twang: 0.22,
-        larynx_height: -0.14,
+        epilarynx_twang: 0.18,
+        larynx_height: -0.12,
         asymmetry: 0.018,
-        base_f0_hz: 176.0,
-        f0_range_semitones: 7.4,
+        trachea_length_cm: 11.5,
+        subglottal_coupling: 0.40,
+        maxillary_sinus_hz: 745.0,
+        nasal_tract_damping: 1.18,
+        vowel_space_expansion: 0.94,
+        tongue_fronting_bias: -0.26,
+        incisor_gap_mm: 2.12,
+        mucosal_ripple: 0.31,
+        glottal_skew_bias: -0.04,
+        mic_profile: MicProfile::CloseIntimate,
+        base_f0_hz: 174.0,
+        f0_range_semitones: 5.9,
         speaking_rate: 0.97,
         articulator_stiffness_hz: 32.0,
         jitter_amount: 0.0044,
         shimmer_amount: 0.012,
         breathiness: 0.075,
         fry_tendency: 0.12,
-        glottal_rd: 0.78,
+        glottal_rd: 0.79,
         gravel: 0.08,
         subharmonic: 0.02,
         vocal_effort: 0.51,
         tremor_amount: 0.0,
         fatigue_rate: 0.01,
         phonation_tension: 0.02,
-        prosodic_dynamics: 1.08,
+        prosodic_dynamics: 1.06,
         neuromuscular_drift: 0.26,
+        voicing_onset_softness: 0.46,
+        phrase_final_creak_onset: 0.68,
+        abduction_anticipation: 0.61,
+        aspiration_softness: 0.72,
+        breath_intake_level: 0.46,
+        declination_slope: 1.18,
+        accent_peak_alignment: 0.22,
+        tempo_elasticity: 0.64,
     },
     CharacterSpec {
         id: "claire",
@@ -1472,39 +2087,57 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         tract_length_cm: 15.1,
         pharynx_ratio: 0.44,
         nasal_length_cm: 11.0,
-        fold_mass_scale: 0.77,
-        fold_stiffness_scale: 1.08,
+        fold_mass_scale: 0.78,
+        fold_stiffness_scale: 1.07,
         glottal_rest_area_cm2: 0.018,
         wall_damping: 0.011,
         piriform_length_cm: 1.78,
         piriform_asymmetry_cm: 0.27,
         vallecula_depth_cm: 1.11,
         palatal_vault: 0.11,
-        sibilant_sharpness: 0.05,
+        sibilant_sharpness: -0.03,
         nasal_coupling_bias: -0.02,
         lip_protrusion_bias: -0.05,
-        chest_resonance: 0.24,
+        chest_resonance: 0.26,
         tract_eigenmodes: [0.04, -0.03, 0.06, -0.04],
-        epilarynx_twang: 0.27,
-        larynx_height: -0.04,
+        epilarynx_twang: 0.22,
+        larynx_height: -0.05,
         asymmetry: 0.008,
-        base_f0_hz: 192.0,
-        f0_range_semitones: 7.2,
+        trachea_length_cm: 11.1,
+        subglottal_coupling: 0.29,
+        maxillary_sinus_hz: 830.0,
+        nasal_tract_damping: 0.96,
+        vowel_space_expansion: 1.14,
+        tongue_fronting_bias: 0.15,
+        incisor_gap_mm: 1.45,
+        mucosal_ripple: 0.17,
+        glottal_skew_bias: 0.09,
+        mic_profile: MicProfile::StudioCondenser,
+        base_f0_hz: 188.0,
+        f0_range_semitones: 6.0,
         speaking_rate: 1.00,
         articulator_stiffness_hz: 35.6,
         jitter_amount: 0.0035,
         shimmer_amount: 0.0098,
         breathiness: 0.05,
         fry_tendency: 0.07,
-        glottal_rd: 0.74,
+        glottal_rd: 0.75,
         gravel: 0.02,
         subharmonic: 0.0,
-        vocal_effort: 0.56,
+        vocal_effort: 0.55,
         tremor_amount: 0.0,
         fatigue_rate: 0.0,
-        phonation_tension: 0.10,
-        prosodic_dynamics: 1.10,
+        phonation_tension: 0.08,
+        prosodic_dynamics: 1.08,
         neuromuscular_drift: 0.22,
+        voicing_onset_softness: 0.19,
+        phrase_final_creak_onset: 0.80,
+        abduction_anticipation: 0.42,
+        aspiration_softness: 0.46,
+        breath_intake_level: 0.24,
+        declination_slope: 1.22,
+        accent_peak_alignment: -0.36,
+        tempo_elasticity: 0.40,
     },
     CharacterSpec {
         id: "simone",
@@ -1516,23 +2149,33 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         pharynx_ratio: 0.45,
         nasal_length_cm: 11.1,
         fold_mass_scale: 0.80,
-        fold_stiffness_scale: 1.06,
+        fold_stiffness_scale: 1.05,
         glottal_rest_area_cm2: 0.022,
         wall_damping: 0.011,
         piriform_length_cm: 1.81,
         piriform_asymmetry_cm: 0.30,
         vallecula_depth_cm: 1.14,
         palatal_vault: 0.20,
-        sibilant_sharpness: -0.02,
+        sibilant_sharpness: -0.10,
         nasal_coupling_bias: 0.03,
         lip_protrusion_bias: 0.07,
-        chest_resonance: 0.26,
+        chest_resonance: 0.30,
         tract_eigenmodes: [0.09, 0.05, -0.02, 0.06],
-        epilarynx_twang: 0.26,
+        epilarynx_twang: 0.20,
         larynx_height: -0.06,
         asymmetry: 0.01,
-        base_f0_hz: 184.0,
-        f0_range_semitones: 9.2,
+        trachea_length_cm: 11.3,
+        subglottal_coupling: 0.36,
+        maxillary_sinus_hz: 775.0,
+        nasal_tract_damping: 0.84,
+        vowel_space_expansion: 1.16,
+        tongue_fronting_bias: 0.05,
+        incisor_gap_mm: 1.68,
+        mucosal_ripple: 0.26,
+        glottal_skew_bias: 0.02,
+        mic_profile: MicProfile::StudioCondenser,
+        base_f0_hz: 182.0,
+        f0_range_semitones: 6.8,
         speaking_rate: 0.98,
         articulator_stiffness_hz: 34.2,
         jitter_amount: 0.0039,
@@ -1542,12 +2185,20 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         glottal_rd: 0.80,
         gravel: 0.02,
         subharmonic: 0.0,
-        vocal_effort: 0.54,
+        vocal_effort: 0.53,
         tremor_amount: 0.0,
         fatigue_rate: 0.0,
-        phonation_tension: -0.03,
-        prosodic_dynamics: 1.24,
+        phonation_tension: -0.02,
+        prosodic_dynamics: 1.14,
         neuromuscular_drift: 0.24,
+        voicing_onset_softness: 0.38,
+        phrase_final_creak_onset: 0.83,
+        abduction_anticipation: 0.57,
+        aspiration_softness: 0.58,
+        breath_intake_level: 0.48,
+        declination_slope: 0.96,
+        accent_peak_alignment: 0.16,
+        tempo_elasticity: 0.82,
     },
     CharacterSpec {
         id: "eleanor",
@@ -1558,39 +2209,57 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         tract_length_cm: 15.5,
         pharynx_ratio: 0.46,
         nasal_length_cm: 11.3,
-        fold_mass_scale: 0.84,
-        fold_stiffness_scale: 1.01,
-        glottal_rest_area_cm2: 0.024,
+        fold_mass_scale: 0.85,
+        fold_stiffness_scale: 1.00,
+        glottal_rest_area_cm2: 0.023,
         wall_damping: 0.012,
         piriform_length_cm: 1.88,
         piriform_asymmetry_cm: 0.33,
         vallecula_depth_cm: 1.19,
         palatal_vault: 0.08,
-        sibilant_sharpness: -0.10,
+        sibilant_sharpness: -0.13,
         nasal_coupling_bias: 0.04,
         lip_protrusion_bias: 0.06,
-        chest_resonance: 0.28,
+        chest_resonance: 0.31,
         tract_eigenmodes: [-0.03, 0.07, 0.02, -0.05],
-        epilarynx_twang: 0.21,
+        epilarynx_twang: 0.16,
         larynx_height: -0.09,
         asymmetry: 0.02,
-        base_f0_hz: 172.0,
-        f0_range_semitones: 7.8,
+        trachea_length_cm: 11.6,
+        subglottal_coupling: 0.35,
+        maxillary_sinus_hz: 760.0,
+        nasal_tract_damping: 1.08,
+        vowel_space_expansion: 1.03,
+        tongue_fronting_bias: -0.08,
+        incisor_gap_mm: 1.84,
+        mucosal_ripple: 0.33,
+        glottal_skew_bias: -0.07,
+        mic_profile: MicProfile::StudioCondenser,
+        base_f0_hz: 168.0,
+        f0_range_semitones: 5.8,
         speaking_rate: 0.93,
         articulator_stiffness_hz: 31.0,
         jitter_amount: 0.0048,
         shimmer_amount: 0.013,
-        breathiness: 0.09,
+        breathiness: 0.085,
         fry_tendency: 0.09,
-        glottal_rd: 0.84,
+        glottal_rd: 0.82,
         gravel: 0.05,
         subharmonic: 0.01,
         vocal_effort: 0.49,
         tremor_amount: 0.03,
         fatigue_rate: 0.02,
-        phonation_tension: -0.05,
-        prosodic_dynamics: 1.09,
+        phonation_tension: -0.04,
+        prosodic_dynamics: 1.06,
         neuromuscular_drift: 0.30,
+        voicing_onset_softness: 0.52,
+        phrase_final_creak_onset: 0.74,
+        abduction_anticipation: 0.63,
+        aspiration_softness: 0.64,
+        breath_intake_level: 0.51,
+        declination_slope: 1.12,
+        accent_peak_alignment: 0.12,
+        tempo_elasticity: 0.70,
     },
     CharacterSpec {
         id: "marta",
@@ -1603,37 +2272,55 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         nasal_length_cm: 11.4,
         fold_mass_scale: 0.88,
         fold_stiffness_scale: 0.98,
-        glottal_rest_area_cm2: 0.023,
+        glottal_rest_area_cm2: 0.022,
         wall_damping: 0.013,
         piriform_length_cm: 1.92,
         piriform_asymmetry_cm: 0.35,
         vallecula_depth_cm: 1.22,
         palatal_vault: -0.08,
-        sibilant_sharpness: -0.16,
+        sibilant_sharpness: -0.22,
         nasal_coupling_bias: -0.01,
         lip_protrusion_bias: 0.11,
-        chest_resonance: 0.32,
+        chest_resonance: 0.34,
         tract_eigenmodes: [-0.07, 0.09, -0.04, 0.03],
-        epilarynx_twang: 0.23,
+        epilarynx_twang: 0.19,
         larynx_height: -0.14,
         asymmetry: 0.03,
-        base_f0_hz: 162.0,
-        f0_range_semitones: 7.1,
+        trachea_length_cm: 11.8,
+        subglottal_coupling: 0.42,
+        maxillary_sinus_hz: 730.0,
+        nasal_tract_damping: 1.22,
+        vowel_space_expansion: 0.97,
+        tongue_fronting_bias: -0.22,
+        incisor_gap_mm: 2.18,
+        mucosal_ripple: 0.38,
+        glottal_skew_bias: -0.01,
+        mic_profile: MicProfile::BroadcastDynamic,
+        base_f0_hz: 160.0,
+        f0_range_semitones: 5.6,
         speaking_rate: 0.91,
         articulator_stiffness_hz: 30.2,
         jitter_amount: 0.0052,
         shimmer_amount: 0.014,
-        breathiness: 0.08,
+        breathiness: 0.078,
         fry_tendency: 0.13,
-        glottal_rd: 0.80,
+        glottal_rd: 0.78,
         gravel: 0.13,
         subharmonic: 0.04,
         vocal_effort: 0.51,
         tremor_amount: 0.03,
         fatigue_rate: 0.03,
-        phonation_tension: 0.06,
-        prosodic_dynamics: 1.06,
+        phonation_tension: 0.05,
+        prosodic_dynamics: 1.04,
         neuromuscular_drift: 0.32,
+        voicing_onset_softness: 0.44,
+        phrase_final_creak_onset: 0.70,
+        abduction_anticipation: 0.59,
+        aspiration_softness: 0.76,
+        breath_intake_level: 0.49,
+        declination_slope: 1.26,
+        accent_peak_alignment: 0.08,
+        tempo_elasticity: 0.60,
     },
     // --- 10 Male Base Characters (2 each at ages 18, 21, 30, 40, 60) ---
     CharacterSpec {
@@ -1653,16 +2340,26 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         piriform_asymmetry_cm: 0.26,
         vallecula_depth_cm: 1.20,
         palatal_vault: 0.13,
-        sibilant_sharpness: 0.03,
+        sibilant_sharpness: 0.01,
         nasal_coupling_bias: 0.02,
         lip_protrusion_bias: -0.07,
         chest_resonance: 0.21,
         tract_eigenmodes: [0.06, -0.05, 0.04, -0.01],
-        epilarynx_twang: 0.26,
-        larynx_height: 0.10,
+        epilarynx_twang: 0.25,
+        larynx_height: 0.08,
         asymmetry: 0.0,
+        trachea_length_cm: 12.2,
+        subglottal_coupling: 0.25,
+        maxillary_sinus_hz: 715.0,
+        nasal_tract_damping: 0.88,
+        vowel_space_expansion: 1.02,
+        tongue_fronting_bias: 0.18,
+        incisor_gap_mm: 1.38,
+        mucosal_ripple: 0.14,
+        glottal_skew_bias: 0.04,
+        mic_profile: MicProfile::StudioCondenser,
         base_f0_hz: 142.0,
-        f0_range_semitones: 8.4,
+        f0_range_semitones: 6.8,
         speaking_rate: 1.06,
         articulator_stiffness_hz: 33.6,
         jitter_amount: 0.0038,
@@ -1676,8 +2373,16 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         tremor_amount: 0.0,
         fatigue_rate: 0.0,
         phonation_tension: 0.01,
-        prosodic_dynamics: 1.14,
+        prosodic_dynamics: 1.12,
         neuromuscular_drift: 0.22,
+        voicing_onset_softness: 0.30,
+        phrase_final_creak_onset: 0.86,
+        abduction_anticipation: 0.50,
+        aspiration_softness: 0.40,
+        breath_intake_level: 0.34,
+        declination_slope: 0.84,
+        accent_peak_alignment: -0.20,
+        tempo_elasticity: 0.66,
     },
     CharacterSpec {
         id: "noah",
@@ -1696,7 +2401,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         piriform_asymmetry_cm: 0.29,
         vallecula_depth_cm: 1.25,
         palatal_vault: 0.02,
-        sibilant_sharpness: -0.07,
+        sibilant_sharpness: -0.08,
         nasal_coupling_bias: 0.01,
         lip_protrusion_bias: 0.04,
         chest_resonance: 0.26,
@@ -1704,8 +2409,18 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         epilarynx_twang: 0.19,
         larynx_height: 0.02,
         asymmetry: 0.0,
+        trachea_length_cm: 12.7,
+        subglottal_coupling: 0.32,
+        maxillary_sinus_hz: 685.0,
+        nasal_tract_damping: 1.14,
+        vowel_space_expansion: 0.89,
+        tongue_fronting_bias: -0.10,
+        incisor_gap_mm: 1.74,
+        mucosal_ripple: 0.21,
+        glottal_skew_bias: -0.06,
+        mic_profile: MicProfile::CloseIntimate,
         base_f0_hz: 126.0,
-        f0_range_semitones: 7.2,
+        f0_range_semitones: 6.0,
         speaking_rate: 0.99,
         articulator_stiffness_hz: 30.8,
         jitter_amount: 0.0040,
@@ -1721,6 +2436,14 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         phonation_tension: -0.05,
         prosodic_dynamics: 0.98,
         neuromuscular_drift: 0.25,
+        voicing_onset_softness: 0.48,
+        phrase_final_creak_onset: 0.71,
+        abduction_anticipation: 0.64,
+        aspiration_softness: 0.60,
+        breath_intake_level: 0.42,
+        declination_slope: 1.06,
+        accent_peak_alignment: 0.30,
+        tempo_elasticity: 0.58,
     },
     CharacterSpec {
         id: "ethan",
@@ -1739,16 +2462,26 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         piriform_asymmetry_cm: 0.32,
         vallecula_depth_cm: 1.23,
         palatal_vault: 0.14,
-        sibilant_sharpness: 0.07,
+        sibilant_sharpness: 0.04,
         nasal_coupling_bias: 0.0,
         lip_protrusion_bias: -0.04,
         chest_resonance: 0.25,
         tract_eigenmodes: [0.07, 0.01, 0.06, -0.03],
-        epilarynx_twang: 0.30,
-        larynx_height: 0.06,
+        epilarynx_twang: 0.28,
+        larynx_height: 0.05,
         asymmetry: 0.0,
+        trachea_length_cm: 12.5,
+        subglottal_coupling: 0.28,
+        maxillary_sinus_hz: 700.0,
+        nasal_tract_damping: 0.92,
+        vowel_space_expansion: 1.10,
+        tongue_fronting_bias: 0.22,
+        incisor_gap_mm: 1.32,
+        mucosal_ripple: 0.16,
+        glottal_skew_bias: 0.11,
+        mic_profile: MicProfile::BroadcastDynamic,
         base_f0_hz: 132.0,
-        f0_range_semitones: 8.2,
+        f0_range_semitones: 6.7,
         speaking_rate: 1.04,
         articulator_stiffness_hz: 34.8,
         jitter_amount: 0.0034,
@@ -1762,8 +2495,16 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         tremor_amount: 0.0,
         fatigue_rate: 0.0,
         phonation_tension: 0.07,
-        prosodic_dynamics: 1.18,
+        prosodic_dynamics: 1.15,
         neuromuscular_drift: 0.20,
+        voicing_onset_softness: 0.20,
+        phrase_final_creak_onset: 0.88,
+        abduction_anticipation: 0.43,
+        aspiration_softness: 0.34,
+        breath_intake_level: 0.26,
+        declination_slope: 0.88,
+        accent_peak_alignment: -0.38,
+        tempo_elasticity: 0.48,
     },
     CharacterSpec {
         id: "devon",
@@ -1782,7 +2523,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         piriform_asymmetry_cm: 0.36,
         vallecula_depth_cm: 1.32,
         palatal_vault: -0.03,
-        sibilant_sharpness: -0.12,
+        sibilant_sharpness: -0.14,
         nasal_coupling_bias: 0.02,
         lip_protrusion_bias: 0.10,
         chest_resonance: 0.34,
@@ -1790,8 +2531,18 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         epilarynx_twang: 0.18,
         larynx_height: -0.08,
         asymmetry: 0.005,
+        trachea_length_cm: 13.3,
+        subglottal_coupling: 0.39,
+        maxillary_sinus_hz: 645.0,
+        nasal_tract_damping: 1.20,
+        vowel_space_expansion: 0.92,
+        tongue_fronting_bias: -0.20,
+        incisor_gap_mm: 1.98,
+        mucosal_ripple: 0.25,
+        glottal_skew_bias: -0.10,
+        mic_profile: MicProfile::CloseIntimate,
         base_f0_hz: 112.0,
-        f0_range_semitones: 6.9,
+        f0_range_semitones: 5.7,
         speaking_rate: 0.96,
         articulator_stiffness_hz: 31.4,
         jitter_amount: 0.0041,
@@ -1807,6 +2558,14 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         phonation_tension: -0.08,
         prosodic_dynamics: 1.04,
         neuromuscular_drift: 0.25,
+        voicing_onset_softness: 0.54,
+        phrase_final_creak_onset: 0.65,
+        abduction_anticipation: 0.68,
+        aspiration_softness: 0.70,
+        breath_intake_level: 0.45,
+        declination_slope: 1.16,
+        accent_peak_alignment: 0.40,
+        tempo_elasticity: 0.61,
     },
     CharacterSpec {
         id: "marcus",
@@ -1825,16 +2584,26 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         piriform_asymmetry_cm: 0.37,
         vallecula_depth_cm: 1.35,
         palatal_vault: 0.07,
-        sibilant_sharpness: 0.01,
+        sibilant_sharpness: -0.01,
         nasal_coupling_bias: -0.01,
         lip_protrusion_bias: 0.01,
         chest_resonance: 0.34,
         tract_eigenmodes: [0.03, 0.06, 0.02, -0.02],
-        epilarynx_twang: 0.28,
+        epilarynx_twang: 0.27,
         larynx_height: -0.06,
         asymmetry: 0.01,
+        trachea_length_cm: 13.6,
+        subglottal_coupling: 0.38,
+        maxillary_sinus_hz: 660.0,
+        nasal_tract_damping: 0.98,
+        vowel_space_expansion: 1.06,
+        tongue_fronting_bias: -0.04,
+        incisor_gap_mm: 1.58,
+        mucosal_ripple: 0.20,
+        glottal_skew_bias: 0.10,
+        mic_profile: MicProfile::BroadcastDynamic,
         base_f0_hz: 114.0,
-        f0_range_semitones: 7.4,
+        f0_range_semitones: 6.2,
         speaking_rate: 1.00,
         articulator_stiffness_hz: 34.0,
         jitter_amount: 0.0035,
@@ -1848,8 +2617,16 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         tremor_amount: 0.0,
         fatigue_rate: 0.0,
         phonation_tension: 0.08,
-        prosodic_dynamics: 1.12,
+        prosodic_dynamics: 1.10,
         neuromuscular_drift: 0.22,
+        voicing_onset_softness: 0.24,
+        phrase_final_creak_onset: 0.77,
+        abduction_anticipation: 0.46,
+        aspiration_softness: 0.42,
+        breath_intake_level: 0.30,
+        declination_slope: 1.20,
+        accent_peak_alignment: -0.18,
+        tempo_elasticity: 0.52,
     },
     CharacterSpec {
         id: "julian",
@@ -1868,16 +2645,26 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         piriform_asymmetry_cm: 0.34,
         vallecula_depth_cm: 1.28,
         palatal_vault: 0.16,
-        sibilant_sharpness: 0.02,
+        sibilant_sharpness: 0.00,
         nasal_coupling_bias: 0.01,
         lip_protrusion_bias: -0.03,
         chest_resonance: 0.26,
         tract_eigenmodes: [0.08, -0.02, 0.05, 0.01],
-        epilarynx_twang: 0.25,
+        epilarynx_twang: 0.24,
         larynx_height: 0.03,
         asymmetry: 0.0,
+        trachea_length_cm: 13.0,
+        subglottal_coupling: 0.30,
+        maxillary_sinus_hz: 695.0,
+        nasal_tract_damping: 0.85,
+        vowel_space_expansion: 1.12,
+        tongue_fronting_bias: 0.14,
+        incisor_gap_mm: 1.50,
+        mucosal_ripple: 0.19,
+        glottal_skew_bias: 0.05,
+        mic_profile: MicProfile::StudioCondenser,
         base_f0_hz: 128.0,
-        f0_range_semitones: 8.0,
+        f0_range_semitones: 6.5,
         speaking_rate: 1.02,
         articulator_stiffness_hz: 35.5,
         jitter_amount: 0.0033,
@@ -1891,8 +2678,16 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         tremor_amount: 0.0,
         fatigue_rate: 0.0,
         phonation_tension: 0.04,
-        prosodic_dynamics: 1.15,
+        prosodic_dynamics: 1.12,
         neuromuscular_drift: 0.21,
+        voicing_onset_softness: 0.26,
+        phrase_final_creak_onset: 0.84,
+        abduction_anticipation: 0.49,
+        aspiration_softness: 0.38,
+        breath_intake_level: 0.31,
+        declination_slope: 0.94,
+        accent_peak_alignment: -0.08,
+        tempo_elasticity: 0.56,
     },
     CharacterSpec {
         id: "david",
@@ -1911,7 +2706,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         piriform_asymmetry_cm: 0.40,
         vallecula_depth_cm: 1.41,
         palatal_vault: 0.04,
-        sibilant_sharpness: -0.05,
+        sibilant_sharpness: -0.06,
         nasal_coupling_bias: 0.0,
         lip_protrusion_bias: 0.08,
         chest_resonance: 0.38,
@@ -1919,8 +2714,18 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         epilarynx_twang: 0.26,
         larynx_height: -0.14,
         asymmetry: 0.012,
+        trachea_length_cm: 13.9,
+        subglottal_coupling: 0.43,
+        maxillary_sinus_hz: 625.0,
+        nasal_tract_damping: 1.04,
+        vowel_space_expansion: 1.08,
+        tongue_fronting_bias: -0.12,
+        incisor_gap_mm: 1.64,
+        mucosal_ripple: 0.27,
+        glottal_skew_bias: 0.08,
+        mic_profile: MicProfile::BroadcastDynamic,
         base_f0_hz: 104.0,
-        f0_range_semitones: 7.3,
+        f0_range_semitones: 6.1,
         speaking_rate: 0.96,
         articulator_stiffness_hz: 34.4,
         jitter_amount: 0.0036,
@@ -1934,8 +2739,16 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         tremor_amount: 0.0,
         fatigue_rate: 0.0,
         phonation_tension: 0.06,
-        prosodic_dynamics: 1.13,
+        prosodic_dynamics: 1.10,
         neuromuscular_drift: 0.23,
+        voicing_onset_softness: 0.34,
+        phrase_final_creak_onset: 0.75,
+        abduction_anticipation: 0.54,
+        aspiration_softness: 0.54,
+        breath_intake_level: 0.38,
+        declination_slope: 1.24,
+        accent_peak_alignment: 0.04,
+        tempo_elasticity: 0.54,
     },
     CharacterSpec {
         id: "victor",
@@ -1954,16 +2767,26 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         piriform_asymmetry_cm: 0.43,
         vallecula_depth_cm: 1.46,
         palatal_vault: -0.07,
-        sibilant_sharpness: -0.14,
+        sibilant_sharpness: -0.15,
         nasal_coupling_bias: -0.03,
         lip_protrusion_bias: 0.03,
         chest_resonance: 0.42,
         tract_eigenmodes: [-0.04, 0.10, -0.06, -0.02],
-        epilarynx_twang: 0.29,
+        epilarynx_twang: 0.28,
         larynx_height: -0.22,
         asymmetry: 0.035,
+        trachea_length_cm: 14.4,
+        subglottal_coupling: 0.45,
+        maxillary_sinus_hz: 605.0,
+        nasal_tract_damping: 1.16,
+        vowel_space_expansion: 0.95,
+        tongue_fronting_bias: -0.28,
+        incisor_gap_mm: 1.88,
+        mucosal_ripple: 0.36,
+        glottal_skew_bias: 0.13,
+        mic_profile: MicProfile::CloseIntimate,
         base_f0_hz: 96.0,
-        f0_range_semitones: 6.4,
+        f0_range_semitones: 5.4,
         speaking_rate: 0.95,
         articulator_stiffness_hz: 32.8,
         jitter_amount: 0.0044,
@@ -1977,8 +2800,16 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         tremor_amount: 0.01,
         fatigue_rate: 0.02,
         phonation_tension: 0.16,
-        prosodic_dynamics: 1.11,
+        prosodic_dynamics: 1.09,
         neuromuscular_drift: 0.27,
+        voicing_onset_softness: 0.18,
+        phrase_final_creak_onset: 0.69,
+        abduction_anticipation: 0.40,
+        aspiration_softness: 0.56,
+        breath_intake_level: 0.33,
+        declination_slope: 1.34,
+        accent_peak_alignment: -0.28,
+        tempo_elasticity: 0.42,
     },
     CharacterSpec {
         id: "arthur",
@@ -1997,7 +2828,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         piriform_asymmetry_cm: 0.41,
         vallecula_depth_cm: 1.44,
         palatal_vault: 0.09,
-        sibilant_sharpness: -0.15,
+        sibilant_sharpness: -0.17,
         nasal_coupling_bias: 0.03,
         lip_protrusion_bias: 0.12,
         chest_resonance: 0.38,
@@ -2005,8 +2836,18 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         epilarynx_twang: 0.20,
         larynx_height: -0.12,
         asymmetry: 0.025,
+        trachea_length_cm: 14.1,
+        subglottal_coupling: 0.41,
+        maxillary_sinus_hz: 635.0,
+        nasal_tract_damping: 1.10,
+        vowel_space_expansion: 1.01,
+        tongue_fronting_bias: -0.06,
+        incisor_gap_mm: 2.08,
+        mucosal_ripple: 0.34,
+        glottal_skew_bias: -0.08,
+        mic_profile: MicProfile::StudioCondenser,
         base_f0_hz: 110.0,
-        f0_range_semitones: 7.5,
+        f0_range_semitones: 6.3,
         speaking_rate: 0.92,
         articulator_stiffness_hz: 30.6,
         jitter_amount: 0.0050,
@@ -2020,8 +2861,16 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         tremor_amount: 0.03,
         fatigue_rate: 0.02,
         phonation_tension: -0.06,
-        prosodic_dynamics: 1.08,
+        prosodic_dynamics: 1.06,
         neuromuscular_drift: 0.31,
+        voicing_onset_softness: 0.50,
+        phrase_final_creak_onset: 0.73,
+        abduction_anticipation: 0.65,
+        aspiration_softness: 0.66,
+        breath_intake_level: 0.52,
+        declination_slope: 1.10,
+        accent_peak_alignment: 0.24,
+        tempo_elasticity: 0.74,
     },
     CharacterSpec {
         id: "walter",
@@ -2040,7 +2889,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         piriform_asymmetry_cm: 0.47,
         vallecula_depth_cm: 1.54,
         palatal_vault: -0.11,
-        sibilant_sharpness: -0.18,
+        sibilant_sharpness: -0.20,
         nasal_coupling_bias: -0.02,
         lip_protrusion_bias: 0.14,
         chest_resonance: 0.48,
@@ -2048,8 +2897,18 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         epilarynx_twang: 0.25,
         larynx_height: -0.32,
         asymmetry: 0.05,
+        trachea_length_cm: 14.8,
+        subglottal_coupling: 0.48,
+        maxillary_sinus_hz: 575.0,
+        nasal_tract_damping: 1.26,
+        vowel_space_expansion: 0.90,
+        tongue_fronting_bias: -0.34,
+        incisor_gap_mm: 2.28,
+        mucosal_ripple: 0.44,
+        glottal_skew_bias: 0.12,
+        mic_profile: MicProfile::BroadcastDynamic,
         base_f0_hz: 88.0,
-        f0_range_semitones: 6.5,
+        f0_range_semitones: 5.5,
         speaking_rate: 0.89,
         articulator_stiffness_hz: 29.4,
         jitter_amount: 0.0054,
@@ -2063,8 +2922,16 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         tremor_amount: 0.04,
         fatigue_rate: 0.04,
         phonation_tension: 0.14,
-        prosodic_dynamics: 1.07,
+        prosodic_dynamics: 1.05,
         neuromuscular_drift: 0.34,
+        voicing_onset_softness: 0.36,
+        phrase_final_creak_onset: 0.64,
+        abduction_anticipation: 0.56,
+        aspiration_softness: 0.62,
+        breath_intake_level: 0.55,
+        declination_slope: 1.38,
+        accent_peak_alignment: 0.18,
+        tempo_elasticity: 0.72,
     },
 ];
 
@@ -2241,7 +3108,7 @@ mod tests {
             assert!((0.0..=0.9).contains(&a.piriform_asymmetry_cm));
             assert!((0.6..=2.4).contains(&a.vallecula_depth_cm));
             assert!((-1.0..=1.0).contains(&a.palatal_vault));
-            assert!((-0.20..=0.08).contains(&a.sibilant_sharpness));
+            assert!((-0.22..=0.08).contains(&a.sibilant_sharpness));
             assert!((-0.5..=0.5).contains(&a.nasal_coupling_bias));
             assert!((-1.0..=1.0).contains(&a.lip_protrusion_bias));
             assert!((0.0..=1.0).contains(&a.chest_resonance));
@@ -2271,7 +3138,11 @@ mod tests {
                 CharacterGender::Female => {
                     assert!((0.40..=0.47).contains(&a.pharynx_ratio));
                     assert!((14.1..=15.7).contains(&a.tract_length_cm));
-                    assert!((0.74..=0.90).contains(&h.glottal_rd));
+                    assert!((0.74..=0.84).contains(&h.glottal_rd));
+                    assert!((5.6..=7.4).contains(&h.f0_range_semitones));
+                    assert!((-0.22..=-0.02).contains(&a.sibilant_sharpness));
+                    assert!((0.14..=0.24).contains(&a.epilarynx_twang));
+                    assert!((0.22..=0.34).contains(&a.chest_resonance));
                     assert!((0.018..=0.026).contains(&a.glottal_rest_area_cm2));
                 }
                 CharacterGender::Male => {
@@ -2296,6 +3167,324 @@ mod tests {
             assert!(vaults.insert(a.palatal_vault.to_bits()));
             assert!(eigenmodes.insert(a.tract_eigenmodes.map(f32::to_bits)));
         }
+    }
+
+    #[test]
+    fn mic_profile_catalog_parsing_and_display() {
+        assert_eq!(MicProfile::default(), MicProfile::FlatReference);
+        assert_eq!(MicProfile::all().len(), 5);
+        for &mic in MicProfile::all() {
+            assert_eq!(MicProfile::from_name(mic.as_str()), Some(mic));
+            assert_eq!(MicProfile::from_name(mic.label()), Some(mic));
+            assert_eq!(MicProfile::from_name(&mic.to_string()), Some(mic));
+            let upper = format!("  {}  ", mic.as_str().to_ascii_uppercase());
+            assert_eq!(MicProfile::from_name(&upper), Some(mic));
+        }
+        assert_eq!(MicProfile::from_name("flat"), Some(MicProfile::FlatReference));
+        assert_eq!(MicProfile::from_name("studio"), Some(MicProfile::StudioCondenser));
+        assert_eq!(MicProfile::from_name("sm7b"), Some(MicProfile::BroadcastDynamic));
+        assert_eq!(MicProfile::from_name("intimate"), Some(MicProfile::CloseIntimate));
+        assert_eq!(MicProfile::from_name("stage"), Some(MicProfile::StageRoom));
+        assert_eq!(MicProfile::from_name("unknown-mic"), None);
+
+        // Core presets remain strictly flat reference so canonical benchmarks stay invariant.
+        for preset in [
+            SpeakerProfile::neutral_male(),
+            SpeakerProfile::neutral_female(),
+            SpeakerProfile::crisp_narrator(),
+            SpeakerProfile::gravelly_veteran(),
+            SpeakerProfile::giant_titan(),
+            SpeakerProfile::syrinx_chorus(),
+        ] {
+            assert_eq!(preset.anatomy.mic_profile, MicProfile::FlatReference);
+        }
+
+        let voiced = SpeakerProfile::neutral_male().with_mic_profile(MicProfile::BroadcastDynamic);
+        assert_eq!(voiced.anatomy.mic_profile, MicProfile::BroadcastDynamic);
+    }
+
+    #[test]
+    fn dna_18_axes_roundtrip_and_legacy_defaults() {
+        let mut orig = SpeakerProfile::neutral_male();
+        orig.anatomy.trachea_length_cm = 14.35;
+        orig.anatomy.subglottal_coupling = 0.62;
+        orig.anatomy.maxillary_sinus_hz = 865.5;
+        orig.anatomy.nasal_tract_damping = 1.45;
+        orig.anatomy.vowel_space_expansion = 1.18;
+        orig.anatomy.tongue_fronting_bias = -0.42;
+        orig.anatomy.incisor_gap_mm = 2.65;
+        orig.anatomy.mucosal_ripple = 0.51;
+        orig.anatomy.glottal_skew_bias = -0.17;
+        orig.anatomy.mic_profile = MicProfile::StageRoom;
+        orig.habits.voicing_onset_softness = 0.71;
+        orig.habits.phrase_final_creak_onset = 0.66;
+        orig.habits.abduction_anticipation = 0.83;
+        orig.habits.aspiration_softness = 0.29;
+        orig.habits.breath_intake_level = 0.64;
+        orig.habits.declination_slope = 1.52;
+        orig.habits.accent_peak_alignment = -0.63;
+        orig.habits.tempo_elasticity = 0.88;
+
+        let parsed =
+            SpeakerProfile::from_profile_text(&orig.to_profile_text()).expect("parse 18-axis DNA");
+        assert!((parsed.anatomy.trachea_length_cm - 14.35).abs() < 1e-3);
+        assert!((parsed.anatomy.subglottal_coupling - 0.62).abs() < 1e-3);
+        assert!((parsed.anatomy.maxillary_sinus_hz - 865.5).abs() < 1e-1);
+        assert!((parsed.anatomy.nasal_tract_damping - 1.45).abs() < 1e-3);
+        assert!((parsed.anatomy.vowel_space_expansion - 1.18).abs() < 1e-3);
+        assert!((parsed.anatomy.tongue_fronting_bias + 0.42).abs() < 1e-3);
+        assert!((parsed.anatomy.incisor_gap_mm - 2.65).abs() < 1e-3);
+        assert!((parsed.anatomy.mucosal_ripple - 0.51).abs() < 1e-3);
+        assert!((parsed.anatomy.glottal_skew_bias + 0.17).abs() < 1e-3);
+        assert_eq!(parsed.anatomy.mic_profile, MicProfile::StageRoom);
+        assert!((parsed.habits.voicing_onset_softness - 0.71).abs() < 1e-3);
+        assert!((parsed.habits.phrase_final_creak_onset - 0.66).abs() < 1e-3);
+        assert!((parsed.habits.abduction_anticipation - 0.83).abs() < 1e-3);
+        assert!((parsed.habits.aspiration_softness - 0.29).abs() < 1e-3);
+        assert!((parsed.habits.breath_intake_level - 0.64).abs() < 1e-3);
+        assert!((parsed.habits.declination_slope - 1.52).abs() < 1e-3);
+        assert!((parsed.habits.accent_peak_alignment + 0.63).abs() < 1e-3);
+        assert!((parsed.habits.tempo_elasticity - 0.88).abs() < 1e-3);
+
+        // Missing keys in legacy `.glottis` files default cleanly to spec defaults.
+        let legacy = SpeakerProfile::from_profile_text("name=old\n").expect("parse legacy");
+        assert!((legacy.anatomy.trachea_length_cm - 12.5).abs() < 1e-6);
+        assert!((legacy.anatomy.subglottal_coupling - 0.30).abs() < 1e-6);
+        assert!((legacy.anatomy.maxillary_sinus_hz - 720.0).abs() < 1e-6);
+        assert!((legacy.anatomy.nasal_tract_damping - 1.0).abs() < 1e-6);
+        assert!((legacy.anatomy.vowel_space_expansion - 1.0).abs() < 1e-6);
+        assert!(legacy.anatomy.tongue_fronting_bias.abs() < 1e-6);
+        assert!((legacy.anatomy.incisor_gap_mm - 1.5).abs() < 1e-6);
+        assert!((legacy.anatomy.mucosal_ripple - 0.18).abs() < 1e-6);
+        assert!(legacy.anatomy.glottal_skew_bias.abs() < 1e-6);
+        assert_eq!(legacy.anatomy.mic_profile, MicProfile::FlatReference);
+        assert!((legacy.habits.voicing_onset_softness - 0.35).abs() < 1e-6);
+        assert!((legacy.habits.phrase_final_creak_onset - 0.78).abs() < 1e-6);
+        assert!((legacy.habits.abduction_anticipation - 0.55).abs() < 1e-6);
+        assert!((legacy.habits.aspiration_softness - 0.50).abs() < 1e-6);
+        assert!((legacy.habits.breath_intake_level - 0.35).abs() < 1e-6);
+        assert!((legacy.habits.declination_slope - 1.0).abs() < 1e-6);
+        assert!(legacy.habits.accent_peak_alignment.abs() < 1e-6);
+        assert!((legacy.habits.tempo_elasticity - 0.55).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dna_18_axes_clamping_and_validation() {
+        let extreme_txt = "trachea_length_cm=99.0\nsubglottal_coupling=-2.0\n\
+            maxillary_sinus_hz=200.0\nnasal_tract_damping=9.0\nvowel_space_expansion=0.1\n\
+            tongue_fronting_bias=5.0\nincisor_gap_mm=0.0\nmucosal_ripple=4.0\n\
+            glottal_skew_bias=-1.0\nvoicing_onset_softness=-1.0\nphrase_final_creak_onset=1.5\n\
+            abduction_anticipation=2.0\naspiration_softness=-0.5\nbreath_intake_level=3.0\n\
+            declination_slope=5.0\naccent_peak_alignment=-4.0\ntempo_elasticity=2.0\n";
+        let clamped = SpeakerProfile::from_profile_text(extreme_txt).expect("parse extreme");
+        assert!((clamped.anatomy.trachea_length_cm - 18.0).abs() < 1e-6);
+        assert!(clamped.anatomy.subglottal_coupling.abs() < 1e-6);
+        assert!((clamped.anatomy.maxillary_sinus_hz - 500.0).abs() < 1e-6);
+        assert!((clamped.anatomy.nasal_tract_damping - 2.0).abs() < 1e-6);
+        assert!((clamped.anatomy.vowel_space_expansion - 0.75).abs() < 1e-6);
+        assert!((clamped.anatomy.tongue_fronting_bias - 1.0).abs() < 1e-6);
+        assert!((clamped.anatomy.incisor_gap_mm - 0.5).abs() < 1e-6);
+        assert!((clamped.anatomy.mucosal_ripple - 1.0).abs() < 1e-6);
+        assert!((clamped.anatomy.glottal_skew_bias + 0.25).abs() < 1e-6);
+        assert!(clamped.habits.voicing_onset_softness.abs() < 1e-6);
+        assert!((clamped.habits.phrase_final_creak_onset - 0.95).abs() < 1e-6);
+        assert!((clamped.habits.abduction_anticipation - 1.0).abs() < 1e-6);
+        assert!(clamped.habits.aspiration_softness.abs() < 1e-6);
+        assert!((clamped.habits.breath_intake_level - 1.0).abs() < 1e-6);
+        assert!((clamped.habits.declination_slope - 1.8).abs() < 1e-6);
+        assert!((clamped.habits.accent_peak_alignment + 1.0).abs() < 1e-6);
+        assert!((clamped.habits.tempo_elasticity - 1.0).abs() < 1e-6);
+
+        let mut manual = SpeakerProfile::neutral_male();
+        manual.anatomy.trachea_length_cm = 4.0;
+        manual.anatomy.maxillary_sinus_hz = 2500.0;
+        manual.habits.declination_slope = 0.1;
+        let fixed = manual.clamped();
+        assert!((fixed.anatomy.trachea_length_cm - 9.0).abs() < 1e-6);
+        assert!((fixed.anatomy.maxillary_sinus_hz - 1100.0).abs() < 1e-6);
+        assert!((fixed.habits.declination_slope - 0.4).abs() < 1e-6);
+        assert!(SpeakerProfile::from_profile_text("trachea_length_cm=NaN\n").is_err());
+    }
+
+    #[test]
+    fn dna_18_axes_lerp_and_graft() {
+        let chloe = SpeakerProfile::by_name("chloe").expect("chloe");
+        let walter = SpeakerProfile::by_name("walter").expect("walter");
+        let aria = SpeakerProfile::by_name("aria").expect("aria");
+
+        let mid = chloe.lerp(&walter, 0.5);
+        assert!(
+            (mid.anatomy.trachea_length_cm
+                - f32::midpoint(
+                    chloe.anatomy.trachea_length_cm,
+                    walter.anatomy.trachea_length_cm
+                ))
+            .abs()
+                < 1e-5
+        );
+        assert!(
+            (mid.anatomy.maxillary_sinus_hz
+                - f32::midpoint(
+                    chloe.anatomy.maxillary_sinus_hz,
+                    walter.anatomy.maxillary_sinus_hz
+                ))
+            .abs()
+                < 1e-4
+        );
+        assert!(
+            (mid.habits.tempo_elasticity
+                - f32::midpoint(chloe.habits.tempo_elasticity, walter.habits.tempo_elasticity))
+            .abs()
+                < 1e-5
+        );
+        assert_eq!(chloe.lerp(&walter, 0.25).anatomy.mic_profile, chloe.anatomy.mic_profile);
+        assert_eq!(mid.anatomy.mic_profile, walter.anatomy.mic_profile);
+
+        let grafted = SpeakerProfile::graft(&chloe, &walter, &aria);
+        assert!((grafted.anatomy.trachea_length_cm - chloe.anatomy.trachea_length_cm).abs() < 1e-6);
+        assert!(
+            (grafted.anatomy.maxillary_sinus_hz - chloe.anatomy.maxillary_sinus_hz).abs() < 1e-6
+        );
+        assert!((grafted.anatomy.incisor_gap_mm - chloe.anatomy.incisor_gap_mm).abs() < 1e-6);
+        assert_eq!(grafted.anatomy.mic_profile, chloe.anatomy.mic_profile);
+        assert!((grafted.anatomy.mucosal_ripple - walter.anatomy.mucosal_ripple).abs() < 1e-6);
+        assert!(
+            (grafted.anatomy.glottal_skew_bias - walter.anatomy.glottal_skew_bias).abs() < 1e-6
+        );
+        assert!(
+            (grafted.habits.voicing_onset_softness - walter.habits.voicing_onset_softness).abs()
+                < 1e-6
+        );
+        assert!(
+            (grafted.habits.abduction_anticipation - walter.habits.abduction_anticipation).abs()
+                < 1e-6
+        );
+        assert!(
+            (grafted.habits.aspiration_softness - walter.habits.aspiration_softness).abs() < 1e-6
+        );
+        assert!(
+            (grafted.habits.phrase_final_creak_onset - aria.habits.phrase_final_creak_onset).abs()
+                < 1e-6
+        );
+        assert!(
+            (grafted.habits.breath_intake_level - aria.habits.breath_intake_level).abs() < 1e-6
+        );
+        assert!((grafted.habits.declination_slope - aria.habits.declination_slope).abs() < 1e-6);
+        assert!(
+            (grafted.habits.accent_peak_alignment - aria.habits.accent_peak_alignment).abs() < 1e-6
+        );
+        assert!((grafted.habits.tempo_elasticity - aria.habits.tempo_elasticity).abs() < 1e-6);
+    }
+
+    #[test]
+    fn character_catalog_female_calibration() {
+        let expected_female_f0 = [
+            ("chloe", 224.0_f32),
+            ("maya", 194.0),
+            ("zoe", 214.0),
+            ("aria", 204.0),
+            ("elena", 196.0),
+            ("nadia", 174.0),
+            ("claire", 188.0),
+            ("simone", 182.0),
+            ("eleanor", 168.0),
+            ("marta", 160.0),
+        ];
+
+        for (id, f0) in expected_female_f0 {
+            let p = SpeakerProfile::by_name(id).expect("female character");
+            assert!(
+                (p.habits.base_f0_hz - f0).abs() < 1e-6,
+                "unexpected F0 for `{id}`: got {}, expected {f0}",
+                p.habits.base_f0_hz
+            );
+            assert!((5.6..=7.4).contains(&p.habits.f0_range_semitones));
+            assert!((0.74..=0.84).contains(&p.habits.glottal_rd));
+            assert!((-0.22..=-0.02).contains(&p.anatomy.sibilant_sharpness));
+            assert!((0.14..=0.24).contains(&p.anatomy.epilarynx_twang));
+            assert!((0.22..=0.34).contains(&p.anatomy.chest_resonance));
+        }
+    }
+
+    #[test]
+    fn character_catalog_18_dna_distinctness() {
+        use std::collections::HashSet;
+
+        let catalog = SpeakerProfile::character_catalog();
+        let mut sets: [HashSet<u32>; 17] = std::array::from_fn(|_| HashSet::new());
+        let mut mic_counts = [0_usize; 3];
+
+        for info in &catalog {
+            let a = &info.profile.anatomy;
+            let h = &info.profile.habits;
+
+            match info.gender {
+                CharacterGender::Female => {
+                    assert!((10.2..=11.8).contains(&a.trachea_length_cm));
+                }
+                CharacterGender::Male => {
+                    assert!((12.2..=14.8).contains(&a.trachea_length_cm));
+                }
+            }
+            assert!((0.0..=1.0).contains(&a.subglottal_coupling));
+            assert!((500.0..=1100.0).contains(&a.maxillary_sinus_hz));
+            assert!((0.5..=2.0).contains(&a.nasal_tract_damping));
+            assert!((0.75..=1.25).contains(&a.vowel_space_expansion));
+            assert!((-1.0..=1.0).contains(&a.tongue_fronting_bias));
+            assert!((0.5..=4.0).contains(&a.incisor_gap_mm));
+            assert!((0.0..=1.0).contains(&a.mucosal_ripple));
+            assert!((-0.25..=0.25).contains(&a.glottal_skew_bias));
+            assert!((0.0..=1.0).contains(&h.voicing_onset_softness));
+            assert!((0.55..=0.95).contains(&h.phrase_final_creak_onset));
+            assert!((0.0..=1.0).contains(&h.abduction_anticipation));
+            assert!((0.0..=1.0).contains(&h.aspiration_softness));
+            assert!((0.0..=1.0).contains(&h.breath_intake_level));
+            assert!((0.4..=1.8).contains(&h.declination_slope));
+            assert!((-1.0..=1.0).contains(&h.accent_peak_alignment));
+            assert!((0.0..=1.0).contains(&h.tempo_elasticity));
+
+            match a.mic_profile {
+                MicProfile::StudioCondenser => mic_counts[0] += 1,
+                MicProfile::BroadcastDynamic => mic_counts[1] += 1,
+                MicProfile::CloseIntimate => mic_counts[2] += 1,
+                other => panic!(
+                    "unexpected mic_profile `{other}` on base character `{}`",
+                    info.id
+                ),
+            }
+
+            let vals = [
+                a.trachea_length_cm,
+                a.subglottal_coupling,
+                a.maxillary_sinus_hz,
+                a.nasal_tract_damping,
+                a.vowel_space_expansion,
+                a.tongue_fronting_bias,
+                a.incisor_gap_mm,
+                a.mucosal_ripple,
+                a.glottal_skew_bias,
+                h.voicing_onset_softness,
+                h.phrase_final_creak_onset,
+                h.abduction_anticipation,
+                h.aspiration_softness,
+                h.breath_intake_level,
+                h.declination_slope,
+                h.accent_peak_alignment,
+                h.tempo_elasticity,
+            ];
+            for (axis, (set, val)) in sets.iter_mut().zip(vals).enumerate() {
+                assert!(
+                    set.insert(val.to_bits()),
+                    "duplicate DNA axis {axis} value {val} on character `{}`",
+                    info.id
+                );
+            }
+        }
+
+        assert!(
+            mic_counts.iter().all(|&c| c >= 5),
+            "expected balanced mic profiles: {mic_counts:?}"
+        );
     }
 
     #[test]

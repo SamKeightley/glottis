@@ -248,11 +248,18 @@ fn clone_voice_internal(
     let room_mix = fallback.anatomy.room_mix;
 
     // Speaker-specific Voice DNA anatomy: 4-mode log-area tract eigenmodes, epilarynx twang
-    // (2.5–3.5 kHz singer's/speaker's formant cluster), and left/right vocal-fold asymmetry.
+    // (2.5–3.5 kHz singer's/speaker's formant cluster), left/right vocal-fold asymmetry, and
+    // proportionally scaled subglottal/sinus/mucosal dimensions.
     let tract_eigenmodes =
         estimate_tract_eigenmodes([med_f1, med_f2, med_f3], tract_length_cm, ltas_db);
     let epilarynx_twang = estimate_epilarynx_twang(samples, sr, ltas_db);
     let asymmetry = estimate_fold_asymmetry(subharmonic, jitter_amount, aperiodicity_mean);
+    let trachea_length_cm = (tract_length_cm * (12.5 / 17.5)).clamp(9.0, 18.0);
+    let subglottal_coupling = (0.18 + chest_resonance * 0.42).clamp(0.0, 1.0);
+    let maxillary_sinus_hz = (720.0 * (17.5 / tract_length_cm.max(10.0))).clamp(500.0, 1100.0);
+    let mucosal_ripple = (0.16 + gravel * 0.24 + asymmetry * 0.30).clamp(0.0, 1.0);
+    let voicing_onset_softness = (0.26 + breathiness * 1.40).clamp(0.0, 1.0);
+    let phrase_final_creak_onset = (0.84_f32 - fry_tendency * 0.55_f32).clamp(0.55, 0.95);
 
     let (glottal_wavetable, effort_wavetables) = if extract_wavetables && voiced_frames >= 3 {
         let table = extract_glottal_wavetable(&lpc_audio, lpc_sr, median_f0);
@@ -280,6 +287,10 @@ fn clone_voice_internal(
             tract_eigenmodes,
             epilarynx_twang,
             asymmetry,
+            trachea_length_cm,
+            subglottal_coupling,
+            maxillary_sinus_hz,
+            mucosal_ripple,
             ..fallback.anatomy
         },
         habits: SpeakingHabits {
@@ -294,6 +305,8 @@ fn clone_voice_internal(
             glottal_rd,
             gravel,
             subharmonic,
+            voicing_onset_softness,
+            phrase_final_creak_onset,
             ..fallback.habits
         },
     };
@@ -359,6 +372,11 @@ pub fn optimize_cloned_profile(
                 candidate.anatomy.piriform_length_cm =
                     (1.4 + ((candidate.anatomy.tract_length_cm - 13.5) / 5.5) * 1.1)
                         .clamp(1.4, 2.8);
+                candidate.anatomy.trachea_length_cm =
+                    (candidate.anatomy.tract_length_cm * (12.5 / 17.5)).clamp(9.0, 18.0);
+                candidate.anatomy.maxillary_sinus_hz =
+                    (720.0 * (17.5 / candidate.anatomy.tract_length_cm.max(10.0)))
+                        .clamp(500.0, 1100.0);
             }
             1 => {
                 candidate.anatomy.pharynx_ratio = (candidate.anatomy.pharynx_ratio
@@ -433,6 +451,11 @@ pub fn optimize_cloned_profile(
                     .clamp(13.2, 19.5);
                 candidate.anatomy.nasal_length_cm =
                     (candidate.anatomy.tract_length_cm * 0.70).clamp(9.8, 13.8);
+                candidate.anatomy.trachea_length_cm =
+                    (candidate.anatomy.tract_length_cm * (12.5 / 17.5)).clamp(9.0, 18.0);
+                candidate.anatomy.maxillary_sinus_hz =
+                    (720.0 * (17.5 / candidate.anatomy.tract_length_cm.max(10.0)))
+                        .clamp(500.0, 1100.0);
                 candidate.anatomy.pharynx_ratio = (candidate.anatomy.pharynx_ratio
                     + rng.next_bipolar() * 0.025 * scale)
                     .clamp(0.40, 0.54);

@@ -1,7 +1,8 @@
 //! Fant's (1995/1997) `Rd`-parameterized Liljencrants–Fant (LF) glottal source model
-//! with two-way inertive source–tract coupling, multi-effort wavetable crossfading,
-//! left/right asymmetry bifurcations, emotional tremor, singing vibrato, vocal fatigue,
-//! gas-density aerodynamics, and dual-source avian syrinx synthesis.
+//! with Rothenberg (1981) / Alku `NAQ` glottal skewing, Titze (1988) `C¹`-continuous vertical
+//! mucosal-wave ripple, two-way inertive source–tract coupling, multi-effort wavetable
+//! crossfading, left/right asymmetry bifurcations, emotional tremor, singing vibrato, vocal
+//! fatigue, gas-density aerodynamics, and dual-source avian syrinx synthesis.
 
 use std::f32::consts::{PI, TAU};
 
@@ -54,6 +55,20 @@ fn register_break_intensity(f0_hz: f32, f1_hz: f32, twang: f32, effort: f32) -> 
     (proximity * twang_stab * effort_drive).clamp(0.0, 1.0)
 }
 
+/// Complete modulation parameters for recomputing exact analytical [`LfCycleCoeffs`].
+#[derive(Debug, Clone, Copy)]
+struct LfCycleMod {
+    rd: f32,
+    skew_mod: f32,
+    oq_override: Option<f32>,
+    sq_override: Option<f32>,
+    oq_offset: f32,
+    sq_offset: f32,
+    ra_scale: f32,
+    glottal_skew_bias: f32,
+    mucosal_ripple: f32,
+}
+
 /// Precomputed exact analytical Fant LF glottal-cycle coefficients cached per pitch period.
 ///
 /// Guarantees `C¹` continuity of glottal volume velocity `U_g(phase)` across the glottal
@@ -80,6 +95,8 @@ struct LfCycleCoeffs {
     exp_neg_eps_tb: f32,
     /// Normalization reciprocal `1 / U_g(t_p)` so peak flow equals `1.0`.
     inv_peak: f32,
+    /// Titze (1988) open-phase vertical mucosal-wave ripple amplitude (`0.06 * mucosal_ripple`).
+    ripple_amp: f32,
     /// Cached `Rd` parameter used to build these coefficients.
     cached_rd: f32,
     /// Cached per-cycle `Rk` skew offset used to build these coefficients.
@@ -94,6 +111,10 @@ struct LfCycleCoeffs {
     cached_sq_offset: f32,
     /// Cached per-cycle return-phase `Ra`/`Ta` micro-perturbation multiplier.
     cached_ra_scale: f32,
+    /// Cached speaker-level Rothenberg/Alku `NAQ` glottal skew bias (`-0.25..=0.25`).
+    cached_skew_bias: f32,
+    /// Cached speaker-level Titze mucosal-wave ripple strength (`0.0..=1.0`).
+    cached_mucosal_ripple: f32,
 }
 
 impl LfCycleCoeffs {
@@ -109,6 +130,7 @@ impl LfCycleCoeffs {
             inv_one_minus_exp_tb: 1.0,
             exp_neg_eps_tb: 0.0,
             inv_peak: 4.5,
+            ripple_amp: 0.0,
             cached_rd: -1.0,
             cached_skew: 0.0,
             cached_oq: None,
@@ -116,6 +138,8 @@ impl LfCycleCoeffs {
             cached_oq_offset: 0.0,
             cached_sq_offset: 0.0,
             cached_ra_scale: 1.0,
+            cached_skew_bias: 0.0,
+            cached_mucosal_ripple: 0.0,
         }
     }
 
@@ -130,44 +154,58 @@ impl LfCycleCoeffs {
         oq_override: Option<f32>,
         sq_override: Option<f32>,
     ) {
-        self.update_modulated(rd, skew_mod, oq_override, sq_override, 0.0, 0.0, 1.0);
+        self.update_modulated(LfCycleMod {
+            rd,
+            skew_mod,
+            oq_override,
+            sq_override,
+            oq_offset: 0.0,
+            sq_offset: 0.0,
+            ra_scale: 1.0,
+            glottal_skew_bias: 0.0,
+            mucosal_ripple: 0.0,
+        });
     }
 
     /// Recomputes exact analytical LF parameters incorporating phonation-tension / neuromuscular
-    /// `OQ`/`SQ` offsets and per-cycle return-phase `Ta`/`Ra` micro-perturbation.
-    #[allow(clippy::too_many_arguments)]
-    fn update_modulated(
-        &mut self,
-        rd: f32,
-        skew_mod: f32,
-        oq_override: Option<f32>,
-        sq_override: Option<f32>,
-        oq_offset: f32,
-        sq_offset: f32,
-        ra_scale: f32,
-    ) {
-        let rd_clamped = rd.clamp(0.3, 2.7);
-        let skew_clamped = skew_mod.clamp(-0.14, 0.14);
-        let oq_clamped = oq_override
+    /// `OQ`/`SQ` offsets, Rothenberg `glottal_skew_bias`, Titze `mucosal_ripple`, and per-cycle
+    /// return-phase `Ta`/`Ra` micro-perturbation.
+    #[allow(clippy::too_many_lines)]
+    fn update_modulated(&mut self, m: LfCycleMod) {
+        let rd_clamped = m.rd.clamp(0.3, 2.7);
+        let skew_clamped = m.skew_mod.clamp(-0.14, 0.14);
+        let oq_clamped = m
+            .oq_override
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.25, 0.88));
-        let sq_clamped = sq_override
+        let sq_clamped = m
+            .sq_override
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(1.0, 5.0));
-        let oq_off = if oq_offset.is_finite() {
-            oq_offset.clamp(-0.12, 0.12)
+        let oq_off = if m.oq_offset.is_finite() {
+            m.oq_offset.clamp(-0.12, 0.12)
         } else {
             0.0
         };
-        let sq_off = if sq_offset.is_finite() {
-            sq_offset.clamp(-1.0, 1.0)
+        let sq_off = if m.sq_offset.is_finite() {
+            m.sq_offset.clamp(-1.0, 1.0)
         } else {
             0.0
         };
-        let ra_sc = if ra_scale.is_finite() {
-            ra_scale.clamp(0.85, 1.15)
+        let ra_sc = if m.ra_scale.is_finite() {
+            m.ra_scale.clamp(0.85, 1.15)
         } else {
             1.0
+        };
+        let skew_bias = if m.glottal_skew_bias.is_finite() {
+            m.glottal_skew_bias.clamp(-0.25, 0.25)
+        } else {
+            0.0
+        };
+        let mucosal_rip = if m.mucosal_ripple.is_finite() {
+            m.mucosal_ripple.clamp(0.0, 1.0)
+        } else {
+            0.0
         };
 
         let opt_eq = |a: Option<f32>, b: Option<f32>| match (a, b) {
@@ -182,12 +220,15 @@ impl LfCycleCoeffs {
             && (self.cached_oq_offset - oq_off).abs() < 1e-4
             && (self.cached_sq_offset - sq_off).abs() < 1e-4
             && (self.cached_ra_scale - ra_sc).abs() < 1e-4
+            && (self.cached_skew_bias - skew_bias).abs() < 1e-4
+            && (self.cached_mucosal_ripple - mucosal_rip).abs() < 1e-4
         {
             return;
         }
 
         let (mut tp, mut te, raw_ra) = lf_timing_params(rd_clamped, skew_clamped);
-        let ra = (raw_ra * ra_sc).clamp(0.004, 0.16);
+        // Strictly uphold `Ra <= 0.115` and `ta < 0.5 * (1 - te)` so closure stays warm & crisp.
+        let ra = (raw_ra * ra_sc).clamp(0.004, 0.115);
         let base_rk = ((te - tp) / tp.max(1e-4)).clamp(0.18, 0.85);
         let mut reshaped = false;
         if let Some(oq) = oq_clamped {
@@ -201,9 +242,14 @@ impl LfCycleCoeffs {
             let rk = (1.0 / sq).clamp(0.18, 0.85);
             tp = (te / (1.0 + rk)).clamp(0.10, te - 0.04);
             reshaped = true;
-        } else if sq_off.abs() > 1e-5 {
+        } else if sq_off.abs() > 1e-5 || skew_bias.abs() > 1e-5 {
             let target_sq = (1.0 / base_rk + sq_off).clamp(1.0, 5.0);
-            let rk = (1.0 / target_sq).clamp(0.18, 0.85);
+            let mut rk = (1.0 / target_sq).clamp(0.18, 0.85);
+            if skew_bias.abs() > 1e-5 {
+                // Rothenberg (1981) / Alku NAQ speaker signature: positive bias sharpens closing
+                // skew (smaller `Rk`, higher `tp/te`), negative bias softens toward symmetric.
+                rk = (rk - skew_bias).clamp(0.22, 0.78);
+            }
             tp = (te / (1.0 + rk)).clamp(0.10, te - 0.04);
             reshaped = true;
         } else if reshaped {
@@ -217,12 +263,22 @@ impl LfCycleCoeffs {
         // Solve exact LF area balance `G(alpha) = u_ret` for `alpha`.
         let (omega_g, neg_sin_te, alpha) = solve_lf_alpha(tp, te, u_ret, reshaped);
 
-        // Compute exact peak flow `U_g(t_p)` so we normalize `U_g` to `[0.0, 1.0]`.
-        // At `phi = t_p`, `sin(omega_g * t_p) = 0`, `cos(omega_g * t_p) = -1`.
+        // Compute exact peak flow `U_g(t_p)` including the closed-form antiderivative of the
+        // Titze (1988) open-phase mucosal ripple so peak flow normalizes cleanly to `1.0`.
         let peak_t = f64::from(tp);
         let close_t = f64::from(te);
-        let peak_u = (omega_g * ((alpha * (peak_t - close_t)).exp() + (-alpha * close_t).exp()))
-            / (neg_sin_te * (alpha * alpha + omega_g * omega_g));
+        let base_peak_u =
+            (omega_g * ((alpha * (peak_t - close_t)).exp() + (-alpha * close_t).exp()))
+                / (neg_sin_te * (alpha * alpha + omega_g * omega_g));
+        let ripple_amp = 0.06 * mucosal_rip;
+        let rip_peak_u = if ripple_amp > 1e-6 {
+            let sin_tp = (std::f64::consts::PI * peak_t / close_t).sin();
+            let sin_tp2 = sin_tp * sin_tp;
+            f64::from(ripple_amp) * (close_t / std::f64::consts::TAU) * (sin_tp2 * sin_tp2)
+        } else {
+            0.0
+        };
+        let peak_u = base_peak_u + rip_peak_u;
         let inv_peak = (1.0 / peak_u.max(1e-6)) as f32;
 
         self.tp = tp;
@@ -234,6 +290,7 @@ impl LfCycleCoeffs {
         self.inv_one_minus_exp_tb = (1.0 / one_minus_exp_tb) as f32;
         self.exp_neg_eps_tb = exp_neg_eps_tb as f32;
         self.inv_peak = inv_peak;
+        self.ripple_amp = ripple_amp;
         self.cached_rd = rd_clamped;
         self.cached_skew = skew_clamped;
         self.cached_oq = oq_clamped;
@@ -241,6 +298,8 @@ impl LfCycleCoeffs {
         self.cached_oq_offset = oq_off;
         self.cached_sq_offset = sq_off;
         self.cached_ra_scale = ra_sc;
+        self.cached_skew_bias = skew_bias;
+        self.cached_mucosal_ripple = mucosal_rip;
     }
 
     /// Evaluates the normalized `C¹`-continuous LF volume-velocity pulse `U_g(phase)` in `[0, 1]`.
@@ -253,7 +312,13 @@ impl LfCycleCoeffs {
             let e_shift = (a * (phase - self.te)).exp();
             let e_zero = (-a * self.te).exp();
             let num = e_shift * (a * s - w * c) + w * e_zero;
-            num / (self.neg_sin_te * (a * a + w * w))
+            let mut u_open = num / (self.neg_sin_te * (a * a + w * w));
+            if self.ripple_amp > 1e-6 {
+                let s_rip = (PI * (phase / self.te)).sin();
+                let s2 = s_rip * s_rip;
+                u_open += self.ripple_amp * (self.te / TAU) * (s2 * s2);
+            }
+            u_open
         } else {
             let dt = phase - self.te;
             let e_cur = (-self.epsilon * dt).exp();
@@ -266,12 +331,19 @@ impl LfCycleCoeffs {
 
     /// Evaluates the exact analytical Fant LF glottal flow derivative `E(phase) = dU_g/dphi`
     /// normalized so peak negative excitation at closure (`phase == te`) equals `-1.0`, with
-    /// exact zero DC mean over `[0, 1)`.
+    /// exact zero DC mean over `[0, 1)` (preserving exact `C¹` continuity & zero DC under
+    /// Titze open-phase `mucosal_ripple` modulation).
     #[inline]
     fn eval_derivative(&self, phase: f32) -> f32 {
         let e = if phase < self.te {
             let e_shift = (self.alpha * (phase - self.te)).exp();
-            (e_shift * (self.omega_g * phase).sin()) / self.neg_sin_te
+            let mut d_open = (e_shift * (self.omega_g * phase).sin()) / self.neg_sin_te;
+            if self.ripple_amp > 1e-6 {
+                let x = phase / self.te;
+                let s_rip = (PI * x).sin();
+                d_open += self.ripple_amp * (s_rip * s_rip) * (TAU * x).sin();
+            }
+            d_open
         } else {
             let dt = phase - self.te;
             let e_cur = (-self.epsilon * dt).exp();
@@ -1029,13 +1101,26 @@ impl LfGlottis {
             supraglottal_pressure_pa,
         } = control;
 
-        // Smooth voicing envelope (~2 ms time constant) so transitions never click.
+        // Smooth voicing adduction/abduction envelope: onset time constant scales with
+        // `habits.voicing_onset_softness` (`~6 ms` crisp glottal attack at `0.0` to `~28 ms`
+        // soft breathy onset at `1.0`), while voicing offset stays crisp (`2–4 ms`) for clean stops.
+        let onset_soft = if habits.voicing_onset_softness.is_finite() {
+            habits.voicing_onset_softness.clamp(0.0, 1.0)
+        } else {
+            0.35
+        };
+        let target_voicing = voicing.clamp(0.0, 1.0);
+        let voice_tau_s = if target_voicing > self.smooth_voicing {
+            0.006 + 0.022 * onset_soft
+        } else {
+            0.002 + 0.002 * onset_soft
+        };
         let voice_alpha = if dt > 0.0 {
-            (dt / (0.002 + dt)).clamp(0.0, 1.0)
+            (dt / (voice_tau_s + dt)).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        self.smooth_voicing += (voicing.clamp(0.0, 1.0) - self.smooth_voicing) * voice_alpha;
+        self.smooth_voicing += (target_voicing - self.smooth_voicing) * voice_alpha;
 
         // Dynamic vocal-fold fatigue accumulator.
         self.update_fatigue(lung_pressure_pa, habits, dt);
@@ -1046,8 +1131,26 @@ impl LfGlottis {
         let shimmer =
             (1.0 + self.shimmer_noise.next_sample(rng) * habits.shimmer_amount).clamp(0.75, 1.25);
 
-        // Phrase-final sub-harmonic vocal fry modulation.
-        let fry_strength = (habits.fry_tendency * phrase_end_factor.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        // Phrase-final sub-harmonic vocal fry & `Rd` relaxation governed by the speaker's
+        // `habits.phrase_final_creak_onset` activation knee (`0.55..=0.95`, default `0.78`).
+        let creak_onset = if habits.phrase_final_creak_onset.is_finite() {
+            habits.phrase_final_creak_onset.clamp(0.55, 0.95)
+        } else {
+            0.78
+        };
+        let p_end = phrase_end_factor.clamp(0.0, 1.0);
+        let eff_phrase_end = if creak_onset >= 0.78 {
+            let knee = ((creak_onset - 0.78) / 0.22).clamp(0.0, 0.85);
+            ((p_end - knee) / (1.0 - knee).max(1e-3)).clamp(0.0, 1.0)
+        } else if p_end > 1e-5 {
+            let early = ((0.78 - creak_onset) / 0.23).clamp(0.0, 1.0);
+            p_end.powf(1.0 - 0.55 * early).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let fry_strength = (habits.fry_tendency * eff_phrase_end).clamp(0.0, 1.0);
+        let phrase_end_rd_relax =
+            eff_phrase_end * (0.04 + 0.14 * habits.fry_tendency.clamp(0.0, 1.0));
         let (fry_f0_mod, fry_amp_mod) = if fry_strength > 0.01 {
             let angle = self.fry_phase * TAU;
             let f0_mod = 1.0 - fry_strength * 0.06 * angle.sin().max(0.0);
@@ -1188,18 +1291,21 @@ impl LfGlottis {
             + epi_rd_offset
             + tension_rd_offset
             + drift_rd_offset
-            + elder_bow * 0.04)
+            + elder_bow * 0.04
+            + phrase_end_rd_relax)
             .clamp(0.3, 2.7);
         let total_skew = (self.cycle_skew_mod + epi_skew_mod + tension_skew_offset).clamp(-0.14, 0.14);
-        self.lf_coeffs.update_modulated(
+        self.lf_coeffs.update_modulated(LfCycleMod {
             rd,
-            total_skew,
-            self.voice_quality.oq_override,
-            self.voice_quality.sq_override,
-            tension_oq_offset + drift_oq_offset,
-            tension_sq_offset,
-            self.cycle_ra_scale,
-        );
+            skew_mod: total_skew,
+            oq_override: self.voice_quality.oq_override,
+            sq_override: self.voice_quality.sq_override,
+            oq_offset: tension_oq_offset + drift_oq_offset,
+            sq_offset: tension_sq_offset,
+            ra_scale: self.cycle_ra_scale,
+            glottal_skew_bias: anatomy.glottal_skew_bias,
+            mucosal_ripple: anatomy.mucosal_ripple,
+        });
 
         // Two-way inertive source–tract coupling:
         // Positive supraglottal back-pressure + epilarynx acoustic inertance impede early opening
@@ -1325,11 +1431,18 @@ impl LfGlottis {
         let unvoiced_asp_gain =
             0.12 * pressure_norm * aero_asp_factor * (1.0 - self.smooth_voicing);
         let raw_asp = rng.next_bipolar() * sr_noise_scale * (voiced_asp_gain + unvoiced_asp_gain);
-        // Klatt & Klatt (1990): 2nd-order (-12 dB/oct) voiced glottal aspiration sits cleanly in
-        // the F3/F4 band (1550–3800 Hz) inside the vocal tract cascade, softening robotic >35 dB
-        // upper-harmonic buzz into organic human breathy timbre without adding low-band mud or
-        // ultrasonic hiss; unvoiced whisper/VOT spans a clean 4.2 kHz bandwidth.
-        let asp_cutoff_hz = 3_800.0 + (1.0 - self.smooth_voicing) * 400.0;
+        // Klatt & Klatt (1990): 2nd-order (-12 dB/oct) glottal aspiration tuned smoothly by
+        // `habits.aspiration_softness` (~2200 Hz velvety dark at 1.0 -> ~3200 Hz baseline at
+        // 0.50 -> ~4200 Hz crisp airy at 0.0); unvoiced whisper/VOT opens gently by +600 Hz.
+        let asp_soft = if habits.aspiration_softness.is_finite() {
+            habits.aspiration_softness.clamp(0.0, 1.0)
+        } else {
+            0.50
+        };
+        let voiced_asp_fc = 4_200.0 - 2_000.0 * asp_soft;
+        let asp_cutoff_hz =
+            (voiced_asp_fc + (1.0 - self.smooth_voicing) * 600.0).clamp(1_800.0, 5_000.0);
+        let asp_hp_fc = 1_100.0 + 450.0 * (1.0 - asp_soft);
         let asp_alpha = if dt > 0.0 {
             let rc = 1.0 / (TAU * asp_cutoff_hz);
             (dt / (rc + dt)).clamp(0.0, 1.0)
@@ -1337,7 +1450,7 @@ impl LfGlottis {
             1.0
         };
         let asp_hp_alpha = if dt > 0.0 {
-            let rc = 1.0 / (TAU * 1_550.0);
+            let rc = 1.0 / (TAU * asp_hp_fc);
             (dt / (rc + dt)).clamp(0.0, 1.0)
         } else {
             1.0
@@ -2880,6 +2993,249 @@ mod tests {
         assert!(
             sp_80 > sp_55 + 5.0,
             "4.8 Hz senescent neuromuscular shimmer at 80y should modulate cycle peaks: 55y={sp_55:.2}, 80y={sp_80:.2}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn mucosal_ripple_and_glottal_skew_bias_preserve_c1_zero_dc_and_shape_pulse() {
+        let mut coeffs = LfCycleCoeffs::uninitialized();
+        let eps = 1e-4_f32;
+        for &rd in &[0.55_f32, 1.0, 1.8] {
+            for &rip in &[0.0_f32, 0.25, 0.90] {
+                for &bias in &[-0.20_f32, 0.0, 0.20] {
+                    coeffs.update_modulated(LfCycleMod {
+                        rd,
+                        skew_mod: 0.0,
+                        oq_override: None,
+                        sq_override: None,
+                        oq_offset: 0.0,
+                        sq_offset: 0.0,
+                        ra_scale: 1.0,
+                        glottal_skew_bias: bias,
+                        mucosal_ripple: rip,
+                    });
+
+                    assert!(
+                        coeffs.eval(0.0).abs() < 1e-4,
+                        "Rd={rd}, rip={rip}, bias={bias}: U_g(0) != 0"
+                    );
+                    assert!(
+                        (coeffs.eval(coeffs.tp) - 1.0).abs() < 2e-3,
+                        "Rd={rd}, rip={rip}, bias={bias}: U_g(tp) != 1.0 (got {})",
+                        coeffs.eval(coeffs.tp)
+                    );
+                    assert!(
+                        coeffs.eval(1.0 - 1e-6).abs() < 1e-3,
+                        "Rd={rd}, rip={rip}, bias={bias}: U_g(1) != 0"
+                    );
+
+                    let u_left = coeffs.eval(coeffs.te - eps);
+                    let u_at = coeffs.eval(coeffs.te);
+                    let u_right = coeffs.eval(coeffs.te + eps);
+                    assert!(
+                        (u_left - u_at).abs() < 0.05 && (u_right - u_at).abs() < 0.05,
+                        "Rd={rd}, rip={rip}, bias={bias}: C0 discontinuity at te"
+                    );
+                    let slope_left = (u_at - u_left) / eps;
+                    let slope_right = (u_right - u_at) / eps;
+                    let rel_slope_err =
+                        (slope_left - slope_right).abs() / slope_left.abs().max(1.0);
+                    assert!(
+                        rel_slope_err < 0.08,
+                        "Rd={rd}, rip={rip}, bias={bias}: C1 mismatch across te: left={slope_left:.2}, right={slope_right:.2}"
+                    );
+
+                    let n_steps = 4_096_usize;
+                    let mut sum = 0.0_f64;
+                    for i in 0..n_steps {
+                        let phi = ((i as f64) + 0.5) / (n_steps as f64);
+                        sum += f64::from(coeffs.eval_derivative(phi as f32));
+                    }
+                    let dc_mean = (sum / (n_steps as f64)).abs();
+                    assert!(
+                        dc_mean < 5e-3,
+                        "Rd={rd}, rip={rip}, bias={bias}: derivative DC mean too large ({dc_mean:.5})"
+                    );
+                }
+            }
+        }
+
+        // Verify mucosal_ripple measurably modulates the open-phase derivative waveform.
+        let mut plain = LfCycleCoeffs::uninitialized();
+        plain.update(1.0, 0.0, None, None);
+        let mut rippled = LfCycleCoeffs::uninitialized();
+        rippled.update_modulated(LfCycleMod {
+            rd: 1.0,
+            skew_mod: 0.0,
+            oq_override: None,
+            sq_override: None,
+            oq_offset: 0.0,
+            sq_offset: 0.0,
+            ra_scale: 1.0,
+            glottal_skew_bias: 0.0,
+            mucosal_ripple: 0.90,
+        });
+        let mut max_rip_diff = 0.0_f32;
+        for i in 0..1024 {
+            let phi = ((i as f32) + 0.5) / 1024.0;
+            max_rip_diff =
+                max_rip_diff.max((rippled.eval_derivative(phi) - plain.eval_derivative(phi)).abs());
+        }
+        assert!(
+            max_rip_diff > 0.025,
+            "mucosal_ripple=0.90 must measurably texture open-phase derivative: max_diff={max_rip_diff:.4}"
+        );
+
+        // Verify glottal_skew_bias shifts tp/te monotonically while 0.0 is strictly invariant.
+        let mut skewed_pos = LfCycleCoeffs::uninitialized();
+        skewed_pos.update_modulated(LfCycleMod {
+            rd: 1.0,
+            skew_mod: 0.0,
+            oq_override: None,
+            sq_override: None,
+            oq_offset: 0.0,
+            sq_offset: 0.0,
+            ra_scale: 1.0,
+            glottal_skew_bias: 0.20,
+            mucosal_ripple: 0.0,
+        });
+        let mut skewed_neg = LfCycleCoeffs::uninitialized();
+        skewed_neg.update_modulated(LfCycleMod {
+            rd: 1.0,
+            skew_mod: 0.0,
+            oq_override: None,
+            sq_override: None,
+            oq_offset: 0.0,
+            sq_offset: 0.0,
+            ra_scale: 1.0,
+            glottal_skew_bias: -0.20,
+            mucosal_ripple: 0.0,
+        });
+        let ratio_pos = skewed_pos.tp / skewed_pos.te;
+        let ratio_zero = plain.tp / plain.te;
+        let ratio_neg = skewed_neg.tp / skewed_neg.te;
+        assert!(
+            ratio_pos > ratio_zero + 0.04 && ratio_zero > ratio_neg + 0.04,
+            "glottal_skew_bias must shift tp/te monotonically: neg={ratio_neg:.3}, zero={ratio_zero:.3}, pos={ratio_pos:.3}"
+        );
+    }
+
+    #[test]
+    fn voicing_onset_softness_and_aspiration_softness_shape_envelope_and_spectrum() {
+        let sr = 44_100.0_f32;
+        let dt = 1.0 / sr;
+
+        // 1. voicing_onset_softness: 0.05 (crisp attack) rises faster than 0.90 (soft breathy).
+        let run_onset = |softness: f32| -> (f32, f32) {
+            let mut prof = SpeakerProfile::neutral_male();
+            prof.habits.jitter_amount = 0.0;
+            prof.habits.shimmer_amount = 0.0;
+            prof.habits.gravel = 0.0;
+            prof.habits.subharmonic = 0.0;
+            prof.habits.breathiness = 0.0;
+            prof.habits.neuromuscular_drift = 0.0;
+            prof.habits.voicing_onset_softness = softness;
+
+            let mut g = LfGlottis::new();
+            let mut rng = Rng::new(19);
+            let ctrl = GlottalControl {
+                target_f0_hz: 120.0,
+                lung_pressure_pa: 950.0,
+                voicing: 1.0,
+                phrase_end_factor: 0.0,
+                supraglottal_pressure_pa: 0.0,
+            };
+            let n_12ms = 529_usize; // ~12 ms at 44.1 kHz
+            let mut sq_deriv = 0.0_f64;
+            for _ in 0..n_12ms {
+                let _ = g.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
+                let d = f64::from(g.last_flow_derivative());
+                sq_deriv += d * d;
+            }
+            (g.smooth_voicing, (sq_deriv / (n_12ms as f64)).sqrt() as f32)
+        };
+        let (crisp_voice, crisp_rms) = run_onset(0.05);
+        let (soft_voice, soft_rms) = run_onset(0.90);
+        assert!(
+            crisp_voice > soft_voice * 1.6 && crisp_rms > soft_rms * 1.35,
+            "voicing_onset_softness=0.90 must ramp gentler than 0.05: crisp=({crisp_voice:.3}, rms={crisp_rms:.1}), soft=({soft_voice:.3}, rms={soft_rms:.1})"
+        );
+
+        // 2. aspiration_softness: 0.95 (velvety dark) attenuates HF aspiration vs 0.05 (crisp).
+        let measure_asp_hf_ratio = |asp_softness: f32| -> f32 {
+            let mut prof = SpeakerProfile::neutral_female();
+            prof.habits.aspiration_softness = asp_softness;
+            let mut g = LfGlottis::new();
+            let mut rng = Rng::new(61);
+            let ctrl = GlottalControl {
+                target_f0_hz: 200.0,
+                lung_pressure_pa: 900.0,
+                voicing: 0.0,
+                phrase_end_factor: 0.0,
+                supraglottal_pressure_pa: 0.0,
+            };
+            let warmup = 2_205_usize;
+            let len = 16_384_usize;
+            let mut exc = Vec::with_capacity(len);
+            for i in 0..(warmup + len) {
+                let out = g.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
+                if i >= warmup {
+                    exc.push(out.excitation);
+                }
+            }
+            let mid: f32 = [1_200.0_f32, 1_600.0, 2_000.0, 2_400.0]
+                .iter()
+                .map(|&f| dft_magnitude(&exc, f, sr))
+                .sum();
+            let high: f32 = [4_500.0_f32, 5_500.0, 6_500.0, 7_500.0]
+                .iter()
+                .map(|&f| dft_magnitude(&exc, f, sr))
+                .sum();
+            high / mid.max(1e-6)
+        };
+        let crisp_hf_ratio = measure_asp_hf_ratio(0.05);
+        let soft_hf_ratio = measure_asp_hf_ratio(0.95);
+        assert!(
+            soft_hf_ratio < crisp_hf_ratio * 0.78,
+            "aspiration_softness=0.95 must soften HF aspiration spectrum vs 0.05: soft={soft_hf_ratio:.3}, crisp={crisp_hf_ratio:.3}"
+        );
+    }
+
+    #[test]
+    fn phrase_final_creak_onset_steers_fry_and_rd_relaxation_knee() {
+        let dt = 1.0 / 44_100.0_f32;
+        let ctrl = GlottalControl {
+            target_f0_hz: 118.0,
+            lung_pressure_pa: 850.0,
+            voicing: 1.0,
+            phrase_end_factor: 0.45,
+            supraglottal_pressure_pa: 0.0,
+        };
+
+        let measure_rd = |creak_onset: f32| -> f32 {
+            let mut prof = SpeakerProfile::neutral_male();
+            prof.habits.jitter_amount = 0.0;
+            prof.habits.shimmer_amount = 0.0;
+            prof.habits.gravel = 0.0;
+            prof.habits.subharmonic = 0.0;
+            prof.habits.neuromuscular_drift = 0.0;
+            prof.habits.fry_tendency = 0.35;
+            prof.habits.phrase_final_creak_onset = creak_onset;
+            let mut g = LfGlottis::new();
+            let mut rng = Rng::new(33);
+            for _ in 0..300 {
+                let _ = g.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
+            }
+            g.lf_coeffs.cached_rd
+        };
+
+        let rd_early = measure_rd(0.60);
+        let rd_default = measure_rd(0.78);
+        let rd_late = measure_rd(0.92);
+        assert!(
+            rd_early > rd_default + 0.01 && rd_default > rd_late + 0.025,
+            "earlier phrase_final_creak_onset must engage stronger phrase-end Rd relaxation: early={rd_early:.4}, default={rd_default:.4}, late={rd_late:.4}"
         );
     }
 }
