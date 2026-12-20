@@ -1021,22 +1021,24 @@ impl OralMicroAcoustics {
             0.25
         };
 
-        // Close-mic falloff: audible within ~0.55 m, fading smoothly to zero in the far field.
-        let near_fade = ((0.60 - dist) / 0.50).clamp(0.0, 1.0);
-        let near_scale = (0.18 / dist.max(0.05)).clamp(0.0, 2.0) * near_fade * near_fade;
+        // Close-mic falloff: tactile oral moisture transients are only audible at true intimate
+        // close-mic distances (`< 0.24 m`), strictly silent at normal studio distance (`>= 0.25 m`)
+        // so normal speech never exhibits synthetic clicks or pops.
+        let near_fade = ((0.24 - dist) / 0.19).clamp(0.0, 1.0);
+        let near_scale = (0.12 / dist.max(0.05)).clamp(0.0, 1.8) * near_fade * near_fade;
 
         let mut out = 0.0_f32;
 
         // 1. 6 ms damped wet bilabial lip-parting micro-click (~1.8–3.5 kHz dual-mode burst).
         if self.lip_env > 1e-5 {
             if self.lip_t < LIP_PART_DURATION_S {
-                let attack = (self.lip_t / 0.000_35).clamp(0.0, 1.0);
+                let attack = (self.lip_t / 0.000_50).clamp(0.0, 1.0);
                 let decay = (-self.lip_t / 0.001_35).exp();
                 let env = attack * decay;
                 let osc = 0.62 * (TAU * 2150.0 * self.lip_t).sin()
                     + 0.38 * (TAU * 3350.0 * self.lip_t).sin();
-                let micro_fizz = rng.next_bipolar() * 0.18;
-                out += (osc + micro_fizz) * env * 0.0045 * near_scale;
+                let micro_fizz = rng.next_bipolar() * 0.14;
+                out += (osc + micro_fizz) * env * 0.0018 * near_scale;
                 self.lip_env = decay;
                 self.lip_t += dt;
             } else {
@@ -1047,11 +1049,11 @@ impl OralMicroAcoustics {
         // 2. 4 ms subtle alveolar tongue-release moisture tick (~3.2 kHz damped impulse).
         if self.tongue_env > 1e-5 {
             if self.tongue_t < TONGUE_RELEASE_DURATION_S {
-                let attack = (self.tongue_t / 0.000_25).clamp(0.0, 1.0);
+                let attack = (self.tongue_t / 0.000_40).clamp(0.0, 1.0);
                 let decay = (-self.tongue_t / 0.000_85).exp();
                 let env = attack * decay;
                 let osc = (TAU * 3200.0 * self.tongue_t).sin();
-                out += osc * env * 0.0085 * near_scale;
+                out += osc * env * 0.0028 * near_scale;
                 self.tongue_env = decay;
                 self.tongue_t += dt;
             } else {

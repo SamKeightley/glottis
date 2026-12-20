@@ -773,10 +773,10 @@ impl LfGlottis {
             0.0
         };
         (
-            asym_norm * (0.14 * sub2 + 0.14 * bif) - crack * 0.16,
-            asym_norm * (0.025 * sub2 + 0.040 * bif) + crack * 0.065,
-            asym_norm * (0.16 * bif - 0.08 * sub2) + crack * 0.24,
-            asym_norm * 0.06 * bif,
+            asym_norm * (0.11 * sub2 + 0.09 * bif) - crack * 0.12,
+            asym_norm * (0.009 * sub2 + 0.012 * bif) + crack * 0.032,
+            asym_norm * (0.14 * bif - 0.07 * sub2) + crack * 0.20,
+            asym_norm * 0.05 * bif,
         )
     }
 
@@ -794,17 +794,20 @@ impl LfGlottis {
         if self.cycle_index.is_multiple_of(2) {
             // Strong glottalized impulse: crisper Rd, subtle timing jitter & prominence.
             (
-                ramp * (0.03 + 0.05 * depth),
-                ramp * 0.02 * depth * (irreg - 0.95),
-                -ramp * (0.10 + 0.18 * depth),
-                -ramp * (0.02 + 0.03 * depth),
+                ramp * (0.02 + 0.04 * depth),
+                ramp * 0.01 * depth * (irreg - 0.95),
+                -ramp * (0.08 + 0.14 * depth),
+                -ramp * (0.015 + 0.025 * depth),
             )
         } else {
-            // Alternate weak stretched pulse: -8..22% F0 drop, -12..32% amplitude drop.
+            // Alternate weak stretched pulse: nonlinearly thresholded creak (`depth^1.5`) so gentle
+            // onset/fry (`glot <= 0.25`) stays smooth (`< 2.5%` F0 dip) while strong explicit
+            // glottalization (`glot >= 0.70`) stretches alternate cycles `-10..18%`.
+            let f0_curve = depth * depth.sqrt();
             (
-                -ramp * (0.12 + 0.20 * depth) * irreg,
-                -ramp * (0.08 + 0.14 * depth) * irreg,
-                ramp * (0.08 + 0.14 * depth),
+                -ramp * (0.08 + 0.20 * depth) * irreg,
+                -ramp * (0.015 + 0.165 * f0_curve) * irreg,
+                ramp * (0.06 + 0.14 * depth),
                 0.0,
             )
         }
@@ -948,24 +951,24 @@ impl LfGlottis {
         // (-8..22%), drop alternate cycle amplitude (-12..32%), and sharpen `Rd` on the strong pulse.
         let (glot_amp, glot_f0, glot_rd, glot_skew) = self.update_glottalization(glot);
 
-        let amp_min = if glot > 0.05 { 0.52 } else { 0.62 };
-        let f0_min = if glot > 0.05 { 0.72 } else { 0.86 };
+        let amp_min = if glot > 0.05 { 0.56 } else { 0.68 };
+        let f0_min = if glot > 0.05 { 0.76 } else { 0.93 };
 
         self.cycle_amp_mod = (1.0
-            + sub * 0.14 * sub_signal
-            + gravel * 0.13 * rough
+            + sub * 0.12 * sub_signal
+            + gravel * 0.09 * rough
             + asym_amp
             + vent_occlude
             + reg_amp
             + glot_amp)
-            .clamp(amp_min, 1.32);
+            .clamp(amp_min, 1.24);
         self.cycle_f0_mod = (1.0
-            + sub * 0.016 * sub_signal
-            + gravel * 0.014 * rough
+            + sub * 0.007 * sub_signal
+            + gravel * 0.006 * rough
             + asym_f0
             + reg_f0
             + glot_f0)
-            .clamp(f0_min, 1.16);
+            .clamp(f0_min, 1.07);
         self.cycle_rd_mod =
             (sub * 0.11 * (-sub_signal) + gravel * 0.18 * rough + asym_rd + reg_rd + glot_rd)
                 .clamp(-0.35, 0.70);
