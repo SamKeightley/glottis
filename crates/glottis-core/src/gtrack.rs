@@ -573,10 +573,12 @@ fn smooth_larynx_task_dynamics(
 /// Runs Saltzman & Munhall (1989) Tiers 1–3 zero-phase (`0.5 * fwd + 0.5 * bwd`) 3rd-order QTA
 /// task-dynamics filtering over continuous voiced formant & bandwidth trajectories (`F1..F4`,
 /// `B1..B4`):
-/// - **Tier 1 (Jaw / `F1`)**: slower mass (`λ ≈ 18..26 Hz`, nominal `22 Hz`).
-/// - **Tier 2 (Tongue Body / `F2, F3, F4`)**: medium-fast (`λ ≈ 26..38 Hz`, nominal `31/36/34 Hz`).
-/// - **Tier 3 (Tongue Tip / Alveolar taps, bursts & coronals)**: fast crisp (`λ ≈ 48..68 Hz`,
-///   nominal `58 Hz`) dynamically engaged on coronal tongue-tip gestures for `F2, F3`.
+/// - **Tier 1 (Jaw / `F1`)**: heavy inertial mass (`λ ∈ [12, 28] Hz`, nominal `15.5 Hz`) for
+///   continuous living-muscle mouth glides instead of flat box-stepped vowels.
+/// - **Tier 2 (Tongue Body / `F2, F3, F4`)**: fluid viscoelastic mass (`λ ∈ [16, 42] Hz`,
+///   nominal `22.0 / 26.0 / 25.0 Hz`).
+/// - **Tier 3 (Tongue Tip / Alveolar taps, bursts & coronals)**: fast crisp (`λ ∈ [42, 82] Hz`,
+///   nominal `54.0 Hz`) dynamically engaged on coronal tongue-tip gestures for `F2, F3`.
 ///
 /// Snaps cleanly at every `sharp_boundary` (stop closures, bursts, fricatives, glottalized codas,
 /// silences) so release transients stay razor sharp.
@@ -591,12 +593,12 @@ fn smooth_formants_qta_zero_phase(
     }
     let stiff_scale = (articulator_stiffness_hz / 32.0).clamp(0.45, 1.8);
     let base_lambdas = [
-        (22.0 * stiff_scale).clamp(16.0, 36.0), // Tier 1: Jaw / F1
-        (31.0 * stiff_scale).clamp(22.0, 52.0), // Tier 2: Tongue Body / F2
-        (36.0 * stiff_scale).clamp(25.0, 58.0), // Tier 2b: Tongue Body / F3
-        (34.0 * stiff_scale).clamp(24.0, 56.0), // Upper tract / F4
+        (15.5 * stiff_scale).clamp(12.0, 28.0), // Tier 1: Jaw / F1
+        (22.0 * stiff_scale).clamp(16.0, 42.0), // Tier 2: Tongue Body / F2
+        (26.0 * stiff_scale).clamp(16.0, 42.0), // Tier 2b: Tongue Body / F3
+        (25.0 * stiff_scale).clamp(16.0, 42.0), // Upper tract / F4
     ];
-    let tip_lambda = (58.0 * stiff_scale).clamp(44.0, 86.0); // Tier 3: Tongue Tip
+    let tip_lambda = (54.0 * stiff_scale).clamp(42.0, 82.0); // Tier 3: Tongue Tip
     let dt_qta = hop_s * TAU;
 
     let mut fwd_f = Vec::new();
@@ -926,6 +928,53 @@ fn interpolate_formant_cubic(
     formant
 }
 
+/// Maps `director.effort` (relative to neutral `0.50`) and `DiscourseMelody::ContrastTarget`
+/// into physiological vocal-fold register offsets `(tilt_db, oq_delta, ah_delta, pressure_scale)`:
+/// - **Neutral invariance**: exact `(0.0, 0.0, 0.0, 1.0)` when `effort ≈ 0.50` and
+///   `melody != ContrastTarget`.
+/// - **Calm / Intimate (`effort < 0.45`)**: `+2.4..+4.2 dB` warmer spectral tilt,
+///   `+0.034..+0.045` more open `OQ`, `+0.030..+0.045` velvety breath aspiration, and
+///   `-16%..-22%` softer lung pressure.
+/// - **Climactic / Intense (`effort > 0.58` or `ContrastTarget`)**: `-1.6..-2.2 dB` brighter
+///   spectral tilt, `-0.026..-0.035` firmer `OQ`, and `+18%..+26%` fuller lung pressure.
+fn compute_affective_effort_offsets(
+    dir_effort: f32,
+    melody: DiscourseMelody,
+    is_voiced_sonorant: bool,
+) -> (f32, f32, f32, f32) {
+    if dir_effort < 0.495 {
+        let calm_ramp = smooth_cos(((0.495 - dir_effort) / 0.050).clamp(0.0, 1.0));
+        let calm_depth = ((0.45 - dir_effort) / 0.15).clamp(0.0, 1.0);
+        let pressure_scale = 1.0 - calm_ramp * (0.16 + 0.06 * calm_depth);
+        if is_voiced_sonorant {
+            let tilt_db = calm_ramp * (2.4 + 1.8 * calm_depth);
+            let oq_delta = calm_ramp * (0.034 + 0.011 * calm_depth);
+            let ah_delta = calm_ramp * (0.030 + 0.015 * calm_depth);
+            (tilt_db, oq_delta, ah_delta, pressure_scale)
+        } else {
+            (0.0, 0.0, 0.0, pressure_scale)
+        }
+    } else if dir_effort > 0.505 || melody == DiscourseMelody::ContrastTarget {
+        let effort_ramp = smooth_cos(((dir_effort - 0.505) / 0.075).clamp(0.0, 1.0));
+        let intense_ramp = if melody == DiscourseMelody::ContrastTarget {
+            effort_ramp.max(0.85)
+        } else {
+            effort_ramp
+        };
+        let intense_depth = ((dir_effort - 0.58) / 0.17).clamp(0.0, 1.0);
+        let pressure_scale = 1.0 + intense_ramp * (0.18 + 0.08 * intense_depth);
+        if is_voiced_sonorant {
+            let tilt_db = -intense_ramp * (1.6 + 0.6 * intense_depth);
+            let oq_delta = -intense_ramp * (0.026 + 0.009 * intense_depth);
+            (tilt_db, oq_delta, 0.0, pressure_scale)
+        } else {
+            (0.0, 0.0, 0.0, pressure_scale)
+        }
+    } else {
+        (0.0, 0.0, 0.0, 1.0)
+    }
+}
+
 impl GlottisTrack {
     /// Compiles a dense `0.5 ms` [`GlottisTrack`] from a scheduled utterance, exact `C²` QTA pitch
     /// contour, speaker profile, and optional continuous [`DirectorTrack`] using strict
@@ -959,6 +1008,7 @@ impl GlottisTrack {
         let mut coronal_u_front = vec![0.0_f32; n_ev];
         let mut cluster_liquid_devoice = vec![false; n_ev];
         let mut tr_dr_affric = vec![false; n_ev];
+        let mut clause_tail_release = vec![false; n_ev];
         let mut pause_prefix = vec![0usize; n_ev + 1];
         let mut obstruent_prefix = vec![0usize; n_ev + 1];
         let mut rounded_events = Vec::new();
@@ -1014,6 +1064,28 @@ impl GlottisTrack {
                     .is_some_and(|n| n.phoneme == Phoneme::R)
             {
                 tr_dr_affric[i] = true;
+            }
+        }
+
+        // Mark clause-final voiced vowel/sonorant tails immediately preceding a real clause pause
+        // or breath (`>= 80 ms`) so they bloom smoothly into a natural ~72 ms breathy release.
+        for i in (0..n_ev).rev() {
+            let ev = &scheduled[i];
+            if ev.director.vocal_kind != VocalEventKind::Speech
+                || !is_sonorant_or_vowel(ev.phoneme)
+            {
+                continue;
+            }
+            let at_clause_end = (ev.clause_end_s - ev.end_s).abs() < 0.025;
+            let followed_by_real_pause = scheduled.get(i + 1).is_some_and(|next| {
+                matches!(next.phoneme, Phoneme::Silence | Phoneme::Breath)
+                    && (next.end_s - next.start_s) >= 0.08
+            });
+            let chains_to_tail = i + 1 < n_ev
+                && clause_tail_release[i + 1]
+                && (scheduled[i + 1].clause_end_s - ev.clause_end_s).abs() < 1e-4;
+            if (at_clause_end && followed_by_real_pause) || chains_to_tail {
+                clause_tail_release[i] = true;
             }
         }
 
@@ -1107,9 +1179,22 @@ impl GlottisTrack {
 
             let mut formant = formant_plan.evaluate(ev_idx, t_s, active, non_speech);
 
-            // Scale scheduled breath-intake aspiration cleanly by `habits.breath_intake_level`.
+            // Shape scheduled studio breath intakes into an ultra-silky, quiet (`~-30 dB`) open-
+            // pharynx inhalation (`[580, 1220, 2350]`, wide damping `[280, 340, 420]`, gentle
+            // `sin²(π u)` envelope) scaled by `breath_intake_level` without harsh white-noise puffs.
             if non_speech.is_none() && active.phoneme == Phoneme::Breath {
-                formant.ah = (formant.ah * (0.05 + 1.55 * breath_lvl)).clamp(0.0, 0.28);
+                let env = (PI * u).sin();
+                let env2 = env * env;
+                let breath_gain = 0.35 + 0.95 * breath_lvl;
+                formant.f[0] = 580.0;
+                formant.f[1] = 1220.0;
+                formant.f[2] = 2350.0;
+                formant.b[0] = 280.0;
+                formant.b[1] = 340.0;
+                formant.b[2] = 420.0;
+                formant.av = 0.0;
+                formant.af = 0.0;
+                formant.ah = (0.036 * breath_gain * env2).clamp(0.0, 0.065);
             }
 
             // 1. Sub-phonemic Vowel-Inherent Spectral Change (VISC) + coronal /u/ fronting +
@@ -1399,7 +1484,29 @@ impl GlottisTrack {
             } else {
                 0.0
             };
-            let offset_abduct_tilt = abduct_tilt_db.max(pre_pause_tilt);
+
+            // Natural phrase-final breathy release on the last ~72 ms of clause-final
+            // vowels/sonorants preceding a real clause pause or breath: smoothly bloom `OQ`
+            // (`+0.08`), warm spectral tilt (`+2.5 dB`), and add delicate breath exhale air.
+            let (tail_oq_delta, tail_tilt_db) = if non_speech.is_none()
+                && !active.whisper
+                && !next_is_glottalized
+                && clause_tail_release[ev_idx]
+            {
+                let release_win_s = 0.072_f32.min(clause_span * 0.40);
+                let until_clause_end = (active.clause_end_s - t_s).max(0.0);
+                if release_win_s > 1e-4 && until_clause_end < release_win_s {
+                    let tail_u = (1.0 - until_clause_end / release_win_s).clamp(0.0, 1.0);
+                    let w = smooth_cos(tail_u);
+                    formant.ah = (formant.ah + 0.055 * w).clamp(0.0, 0.95);
+                    (0.08 * w, 2.5 * w)
+                } else {
+                    (0.0, 0.0)
+                }
+            } else {
+                (0.0, 0.0)
+            };
+            let offset_abduct_tilt = abduct_tilt_db.max(pre_pause_tilt).max(tail_tilt_db);
 
             let pre_glot_coda = if non_speech.is_none()
                 && active.phoneme.is_vowel()
@@ -1446,8 +1553,10 @@ impl GlottisTrack {
             let dir_tension = sanitize(active.director.register_tension, -1.0, 1.0, 0.0);
             let melody = active.director.discourse_melody;
 
+            let is_voiced_sonorant =
+                non_speech.is_none() && is_sonorant_or_vowel(active.phoneme);
             let (prom_tilt_db, prom_oq_delta, prom_twang_delta, prom_larynx_delta) =
-                if non_speech.is_none() && is_sonorant_or_vowel(active.phoneme) {
+                if is_voiced_sonorant {
                     if melody == DiscourseMelody::Parenthetical {
                         let lo_w = ((0.75 - prominence).max(0.0) / 0.60).clamp(0.0, 1.0);
                         (1.6 + 1.2 * lo_w, 0.025 * (0.75 + 0.25 * lo_w), -0.05, -0.04)
@@ -1472,6 +1581,14 @@ impl GlottisTrack {
                     (0.0, 0.0, 0.0, 0.0)
                 };
 
+            let (effort_tilt_db, effort_oq_delta, effort_ah_delta, effort_pressure_scale) =
+                compute_affective_effort_offsets(dir_effort, melody, is_voiced_sonorant);
+            if non_speech.is_none() && !active.whisper && effort_ah_delta > 1e-4 {
+                formant.ah = (formant.ah + effort_ah_delta).clamp(0.0, 0.95);
+            }
+            let affective_tilt_db = (prom_tilt_db + effort_tilt_db).clamp(-3.2, 5.5);
+            let affective_oq_delta = (prom_oq_delta + effort_oq_delta).clamp(-0.048, 0.068);
+
             let (tension_tilt_db, tension_oq_delta) = if dir_tension > 0.005 {
                 (-2.5 * dir_tension, -0.06 * dir_tension)
             } else if dir_tension < -0.005 {
@@ -1482,23 +1599,24 @@ impl GlottisTrack {
 
             // Default subtle natural spectral tilt: stressed modal vowels stay crisp (`0 dB`
             // extra beyond Fant LF `Ra`), while unstressed, phrase-final, intra-syllable edges,
-            // and extra-breathy syllables soften gracefully; overridden by `[tl:...]` or `--tilt`.
+            // calm/intimate clauses, and extra-breathy syllables soften gracefully; overridden by
+            // `[tl:...]` or `--tilt`.
             let auto_tilt_db = ((1.0 - active.stress) * 2.2
                 + phrase_end_factor * 2.8
                 + (profile.habits.breathiness - 0.08).max(0.0) * 14.0
                 + onset_adduct_tilt
                 + offset_abduct_tilt
-                + prom_tilt_db
+                + affective_tilt_db
                 + tension_tilt_db)
                 .clamp(0.0, 14.0);
             let tilt_db = active
                 .director
                 .tilt_db
                 .map_or(auto_tilt_db, |v| sanitize(v, 0.0, 28.0, auto_tilt_db));
-            let lofqvist_oq_delta = onset_oq_delta.max(abduct_oq_delta);
-            let net_oq_delta = lofqvist_oq_delta + prom_oq_delta + tension_oq_delta;
+            let lofqvist_oq_delta = onset_oq_delta.max(abduct_oq_delta).max(tail_oq_delta);
+            let net_oq_delta = lofqvist_oq_delta + affective_oq_delta + tension_oq_delta;
             let auto_oq = if lofqvist_oq_delta > 0.002
-                || prom_oq_delta.abs() > 0.002
+                || affective_oq_delta.abs() > 0.002
                 || tension_oq_delta.abs() > 0.002
             {
                 (base_oq + net_oq_delta).clamp(0.25, 0.88)
@@ -1533,10 +1651,10 @@ impl GlottisTrack {
                 0.0
             } else if active.phoneme == Phoneme::Breath {
                 let env = (PI * u).sin();
-                (base_p * (0.15 + 1.45 * breath_lvl) * env * env).clamp(0.0, 2200.0)
+                let breath_gain = 0.35 + 0.95 * breath_lvl;
+                (base_p * breath_gain * env * env).clamp(0.0, 2200.0)
             } else {
                 let effort_scale = 0.72 + 0.56 * profile.habits.vocal_effort;
-                let dir_effort_scale = (1.0 + 0.32 * (dir_effort - 0.50)).clamp(0.75, 1.25);
                 let arc_scale = subglottal_pressure_arc_scale(
                     active,
                     u,
@@ -1546,7 +1664,7 @@ impl GlottisTrack {
                 (base_p
                     * (0.76 + 0.42 * active.stress)
                     * effort_scale
-                    * dir_effort_scale
+                    * effort_pressure_scale
                     * arc_scale)
                     .clamp(0.0, 2200.0)
             };
@@ -2940,6 +3058,170 @@ mod tests {
         assert!(
             dark_l_f2_late < nasal_ee_f2 - 200.0,
             "pre-dark-/l/ vowel F2 ({dark_l_f2_late:.0}) must sit well below /n/ control ({nasal_ee_f2:.0})"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn affective_effort_swings_studio_breath_and_clause_final_release_behave_physically() {
+        use crate::prosody::{ClauseKind, EventDirectorMod};
+
+        let profile = SpeakerProfile::neutral_male();
+        let base_oq = fant_baseline_oq(profile.habits.glottal_rd);
+
+        let mk_seg = |phoneme: Phoneme,
+                      start_s: f32,
+                      end_s: f32,
+                      stress: f32,
+                      clause_end_s: f32,
+                      director: EventDirectorMod| ScheduledPhoneme {
+            phoneme,
+            phase: ArticulationPhase::Normal,
+            allophone: Allophone::Default,
+            start_s,
+            end_s,
+            stress,
+            is_nuclear_accent: false,
+            whisper: false,
+            nasal_anticipate: 0.0,
+            gravel_boost: 0.0,
+            clause_start_s: 0.0,
+            clause_end_s,
+            clause_kind: ClauseKind::Statement,
+            director,
+        };
+
+        // 1. Calm (`effort = 0.30`) vs neutral (`0.50`) vs intense (`0.75`) swings shift
+        //    `tilt_db`, `oq`, `formant.ah`, and `lung_pressure_pa` while preserving exact
+        //    neutral invariance at `effort == 0.50 && prominence == 0.75 && Normal`.
+        let compile_effort = |effort: f32| {
+            let mut dir = EventDirectorMod::neutral();
+            dir.effort = effort;
+            let sched = vec![
+                mk_seg(Phoneme::Silence, 0.00, 0.04, 0.0, 0.40, EventDirectorMod::neutral()),
+                mk_seg(Phoneme::Ee, 0.04, 0.22, 0.65, 0.40, dir),
+                mk_seg(Phoneme::Silence, 0.22, 0.26, 0.0, 0.40, EventDirectorMod::neutral()),
+            ];
+            let qta = build_qta_targets_from_scheduled(&sched, &profile.habits);
+            let track =
+                GlottisTrack::compile(&sched, &qta, &profile, None, DEFAULT_TRACK_HOP_S);
+            track.sample_at(f32::midpoint(0.04, 0.22))
+        };
+
+        let calm_fr = compile_effort(0.30);
+        let neutral_fr = compile_effort(0.50);
+        let intense_fr = compile_effort(0.75);
+
+        // Exact neutral invariance: no OQ override and zero added calm aspiration.
+        assert!(
+            neutral_fr.oq.abs() < 1e-6 && neutral_fr.formant.ah.abs() < 1e-6,
+            "neutral effort=0.50 must stay invariant: oq={:.4}, ah={:.4}",
+            neutral_fr.oq,
+            neutral_fr.formant.ah
+        );
+        // Calm clause warms tilt (+2.4..+4.2 dB), opens OQ (+0.045), adds velvety ah, lowers Pa (-16..22%).
+        assert!(
+            calm_fr.tilt_db > neutral_fr.tilt_db + 3.4 && calm_fr.tilt_db < neutral_fr.tilt_db + 4.5,
+            "calm effort=0.30 must add ~+4.2 dB tilt: calm={:.2}, neutral={:.2}",
+            calm_fr.tilt_db,
+            neutral_fr.tilt_db
+        );
+        assert!(
+            calm_fr.oq > base_oq + 0.035,
+            "calm effort=0.30 must open OQ ~+0.045 above base ({base_oq:.3}), got {:.3}",
+            calm_fr.oq
+        );
+        assert!(
+            calm_fr.formant.ah > 0.035 && calm_fr.formant.ah < 0.06,
+            "calm effort=0.30 must add velvety breath ah (~0.045), got {:.4}",
+            calm_fr.formant.ah
+        );
+        let calm_p_ratio = calm_fr.lung_pressure_pa / neutral_fr.lung_pressure_pa.max(1.0);
+        assert!(
+            (0.75..=0.84).contains(&calm_p_ratio),
+            "calm effort=0.30 must drop lung pressure -16..22%, got ratio={calm_p_ratio:.3}"
+        );
+        // Intense clause brightens tilt, firms OQ (-0.035), and swells lung pressure (+18..26%).
+        assert!(
+            intense_fr.tilt_db < neutral_fr.tilt_db - 0.5,
+            "intense effort=0.75 must brighten tilt: intense={:.2}, neutral={:.2}",
+            intense_fr.tilt_db,
+            neutral_fr.tilt_db
+        );
+        assert!(
+            intense_fr.oq > 0.0 && intense_fr.oq < base_oq - 0.025,
+            "intense effort=0.75 must firm OQ ~-0.035 below base ({base_oq:.3}), got {:.3}",
+            intense_fr.oq
+        );
+        let intense_p_ratio = intense_fr.lung_pressure_pa / neutral_fr.lung_pressure_pa.max(1.0);
+        assert!(
+            (1.18..=1.30).contains(&intense_p_ratio),
+            "intense effort=0.75 must swell lung pressure +18..26%, got ratio={intense_p_ratio:.3}"
+        );
+
+        // 2. Silky studio `Phoneme::Breath` shaping: warm open-pharynx `[580, 1220, 2350]`
+        //    cavity, zero av/af, and subtle `sin²(π u)` ah peak near `0.036 * 0.6825 ≈ 0.0246`.
+        let breath_sched = vec![mk_seg(
+            Phoneme::Breath,
+            0.00,
+            0.19,
+            0.35,
+            0.19,
+            EventDirectorMod::neutral(),
+        )];
+        let breath_qta = build_qta_targets_from_scheduled(&breath_sched, &profile.habits);
+        let breath_track =
+            GlottisTrack::compile(&breath_sched, &breath_qta, &profile, None, DEFAULT_TRACK_HOP_S);
+        let br_mid = breath_track.sample_at(0.095);
+        let br_edge = breath_track.sample_at(0.004);
+        assert!(
+            (br_mid.formant.f[0] - 580.0).abs() < 1.0
+                && (br_mid.formant.f[1] - 1220.0).abs() < 1.0
+                && (br_mid.formant.f[2] - 2350.0).abs() < 1.0,
+            "studio breath must use warm open-pharynx [580, 1220, 2350], got [{:.1}, {:.1}, {:.1}]",
+            br_mid.formant.f[0],
+            br_mid.formant.f[1],
+            br_mid.formant.f[2]
+        );
+        assert!(
+            br_mid.formant.av.abs() < 1e-6 && br_mid.formant.af.abs() < 1e-6,
+            "studio breath must keep av=0 and af=0"
+        );
+        assert!(
+            (br_mid.formant.ah - 0.02457).abs() < 0.002 && br_edge.formant.ah < 0.002,
+            "studio breath ah must follow subtle sin^2 envelope: mid={:.4}, edge={:.4}",
+            br_mid.formant.ah,
+            br_edge.formant.ah
+        );
+
+        // 3. Clause-final vowel/sonorant breathy release tail (`~72 ms` before a real clause pause)
+        //    blooms OQ, warm tilt, and exhale air cleanly without disturbing the mid-vowel core.
+        let tail_sched = vec![
+            mk_seg(Phoneme::M, 0.00, 0.06, 0.30, 0.38, EventDirectorMod::neutral()),
+            mk_seg(Phoneme::Ah, 0.06, 0.28, 0.85, 0.38, EventDirectorMod::neutral()),
+            mk_seg(Phoneme::N, 0.28, 0.38, 0.35, 0.38, EventDirectorMod::neutral()),
+            mk_seg(Phoneme::Silence, 0.38, 0.68, 0.0, 0.38, EventDirectorMod::neutral()),
+        ];
+        let tail_qta = build_qta_targets_from_scheduled(&tail_sched, &profile.habits);
+        let tail_track =
+            GlottisTrack::compile(&tail_sched, &tail_qta, &profile, None, DEFAULT_TRACK_HOP_S);
+        let core_fr = tail_track.sample_at(0.17);
+        let tail_fr = tail_track.sample_at(0.372);
+        assert!(
+            core_fr.oq.abs() < 1e-5 && core_fr.formant.ah.abs() < 1e-5,
+            "mid-vowel core must remain crisp and undisturbed: oq={:.4}, ah={:.4}",
+            core_fr.oq,
+            core_fr.formant.ah
+        );
+        assert!(
+            tail_fr.oq > base_oq + 0.055
+                && tail_fr.tilt_db > core_fr.tilt_db + 2.0
+                && tail_fr.formant.ah > 0.04,
+            "clause-final sonorant tail must bloom OQ, tilt, and exhale air: oq={:.3}, tilt={:.2} (core {:.2}), ah={:.4}",
+            tail_fr.oq,
+            tail_fr.tilt_db,
+            core_fr.tilt_db,
+            tail_fr.formant.ah
         );
     }
 }

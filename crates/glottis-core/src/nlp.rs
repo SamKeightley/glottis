@@ -299,6 +299,7 @@ const AFFECT_LEXICON: &[(&str, i8, i8, i8)] = &[
     ("brace", -15, 56, 52),
     ("brave", 68, 48, 78),
     ("break", -45, 58, 25),
+    ("breath", 25, -62, -15),
     ("breathe", 35, -55, 5),
     ("breeze", 62, -52, -12),
     ("bright", 78, 55, 28),
@@ -321,6 +322,7 @@ const AFFECT_LEXICON: &[(&str, i8, i8, i8)] = &[
     ("cheer", 84, 70, 38),
     ("cheerful", 86, 58, 32),
     ("chill", -28, -32, -12),
+    ("choice", 28, 32, 58),
     ("clash", -52, 85, 52),
     ("clean", 52, -15, 22),
     ("clear", 52, -12, 32),
@@ -532,6 +534,7 @@ const AFFECT_LEXICON: &[(&str, i8, i8, i8)] = &[
     ("magical", 84, 38, 25),
     ("marvelous", 88, 55, 35),
     ("master", 38, 28, 86),
+    ("matters", 18, 48, 62),
     ("meadow", 72, -58, -12),
     ("melancholic", -68, -55, -38),
     ("mellow", 64, -68, -5),
@@ -602,6 +605,7 @@ const AFFECT_LEXICON: &[(&str, i8, i8, i8)] = &[
     ("rest", 66, -74, 5),
     ("restful", 74, -78, 5),
     ("rich", 58, -8, 42),
+    ("ring", 45, 52, 48),
     ("ripple", 48, -45, -12),
     ("roar", -18, 92, 74),
     ("rough", -42, 42, 32),
@@ -621,7 +625,7 @@ const AFFECT_LEXICON: &[(&str, i8, i8, i8)] = &[
     ("settles", 45, -54, 12),
     ("shadow", -52, -28, -18),
     ("shadows", -55, -28, -18),
-    ("sharp", -12, 58, 48),
+    ("sharp", 10, 58, 56),
     ("shatter", -72, 82, 12),
     ("shelter", 68, -52, 22),
     ("shield", 42, 32, 72),
@@ -660,7 +664,7 @@ const AFFECT_LEXICON: &[(&str, i8, i8, i8)] = &[
     ("spring", 72, 32, 22),
     ("stand", 25, 28, 68),
     ("stark", -42, -12, 38),
-    ("steady", 52, -22, 58),
+    ("steady", 48, -16, 52),
     ("steel", -5, 32, 78),
     ("stern", -35, 28, 76),
     ("still", 25, -72, 5),
@@ -673,6 +677,7 @@ const AFFECT_LEXICON: &[(&str, i8, i8, i8)] = &[
     ("strike", -45, 86, 65),
     ("strong", 58, 45, 82),
     ("studio", 32, -18, 35),
+    ("subtle", 18, -58, -18),
     ("sudden", -22, 78, 12),
     ("sunlit", 84, -12, 18),
     ("sunny", 86, 35, 25),
@@ -711,6 +716,7 @@ const AFFECT_LEXICON: &[(&str, i8, i8, i8)] = &[
     ("unbreakable", 62, 48, 88),
     ("unwind", 68, -72, 5),
     ("urgent", -25, 90, 55),
+    ("valley", 38, -48, -10),
     ("velvet", 68, -58, 5),
     ("veteran", 18, 12, 76),
     ("vibrant", 84, 72, 45),
@@ -733,7 +739,7 @@ const AFFECT_LEXICON: &[(&str, i8, i8, i8)] = &[
     ("wild", 10, 84, 48),
     ("will", 25, 32, 68),
     ("win", 86, 68, 72),
-    ("wind", 8, -18, 5),
+    ("wind", 10, -28, -5),
     ("winter", -32, -38, 5),
     ("wisdom", 74, -18, 65),
     ("wise", 72, -18, 64),
@@ -787,6 +793,7 @@ pub fn analyze_discourse(text: &str) -> DiscourseAnalysis {
 
     // Stage 2: Syntactic chunking & discourse pragmatics.
     detect_parentheticals(&raw, &mut tokens);
+    apply_em_dash_clause_breaks(&raw, &mut tokens);
     detect_tag_questions(&raw, &mut tokens);
     detect_vocatives(&raw, &mut tokens);
     detect_lists(&raw, &mut tokens);
@@ -1636,7 +1643,8 @@ const COMMON_VERBS: &[&str] = &[
     "leaves", "left", "let", "lets", "listen", "listens", "live", "lives", "look", "looks",
     "lose", "loses", "lost", "made", "make", "makes", "mean", "means", "meant", "meet", "meets",
     "met", "move", "moves", "need", "needs", "paid", "pay", "pays", "play", "plays", "put",
-    "puts", "ran", "read", "reads", "relax", "rise", "rises", "run", "runs", "said", "sang",
+    "puts", "ran", "read", "reads", "relax", "ring", "rings", "rise", "rises", "run", "runs",
+    "said", "sang",
     "sat", "saw", "say", "says", "see", "seem", "seems", "seen", "sees", "set", "sets", "settle",
     "settles", "shout", "shouts", "show", "shows", "sing", "sings", "sit", "sits", "sound",
     "sounds", "speak", "speaks", "spoke", "stand", "stands", "start", "starts", "stay", "stays",
@@ -1958,7 +1966,7 @@ fn detect_parentheticals(raw: &[RawToken], tokens: &mut [TokenAnalysis]) {
         let ends_comma = raw[c_end - 1].trailing_punct == Some(',');
         let ends_terminal = matches!(raw[c_end - 1].trailing_punct, Some('.' | '!'));
 
-        if prev_was_comma && (1..=3).contains(&span_len) {
+        if prev_was_comma && (1..=4).contains(&span_len) {
             let all_numbers = tokens[c_start..c_end]
                 .iter()
                 .all(|t| t.pos == PosTag::Number);
@@ -1981,8 +1989,11 @@ fn detect_parentheticals(raw: &[RawToken], tokens: &mut [TokenAnalysis]) {
                 && !next_is_coord;
             let is_comma_interrupter =
                 ends_comma && is_parenthetical_interrupter(&raw[c_start..c_end]);
+            let is_appositive_mod =
+                ends_comma && is_appositive_parenthetical_span(raw, tokens, c_start, c_end);
 
-            if is_age_after_name || is_mid_sentence_age || is_comma_interrupter {
+            if is_age_after_name || is_mid_sentence_age || is_comma_interrupter || is_appositive_mod
+            {
                 for tok in &mut tokens[c_start..c_end] {
                     if tok.role == DiscourseRole::Normal {
                         apply_parenthetical_style(tok, false);
@@ -1991,6 +2002,180 @@ fn detect_parentheticals(raw: &[RawToken], tokens: &mut [TokenAnalysis]) {
             }
         }
         c_start = c_end;
+    }
+}
+
+fn is_participle_word(w: &str) -> bool {
+    w.len() >= 5 && (w.ends_with("ing") || w.ends_with("ed"))
+}
+
+fn is_adjectival_modifier(raw_tok: &RawToken, tok: &TokenAnalysis) -> bool {
+    tok.pos == PosTag::Adjective
+        || (tok.pos == PosTag::Verb && is_participle_word(&raw_tok.word))
+}
+
+fn clause_is_parallel_list_continuation(
+    raw: &[RawToken],
+    tokens: &[TokenAnalysis],
+    start: usize,
+    sentence_id: usize,
+) -> bool {
+    let mut cursor = start;
+    for _ in 0..3 {
+        if cursor >= raw.len() || raw[cursor].sentence_id != sentence_id {
+            return false;
+        }
+        if matches!(raw[cursor].word.as_str(), "and" | "or") {
+            return true;
+        }
+        let cid = raw[cursor].clause_id;
+        let mut end = cursor + 1;
+        while end < raw.len() && raw[end].clause_id == cid {
+            end += 1;
+        }
+        let len = end - cursor;
+        if !(1..=4).contains(&len) || raw[end - 1].trailing_punct != Some(',') {
+            return false;
+        }
+        let starts_predicate = (cursor..end).any(|idx| {
+            let pos = tokens[idx].pos;
+            matches!(pos, PosTag::Auxiliary | PosTag::Modal)
+                || (pos == PosTag::Verb
+                    && !raw[idx].word.ends_with("ing")
+                    && !(raw[idx].word.ends_with("ed") && idx + 1 == end))
+        });
+        if starts_predicate {
+            return false;
+        }
+        cursor = end;
+    }
+    false
+}
+
+fn prev_clause_blocks_nominal_appositive(
+    raw: &[RawToken],
+    tokens: &[TokenAnalysis],
+    c_start: usize,
+) -> bool {
+    let prev_cid = raw[c_start - 1].clause_id;
+    let mut prev_start = c_start - 1;
+    while prev_start > 0 && raw[prev_start - 1].clause_id == prev_cid {
+        prev_start -= 1;
+    }
+    let first_pos = tokens[prev_start].pos;
+    if matches!(first_pos, PosTag::Conjunction | PosTag::WhWord) {
+        return true;
+    }
+    if first_pos == PosTag::Preposition {
+        let has_verb = tokens[prev_start..c_start]
+            .iter()
+            .any(|t| matches!(t.pos, PosTag::Verb | PosTag::Auxiliary | PosTag::Modal));
+        return !has_verb;
+    }
+    false
+}
+
+fn is_appositive_parenthetical_span(
+    raw: &[RawToken],
+    tokens: &[TokenAnalysis],
+    c_start: usize,
+    c_end: usize,
+) -> bool {
+    let span_len = c_end - c_start;
+    if !(2..=4).contains(&span_len)
+        || c_start == 0
+        || c_end >= raw.len()
+        || raw[c_start - 1].sentence_id != raw[c_start].sentence_id
+        || raw[c_end].sentence_id != raw[c_start].sentence_id
+    {
+        return false;
+    }
+    if clause_is_parallel_list_continuation(raw, tokens, c_end, raw[c_start].sentence_id) {
+        return false;
+    }
+
+    let span_raw = &raw[c_start..c_end];
+    let span_tok = &tokens[c_start..c_end];
+
+    let is_coord_word = |w: &str| matches!(w, "and" | "or" | "yet");
+    let is_adv_or_int = |p: PosTag| matches!(p, PosTag::Adverb | PosTag::Intensifier);
+
+    // 1. Coordinated adjectival/adverbial modifier: `Adj + (and|or|yet) + Adj`
+    //    (e.g., `, crisp and cold,`, `, dark and deep,`, `, warm yet sharp,`).
+    let is_coord_mod = match span_len {
+        3 => {
+            is_coord_word(&span_raw[1].word)
+                && ((is_adjectival_modifier(&span_raw[0], &span_tok[0])
+                    && is_adjectival_modifier(&span_raw[2], &span_tok[2]))
+                    || (is_adv_or_int(span_tok[0].pos) && is_adv_or_int(span_tok[2].pos)))
+        }
+        4 => {
+            (is_adv_or_int(span_tok[0].pos)
+                && is_adjectival_modifier(&span_raw[1], &span_tok[1])
+                && is_coord_word(&span_raw[2].word)
+                && is_adjectival_modifier(&span_raw[3], &span_tok[3]))
+                || (is_adjectival_modifier(&span_raw[0], &span_tok[0])
+                    && is_coord_word(&span_raw[1].word)
+                    && is_adv_or_int(span_tok[2].pos)
+                    && is_adjectival_modifier(&span_raw[3], &span_tok[3]))
+        }
+        _ => false,
+    };
+    if is_coord_mod {
+        return true;
+    }
+
+    // 2. Adverb + Adjective / Participle (`Adv + Adj` or `Adv + Verb(participle)`),
+    //    e.g., `, strangely quiet,`, `, softly glowing,`.
+    let is_adv_mod = match span_len {
+        2 => is_adv_or_int(span_tok[0].pos) && is_adjectival_modifier(&span_raw[1], &span_tok[1]),
+        3 => {
+            is_adv_or_int(span_tok[0].pos)
+                && is_adv_or_int(span_tok[1].pos)
+                && is_adjectival_modifier(&span_raw[2], &span_tok[2])
+        }
+        _ => false,
+    };
+    if is_adv_mod {
+        return true;
+    }
+
+    // 3. Nominal appositive `Det + Adj? + Noun` immediately after a Noun/ProperNoun,
+    //    e.g., `"the river, a dark ribbon, flows"`.
+    if matches!(tokens[c_start - 1].pos, PosTag::Noun | PosTag::ProperNoun)
+        && !prev_clause_blocks_nominal_appositive(raw, tokens, c_start)
+        && span_tok[0].pos == PosTag::Determiner
+        && matches!(
+            span_tok[span_len - 1].pos,
+            PosTag::Noun | PosTag::ProperNoun
+        )
+    {
+        return (1..(span_len - 1)).all(|k| {
+            is_adjectival_modifier(&span_raw[k], &span_tok[k])
+                || matches!(
+                    span_tok[k].pos,
+                    PosTag::Noun | PosTag::Adverb | PosTag::Number
+                )
+        });
+    }
+
+    false
+}
+
+/// Inserts a natural rhetorical breath beat and fresh-clause lift when a single trailing
+/// em-dash opens a new clause (e.g., `"— carrying every little ripple..."`).
+fn apply_em_dash_clause_breaks(raw: &[RawToken], tokens: &mut [TokenAnalysis]) {
+    for i in 0..raw.len() {
+        let prev_in_dashes = i.checked_sub(1).is_some_and(|p| raw[p].has(FLAG_IN_DASHES));
+        if raw[i].has(FLAG_DASH_BEFORE)
+            && !raw[i].has(FLAG_IN_DASHES)
+            && !raw[i].has(FLAG_IN_PARENS)
+            && !prev_in_dashes
+        {
+            tokens[i].pre_pause_ms = tokens[i].pre_pause_ms.max(85.0);
+            tokens[i].pitch_bias_st += 0.25;
+            tokens[i].rate_mult = (tokens[i].rate_mult * 0.97).clamp(0.78, 1.25);
+        }
     }
 }
 
@@ -2154,7 +2339,10 @@ fn detect_lists(raw: &[RawToken], tokens: &mut [TokenAnalysis]) {
         }
 
         // Collect preceding comma-separated items (supporting Oxford `A, B, and C` and `A, B and C`).
-        let items = collect_preceding_list_items(raw, tokens, conj_idx);
+        let final_has_verb = tokens[final_start..final_end]
+            .iter()
+            .any(|t| t.pos == PosTag::Verb);
+        let items = collect_preceding_list_items(raw, tokens, conj_idx, final_has_verb);
         if items.len() < 2 {
             continue;
         }
@@ -2191,6 +2379,7 @@ fn collect_preceding_list_items(
     raw: &[RawToken],
     tokens: &[TokenAnalysis],
     conj_idx: usize,
+    final_has_verb: bool,
 ) -> Vec<(usize, usize)> {
     let sent = raw[conj_idx].sentence_id;
     let has_oxford_comma = raw[conj_idx - 1].trailing_punct == Some(',');
@@ -2235,10 +2424,23 @@ fn collect_preceding_list_items(
             clause_start -= 1;
         }
 
-        let preceded_by_comma = clause_start > 0 && raw[clause_start - 1].trailing_punct == Some(',');
+        let preceded_by_comma = clause_start > 0
+            && raw[clause_start - 1].trailing_punct == Some(',')
+            && tokens[clause_start - 1].role != DiscourseRole::Parenthetical;
+        let next_has_verb = items_rev.last().map_or(final_has_verb, |&(ns, ne)| {
+            tokens[ns..ne].iter().any(|t| t.pos == PosTag::Verb)
+        });
+        let has_intro_predicate = !next_has_verb
+            && (clause_start..item_end).any(|idx| {
+                let pos = tokens[idx].pos;
+                matches!(pos, PosTag::Auxiliary | PosTag::Modal)
+                    || (pos == PosTag::Verb
+                        && !raw[idx].word.ends_with("ing")
+                        && !(raw[idx].word.ends_with("ed") && idx + 1 == item_end))
+            });
         let span_len = item_end - clause_start;
 
-        if preceded_by_comma && (1..=4).contains(&span_len) {
+        if preceded_by_comma && !has_intro_predicate && (1..=4).contains(&span_len) {
             if tokens[clause_start..item_end]
                 .iter()
                 .any(|t| t.role != DiscourseRole::Normal)
@@ -2687,12 +2889,89 @@ fn lookup_affect(word: &str) -> Option<AffectiveTone> {
     None
 }
 
+fn compute_clause_affect_means(
+    raw: &[RawToken],
+    raw_affects: &[Option<AffectiveTone>],
+) -> Vec<AffectiveTone> {
+    let mut means = vec![AffectiveTone::neutral(); raw.len()];
+    let mut c_start = 0usize;
+    while c_start < raw.len() {
+        let cid = raw[c_start].clause_id;
+        let mut c_end = c_start + 1;
+        while c_end < raw.len() && raw[c_end].clause_id == cid {
+            c_end += 1;
+        }
+        let mut sum_v = 0.0_f32;
+        let mut sum_a = 0.0_f32;
+        let mut sum_d = 0.0_f32;
+        let mut count = 0_u16;
+        for tone in raw_affects[c_start..c_end].iter().flatten() {
+            sum_v += tone.valence;
+            sum_a += tone.arousal;
+            sum_d += tone.dominance;
+            count = count.saturating_add(1);
+        }
+        if count > 0 {
+            let inv = 1.0 / f32::from(count);
+            let mean = AffectiveTone {
+                valence: (sum_v * inv).clamp(-1.0, 1.0),
+                arousal: (sum_a * inv).clamp(-1.0, 1.0),
+                dominance: (sum_d * inv).clamp(-1.0, 1.0),
+            };
+            for slot in &mut means[c_start..c_end] {
+                *slot = mean;
+            }
+        }
+        c_start = c_end;
+    }
+    means
+}
+
+/// Computes normalized `[0.0, 1.0]` progress across each major clause ending in `'!'`
+/// (bounded by sentence boundaries or `;`, `:`, `—`), returning `None` outside exclamations.
+fn compute_exclamation_progress(raw: &[RawToken]) -> Vec<Option<f32>> {
+    let n = raw.len();
+    let mut progress = vec![None; n];
+    let mut m_start = 0usize;
+    while m_start < n {
+        let sid = raw[m_start].sentence_id;
+        let mut m_end = m_start + 1;
+        while m_end < n && raw[m_end].sentence_id == sid {
+            if matches!(
+                raw[m_end - 1].trailing_punct,
+                Some(';' | ':' | '\u{2014}')
+            ) {
+                break;
+            }
+            m_end += 1;
+        }
+        if raw[m_end - 1].trailing_punct == Some('!') {
+            let span = (m_end - m_start).saturating_sub(1);
+            let denom = f32::from(u16::try_from(span.max(1)).unwrap_or(u16::MAX));
+            for (offset, slot) in progress[m_start..m_end].iter_mut().enumerate() {
+                let frac = if span == 0 {
+                    1.0
+                } else {
+                    let num = f32::from(u16::try_from(offset).unwrap_or(u16::MAX));
+                    (num / denom).clamp(0.0, 1.0)
+                };
+                *slot = Some(frac);
+            }
+        }
+        m_start = m_end;
+    }
+    progress
+}
+
 fn apply_affective_acting(raw: &[RawToken], tokens: &mut [TokenAnalysis]) {
     let n = raw.len();
     let raw_affects: Vec<Option<AffectiveTone>> =
         raw.iter().map(|t| lookup_affect(&t.word)).collect();
+    let clause_means = compute_clause_affect_means(raw, &raw_affects);
+    let excl_progress = compute_exclamation_progress(raw);
 
-    // 3-token clause-local sliding window smoothing so mood flows smoothly across phrases.
+    // 3-token clause-local sliding window smoothing blended with a 28% clause-wide
+    // emotional register baseline so mood flows cohesively across full phrases.
     for i in 0..n {
         let cid = raw[i].clause_id;
         let center = raw_affects[i];
@@ -2704,29 +2983,47 @@ fn apply_affective_acting(raw: &[RawToken], tokens: &mut [TokenAnalysis]) {
             .then(|| raw_affects[i + 1])
             .flatten();
 
-        let smoothed = smooth_affect_window(center, left, right);
+        let local = smooth_affect_window(center, left, right);
+        let cm = clause_means[i];
+        let smoothed = AffectiveTone {
+            valence: (local.valence * 0.72 + cm.valence * 0.28).clamp(-1.0, 1.0),
+            arousal: (local.arousal * 0.72 + cm.arousal * 0.28).clamp(-1.0, 1.0),
+            dominance: (local.dominance * 0.72 + cm.dominance * 0.28).clamp(-1.0, 1.0),
+        };
         tokens[i].affect = smoothed;
 
         let prom = tokens[i].prominence.clamp(0.0, 1.5);
         tokens[i].prominence = prom;
 
-        let effort_add = smoothed.arousal * 0.14
+        let mut effort_add = smoothed.arousal * 0.14
             + smoothed.dominance * 0.06
             + (prom - 0.80).clamp(-0.40, 0.60) * 0.12;
-        tokens[i].effort_delta = (tokens[i].effort_delta + effort_add).clamp(-0.18, 0.25);
-
         let larynx_add =
             smoothed.valence * 0.10 + smoothed.arousal * 0.07 - smoothed.dominance * 0.08;
-        tokens[i].larynx_delta = (tokens[i].larynx_delta + larynx_add).clamp(-0.22, 0.18);
-
-        let twang_add = smoothed.arousal * 0.10
+        let mut twang_add = smoothed.arousal * 0.10
             + smoothed.dominance * 0.06
             + (prom - 0.85).max(0.0) * 0.10;
-        tokens[i].twang_delta = (tokens[i].twang_delta + twang_add).clamp(-0.10, 0.20);
-
-        let tilt_add = -smoothed.arousal * 2.2
+        let mut tilt_add = -smoothed.arousal * 2.2
             - (prom - 0.90).max(0.0) * 1.8
             - smoothed.dominance * 0.6;
+        let mut pitch_add = 0.0_f32;
+
+        if let Some(prog) = excl_progress[i]
+            && (is_content_pos(tokens[i].pos) || tokens[i].role == DiscourseRole::PhrasalParticle)
+            && !matches!(
+                tokens[i].role,
+                DiscourseRole::Parenthetical | DiscourseRole::Vocative
+            )
+        {
+            effort_add += 0.05 + 0.04 * prog;
+            tilt_add -= 0.60 + 0.50 * prog;
+            twang_add += 0.04 + 0.04 * prog;
+            pitch_add += 0.35 + 0.30 * prog;
+        }
+
+        tokens[i].effort_delta = (tokens[i].effort_delta + effort_add).clamp(-0.18, 0.25);
+        tokens[i].larynx_delta = (tokens[i].larynx_delta + larynx_add).clamp(-0.22, 0.18);
+        tokens[i].twang_delta = (tokens[i].twang_delta + twang_add).clamp(-0.10, 0.20);
         tokens[i].tilt_delta_db = (tokens[i].tilt_delta_db + tilt_add).clamp(-2.5, 4.0);
 
         let mut rate = tokens[i].rate_mult;
@@ -2739,7 +3036,7 @@ fn apply_affective_acting(raw: &[RawToken], tokens: &mut [TokenAnalysis]) {
             rate *= 1.0 + (smoothed.arousal - 0.45) * 0.12;
         }
         tokens[i].rate_mult = rate.clamp(0.78, 1.25);
-        tokens[i].pitch_bias_st = tokens[i].pitch_bias_st.clamp(-3.0, 3.0);
+        tokens[i].pitch_bias_st = (tokens[i].pitch_bias_st + pitch_add).clamp(-3.0, 3.0);
         tokens[i].pre_pause_ms = tokens[i].pre_pause_ms.clamp(0.0, 120.0);
     }
 }
@@ -3072,5 +3369,118 @@ mod tests {
 
         assert!(AffectiveTone::neutral().is_neutral());
         assert!(!find_tok(&intense, "shout").affect.is_neutral());
+    }
+
+    #[test]
+    fn detects_appositive_parentheticals_without_hijacking_lists() {
+        let sentence = analyze_discourse(
+            "The air, crisp and cold, feels clear, warm, and steady — carrying every little ripple of water over smooth dark stone.",
+        );
+        assert_eq!(find_tok(&sentence, "crisp").role, DiscourseRole::Parenthetical);
+        assert_eq!(find_tok(&sentence, "cold").role, DiscourseRole::Parenthetical);
+        assert!(find_tok(&sentence, "crisp").pitch_bias_st <= -1.4);
+        assert_eq!(find_tok(&sentence, "feels").role, DiscourseRole::Normal);
+        assert_eq!(find_tok(&sentence, "clear").role, DiscourseRole::ListItem);
+        assert_eq!(find_tok(&sentence, "warm").role, DiscourseRole::ListItem);
+        assert_eq!(find_tok(&sentence, "steady").role, DiscourseRole::ListFinal);
+        assert!(find_tok(&sentence, "steady").is_nuclear_focus);
+
+        let adv_part = analyze_discourse("The lantern, softly glowing, lit the hall, strangely quiet, until dawn.");
+        assert_eq!(find_tok(&adv_part, "softly").role, DiscourseRole::Parenthetical);
+        assert_eq!(find_tok(&adv_part, "glowing").role, DiscourseRole::Parenthetical);
+        assert_eq!(find_tok(&adv_part, "strangely").role, DiscourseRole::Parenthetical);
+        assert_eq!(find_tok(&adv_part, "quiet").role, DiscourseRole::Parenthetical);
+
+        let nominal = analyze_discourse("The river, a dark ribbon, flows toward the valley.");
+        assert_eq!(find_tok(&nominal, "dark").role, DiscourseRole::Parenthetical);
+        assert_eq!(find_tok(&nominal, "ribbon").role, DiscourseRole::Parenthetical);
+        assert_eq!(find_tok(&nominal, "flows").role, DiscourseRole::Normal);
+
+        // Ensure 3-item nominal lists are never misclassified as appositive parentheticals.
+        let np_list = analyze_discourse("We saw the river, a dark ribbon, and the tall peak.");
+        assert_ne!(find_tok(&np_list, "ribbon").role, DiscourseRole::Parenthetical);
+        assert_eq!(find_tok(&np_list, "ribbon").role, DiscourseRole::ListItem);
+        assert_eq!(find_tok(&np_list, "peak").role, DiscourseRole::ListFinal);
+    }
+
+    #[test]
+    fn inserts_rhetorical_pre_pause_on_trailing_em_dash_clause() {
+        let trailing = analyze_discourse(
+            "The air feels clear, warm, and steady — carrying every little ripple of water.",
+        );
+        let carrying = find_tok(&trailing, "carrying");
+        assert!(
+            carrying.pre_pause_ms >= 80.0,
+            "expected em-dash rhetorical pre_pause_ms >= 80 ms, got {:.1}",
+            carrying.pre_pause_ms
+        );
+        assert!(carrying.pitch_bias_st >= 0.20);
+
+        // Paired `— ... —` parentheticals keep their parenthetical role and do not add
+        // a trailing-clause dash pause onto the following resumed main verb.
+        let paired = analyze_discourse("The signal — in fact — stays steady.");
+        assert_eq!(find_tok(&paired, "in").role, DiscourseRole::Parenthetical);
+        assert!(find_tok(&paired, "stays").pre_pause_ms < 1.0);
+    }
+
+    #[test]
+    fn blends_clause_wide_register_and_lifts_exclamation_climax() {
+        let climax = analyze_discourse("You let the sound ring out bright, sharp, and alive!");
+        let calm = analyze_discourse("Usually, from one soft breath, and the subtle measure of how we speak.");
+
+        let mean = |xs: &[&TokenAnalysis], f: fn(&TokenAnalysis) -> f32| -> f32 {
+            let count = f32::from(u16::try_from(xs.len().max(1)).unwrap_or(u16::MAX));
+            xs.iter().copied().map(f).sum::<f32>() / count
+        };
+
+        let climax_tail: Vec<&TokenAnalysis> = climax
+            .tokens
+            .iter()
+            .filter(|t| matches!(t.word.as_str(), "bright" | "sharp" | "and" | "alive"))
+            .collect();
+        let calm_span: Vec<&TokenAnalysis> = calm
+            .tokens
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.word.as_str(),
+                    "one" | "soft" | "breath" | "and" | "the" | "subtle" | "measure"
+                )
+            })
+            .collect();
+
+        let climax_effort = mean(&climax_tail, |t| t.effort_delta);
+        let calm_effort = mean(&calm_span, |t| t.effort_delta);
+        let climax_tilt = mean(&climax_tail, |t| t.tilt_delta_db);
+        let calm_tilt = mean(&calm_span, |t| t.tilt_delta_db);
+
+        assert!(
+            climax_effort > calm_effort + 0.14,
+            "exclamatory climax effort ({climax_effort:.3}) should strongly exceed calm clause ({calm_effort:.3})"
+        );
+        assert!(
+            climax_tilt < calm_tilt - 1.8,
+            "exclamatory climax tilt ({climax_tilt:.2} dB) should be crisper than calm clause ({calm_tilt:.2} dB)"
+        );
+
+        // Clause-wide baseline carries calm mood into non-adjacent words like `speak`.
+        let speak = find_tok(&calm, "speak");
+        assert!(
+            speak.affect.arousal < -0.10,
+            "expected clause-wide calm baseline to tint `speak`, got arousal={:.3}",
+            speak.affect.arousal
+        );
+
+        // Studio benchmark sentence stays crisp and nearly neutral.
+        let studio = analyze_discourse(
+            "The clear studio signal moves across each syllable with natural balance and steady precision.",
+        );
+        let all_studio: Vec<&TokenAnalysis> = studio.tokens.iter().collect();
+        let studio_effort = mean(&all_studio, |t| t.effort_delta);
+        let studio_tilt = mean(&all_studio, |t| t.tilt_delta_db);
+        assert!(
+            studio_effort.abs() < 0.08 && studio_tilt.abs() < 0.8,
+            "neutral studio sentence should stay balanced: effort={studio_effort:.3}, tilt={studio_tilt:.2} dB"
+        );
     }
 }

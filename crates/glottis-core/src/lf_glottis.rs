@@ -193,7 +193,7 @@ impl LfCycleCoeffs {
             0.0
         };
         let ra_sc = if m.ra_scale.is_finite() {
-            m.ra_scale.clamp(0.85, 1.15)
+            m.ra_scale.clamp(0.68, 1.35)
         } else {
             1.0
         };
@@ -553,8 +553,20 @@ pub struct LfGlottis {
     phase: f32,
     /// Secondary avian syrinx phase accumulator in `[0.0, 1.0)`.
     syrinx_phase: f32,
-    /// Low-frequency sub-harmonic phase for phrase-final vocal fry.
-    fry_phase: f32,
+    /// Alternating doublet parity for biological irregular pulse-train vocal fry.
+    creak_odd: bool,
+    /// Per-cycle amplitude multiplier for biological pulse-train vocal fry (`0.18..=1.12`).
+    creak_amp_scale: f32,
+    /// Per-cycle `F0` period-stretch multiplier for biological pulse-train vocal fry (`0.52..=1.05`).
+    creak_f0_scale: f32,
+    /// Per-cycle return-phase `Ra` tightening multiplier for localized creak clicks (`0.72..=1.0`).
+    creak_ra_scale: f32,
+    /// Per-cycle `Rd` offset sharpening main creak clicks and softening secondary pulses.
+    creak_rd_offset: f32,
+    /// Live held-vowel neuromuscular pitch micro-drift oscillator phase (`4.75 Hz`).
+    micro_drift_phase: f32,
+    /// Slow organic amplitude breath oscillator phase (`1.30 Hz`) paired with held-vowel drift.
+    micro_breath_phase: f32,
     /// Emotional laryngeal micro-tremor phase (`4–8 Hz`).
     tremor_phase: f32,
     /// Singing cricothyroid vibrato phase (`5.5 Hz`).
@@ -664,7 +676,13 @@ impl LfGlottis {
         Self {
             phase: 0.0,
             syrinx_phase: 0.0,
-            fry_phase: 0.0,
+            creak_odd: false,
+            creak_amp_scale: 1.0,
+            creak_f0_scale: 1.0,
+            creak_ra_scale: 1.0,
+            creak_rd_offset: 0.0,
+            micro_drift_phase: 0.0,
+            micro_breath_phase: 0.0,
             tremor_phase: 0.0,
             vibrato_phase: 0.0,
             senescent_phase: 0.0,
@@ -872,6 +890,42 @@ impl LfGlottis {
             te_drive * (0.11 * bif - 0.05 * sub2) + crack * 0.20,
             te_drive * 0.04 * bif,
         )
+    }
+
+    /// Updates biological irregular pulse-train vocal fry doublet state on glottal cycle wrap.
+    ///
+    /// Real human vocal fry alternates crisp localized creak clicks with strongly attenuated,
+    /// period-stretched secondary pulses (`38–62 Hz` creak rate) and slightly tightened return
+    /// phase so each click rings the vocal tract and decays before the next creak impulse.
+    fn update_creak_cycle(&mut self, fry_strength: f32, rng: &mut Rng) {
+        if fry_strength <= 0.06 {
+            self.creak_odd = false;
+            self.creak_amp_scale = 1.0;
+            self.creak_f0_scale = 1.0;
+            self.creak_ra_scale = 1.0;
+            self.creak_rd_offset = 0.0;
+            return;
+        }
+        self.creak_odd = !self.creak_odd;
+        let irreg = rng.next_bipolar();
+        let fry_ramp = ((fry_strength - 0.06) / 0.14).clamp(0.0, 1.0);
+        let fry_eff = fry_strength * fry_ramp;
+        if self.creak_odd {
+            // Attenuated, period-stretched odd creak pulse with tightened return phase.
+            let base_amp = 1.0 + (0.28 - 1.0) * fry_eff;
+            let base_f0 = 1.0 + (0.66 - 1.0) * fry_eff;
+            let base_ra = 1.0 + (0.78 - 1.0) * fry_eff;
+            self.creak_amp_scale = (base_amp + 0.07 * fry_eff * irreg).clamp(0.18, 1.0);
+            self.creak_f0_scale = (base_f0 + 0.05 * fry_eff * irreg).clamp(0.52, 1.0);
+            self.creak_ra_scale = base_ra.clamp(0.72, 1.0);
+            self.creak_rd_offset = (0.06 * fry_eff).clamp(0.0, 0.10);
+        } else {
+            // Strong localized main creak click with slightly crisper closure.
+            self.creak_amp_scale = (1.0 + 0.06 * fry_eff + 0.03 * fry_eff * irreg).clamp(0.92, 1.12);
+            self.creak_f0_scale = (1.0 + 0.02 * fry_eff * irreg).clamp(0.95, 1.05);
+            self.creak_ra_scale = (1.0 - 0.14 * fry_eff).clamp(0.78, 1.0);
+            self.creak_rd_offset = (-0.10 * fry_eff).clamp(-0.14, 0.0);
+        }
     }
 
     /// Computes irregular glottal-fry / creaky-voice double-pulsing cycle offsets
@@ -1225,14 +1279,13 @@ impl LfGlottis {
         let fry_strength = (habits.fry_tendency * eff_phrase_end).clamp(0.0, 1.0);
         let phrase_end_rd_relax =
             eff_phrase_end * (0.04 + 0.14 * habits.fry_tendency.clamp(0.0, 1.0));
-        let (fry_f0_mod, fry_amp_mod) = if fry_strength > 0.01 {
-            let angle = self.fry_phase * TAU;
-            let f0_mod = 1.0 - fry_strength * 0.06 * angle.sin().max(0.0);
-            let amp_mod = 1.0 - fry_strength * 0.10 * angle.cos().max(0.0);
-            (f0_mod, amp_mod)
-        } else {
-            (1.0, 1.0)
-        };
+        if fry_strength <= 0.06 {
+            self.creak_odd = false;
+            self.creak_amp_scale = 1.0;
+            self.creak_f0_scale = 1.0;
+            self.creak_ra_scale = 1.0;
+            self.creak_rd_offset = 0.0;
+        }
 
         // 4–8 Hz emotional laryngeal micro-tremor (frequency gently drifts with 1/f noise).
         let tremor = habits.tremor_amount.clamp(0.0, 1.0);
@@ -1263,6 +1316,28 @@ impl LfGlottis {
         // Slow 1–3 Hz organic neuromuscular motor-unit drift across syllables.
         let (drift_f0_mod, drift_rd_offset, drift_oq_offset) =
             self.step_neuromuscular_drift(habits.neuromuscular_drift, rng, dt);
+
+        // Subtle live organic micro-drift on held vowels (`4.75 Hz` pitch micro-variation,
+        // `±0.12 st`, paired with a slow `1.30 Hz` amplitude breath), strictly gated off when
+        // `habits.neuromuscular_drift <= 1e-4` so deterministic calibration stays exact.
+        let neuro_drift = if habits.neuromuscular_drift.is_finite() {
+            habits.neuromuscular_drift.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (micro_drift_f0_mod, micro_drift_amp_mod) = if neuro_drift > 1e-4 && dt > 0.0 {
+            self.micro_drift_phase = (self.micro_drift_phase + 4.75 * dt).fract();
+            self.micro_breath_phase = (self.micro_breath_phase + 1.30 * dt).fract();
+            let scale = neuro_drift.sqrt();
+            let (breath_sin, breath_cos) = (self.micro_breath_phase * TAU).sin_cos();
+            let pitch_env = 0.78 + 0.22 * breath_cos;
+            let micro_st = 0.12 * scale * pitch_env * (self.micro_drift_phase * TAU).sin();
+            let f0_mod = 2.0_f32.powf(micro_st / 12.0);
+            let amp_mod = (1.0 + 0.022 * scale * breath_sin).clamp(0.95, 1.05);
+            (f0_mod, amp_mod)
+        } else {
+            (1.0, 1.0)
+        };
 
         // Linville (2001) physiological laryngeal aging (presbyphonic bowing strictly for
         // `age_years > 55`): subtle posterior chink, return-phase `Rd` softness (`+0.04 * elder_bow`),
@@ -1302,12 +1377,13 @@ impl LfGlottis {
 
         let base_f0 = (target_f0_hz
             * jitter
-            * fry_f0_mod
             * tremor_f0_mod
             * vib_f0_mod
-            * drift_f0_mod)
+            * drift_f0_mod
+            * micro_drift_f0_mod)
             .clamp(45.0, 880.0);
-        let effective_f0 = (base_f0 * self.cycle_f0_mod).clamp(45.0, 880.0);
+        let f0_floor = if fry_strength > 0.06 { 32.0 } else { 45.0 };
+        let effective_f0 = (base_f0 * self.cycle_f0_mod * self.creak_f0_scale).clamp(f0_floor, 880.0);
 
         // Gas-density aerodynamic flow scaling (`1.0` for warm air; higher in helium, lower in SF₆).
         let rho = if anatomy.gas_density_g_cm3.is_finite() {
@@ -1359,8 +1435,25 @@ impl LfGlottis {
         let vent_engage = (((eff_gravel - 0.15).max(0.0) / 0.85)
             .max((effort - 0.70).max(0.0) / 0.30))
         .clamp(0.0, 1.0);
+        // Effort-coupled dynamic Fant (1995) `Rd` relaxation: calm/intimate/conversational
+        // speech (`effort < 0.48`) relaxes `Rd` warmly up to `+0.24`, while projected/climax
+        // speech (`effort > 0.58`) firms `Rd` down to `-0.24`; exact neutral `0.0` pass-through
+        // across modal `0.48..=0.58` or whenever explicit `OQ`/`SQ` overrides are active.
+        let effort_rd_offset = if self.voice_quality.oq_override.is_some()
+            || self.voice_quality.sq_override.is_some()
+        {
+            0.0
+        } else if effort < 0.48 {
+            0.24 * ((0.48 - effort) / 0.48).clamp(0.0, 1.0)
+        } else if effort > 0.58 {
+            -0.24 * ((effort - 0.58) / 0.42).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let rd = (habits.glottal_rd
+            + effort_rd_offset
             + self.cycle_rd_mod
+            + self.creak_rd_offset
             + self.fatigue_level * 0.45
             + epi_rd_offset
             + tension_rd_offset
@@ -1379,7 +1472,7 @@ impl LfGlottis {
                 + self.cycle_te_micro
                 + startup_oq_offset,
             sq_offset: tension_sq_offset,
-            ra_scale: self.cycle_ra_scale,
+            ra_scale: (self.cycle_ra_scale * self.creak_ra_scale).clamp(0.68, 1.35),
             glottal_skew_bias: anatomy.glottal_skew_bias,
             mucosal_ripple: anatomy.mucosal_ripple,
         });
@@ -1433,14 +1526,17 @@ impl LfGlottis {
         };
 
         // Advance exact phase accumulators after evaluating at current phase.
-        let eff_glot = self
-            .voice_quality
-            .glottalization
-            .max(fry_strength * 0.75)
-            .clamp(0.0, 1.0);
+        let eff_glot = if fry_strength > 0.06 {
+            (self.voice_quality.glottalization - fry_strength)
+                .max(0.0)
+                .clamp(0.0, 1.0)
+        } else {
+            self.voice_quality.glottalization.clamp(0.0, 1.0)
+        };
         self.phase += effective_f0 * dt;
         if self.phase >= 1.0 {
             self.phase -= self.phase.floor();
+            self.update_creak_cycle(fry_strength, rng);
             self.update_cycle_modulation(
                 anatomy,
                 habits,
@@ -1459,7 +1555,6 @@ impl LfGlottis {
         } else {
             self.syrinx_phase = 0.0;
         }
-        self.fry_phase = (self.fry_phase + (target_f0_hz.max(0.0) * 0.5) * dt).fract();
 
         // Effective transglottal pressure modulated by supraglottal back-pressure / rarefaction.
         let effective_delta_p =
@@ -1470,10 +1565,11 @@ impl LfGlottis {
             * aero_flow_factor
             * inert_energy_scale
             * shimmer
-            * fry_amp_mod
             * self.cycle_amp_mod
+            * self.creak_amp_scale
             * tremor_amp_mod
             * vib_amp_mod
+            * micro_drift_amp_mod
             * senescent_amp_mod)
             .clamp(0.0, 550.0);
 
@@ -1591,19 +1687,24 @@ impl LfGlottis {
         };
         self.prev_wt_pulse = pulse;
         // Hanson (1997) posterior cartilaginous glottal chink fundamental warmth (`H1* - H2*`):
-        // speakers with larger resting posterior chink (`> 0.015 cm²`, characteristic of adult
-        // female & warm mellow voices) plus softer `Rd` (`> 0.72`) radiate an in-phase, exact
-        // zero-DC sinusoidal fundamental wave `+sin(2π φ)` warming `H1` by ~+1.5..+3.5 dB while
-        // leaving tight modal/pressed male voices (`chink <= 0.015`, `Rd <= 0.72`) untouched.
+        // speakers with larger resting posterior chink (`> 0.015 cm²`) plus relaxed conversational
+        // `Rd` (`> 0.72`, with a gentle baritone floor above `0.78`) radiate an in-phase, exact
+        // zero-DC sinusoidal fundamental wave `+sin(2π φ)` warming `H1` for velvety vowel body
+        // while keeping tight pressed voices (`chink <= 0.015 && Rd <= 0.74`) strictly at `0.0`.
         let eff_chink_cm2 = if anatomy.glottal_rest_area_cm2.is_finite() {
             (anatomy.glottal_rest_area_cm2 + elder_bow * 0.008).clamp(0.0, 0.08)
         } else {
             0.015
         };
-        let chink_excess = ((eff_chink_cm2 - 0.015).max(0.0) / 0.018).clamp(0.0, 1.0);
-        let rd_softness = ((rd - 0.72).max(0.0) / 0.90).clamp(0.0, 1.0);
-        let h1_warmth = (0.115 * chink_excess + 0.035 * rd_softness * (0.30 + 0.70 * chink_excess))
-            .clamp(0.0, 0.14);
+        let h1_warmth = if eff_chink_cm2 <= 0.015 && rd <= 0.74 {
+            0.0
+        } else {
+            let chink_excess = ((eff_chink_cm2 - 0.015).max(0.0) / 0.018).clamp(0.0, 1.0);
+            let rd_softness = ((rd - 0.72).max(0.0) / 0.85).clamp(0.0, 1.0);
+            let rd_floor = 0.045 * ((rd - 0.78).max(0.0) / 0.60).clamp(0.0, 1.0);
+            let chink_term = 0.145 * chink_excess + 0.065 * rd_softness * chink_excess;
+            (chink_term + rd_floor).clamp(0.0, 0.21)
+        };
         let primary_h1 = h1_warmth * (phase_now * TAU).sin();
         let combined_deriv = if syrinx_active {
             let syrinx_h1 = h1_warmth * (syrinx_phase_now * TAU).sin();
@@ -3555,6 +3656,230 @@ mod tests {
         assert!(
             min_onset_fm < steady_fm - 150.0,
             "voicing startup transient must lower F_m on onset: onset={min_onset_fm:.1}, steady={steady_fm:.1}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn biological_pulse_train_fry_produces_alternating_creak_doublets_and_zero_dc() {
+        let mut prof = SpeakerProfile::neutral_male();
+        prof.habits.jitter_amount = 0.0;
+        prof.habits.shimmer_amount = 0.0;
+        prof.habits.gravel = 0.0;
+        prof.habits.subharmonic = 0.0;
+        prof.habits.breathiness = 0.0;
+        prof.habits.neuromuscular_drift = 0.0;
+        prof.habits.fry_tendency = 0.85;
+        prof.habits.phrase_final_creak_onset = 0.78;
+
+        let sr = 48_000.0_f32;
+        let dt = 1.0 / sr;
+        let base_f0 = 110.0_f32;
+        let warmup = 4_800_usize; // 100 ms
+        let measure_len = 28_800_usize; // 600 ms
+
+        let run = |phrase_end_factor: f32| -> (Vec<f32>, Vec<f32>, usize, f64) {
+            let mut g = LfGlottis::new();
+            let mut rng = Rng::new(404);
+            let ctrl = GlottalControl {
+                target_f0_hz: base_f0,
+                lung_pressure_pa: 900.0,
+                voicing: 1.0,
+                phrase_end_factor,
+                supraglottal_pressure_pa: 0.0,
+            };
+            let mut even_peaks = Vec::new();
+            let mut odd_peaks = Vec::new();
+            let mut cur_peak = 0.0_f32;
+            let mut last_idx = 0_u64;
+            let mut cur_odd = false;
+            let mut started = false;
+            let mut dc_acc = 0.0_f64;
+            let mut dc_count = 0_usize;
+            let mut cur_cyc_dc = 0.0_f64;
+            let mut cur_cyc_len = 0_usize;
+            let mut completed_cycles = 0_usize;
+
+            for i in 0..(warmup + measure_len) {
+                let out = g.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
+                let st = g.last_cycle_state();
+                assert!(out.excitation.is_finite() && out.volume_velocity_cm3_s.is_finite());
+                assert!(st.flow_derivative.is_finite() && st.flow_derivative.abs() <= 2.5 + 1e-5);
+                if i < warmup {
+                    last_idx = g.cycle_index;
+                    cur_odd = g.creak_odd;
+                    continue;
+                }
+                cur_peak = cur_peak.max(out.volume_velocity_cm3_s);
+                cur_cyc_dc += f64::from(st.flow_derivative);
+                cur_cyc_len += 1;
+                if g.cycle_index != last_idx {
+                    last_idx = g.cycle_index;
+                    if started {
+                        completed_cycles += 1;
+                        if cur_odd {
+                            odd_peaks.push(cur_peak);
+                        } else {
+                            even_peaks.push(cur_peak);
+                        }
+                        dc_acc += cur_cyc_dc;
+                        dc_count += cur_cyc_len;
+                    }
+                    started = true;
+                    cur_odd = g.creak_odd;
+                    cur_peak = 0.0;
+                    cur_cyc_dc = 0.0;
+                    cur_cyc_len = 0;
+                }
+            }
+            let dc_mean = (dc_acc / (dc_count.max(1) as f64)).abs();
+            (even_peaks, odd_peaks, completed_cycles, dc_mean)
+        };
+
+        let (_, _, modal_cycles, _) = run(0.0);
+        let (even_peaks, odd_peaks, fry_cycles, fry_dc_mean) = run(1.0);
+        assert!(even_peaks.len() >= 15 && odd_peaks.len() >= 15);
+
+        let mean = |xs: &[f32]| xs.iter().sum::<f32>() / (xs.len() as f32);
+        let strong_mean = mean(&even_peaks).max(mean(&odd_peaks));
+        let weak_mean = mean(&even_peaks).min(mean(&odd_peaks));
+        let peak_ratio = strong_mean / weak_mean.max(1e-3);
+        assert!(
+            peak_ratio > 1.5,
+            "biological pulse-train fry must produce >1.5x alternating cycle peak contrast: strong={strong_mean:.1}, weak={weak_mean:.1}, ratio={peak_ratio:.2}"
+        );
+        assert!(
+            (fry_cycles as f32) < (modal_cycles as f32) * 0.90,
+            "biological pulse-train fry must lengthen periods and lower effective pulse rate: fry={fry_cycles}, modal={modal_cycles}"
+        );
+        let creak_rate_hz = (even_peaks.len().min(odd_peaks.len()) as f32) / 0.60;
+        assert!(
+            (32.0..=66.0).contains(&creak_rate_hz),
+            "main creak doublet pulse rate should sit in 32..=66 Hz, got {creak_rate_hz:.1} Hz"
+        );
+        assert!(
+            fry_dc_mean < 0.02,
+            "pulse-train vocal fry must preserve zero-DC flow derivative: dc_mean={fry_dc_mean:.5}"
+        );
+    }
+
+    #[test]
+    fn held_vowel_micro_drift_modulates_pitch_gently_and_stays_zero_when_disabled() {
+        let sr = 44_100.0_f32;
+        let dt = 1.0 / sr;
+
+        let measure_vowel_spread = |drift: f32| -> (f32, f32) {
+            let mut prof = SpeakerProfile::neutral_male();
+            prof.habits.jitter_amount = 0.0;
+            prof.habits.shimmer_amount = 0.0;
+            prof.habits.gravel = 0.0;
+            prof.habits.subharmonic = 0.0;
+            prof.habits.breathiness = 0.0;
+            prof.habits.fry_tendency = 0.0;
+            prof.habits.tremor_amount = 0.0;
+            prof.habits.vibrato_depth = 0.0;
+            prof.habits.neuromuscular_drift = drift;
+
+            let mut g = LfGlottis::new();
+            let mut rng = Rng::new(2026);
+            let ctrl = GlottalControl {
+                target_f0_hz: 160.0,
+                lung_pressure_pa: 900.0,
+                voicing: 1.0,
+                phrase_end_factor: 0.0,
+                supraglottal_pressure_pa: 0.0,
+            };
+            let warmup = 4_410_usize;
+            let len = 35_280_usize; // 800 ms (~3.8 cycles at 4.75 Hz)
+            let mut flows = Vec::with_capacity(len);
+            for i in 0..(warmup + len) {
+                let out = g.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
+                assert!(out.excitation.is_finite());
+                if i >= warmup {
+                    flows.push(out.volume_velocity_cm3_s);
+                }
+            }
+            let thresh = 140.0_f32;
+            let mut periods = Vec::new();
+            let mut peaks = Vec::new();
+            let mut last_cross = None;
+            let mut cyc_peak = 0.0_f32;
+            for i in 1..flows.len() {
+                cyc_peak = cyc_peak.max(flows[i]);
+                if flows[i - 1] < thresh && flows[i] >= thresh {
+                    let frac = (thresh - flows[i - 1]) / (flows[i] - flows[i - 1]).max(1e-6);
+                    let pos = (i as f32) - 1.0 + frac;
+                    if let Some(prev) = last_cross {
+                        periods.push(pos - prev);
+                        peaks.push(cyc_peak);
+                    }
+                    last_cross = Some(pos);
+                    cyc_peak = 0.0;
+                }
+            }
+            let span = |xs: &[f32]| -> f32 {
+                let lo = xs.iter().copied().fold(f32::INFINITY, f32::min);
+                let hi = xs.iter().copied().fold(0.0_f32, f32::max);
+                hi - lo
+            };
+            (span(&periods), span(&peaks))
+        };
+
+        let (zero_p, zero_a) = measure_vowel_spread(0.0);
+        let (live_p, live_a) = measure_vowel_spread(0.80);
+        assert!(
+            zero_p < 0.05 && zero_a < 0.15,
+            "zero neuromuscular_drift must stay stationary (<0.07% grid quantization): p={zero_p:.4}, a={zero_a:.4}"
+        );
+        assert!(
+            (1.0..=18.0).contains(&live_p) && live_a > 4.0,
+            "held-vowel micro-drift should modulate pitch and amplitude gently: p={live_p:.2}, a={live_a:.2}"
+        );
+    }
+
+    #[test]
+    fn effort_coupled_rd_relaxes_calm_speech_and_firms_projection() {
+        let dt = 1.0 / 44_100.0_f32;
+        let measure_rd = |effort: f32, oq_override: Option<f32>| -> f32 {
+            let mut prof = SpeakerProfile::neutral_male();
+            prof.habits.jitter_amount = 0.0;
+            prof.habits.shimmer_amount = 0.0;
+            prof.habits.gravel = 0.0;
+            prof.habits.subharmonic = 0.0;
+            prof.habits.fry_tendency = 0.0;
+            prof.habits.neuromuscular_drift = 0.0;
+            prof.habits.fatigue_rate = 0.0;
+            prof.habits.vocal_effort = effort;
+            let mut g = LfGlottis::new();
+            g.set_voice_quality(GlottalVoiceQuality {
+                oq_override,
+                ..GlottalVoiceQuality::default()
+            });
+            let mut rng = Rng::new(17);
+            let ctrl = GlottalControl {
+                target_f0_hz: 120.0,
+                lung_pressure_pa: 900.0,
+                voicing: 1.0,
+                phrase_end_factor: 0.0,
+                supraglottal_pressure_pa: 0.0,
+            };
+            for _ in 0..200 {
+                let _ = g.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
+            }
+            g.lf_coeffs.cached_rd
+        };
+
+        let rd_calm = measure_rd(0.15, None);
+        let rd_neutral = measure_rd(0.55, None);
+        let rd_projected = measure_rd(0.90, None);
+        let rd_override = measure_rd(0.15, Some(0.55));
+        assert!(
+            rd_calm > rd_neutral + 0.12 && rd_projected < rd_neutral - 0.12,
+            "vocal_effort must relax calm Rd and firm projected Rd: calm={rd_calm:.3}, neutral={rd_neutral:.3}, proj={rd_projected:.3}"
+        );
+        assert!(
+            (rd_override - rd_neutral).abs() < 1e-4,
+            "explicit OQ override must bypass effort Rd relaxation: override={rd_override:.4}, neutral={rd_neutral:.4}"
         );
     }
 }

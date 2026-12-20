@@ -38,7 +38,7 @@ const MAX_MAX_VOICED_FREQ_HZ: f32 = 4_600.0;
 const DSM_ULTRASONIC_LPF_HZ: f64 = 9_200.0;
 /// One-pole spectral-tilt corner (Hz) shaping stochastic jet noise to match the `-6 dB/oct`
 /// upper-band slope of the glottal flow derivative across `F_m..9.2 kHz`.
-const DSM_JET_TILT_HZ: f64 = 2_200.0;
+const DSM_JET_TILT_HZ: f64 = 1_950.0;
 /// Base center frequencies (Hz) of the 4 cascaded unity-magnitude glottal closure allpass stages.
 const DSM_ALLPASS_BASE_HZ: [f64; 4] = [850.0, 1_550.0, 2_400.0, 3_350.0];
 /// Base quality factors of the 4 cascaded unity-magnitude glottal closure allpass stages.
@@ -449,8 +449,8 @@ pub(crate) fn compute_max_voiced_freq_hz(params: DsmParams) -> f32 {
         0.0
     };
 
-    let rd_delta = if rd > 0.90 {
-        -520.0 * ((rd - 0.90) / 1.10).clamp(0.0, 1.5)
+    let rd_delta = if rd > 0.88 {
+        -820.0 * (rd - 0.88).clamp(0.0, 1.5)
     } else if rd < 0.72 {
         300.0 * ((0.72 - rd) / 0.42).clamp(0.0, 1.0)
     } else {
@@ -461,10 +461,10 @@ pub(crate) fn compute_max_voiced_freq_hz(params: DsmParams) -> f32 {
     } else {
         40.0 * ((0.05 - breathiness) / 0.05).clamp(0.0, 1.0)
     };
-    let effort_delta = if effort < 0.45 {
-        -650.0 * ((0.45 - effort) / 0.45).clamp(0.0, 1.0)
-    } else if effort > 0.55 {
-        340.0 * ((effort - 0.55) / 0.45).clamp(0.0, 1.0)
+    let effort_delta = if effort < 0.48 {
+        -760.0 * ((0.48 - effort) / 0.48).clamp(0.0, 1.0)
+    } else if effort > 0.56 {
+        440.0 * ((effort - 0.56) / 0.44).clamp(0.0, 1.0)
     } else {
         0.0
     };
@@ -2351,6 +2351,86 @@ mod tests {
         assert!(
             glottis.last_cycle_state().stochastic_glottal.abs() < 1e-6,
             "silence must mute stochastic_glottal cleanly"
+        );
+    }
+
+    #[test]
+    fn dsm_max_voiced_freq_adapts_from_calm_conversational_to_projected_climax() {
+        let base = DsmParams {
+            rd: 0.85,
+            breathiness: 0.05,
+            vocal_effort: 0.50,
+            phonation_tension: 0.0,
+            epilarynx_twang: 0.24,
+            age_years: 32.0,
+            mucosal_ripple: 0.18,
+            glottal_skew_bias: 0.0,
+            startup_breathy_env: 0.0,
+            voicing: 1.0,
+            closure_gate: 0.5,
+        };
+
+        let modal_fm = compute_max_voiced_freq_hz(base);
+        assert!(
+            (modal_fm - DEFAULT_MAX_VOICED_FREQ_HZ).abs() < 1e-3,
+            "neutral modal F_m should stay anchored at {DEFAULT_MAX_VOICED_FREQ_HZ} Hz, got {modal_fm:.1}"
+        );
+
+        let calm_fm = compute_max_voiced_freq_hz(DsmParams {
+            rd: 1.15,
+            breathiness: 0.08,
+            vocal_effort: 0.34,
+            phonation_tension: -0.10,
+            epilarynx_twang: 0.20,
+            ..base
+        });
+        assert!(
+            (2_350.0..=2_950.0).contains(&calm_fm) && calm_fm < modal_fm - 350.0,
+            "calm conversational voice should relax F_m into 2350..2950 Hz: calm={calm_fm:.1}, modal={modal_fm:.1}"
+        );
+
+        let climax_fm = compute_max_voiced_freq_hz(DsmParams {
+            rd: 0.60,
+            breathiness: 0.01,
+            vocal_effort: 0.82,
+            phonation_tension: 0.35,
+            epilarynx_twang: 0.60,
+            ..base
+        });
+        assert!(
+            (3_600.0..=4_300.0).contains(&climax_fm) && climax_fm > modal_fm + 450.0,
+            "projected emphatic climax should lift F_m into 3600..4300 Hz: climax={climax_fm:.1}, modal={modal_fm:.1}"
+        );
+
+        // Verify warmed DSM_JET_TILT_HZ maintains clean RMS power-matching and exact silence muting.
+        let mut stage = DsmExcitationStage::new();
+        let mut rng = Rng::new(707);
+        let dt = 1.0 / 48_000.0_f32;
+        let mut stoch_sq = 0.0_f64;
+        for idx in 0..4_800_u32 {
+            let phase = (f32::from(u16::try_from(idx % 400).unwrap_or(0)) / 400.0) * TAU;
+            let pulse = (phase.sin() - 0.55 * (2.0 * phase).sin() + 0.25 * (32.0 * phase).sin())
+                .clamp(-1.2, 1.2);
+            let (voiced, stoch, fm) = stage.process(pulse, base, &mut rng, dt);
+            assert!(voiced.is_finite() && stoch.is_finite());
+            assert!((MIN_MAX_VOICED_FREQ_HZ..=MAX_MAX_VOICED_FREQ_HZ).contains(&fm));
+            if idx >= 1_200 {
+                stoch_sq += f64::from(stoch) * f64::from(stoch);
+            }
+        }
+        assert!(
+            (stoch_sq / 3_600.0).sqrt() > 0.005,
+            "voiced DSM excitation must sustain stochastic upper-band energy"
+        );
+
+        let silent = DsmParams {
+            voicing: 0.0,
+            ..base
+        };
+        let (_, stoch_silent, _) = stage.process(0.0, silent, &mut rng, dt);
+        assert!(
+            stoch_silent.abs() < 1e-6,
+            "silence must mute stochastic glottal jet to exact zero, got {stoch_silent}"
         );
     }
 }

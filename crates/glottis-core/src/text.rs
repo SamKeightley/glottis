@@ -1191,7 +1191,9 @@ fn strip_token_affixes(raw: &str) -> (&str, Option<char>) {
             end = idx + ch.len_utf8();
             break;
         }
-        if trailing_punct.is_none() && matches!(ch, '.' | ',' | '!' | '?' | ';' | ':') {
+        if trailing_punct.is_none()
+            && matches!(ch, '.' | ',' | '!' | '?' | ';' | ':' | '\u{2014}')
+        {
             trailing_punct = Some(ch);
         }
         end = idx;
@@ -1202,6 +1204,35 @@ fn strip_token_affixes(raw: &str) -> (&str, Option<char>) {
         .find(|&(_, ch)| ch.is_ascii_alphanumeric())
         .map_or(trimmed_end.len(), |(idx, _)| idx);
     (&trimmed_end[start..], trailing_punct)
+}
+
+fn split_em_dash_segments(raw: &str) -> Vec<&str> {
+    if !raw.contains('\u{2014}') && !raw.contains("--") {
+        return vec![raw];
+    }
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if raw[i..].starts_with('\u{2014}') {
+            parts.push(&raw[start..i]);
+            i += '\u{2014}'.len_utf8();
+            start = i;
+        } else if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            parts.push(&raw[start..i]);
+            while i < bytes.len() && bytes[i] == b'-' {
+                i += 1;
+            }
+            start = i;
+        } else if let Some(ch) = raw[i..].chars().next() {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    parts.push(&raw[start..]);
+    parts
 }
 
 fn clean_word_piece(piece: &str) -> String {
@@ -1227,7 +1258,7 @@ fn parse_token_stream<'a>(tokens: &[&'a str]) -> Vec<ParsedToken<'a>> {
             if is_recognized_inline_tag(&tag_str) {
                 let mut trailing_punct = None;
                 for ch in after_tag.chars() {
-                    if matches!(ch, '.' | ',' | '!' | '?' | ';' | ':') {
+                    if matches!(ch, '.' | ',' | '!' | '?' | ';' | ':' | '\u{2014}') {
                         trailing_punct = Some(ch);
                     }
                 }
@@ -1241,46 +1272,82 @@ fn parse_token_stream<'a>(tokens: &[&'a str]) -> Vec<ParsedToken<'a>> {
             }
         }
 
-        let (core, trailing_punct) = strip_token_affixes(raw_token);
-        let mut expanded: Vec<(&'a str, String, String, bool)> = Vec::new();
-        for piece in core.split(['-', '\u{2013}', '\u{2014}']) {
-            if piece.is_empty() {
-                continue;
-            }
-            if let Some(num_words) = expand_numeric_token(piece) {
-                let nlp_key = piece.to_ascii_lowercase();
-                for (num_idx, word) in num_words.into_iter().enumerate() {
-                    expanded.push((word, word.to_string(), nlp_key.clone(), num_idx > 0));
-                }
-            } else {
-                let clean = clean_word_piece(piece);
-                if !clean.is_empty() {
-                    let nlp_key = clean.clone();
-                    expanded.push((piece, clean, nlp_key, false));
-                }
-            }
+        if matches!(raw_token, "-" | "--" | "---" | "\u{2013}" | "\u{2014}") {
+            out.push(ParsedToken::PunctOnly('\u{2014}'));
+            continue;
         }
 
-        if expanded.is_empty() {
-            if let Some(p) = trailing_punct {
-                out.push(ParsedToken::PunctOnly(p));
+        let dash_segs = split_em_dash_segments(raw_token);
+        let seg_count = dash_segs.len();
+        for (seg_idx, seg) in dash_segs.into_iter().enumerate() {
+            let dash_after_seg = seg_idx + 1 < seg_count;
+            let (core, seg_punct) = strip_token_affixes(seg);
+            let effective_punct = seg_punct.or_else(|| dash_after_seg.then_some('\u{2014}'));
+            let mut expanded: Vec<(&'a str, String, String, bool)> = Vec::new();
+            for piece in core.split(['-', '\u{2013}']) {
+                if piece.is_empty() {
+                    continue;
+                }
+                if let Some(num_words) = expand_numeric_token(piece) {
+                    let nlp_key = piece.to_ascii_lowercase();
+                    for (num_idx, word) in num_words.into_iter().enumerate() {
+                        expanded.push((word, word.to_string(), nlp_key.clone(), num_idx > 0));
+                    }
+                } else {
+                    let clean = clean_word_piece(piece);
+                    if !clean.is_empty() {
+                        let nlp_key = clean.clone();
+                        expanded.push((piece, clean, nlp_key, false));
+                    }
+                }
             }
-        } else {
-            let last_idx = expanded.len() - 1;
-            for (i, (piece_raw, piece_clean, nlp_key, is_num_continuation)) in
-                expanded.into_iter().enumerate()
-            {
-                out.push(ParsedToken::Word {
-                    raw: piece_raw,
-                    clean: piece_clean,
-                    nlp_key,
-                    is_num_continuation,
-                    trailing_punct: if i == last_idx { trailing_punct } else { None },
-                });
+
+            if expanded.is_empty() {
+                if let Some(p) = effective_punct {
+                    out.push(ParsedToken::PunctOnly(p));
+                }
+            } else {
+                let last_idx = expanded.len() - 1;
+                for (i, (piece_raw, piece_clean, nlp_key, is_num_continuation)) in
+                    expanded.into_iter().enumerate()
+                {
+                    out.push(ParsedToken::Word {
+                        raw: piece_raw,
+                        clean: piece_clean,
+                        nlp_key,
+                        is_num_continuation,
+                        trailing_punct: if i == last_idx { effective_punct } else { None },
+                    });
+                }
             }
         }
     }
     out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NextClauseBreak {
+    None,
+    ExplicitBreath,
+    ExplicitPause,
+}
+
+fn inspect_next_clause_break(parsed: &[ParsedToken<'_>], start_idx: usize) -> NextClauseBreak {
+    for tok in &parsed[start_idx..] {
+        match tok {
+            ParsedToken::Tag { tag_lower, .. } => {
+                if tag_lower.starts_with("[pause:") {
+                    return NextClauseBreak::ExplicitPause;
+                }
+                if matches!(tag_lower.as_str(), "[breath]" | "[gasp]" | "[sigh]") {
+                    return NextClauseBreak::ExplicitBreath;
+                }
+            }
+            ParsedToken::Word { .. } => return NextClauseBreak::None,
+            ParsedToken::PunctOnly(_) => {}
+        }
+    }
+    NextClauseBreak::None
 }
 
 fn next_word_in_clause(parsed: &[ParsedToken<'_>], cur_idx: usize) -> Option<usize> {
@@ -2237,7 +2304,7 @@ pub fn text_to_utterance(text: &str) -> Utterance {
                 _ => false,
             });
             let clause_kind = match punct {
-                ',' | ';' | ':' => ClauseKind::Continuation,
+                ',' | ';' | ':' | '\u{2014}' => ClauseKind::Continuation,
                 '!' => ClauseKind::Exclamation,
                 '?' => {
                     if clause_has_wh {
@@ -2250,20 +2317,65 @@ pub fn text_to_utterance(text: &str) -> Utterance {
             };
             if is_last {
                 final_clause_kind = clause_kind;
-            } else {
+            } else if emitted_word {
                 match punct {
-                    ',' | ';' | ':' => {
+                    ',' => {
                         events.push(
-                            PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.14)
+                            PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.185)
                                 .with_clause_kind(clause_kind),
                         );
                     }
-                    '.' | '!' | '?' => {
+                    ':' => {
                         events.push(
-                            PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.24)
+                            PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.215)
                                 .with_clause_kind(clause_kind),
                         );
-                        events.push(PhonemeEvent::with_duration(Phoneme::Breath, 0.0, 0.10));
+                    }
+                    ';' | '\u{2014}' => {
+                        if let Some(last_ev) = events.last_mut()
+                            && last_ev.phoneme == Phoneme::Silence
+                            && last_ev.clause_kind == Some(ClauseKind::Continuation)
+                        {
+                            last_ev.duration_s = Some(0.240);
+                        } else {
+                            events.push(
+                                PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.240)
+                                    .with_clause_kind(clause_kind),
+                            );
+                        }
+                    }
+                    '.' | '!' | '?' => {
+                        let next_break = inspect_next_clause_break(&parsed, idx + 1);
+                        let (quiet_s, breath_s) = match punct {
+                            '?' => (0.395_f32, 0.190_f32),
+                            '!' => (0.300_f32, 0.190_f32),
+                            _ => (0.285_f32, 0.185_f32),
+                        };
+                        match next_break {
+                            NextClauseBreak::ExplicitPause => {
+                                events.push(
+                                    PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.040)
+                                        .with_clause_kind(clause_kind),
+                                );
+                            }
+                            NextClauseBreak::ExplicitBreath => {
+                                events.push(
+                                    PhonemeEvent::with_duration(Phoneme::Silence, 0.0, quiet_s)
+                                        .with_clause_kind(clause_kind),
+                                );
+                            }
+                            NextClauseBreak::None => {
+                                events.push(
+                                    PhonemeEvent::with_duration(Phoneme::Silence, 0.0, quiet_s)
+                                        .with_clause_kind(clause_kind),
+                                );
+                                events.push(PhonemeEvent::with_duration(
+                                    Phoneme::Breath,
+                                    0.0,
+                                    breath_s,
+                                ));
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -3348,6 +3460,7 @@ mod lexicon {
         lex("clay", &[K, L, Eh, Ee], 0),
         lex("clean", &[K, L, Ee, N], 0),
         lex("cleanly", &[K, L, Ee, N, L, Ee], 0),
+        lex("cleanse", &[K, L, Eh, N, Z], 0),
         lex("clear", &[K, L, Ih, R], 0),
         lex("clench", &[K, L, Eh, N, T, Sh], 0),
         lex("clenched", &[K, L, Eh, N, T, Sh, T], 0),
@@ -4160,6 +4273,7 @@ mod lexicon {
         lex("encourage", &[Ih, N, K, Er, Ih, D, Zh], 1),
         lex("encrypt", &[Ih, N, K, R, Ih, P, T], 1),
         lex("end", &[Eh, N, D], 0),
+        lex("endeavor", &[Ih, N, D, Eh, V, Er], 1),
         lex("endless", &[Eh, N, D, L, Schwa, S], 0),
         lex("endorse", &[Ih, N, D, Aw, R, S], 1),
         lex("endure", &[Ih, N, D, Uu, R], 1),
@@ -8154,6 +8268,12 @@ mod lexicon {
         lex("status", &[S, T, Ae, T, Schwa, S], 0),
         lex2("statute", &[S, T, Ae, T, Sh, Oo, T], 0, 1),
         lex("stay", &[S, T, Eh, Ee], 0),
+        lex2("steadfast", &[S, T, Eh, D, F, Ae, S, T], 0, 1),
+        lex("steadier", &[S, T, Eh, D, Ee, Er], 0),
+        lex("steadiest", &[S, T, Eh, D, Ee, Schwa, S, T], 0),
+        lex("steadily", &[S, T, Eh, D, Schwa, L, Ee], 0),
+        lex("steadiness", &[S, T, Eh, D, Ee, N, Schwa, S], 0),
+        lex("steady", &[S, T, Eh, D, Ee], 0),
         lex("steak", &[S, T, Eh, Ee, K], 0),
         lex("steal", &[S, T, Ee, L], 0),
         lex("stealth", &[S, T, Eh, L, Th], 0),
@@ -8978,6 +9098,7 @@ mod lexicon {
         lex("unless", &[Uh, N, L, Eh, S], 1),
         lex("unlikely", &[Uh, N, L, Ah, Ee, K, L, Ee], 1),
         lex("unlock", &[Uh, N, L, Ah, K], 1),
+        lex("unsteady", &[Uh, N, S, T, Eh, D, Ee], 1),
         lex("until", &[Uh, N, T, Ih, L], 1),
         lex("unusual", &[Uh, N, Y, Oo, Zh, Oo, Schwa, L], 1),
         lex("up", &[Uh, P], 0),
@@ -12432,5 +12553,134 @@ mod tests {
         assert_eq!(vowel_count("family"), 2);
         assert_eq!(vowel_count("listening"), 2);
         assert_eq!(vowel_count("actually"), 3);
+    }
+
+    #[test]
+    fn pronounces_steady_ea_exceptions_and_script_a_morphology_accurately() {
+        use Phoneme::{Ae, D, Ee, Eh, Er, F, Ih, K, L, M, N, Ng, R, S, Schwa, T, Uh, V, W, Z};
+
+        // `"steady"` and its full family must realize `-ea-` as `/ɛ/` (`Eh`), never `/i/` (`Ee`).
+        assert_eq!(word_to_phonemes_with_stress("steady"), (vec![S, T, Eh, D, Ee], 0, None));
+        assert_eq!(
+            word_to_phonemes_with_stress("steadier"),
+            (vec![S, T, Eh, D, Ee, Er], 0, None)
+        );
+        assert_eq!(
+            word_to_phonemes_with_stress("steadiest"),
+            (vec![S, T, Eh, D, Ee, Schwa, S, T], 0, None)
+        );
+        assert_eq!(
+            word_to_phonemes_with_stress("steadily"),
+            (vec![S, T, Eh, D, Schwa, L, Ee], 0, None)
+        );
+        assert_eq!(
+            word_to_phonemes_with_stress("steadiness"),
+            (vec![S, T, Eh, D, Ee, N, Schwa, S], 0, None)
+        );
+        assert_eq!(
+            word_to_phonemes_with_stress("unsteady"),
+            (vec![Uh, N, S, T, Eh, D, Ee], 1, None)
+        );
+        assert_eq!(
+            word_to_phonemes_with_stress("endeavor"),
+            (vec![Ih, N, D, Eh, V, Er], 1, None)
+        );
+
+        // Morphological stems in Script A yield exact General American pronunciations.
+        assert_eq!(word_to_phonemes("wakes"), vec![W, Eh, Ee, K, S]);
+        assert_eq!(word_to_phonemes("carrying"), vec![K, Eh, R, Ee, Ih, Ng]);
+        assert_eq!(word_to_phonemes("feels"), vec![F, Ee, L, Z]);
+        assert_eq!(word_to_phonemes("matters"), vec![M, Ae, T, Er, Z]);
+        let wakes_utt = text_to_utterance("wakes");
+        let wakes_v = wakes_utt
+            .events
+            .iter()
+            .find(|e| e.phoneme == Eh)
+            .expect("wakes /eɪ/");
+        assert_eq!(wakes_v.director.diphthong, DiphthongKind::Ei);
+    }
+
+    #[test]
+    fn schedules_human_sentence_question_comma_em_dash_pauses_and_auto_breaths() {
+        use crate::profile::SpeakerProfile;
+        use crate::prosody::schedule_utterance;
+
+        let script = "The air, crisp and cold, feels clear, warm, and steady \u{2014} waiting. \
+                      Where does that spark come from? Usually one soft breath wakes it! \
+                      Bright, sharp, and alive!";
+        let utt = text_to_utterance(script);
+        let habits = SpeakerProfile::neutral_male().habits;
+        let sched = schedule_utterance(&utt, &habits);
+
+        // Comma pauses >= 165 ms, em-dash pause >= 220 ms.
+        let cont_pauses: Vec<f32> = sched
+            .iter()
+            .filter(|s| {
+                s.phoneme == Phoneme::Silence
+                    && s.clause_kind == ClauseKind::Continuation
+                    && s.start_s >= s.clause_end_s - 1e-4
+            })
+            .map(|s| s.end_s - s.start_s)
+            .collect();
+        assert!(
+            cont_pauses.len() >= 5,
+            "expected comma + em-dash continuation pauses, got {cont_pauses:?}"
+        );
+        assert!(
+            cont_pauses.iter().all(|&d| d >= 0.150),
+            "all comma/em-dash pauses must be >= 150 ms, got {cont_pauses:?}"
+        );
+        assert!(
+            cont_pauses.iter().any(|&d| d >= 0.220),
+            "expected em-dash pause >= 220 ms, got {cont_pauses:?}"
+        );
+
+        // Sentence `.` / `!` breaks have >= 400 ms combined silence + automatic pre-sentence breath,
+        // and `?` question breaks have >= 540 ms reflective silence + automatic breath.
+        let mut stmt_totals = Vec::new();
+        let mut quest_totals = Vec::new();
+        for w in sched.windows(2) {
+            if w[0].phoneme == Phoneme::Silence && w[1].phoneme == Phoneme::Breath {
+                let total = (w[0].end_s - w[0].start_s) + (w[1].end_s - w[1].start_s);
+                match w[0].clause_kind {
+                    ClauseKind::Statement | ClauseKind::Exclamation => stmt_totals.push(total),
+                    ClauseKind::WhQuestion | ClauseKind::YesNoQuestion => quest_totals.push(total),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(stmt_totals.len(), 2, "expected `.` and `!` inter-sentence breaths");
+        assert!(
+            stmt_totals.iter().all(|&d| d >= 0.400),
+            "sentence `.`/`!` silence+breath must be >= 400 ms, got {stmt_totals:?}"
+        );
+        assert_eq!(quest_totals.len(), 1, "expected `?` inter-sentence reflective breath");
+        assert!(
+            quest_totals[0] >= 0.540,
+            "question `?` silence+breath must be >= 540 ms, got {:.3} s",
+            quest_totals[0]
+        );
+
+        // Explicit `[breath]` or `[pause:...]` before next sentence must suppress duplicate auto-breath.
+        let explicit_br = text_to_utterance("First line. [breath] Second line.");
+        let br_count = explicit_br
+            .events
+            .iter()
+            .filter(|e| e.phoneme == Phoneme::Breath)
+            .count();
+        assert_eq!(
+            br_count, 2,
+            "expected only leading + explicit `[breath]` (no duplicate auto-breath), got {br_count}"
+        );
+        let explicit_pause = text_to_utterance("First line. [pause:500ms] Second line.");
+        let p_br_count = explicit_pause
+            .events
+            .iter()
+            .filter(|e| e.phoneme == Phoneme::Breath)
+            .count();
+        assert_eq!(
+            p_br_count, 1,
+            "explicit `[pause:...]` must suppress automatic inter-sentence breath, got {p_br_count}"
+        );
     }
 }
