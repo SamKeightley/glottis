@@ -1750,8 +1750,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         glottal_skew_bias: 0.03,
         mic_profile: MicProfile::StudioCondenser,
         base_f0_hz: 224.0,
-        f0_range_semitones: 7.4,
-        speaking_rate: 0.98,
+        f0_range_semitones: 8.4,
+        speaking_rate: 1.01,
         articulator_stiffness_hz: 34.5,
         jitter_amount: 0.0036,
         shimmer_amount: 0.010,
@@ -1811,8 +1811,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         glottal_skew_bias: -0.09,
         mic_profile: MicProfile::CloseIntimate,
         base_f0_hz: 194.0,
-        f0_range_semitones: 6.8,
-        speaking_rate: 0.93,
+        f0_range_semitones: 7.9,
+        speaking_rate: 0.96,
         articulator_stiffness_hz: 31.2,
         jitter_amount: 0.0040,
         shimmer_amount: 0.011,
@@ -1872,8 +1872,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         glottal_skew_bias: 0.07,
         mic_profile: MicProfile::BroadcastDynamic,
         base_f0_hz: 214.0,
-        f0_range_semitones: 7.1,
-        speaking_rate: 0.97,
+        f0_range_semitones: 8.2,
+        speaking_rate: 1.00,
         articulator_stiffness_hz: 35.4,
         jitter_amount: 0.0033,
         shimmer_amount: 0.0095,
@@ -1933,8 +1933,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         glottal_skew_bias: -0.12,
         mic_profile: MicProfile::CloseIntimate,
         base_f0_hz: 204.0,
-        f0_range_semitones: 6.9,
-        speaking_rate: 0.91,
+        f0_range_semitones: 8.0,
+        speaking_rate: 0.94,
         articulator_stiffness_hz: 31.8,
         jitter_amount: 0.0042,
         shimmer_amount: 0.0115,
@@ -1994,8 +1994,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         glottal_skew_bias: 0.06,
         mic_profile: MicProfile::BroadcastDynamic,
         base_f0_hz: 196.0,
-        f0_range_semitones: 6.3,
-        speaking_rate: 0.92,
+        f0_range_semitones: 7.6,
+        speaking_rate: 0.97,
         articulator_stiffness_hz: 35.0,
         jitter_amount: 0.0038,
         shimmer_amount: 0.0115,
@@ -2055,8 +2055,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         glottal_skew_bias: -0.04,
         mic_profile: MicProfile::CloseIntimate,
         base_f0_hz: 174.0,
-        f0_range_semitones: 5.9,
-        speaking_rate: 0.91,
+        f0_range_semitones: 7.0,
+        speaking_rate: 0.94,
         articulator_stiffness_hz: 32.0,
         jitter_amount: 0.0044,
         shimmer_amount: 0.012,
@@ -2116,8 +2116,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         glottal_skew_bias: 0.09,
         mic_profile: MicProfile::StudioCondenser,
         base_f0_hz: 188.0,
-        f0_range_semitones: 6.2,
-        speaking_rate: 0.94,
+        f0_range_semitones: 7.4,
+        speaking_rate: 0.98,
         articulator_stiffness_hz: 35.6,
         jitter_amount: 0.0038,
         shimmer_amount: 0.0112,
@@ -2177,8 +2177,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         glottal_skew_bias: 0.02,
         mic_profile: MicProfile::StudioCondenser,
         base_f0_hz: 182.0,
-        f0_range_semitones: 6.8,
-        speaking_rate: 0.92,
+        f0_range_semitones: 8.2,
+        speaking_rate: 0.96,
         articulator_stiffness_hz: 34.2,
         jitter_amount: 0.0039,
         shimmer_amount: 0.0108,
@@ -2238,8 +2238,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         glottal_skew_bias: -0.07,
         mic_profile: MicProfile::StudioCondenser,
         base_f0_hz: 168.0,
-        f0_range_semitones: 5.8,
-        speaking_rate: 0.88,
+        f0_range_semitones: 6.8,
+        speaking_rate: 0.90,
         articulator_stiffness_hz: 31.0,
         jitter_amount: 0.0048,
         shimmer_amount: 0.013,
@@ -2299,8 +2299,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         glottal_skew_bias: -0.01,
         mic_profile: MicProfile::BroadcastDynamic,
         base_f0_hz: 160.0,
-        f0_range_semitones: 5.6,
-        speaking_rate: 0.88,
+        f0_range_semitones: 6.5,
+        speaking_rate: 0.90,
         articulator_stiffness_hz: 30.2,
         jitter_amount: 0.0052,
         shimmer_amount: 0.014,
@@ -2361,14 +2361,14 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         glottal_skew_bias: 0.04,
         mic_profile: MicProfile::StudioCondenser,
         base_f0_hz: 142.0,
-        f0_range_semitones: 6.8,
-        speaking_rate: 0.96,
+        f0_range_semitones: 8.0,
+        speaking_rate: 0.99,
         articulator_stiffness_hz: 33.6,
         jitter_amount: 0.0038,
         shimmer_amount: 0.0105,
         breathiness: 0.06,
         fry_tendency: 0.12,
-        glottal_rd: 0.88,
+        glottal_rd: 0.82,
         gravel: 0.008,
         subharmonic: 0.0,
         vocal_effort: 0.52,
@@ -2422,14 +2422,14 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         glottal_skew_bias: -0.06,
         mic_profile: MicProfile::CloseIntimate,
         base_f0_hz: 126.0,
-        f0_range_semitones: 6.0,
-        speaking_rate: 0.90,
+        f0_range_semitones: 7.2,
+        speaking_rate: 0.94,
         articulator_stiffness_hz: 30.8,
         jitter_amount: 0.0040,
         shimmer_amount: 0.0112,
         breathiness: 0.07,
         fry_tendency: 0.20,
-        glottal_rd: 0.98,
+        glottal_rd: 0.92,
         gravel: 0.015,
         subharmonic: 0.0,
         vocal_effort: 0.47,
@@ -2483,14 +2483,14 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         glottal_skew_bias: 0.11,
         mic_profile: MicProfile::BroadcastDynamic,
         base_f0_hz: 132.0,
-        f0_range_semitones: 6.7,
-        speaking_rate: 0.95,
+        f0_range_semitones: 7.9,
+        speaking_rate: 0.98,
         articulator_stiffness_hz: 34.8,
         jitter_amount: 0.0034,
         shimmer_amount: 0.0096,
         breathiness: 0.048,
         fry_tendency: 0.13,
-        glottal_rd: 0.86,
+        glottal_rd: 0.80,
         gravel: 0.01,
         subharmonic: 0.0,
         vocal_effort: 0.56,
@@ -2544,14 +2544,14 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         glottal_skew_bias: -0.10,
         mic_profile: MicProfile::CloseIntimate,
         base_f0_hz: 112.0,
-        f0_range_semitones: 5.7,
-        speaking_rate: 0.88,
+        f0_range_semitones: 6.9,
+        speaking_rate: 0.92,
         articulator_stiffness_hz: 31.4,
         jitter_amount: 0.0041,
         shimmer_amount: 0.0115,
         breathiness: 0.075,
         fry_tendency: 0.24,
-        glottal_rd: 1.04,
+        glottal_rd: 0.96,
         gravel: 0.02,
         subharmonic: 0.0,
         vocal_effort: 0.46,
@@ -2605,14 +2605,14 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         glottal_skew_bias: 0.10,
         mic_profile: MicProfile::BroadcastDynamic,
         base_f0_hz: 114.0,
-        f0_range_semitones: 6.2,
-        speaking_rate: 0.91,
+        f0_range_semitones: 7.5,
+        speaking_rate: 0.95,
         articulator_stiffness_hz: 34.0,
         jitter_amount: 0.0035,
         shimmer_amount: 0.010,
         breathiness: 0.045,
         fry_tendency: 0.17,
-        glottal_rd: 0.90,
+        glottal_rd: 0.84,
         gravel: 0.03,
         subharmonic: 0.01,
         vocal_effort: 0.56,
@@ -2666,14 +2666,14 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         glottal_skew_bias: 0.05,
         mic_profile: MicProfile::StudioCondenser,
         base_f0_hz: 128.0,
-        f0_range_semitones: 6.5,
-        speaking_rate: 0.94,
+        f0_range_semitones: 7.8,
+        speaking_rate: 0.97,
         articulator_stiffness_hz: 35.5,
         jitter_amount: 0.0033,
         shimmer_amount: 0.0094,
         breathiness: 0.052,
         fry_tendency: 0.14,
-        glottal_rd: 0.92,
+        glottal_rd: 0.86,
         gravel: 0.01,
         subharmonic: 0.0,
         vocal_effort: 0.52,
@@ -2727,14 +2727,14 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         glottal_skew_bias: 0.08,
         mic_profile: MicProfile::BroadcastDynamic,
         base_f0_hz: 104.0,
-        f0_range_semitones: 6.7,
-        speaking_rate: 0.88,
+        f0_range_semitones: 7.9,
+        speaking_rate: 0.93,
         articulator_stiffness_hz: 34.4,
         jitter_amount: 0.0045,
         shimmer_amount: 0.0135,
         breathiness: 0.072,
         fry_tendency: 0.26,
-        glottal_rd: 0.98,
+        glottal_rd: 0.90,
         gravel: 0.05,
         subharmonic: 0.02,
         vocal_effort: 0.54,
@@ -2788,14 +2788,14 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         glottal_skew_bias: 0.13,
         mic_profile: MicProfile::CloseIntimate,
         base_f0_hz: 96.0,
-        f0_range_semitones: 5.4,
-        speaking_rate: 0.89,
+        f0_range_semitones: 6.3,
+        speaking_rate: 0.92,
         articulator_stiffness_hz: 32.8,
         jitter_amount: 0.0044,
         shimmer_amount: 0.0125,
         breathiness: 0.055,
         fry_tendency: 0.24,
-        glottal_rd: 0.89,
+        glottal_rd: 0.84,
         gravel: 0.16,
         subharmonic: 0.08,
         vocal_effort: 0.58,
@@ -2849,14 +2849,14 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         glottal_skew_bias: -0.08,
         mic_profile: MicProfile::StudioCondenser,
         base_f0_hz: 110.0,
-        f0_range_semitones: 6.3,
-        speaking_rate: 0.86,
+        f0_range_semitones: 7.4,
+        speaking_rate: 0.89,
         articulator_stiffness_hz: 30.6,
         jitter_amount: 0.0050,
         shimmer_amount: 0.0135,
         breathiness: 0.085,
         fry_tendency: 0.21,
-        glottal_rd: 1.06,
+        glottal_rd: 0.98,
         gravel: 0.06,
         subharmonic: 0.02,
         vocal_effort: 0.48,
@@ -2910,14 +2910,14 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         glottal_skew_bias: 0.12,
         mic_profile: MicProfile::BroadcastDynamic,
         base_f0_hz: 88.0,
-        f0_range_semitones: 5.5,
-        speaking_rate: 0.84,
+        f0_range_semitones: 6.4,
+        speaking_rate: 0.87,
         articulator_stiffness_hz: 29.4,
         jitter_amount: 0.0054,
         shimmer_amount: 0.0145,
         breathiness: 0.07,
         fry_tendency: 0.28,
-        glottal_rd: 0.96,
+        glottal_rd: 0.90,
         gravel: 0.20,
         subharmonic: 0.10,
         vocal_effort: 0.54,
@@ -3141,21 +3141,22 @@ mod tests {
                     assert!((0.40..=0.47).contains(&a.pharynx_ratio));
                     assert!((14.1..=15.7).contains(&a.tract_length_cm));
                     assert!((0.94..=1.18).contains(&h.glottal_rd));
-                    assert!((5.6..=7.4).contains(&h.f0_range_semitones));
+                    assert!((6.4..=8.6).contains(&h.f0_range_semitones));
                     assert!((-0.22..=-0.02).contains(&a.sibilant_sharpness));
                     assert!((0.14..=0.24).contains(&a.epilarynx_twang));
                     assert!((0.25..=0.38).contains(&a.chest_resonance));
                     assert!((0.019..=0.026).contains(&a.glottal_rest_area_cm2));
                     assert!((0.05..=0.105).contains(&h.breathiness));
-                    assert!((0.88..=0.98).contains(&h.speaking_rate));
+                    assert!((0.90..=1.02).contains(&h.speaking_rate));
                 }
                 CharacterGender::Male => {
                     assert!((0.47..=0.55).contains(&a.pharynx_ratio));
                     assert!((16.4..=18.8).contains(&a.tract_length_cm));
-                    assert!((0.86..=1.08).contains(&h.glottal_rd));
+                    assert!((0.80..=0.98).contains(&h.glottal_rd));
+                    assert!((6.2..=8.2).contains(&h.f0_range_semitones));
                     assert!((0.36..=0.52).contains(&a.chest_resonance));
                     assert!((0.12..=0.28).contains(&h.fry_tendency));
-                    assert!((0.84..=0.96).contains(&h.speaking_rate));
+                    assert!((0.86..=1.00).contains(&h.speaking_rate));
                 }
             }
 
@@ -3405,14 +3406,14 @@ mod tests {
                 "unexpected F0 for `{id}`: got {}, expected {f0}",
                 p.habits.base_f0_hz
             );
-            assert!((5.6..=7.4).contains(&p.habits.f0_range_semitones));
+            assert!((6.4..=8.6).contains(&p.habits.f0_range_semitones));
             assert!((0.94..=1.18).contains(&p.habits.glottal_rd));
             assert!((-0.22..=-0.02).contains(&p.anatomy.sibilant_sharpness));
             assert!((0.14..=0.24).contains(&p.anatomy.epilarynx_twang));
             assert!((0.25..=0.38).contains(&p.anatomy.chest_resonance));
             assert!((0.019..=0.026).contains(&p.anatomy.glottal_rest_area_cm2));
             assert!((0.05..=0.105).contains(&p.habits.breathiness));
-            assert!((0.88..=0.98).contains(&p.habits.speaking_rate));
+            assert!((0.90..=1.02).contains(&p.habits.speaking_rate));
         }
     }
 
@@ -3438,10 +3439,11 @@ mod tests {
                 "unexpected F0 for `{id}`: got {}, expected {f0}",
                 p.habits.base_f0_hz
             );
-            assert!((0.86..=1.08).contains(&p.habits.glottal_rd));
+            assert!((0.80..=0.98).contains(&p.habits.glottal_rd));
+            assert!((6.2..=8.2).contains(&p.habits.f0_range_semitones));
             assert!((0.36..=0.52).contains(&p.anatomy.chest_resonance));
             assert!((0.12..=0.28).contains(&p.habits.fry_tendency));
-            assert!((0.84..=0.96).contains(&p.habits.speaking_rate));
+            assert!((0.86..=1.00).contains(&p.habits.speaking_rate));
         }
     }
 

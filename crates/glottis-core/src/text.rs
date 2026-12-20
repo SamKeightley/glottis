@@ -2581,6 +2581,8 @@ mod lexicon {
 
     const LEX_A: &[LexEntry] = &[
         lex("a", &[Schwa], 0),
+        lex("aaah", &[Ah], 0),
+        lex("aah", &[Ah], 0),
         lex("abandon", &[Schwa, B, Ae, N, D, Schwa, N], 1),
         lex("ability", &[Schwa, B, Ih, L, Schwa, T, Ee], 1),
         lex("able", &[Eh, Ee, B, Schwa, L], 0),
@@ -2657,6 +2659,7 @@ mod lexicon {
         lex("ago", &[Schwa, G, Oh, Uu], 1),
         lex("agree", &[Schwa, G, R, Ee], 1),
         lex("agreement", &[Schwa, G, R, Ee, M, Schwa, N, T], 1),
+        lex("ah", &[Ah], 0),
         lex("ahead", &[Schwa, H, Eh, D], 1),
         lex("aid", &[Eh, Ee, D], 0),
         lex("aim", &[Eh, Ee, M], 0),
@@ -4196,6 +4199,9 @@ mod lexicon {
         lex2("educate", &[Eh, D, Zh, Schwa, K, Eh, Ee, T], 0, 2),
         lex2("education", &[Eh, D, Zh, Schwa, K, Eh, Ee, Sh, Schwa, N], 2, 0),
         lex("edward", &[Eh, D, W, Er, D], 0),
+        lex("ee", &[Ee], 0),
+        lex("eee", &[Ee], 0),
+        lex("eeee", &[Ee], 0),
         lex("eel", &[Ee, L], 0),
         lex("effect", &[Ih, F, Eh, K, T], 1),
         lex("effective", &[Ih, F, Eh, K, T, Ih, V], 1),
@@ -4203,6 +4209,7 @@ mod lexicon {
         lex("effort", &[Eh, F, Er, T], 0),
         lex("egg", &[Eh, G], 0),
         lex("ego", &[Ee, G, Oh, Uu], 0),
+        lex("eh", &[Eh], 0),
         lex("eight", &[Eh, Ee, T], 0),
         lex2("eighteen", &[Eh, Ee, T, Ee, N], 2, 0),
         lex2("eighteenth", &[Eh, Ee, T, Ee, N, Th], 2, 0),
@@ -6461,6 +6468,10 @@ mod lexicon {
         lex2("onset", &[Ah, N, S, Eh, T], 0, 1),
         lex("onto", &[Ah, N, T, Oo], 0),
         lex("onward", &[Ah, N, W, Er, D], 0),
+        lex("oo", &[Oo], 0),
+        lex("ooh", &[Oo], 0),
+        lex("ooo", &[Oo], 0),
+        lex("oooo", &[Oo], 0),
         lex("oops", &[Oo, P, S], 0),
         lex("ooze", &[Oo, Z], 0),
         lex("opal", &[Oh, Uu, P, Schwa, L], 0),
@@ -9052,6 +9063,7 @@ mod lexicon {
 
     const LEX_U: &[LexEntry] = &[
         lex("ugly", &[Uh, G, L, Ee], 0),
+        lex("uh", &[Uh], 0),
         lex("ulcer", &[Uh, L, S, Er], 0),
         lex("ultimate", &[Uh, L, T, Schwa, M, Schwa, T], 0),
         lex("ultra", &[Uh, L, T, R, Schwa], 0),
@@ -9226,7 +9238,7 @@ mod lexicon {
         lex("vibe", &[V, Ah, Ee, B], 0),
         lex("vibrant", &[V, Ah, Ee, B, R, Schwa, N, T], 0),
         lex2("vibrate", &[V, Ah, Ee, B, R, Eh, Ee, T], 0, 2),
-        lex("vibration", &[V, Ah, Ee, B, R, Eh, Ee, Sh, Schwa, N], 2),
+        lex2("vibration", &[V, Ah, Ee, B, R, Eh, Ee, Sh, Schwa, N], 2, 0),
         lex("vibrato", &[V, Ih, B, R, Ah, T, Oh, Uu], 1),
         lex("vicar", &[V, Ih, K, Er], 0),
         lex("vice", &[V, Ah, Ee, S], 0),
@@ -9645,6 +9657,7 @@ mod lexicon {
         lex("you'll", &[Y, Oo, L], 0),
         lex("you're", &[Y, Aw, R], 0),
         lex("you've", &[Y, Oo, V], 0),
+        lex("youd", &[Y, Oo, D], 0),
         lex("young", &[Y, Uh, Ng], 0),
         lex("your", &[Y, Aw, R], 0),
         lex("yours", &[Y, Aw, R, Z], 0),
@@ -10646,6 +10659,7 @@ fn match_g2p_vowel_digraph(
 
     match &pair {
         b"ee" | b"ea" => out.push(Ee),
+        b"ah" if i + 2 == len => out.push(Ah),
         b"oo" => out.push(if next2 == Some(b'k') { Uu } else { Oo }),
         b"ai" | b"ay" => out.extend_from_slice(&[Eh, Ee]),
         b"oi" | b"oy" => out.extend_from_slice(&[Aw, Ee]),
@@ -12682,5 +12696,79 @@ mod tests {
             p_br_count, 1,
             "explicit `[pause:...]` must suppress automatic inter-sentence breath, got {p_br_count}"
         );
+    }
+
+    #[test]
+    fn pronounces_vowel_probes_and_script_a_benchmark_words_accurately() {
+        use Phoneme::{Ah, B, D, Dh, Ee, Eh, Er, Ih, K, L, M, N, Ng, Oo, R, S, Schwa, T, Uh, W, Y, Zh};
+
+        // Vowel probes must render exact open /ɑ/, high front /i/, and high back /u/ (never /æ h/).
+        for probe in ["ah", "aah", "aaah"] {
+            assert_eq!(word_to_phonemes(probe), vec![Ah], "probe `{probe}` must map to [Ah]");
+        }
+        for probe in ["ee", "eee", "eeee"] {
+            assert_eq!(word_to_phonemes(probe), vec![Ee], "probe `{probe}` must map to [Ee]");
+        }
+        for probe in ["oo", "ooo", "oooo", "ooh"] {
+            assert_eq!(word_to_phonemes(probe), vec![Oo], "probe `{probe}` must map to [Oo]");
+        }
+
+        let probe_utt = text_to_utterance("Ah... Ee... Oo...");
+        let probe_speech: Vec<Phoneme> = probe_utt
+            .events
+            .iter()
+            .filter(|e| {
+                e.director.vocal_kind == VocalEventKind::Speech
+                    && !matches!(e.phoneme, Phoneme::Silence | Phoneme::Breath)
+            })
+            .map(|e| e.phoneme)
+            .collect();
+        assert_eq!(probe_speech, vec![Ah, Ee, Oo]);
+
+        // Script A critical silent-letter, /ʒ/, diphthong, and contraction pronunciations.
+        let subtle = word_to_phonemes("subtle");
+        assert_eq!(subtle, vec![S, Uh, T, Schwa, L]);
+        assert!(!subtle.contains(&B), "`subtle` must have silent b");
+
+        let listen = word_to_phonemes("listen");
+        assert_eq!(listen, vec![L, Ih, S, Schwa, N]);
+        assert!(!listen.contains(&T), "`listen` must have silent t");
+
+        let measure = word_to_phonemes("measure");
+        assert_eq!(measure, vec![M, Eh, Zh, Er]);
+        assert!(measure.contains(&Zh));
+
+        let usually = word_to_phonemes("usually");
+        assert_eq!(usually, vec![Y, Oo, Zh, Oo, Schwa, L, Ee]);
+        assert!(usually.contains(&Zh));
+
+        assert_eq!(word_to_phonemes("quiet"), vec![K, W, Ah, Ee, Schwa, T]);
+        let quiet_utt = text_to_utterance("quiet");
+        assert!(
+            quiet_utt
+                .events
+                .iter()
+                .any(|e| e.phoneme == Ah && e.director.diphthong == DiphthongKind::Ai),
+            "`quiet` must coalesce /aɪ/ into DiphthongKind::Ai"
+        );
+        assert_eq!(word_to_phonemes("carrying"), vec![K, Eh, R, Ee, Ih, Ng]);
+        assert_eq!(word_to_phonemes("you'd"), vec![Y, Oo, D]);
+        assert_eq!(word_to_phonemes_with_stress("vibration").1, 2);
+        assert_eq!(word_to_phonemes_with_stress("vibration").2, Some(0));
+
+        // Function word "the" weak/strong selection in Script A ("the quiet" vs "The air").
+        let speech_of = |text: &str| -> Vec<Phoneme> {
+            text_to_utterance(text)
+                .events
+                .into_iter()
+                .filter(|e| {
+                    e.director.vocal_kind == VocalEventKind::Speech
+                        && !matches!(e.phoneme, Phoneme::Silence | Phoneme::Breath)
+                })
+                .map(|e| e.phoneme)
+                .collect()
+        };
+        assert!(speech_of("the quiet").starts_with(&[Dh, Schwa, K, W]));
+        assert!(speech_of("The air").starts_with(&[Dh, Ee, Y, Eh, R]));
     }
 }

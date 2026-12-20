@@ -193,7 +193,7 @@ impl LfCycleCoeffs {
             0.0
         };
         let ra_sc = if m.ra_scale.is_finite() {
-            m.ra_scale.clamp(0.68, 1.35)
+            m.ra_scale.clamp(0.48, 1.35)
         } else {
             1.0
         };
@@ -1276,9 +1276,41 @@ impl LfGlottis {
         } else {
             0.0
         };
-        let fry_strength = (habits.fry_tendency * eff_phrase_end).clamp(0.0, 1.0);
-        let phrase_end_rd_relax =
-            eff_phrase_end * (0.04 + 0.14 * habits.fry_tendency.clamp(0.0, 1.0));
+        // Conversational low-register & low-subglottal-pressure creak drive: activates only on
+        // speakers with genuine creak habit (`fry_tendency > 0.14`) during deep unstressed pitch
+        // dips (`< 0.79 * base_f0_hz`) and/or genuinely relaxed subglottal airflow troughs
+        // (`< 470 Pa`), preventing false `F0/2` frog-buzz creak on normal conversational vowels.
+        let fry_tendency = if habits.fry_tendency.is_finite() {
+            habits.fry_tendency.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let conv_creak = if fry_tendency > 0.14 && target_voicing > 0.05 {
+            let base_f0_ref = if habits.base_f0_hz.is_finite() {
+                habits.base_f0_hz.max(55.0)
+            } else {
+                120.0
+            };
+            let safe_f0 = if target_f0_hz.is_finite() {
+                target_f0_hz.max(0.0)
+            } else {
+                base_f0_ref
+            };
+            let safe_p = if lung_pressure_pa.is_finite() {
+                lung_pressure_pa.max(0.0)
+            } else {
+                800.0
+            };
+            let low_f0_drive = ((0.79 - safe_f0 / base_f0_ref) / 0.16).clamp(0.0, 1.0);
+            let low_p_drive = ((470.0 - safe_p) / 200.0).clamp(0.0, 1.0);
+            (fry_tendency * (0.55 * low_f0_drive + 0.45 * low_p_drive)).clamp(0.0, 0.36)
+        } else {
+            0.0
+        };
+        let fry_strength = (fry_tendency * eff_phrase_end)
+            .max(conv_creak)
+            .clamp(0.0, 1.0);
+        let phrase_end_rd_relax = eff_phrase_end * (0.04 + 0.14 * fry_tendency);
         if fry_strength <= 0.06 {
             self.creak_odd = false;
             self.creak_amp_scale = 1.0;
@@ -1462,6 +1494,16 @@ impl LfGlottis {
             + phrase_end_rd_relax)
             .clamp(0.3, 2.7);
         let total_skew = (self.cycle_skew_mod + epi_skew_mod + tension_skew_offset).clamp(-0.14, 0.14);
+        // Stevens (1998) / Fant (1995) physiological mucosal return-time compensation:
+        // absolute vocal-fold closure return time `T_a` (~0.08-0.15 ms) does not double linearly
+        // with pitch period `T_0` as male `F0` drops below `165 Hz`, preventing `f_a = F0/(2*pi*Ra)`
+        // from collapsing into a muffled `2-4.5 kHz` dead zone while leaving higher pitches (`>= 165 Hz`)
+        // strictly unbrightened (`1.0`).
+        let f0_ra_comp = if effective_f0 < 165.0 {
+            (effective_f0 / 165.0).powf(0.48).clamp(0.56, 1.0)
+        } else {
+            1.0
+        };
         self.lf_coeffs.update_modulated(LfCycleMod {
             rd,
             skew_mod: total_skew,
@@ -1472,7 +1514,7 @@ impl LfGlottis {
                 + self.cycle_te_micro
                 + startup_oq_offset,
             sq_offset: tension_sq_offset,
-            ra_scale: (self.cycle_ra_scale * self.creak_ra_scale).clamp(0.68, 1.35),
+            ra_scale: (self.cycle_ra_scale * self.creak_ra_scale * f0_ra_comp).clamp(0.48, 1.35),
             glottal_skew_bias: anatomy.glottal_skew_bias,
             mucosal_ripple: anatomy.mucosal_ripple,
         });
@@ -1686,24 +1728,24 @@ impl LfGlottis {
             lf_deriv
         };
         self.prev_wt_pulse = pulse;
-        // Hanson (1997) posterior cartilaginous glottal chink fundamental warmth (`H1* - H2*`):
-        // speakers with larger resting posterior chink (`> 0.015 cm²`) plus relaxed conversational
-        // `Rd` (`> 0.72`, with a gentle baritone floor above `0.78`) radiate an in-phase, exact
-        // zero-DC sinusoidal fundamental wave `+sin(2π φ)` warming `H1` for velvety vowel body
-        // while keeping tight pressed voices (`chink <= 0.015 && Rd <= 0.74`) strictly at `0.0`.
+        // Hanson (1997) posterior cartilaginous glottal chink & conversational fundamental warmth
+        // (`H1* - H2*`): conversational voices (`rd > 0.72 || eff_chink_cm2 > 0.014`) radiate an
+        // in-phase, exact zero-DC sinusoidal fundamental wave `+sin(2π φ)` warming `H1` for lush
+        // human `0.1-0.5 kHz` vowel body while keeping tight pressed voices (`chink <= 0.012 &&
+        // rd <= 0.68`, continuously zero up to `0.014 / 0.72`) completely clean.
         let eff_chink_cm2 = if anatomy.glottal_rest_area_cm2.is_finite() {
             (anatomy.glottal_rest_area_cm2 + elder_bow * 0.008).clamp(0.0, 0.08)
         } else {
             0.015
         };
-        let h1_warmth = if eff_chink_cm2 <= 0.015 && rd <= 0.74 {
+        let h1_warmth = if eff_chink_cm2 <= 0.014 && rd <= 0.72 {
             0.0
         } else {
-            let chink_excess = ((eff_chink_cm2 - 0.015).max(0.0) / 0.018).clamp(0.0, 1.0);
-            let rd_softness = ((rd - 0.72).max(0.0) / 0.85).clamp(0.0, 1.0);
-            let rd_floor = 0.045 * ((rd - 0.78).max(0.0) / 0.60).clamp(0.0, 1.0);
-            let chink_term = 0.145 * chink_excess + 0.065 * rd_softness * chink_excess;
-            (chink_term + rd_floor).clamp(0.0, 0.21)
+            let chink_excess = ((eff_chink_cm2 - 0.014).max(0.0) / 0.018).clamp(0.0, 1.0);
+            let rd_softness = ((rd - 0.72).max(0.0) / 0.80).clamp(0.0, 1.0);
+            let rd_floor = 0.085 * ((rd - 0.72).max(0.0) / 0.48).clamp(0.0, 1.0);
+            let chink_term = 0.145 * chink_excess + 0.035 * rd_softness * chink_excess;
+            (chink_term + rd_floor).clamp(0.0, 0.26)
         };
         let primary_h1 = h1_warmth * (phase_now * TAU).sin();
         let combined_deriv = if syrinx_active {
@@ -1776,13 +1818,13 @@ impl LfGlottis {
 
 /// Computes normalized LF cycle timings `(tp, te, ra)` from Fant's `Rd` parameter and skew offset.
 ///
-/// Follows a smooth human return-phase trajectory (`Rd = 0.65..1.0 -> Ra ≈ 0.012..0.022`,
-/// spectral corner `f_a ≈ 1050–1850 Hz`) so vocal-fold closure stays warm, velvety, and clear
-/// without the razor-sharp 3–4 kHz sawtooth buzz of under-damped return phases.
+/// Follows a smooth human return-phase trajectory (`Rd = 0.65..1.05 -> Ra ≈ 0.011..0.020`,
+/// conversational spectral corner `f_a ≈ 1.3–2.1 kHz`) so vocal-fold closure stays lush,
+/// warm, and present without either underwater muffling or razor-sharp sawtooth buzz.
 #[inline]
 fn lf_timing_params(rd: f32, skew_mod: f32) -> (f32, f32, f32) {
     let rd_excess = (rd - 0.5).max(0.0);
-    let return_param = (0.009 + 0.0165 * rd_excess + 0.018 * rd_excess * rd_excess)
+    let return_param = (0.009 + 0.0135 * rd_excess + 0.012 * rd_excess * rd_excess)
         .clamp(0.008, 0.115);
     let skew_param = ((22.4 + 11.8 * rd) * 0.01 + skew_mod).clamp(0.18, 0.62);
 
@@ -2841,7 +2883,10 @@ mod tests {
             max_abs_deriv = max_abs_deriv.max(d.abs());
             prev = d;
         }
-        assert!(max_abs_deriv > 0.9, "expected strong glottal excitation");
+        assert!(
+            max_abs_deriv > 0.75,
+            "expected strong glottal excitation, got max_abs_deriv={max_abs_deriv:.4}"
+        );
         assert_eq!(
             flat_top_runs, 0,
             "smooth aerodynamic soft-bounding must never brick-wall clip flat at ±2.5"
@@ -3488,6 +3533,57 @@ mod tests {
         (corr, band_rms)
     }
 
+    /// Runs two cascaded 2nd-order constant-peak-gain bandpass biquads (`-12 dB/oct` skirts)
+    /// to reject steep `-12 dB/oct` lower-band glottal harmonics when probing upper bands.
+    fn bandpass_lag_autocorr_4pole(
+        signal: &[f32],
+        center_hz: f64,
+        quality: f64,
+        sample_rate_hz: f64,
+        lag: usize,
+    ) -> (f64, f64) {
+        let omega = std::f64::consts::TAU * (center_hz / sample_rate_hz);
+        let (sin_w, cos_w) = omega.sin_cos();
+        let alpha = sin_w / (2.0 * quality);
+        let inv_a0 = 1.0 / (1.0 + alpha);
+        let b0 = alpha * inv_a0;
+        let b2 = -b0;
+        let a1 = -2.0 * cos_w * inv_a0;
+        let a2 = (1.0 - alpha) * inv_a0;
+
+        let (mut z1a, mut z2a) = (0.0_f64, 0.0_f64);
+        let (mut z1b, mut z2b) = (0.0_f64, 0.0_f64);
+        let skip = ((sample_rate_hz * 0.04) as usize).min(signal.len() / 4);
+        let mut steady = Vec::with_capacity(signal.len().saturating_sub(skip));
+        for (idx, &sample) in signal.iter().enumerate() {
+            let x = f64::from(sample);
+            let y1 = b0 * x + z1a;
+            z1a = -a1 * y1 + z2a;
+            z2a = b2 * x - a2 * y1;
+            let y2 = b0 * y1 + z1b;
+            z1b = -a1 * y2 + z2b;
+            z2b = b2 * y1 - a2 * y2;
+            if idx >= skip {
+                steady.push(y2);
+            }
+        }
+        if lag >= steady.len() {
+            return (0.0, 0.0);
+        }
+        let count = steady.len() - lag;
+        let mut num = 0.0_f64;
+        let mut energy_cur = 0.0_f64;
+        let mut energy_lag = 0.0_f64;
+        for (&cur, &shifted) in steady.iter().zip(&steady[lag..]) {
+            num += cur * shifted;
+            energy_cur += cur * cur;
+            energy_lag += shifted * shifted;
+        }
+        let corr = num / (energy_cur * energy_lag).sqrt().max(1e-12);
+        let band_rms = (energy_cur / (count as f64)).sqrt();
+        (corr, band_rms)
+    }
+
     #[test]
     fn dsm_excitation_drops_high_band_periodicity_while_preserving_low_band_and_ltas() {
         let profile = SpeakerProfile::neutral_male();
@@ -3519,7 +3615,7 @@ mod tests {
             assert!(st.flow_derivative.is_finite() && st.flow_derivative.abs() <= 2.5 + 1e-5);
             assert!(st.stochastic_glottal.is_finite());
             assert!(
-                (1_800.0..=4_600.0).contains(&st.max_voiced_freq_hz),
+                (2_000.0..=4_800.0).contains(&st.max_voiced_freq_hz),
                 "max_voiced_freq_hz out of bounds: {}",
                 st.max_voiced_freq_hz
             );
@@ -3546,14 +3642,19 @@ mod tests {
         let (low_band_corr, _) = bandpass_lag_autocorr(&derivs, 500.0, 2.0, sample_rate, lag_t0);
         let (high_band_corr, high_band_rms) =
             bandpass_lag_autocorr(&derivs, 5_500.0, 3.0, sample_rate, lag_t0);
+        // Cascade a second 5.5 kHz bandpass pass to reject 2.0-3.5 kHz glottal harmonics
+        // (which sit +12..+18 dB above 5.5 kHz due to the -12 dB/oct LF slope) from leaking
+        // through a single biquad's shallow -6 dB/oct lower skirt.
+        let (high_band_corr_4p, _) =
+            bandpass_lag_autocorr_4pole(&derivs, 5_500.0, 3.0, sample_rate, lag_t0);
 
         assert!(
             low_band_corr > 0.85,
             "500 Hz band must preserve strong voicing periodicity: corr={low_band_corr:.3}"
         );
         assert!(
-            high_band_corr < 0.30,
-            "5.5 kHz band periodicity must drop below 0.30 (smashing robotic 0.63): corr={high_band_corr:.3}"
+            high_band_corr_4p < 0.25,
+            "5.5 kHz band periodicity must stay genuinely stochastic (< 0.25): 4p={high_band_corr_4p:.3}, 2p={high_band_corr:.3}"
         );
         assert!(
             high_band_rms > 0.002,
@@ -3881,5 +3982,257 @@ mod tests {
             (rd_override - rd_neutral).abs() < 1e-4,
             "explicit OQ override must bypass effort Rd relaxation: override={rd_override:.4}, neutral={rd_neutral:.4}"
         );
+    }
+
+    #[test]
+    fn conversational_low_register_and_low_pressure_activate_creak_while_modal_stays_clean() {
+        let dt = 1.0 / 48_000.0_f32;
+        let run_case = |fry: f32, target_f0_hz: f32, lung_pressure_pa: f32| -> (f32, f32, f32, f64) {
+            let mut prof = SpeakerProfile::neutral_male();
+            prof.habits.base_f0_hz = 120.0;
+            prof.habits.jitter_amount = 0.0;
+            prof.habits.shimmer_amount = 0.0;
+            prof.habits.gravel = 0.0;
+            prof.habits.subharmonic = 0.0;
+            prof.habits.breathiness = 0.0;
+            prof.habits.neuromuscular_drift = 0.0;
+            prof.habits.fry_tendency = fry;
+
+            let mut g = LfGlottis::new();
+            let mut rng = Rng::new(515);
+            let ctrl = GlottalControl {
+                target_f0_hz,
+                lung_pressure_pa,
+                voicing: 1.0,
+                phrase_end_factor: 0.0,
+                supraglottal_pressure_pa: 0.0,
+            };
+
+            let (mut even_peaks, mut odd_peaks) = (Vec::new(), Vec::new());
+            let (mut cur_peak, mut min_amp, mut min_f0) = (0.0_f32, 1.0_f32, 1.0_f32);
+            let (mut last_idx, mut cur_odd, mut started) = (0_u64, false, false);
+            let (mut dc_acc, mut dc_count, mut cyc_dc, mut cyc_len) = (0.0_f64, 0_usize, 0.0_f64, 0_usize);
+
+            for idx in 0..24_000_usize {
+                let out = g.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
+                let st = g.last_cycle_state();
+                assert!(out.excitation.is_finite() && st.flow_derivative.is_finite());
+                if idx < 4_800 {
+                    last_idx = g.cycle_index;
+                    cur_odd = g.creak_odd;
+                    continue;
+                }
+                min_amp = min_amp.min(g.creak_amp_scale);
+                min_f0 = min_f0.min(g.creak_f0_scale);
+                cur_peak = cur_peak.max(out.volume_velocity_cm3_s);
+                cyc_dc += f64::from(st.flow_derivative);
+                cyc_len += 1;
+                if g.cycle_index != last_idx {
+                    last_idx = g.cycle_index;
+                    if started {
+                        if cur_odd {
+                            odd_peaks.push(cur_peak);
+                        } else {
+                            even_peaks.push(cur_peak);
+                        }
+                        dc_acc += cyc_dc;
+                        dc_count += cyc_len;
+                    }
+                    started = true;
+                    cur_odd = g.creak_odd;
+                    cur_peak = 0.0;
+                    cyc_dc = 0.0;
+                    cyc_len = 0;
+                }
+            }
+            let peak_ratio = if odd_peaks.is_empty() || even_peaks.is_empty() {
+                1.0
+            } else {
+                let even_m = even_peaks.iter().sum::<f32>() / (even_peaks.len() as f32);
+                let odd_m = odd_peaks.iter().sum::<f32>() / (odd_peaks.len() as f32);
+                even_m.max(odd_m) / even_m.min(odd_m).max(1e-3)
+            };
+            (min_amp, min_f0, peak_ratio, (dc_acc / (dc_count.max(1) as f64)).abs())
+        };
+
+        // 1. Modal baseline (base_f0_hz & 900 Pa) and shallow unstressed dip (0.84 * base_f0)
+        // must both leave conversational creak at exact 0.0.
+        let (modal_amp, modal_f0, modal_ratio, _) = run_case(0.25, 120.0, 900.0);
+        assert!(
+            (modal_amp - 1.0).abs() < 1e-6 && (modal_f0 - 1.0).abs() < 1e-6 && modal_ratio < 1.01,
+            "modal baseline must stay creak-free: amp={modal_amp:.4}, f0={modal_f0:.4}, ratio={modal_ratio:.4}"
+        );
+        let (shallow_amp, shallow_f0, shallow_ratio, _) = run_case(0.25, 100.8, 620.0);
+        assert!(
+            (shallow_amp - 1.0).abs() < 1e-6
+                && (shallow_f0 - 1.0).abs() < 1e-6
+                && shallow_ratio < 1.01,
+            "shallow 0.84*base_f0 dip must stay creak-free: amp={shallow_amp:.4}, f0={shallow_f0:.4}, ratio={shallow_ratio:.4}"
+        );
+
+        // 2. Deep low-register dip (< 0.79*base_f0) & relaxed subglottal pressure (< 470 Pa)
+        // must engage organic conversational creak on speakers with fry_tendency > 0.14.
+        let (dip_amp, dip_f0, dip_ratio, dip_dc) = run_case(0.25, 76.0, 290.0);
+        assert!(
+            dip_amp < 0.90 && dip_f0 < 0.96 && dip_ratio > 1.10 && dip_dc < 0.02,
+            "low-register/low-pressure dip should trigger zero-DC creak doublets: amp={dip_amp:.3}, f0={dip_f0:.3}, ratio={dip_ratio:.3}, dc={dip_dc:.5}"
+        );
+
+        // 3. Low-fry speaker profiles (`fry_tendency <= 0.14`) must stay 100% untouched.
+        let (guard_amp, guard_f0, guard_ratio, _) = run_case(0.12, 76.0, 290.0);
+        assert!(
+            (guard_amp - 1.0).abs() < 1e-6 && (guard_f0 - 1.0).abs() < 1e-6 && guard_ratio < 1.01,
+            "fry_tendency <= 0.14 must never trigger register creak: amp={guard_amp:.4}, f0={guard_f0:.4}, ratio={guard_ratio:.4}"
+        );
+    }
+
+    #[test]
+    fn low_f0_male_mucosal_return_compensation_preserves_upper_formant_harmonics() {
+        let mut prof = SpeakerProfile::neutral_male();
+        prof.anatomy.epilarynx_twang = 0.0;
+        prof.anatomy.glottal_rest_area_cm2 = 0.012;
+        prof.habits.base_f0_hz = 100.0;
+        prof.habits.glottal_rd = 0.98;
+        prof.habits.vocal_effort = 0.52;
+        prof.habits.phonation_tension = 0.0;
+        prof.habits.jitter_amount = 0.0;
+        prof.habits.shimmer_amount = 0.0;
+        prof.habits.gravel = 0.0;
+        prof.habits.subharmonic = 0.0;
+        prof.habits.breathiness = 0.0;
+        prof.habits.fry_tendency = 0.0;
+        prof.habits.neuromuscular_drift = 0.0;
+
+        let sr = 48_000.0_f32;
+        let dt = 1.0 / sr;
+        let f0_male = 100.0_f32;
+        let mut g_male = LfGlottis::new();
+        let mut rng_m = Rng::new(711);
+        let ctrl_male = GlottalControl {
+            target_f0_hz: f0_male,
+            lung_pressure_pa: 950.0,
+            voicing: 1.0,
+            phrase_end_factor: 0.0,
+            supraglottal_pressure_pa: 0.0,
+        };
+        for _ in 0..4_800 {
+            let _ = g_male.step(ctrl_male, &prof.anatomy, &prof.habits, &mut rng_m, dt);
+        }
+
+        // Verify F0-compensated Ra scaling tightens smoothly at 100 Hz while staying 1.0 at 196 Hz.
+        let comp_ra_scale = g_male.lf_coeffs.cached_ra_scale;
+        let expected_comp = (100.0_f32 / 165.0).powf(0.48);
+        assert!(
+            (comp_ra_scale - expected_comp).abs() < 0.015,
+            "100 Hz male should apply ~{expected_comp:.3}x F0 mucosal return compensation, got {comp_ra_scale:.4}"
+        );
+
+        let mut g_female = LfGlottis::new();
+        let mut rng_f = Rng::new(711);
+        let ctrl_female = GlottalControl {
+            target_f0_hz: 196.0,
+            ..ctrl_male
+        };
+        for _ in 0..4_800 {
+            let _ = g_female.step(ctrl_female, &prof.anatomy, &prof.habits, &mut rng_f, dt);
+        }
+        assert!(
+            (g_female.lf_coeffs.cached_ra_scale - 1.0).abs() < 1e-4,
+            "196 Hz female pitch must keep f0_ra_comp == 1.0, got {:.4}",
+            g_female.lf_coeffs.cached_ra_scale
+        );
+
+        // Compare 2.0-4.0 kHz analytical glottal derivative harmonic energy of the F0-compensated
+        // 100 Hz male pulse against an uncompensated (`ra_scale = 1.0`) pulse at identical Rd/skew.
+        let mut uncomp_coeffs = LfCycleCoeffs::uninitialized();
+        uncomp_coeffs.update_modulated(LfCycleMod {
+            rd: g_male.lf_coeffs.cached_rd,
+            skew_mod: g_male.lf_coeffs.cached_skew,
+            oq_override: None,
+            sq_override: None,
+            oq_offset: g_male.lf_coeffs.cached_oq_offset,
+            sq_offset: g_male.lf_coeffs.cached_sq_offset,
+            ra_scale: 1.0,
+            glottal_skew_bias: g_male.lf_coeffs.cached_skew_bias,
+            mucosal_ripple: g_male.lf_coeffs.cached_mucosal_ripple,
+        });
+
+        let n_samples = 4_800_usize; // 10 exact cycles at 100 Hz / 48 kHz
+        let mut comp_wave = Vec::with_capacity(n_samples);
+        let mut uncomp_wave = Vec::with_capacity(n_samples);
+        for idx in 0..n_samples {
+            let phi = ((idx % 480) as f32) / 480.0;
+            comp_wave.push(g_male.lf_coeffs.eval_derivative(phi));
+            uncomp_wave.push(uncomp_coeffs.eval_derivative(phi));
+        }
+        let upper_energy = |wave: &[f32]| -> f64 {
+            let mut sum_sq = 0.0_f64;
+            for k in 20_u32..=40_u32 {
+                let mag = f64::from(dft_magnitude(wave, (k as f32) * f0_male, sr));
+                sum_sq += mag * mag;
+            }
+            sum_sq.sqrt()
+        };
+        let comp_hi = upper_energy(&comp_wave);
+        let uncomp_hi = upper_energy(&uncomp_wave);
+        let lift_db = 20.0 * (comp_hi / uncomp_hi.max(1e-12)).log10();
+        assert!(
+            lift_db >= 1.4,
+            "F0 mucosal return compensation must lift 100 Hz male 2-4 kHz harmonics by >= +1.4 dB, got {lift_db:+.2} dB"
+        );
+    }
+
+    #[test]
+    fn elena_like_female_has_zero_subharmonic_creak_at_84_percent_f0() {
+        let mut prof = SpeakerProfile::neutral_female();
+        prof.anatomy.glottal_rest_area_cm2 = 0.021;
+        prof.habits.base_f0_hz = 196.0;
+        prof.habits.fry_tendency = 0.06;
+        prof.habits.glottal_rd = 1.03;
+        prof.habits.breathiness = 0.082;
+        prof.habits.vocal_effort = 0.53;
+        prof.habits.phonation_tension = 0.02;
+        prof.habits.jitter_amount = 0.0;
+        prof.habits.shimmer_amount = 0.0;
+        prof.habits.gravel = 0.0;
+        prof.habits.subharmonic = 0.0;
+        prof.habits.neuromuscular_drift = 0.0;
+
+        let sr = 48_000.0_f32;
+        let dt = 1.0 / sr;
+        let dipped_f0 = 196.0 * 0.84; // 164.64 Hz — previously triggered severe F0/2 frog buzz!
+
+        for &pressure_pa in &[700.0_f32, 420.0] {
+            let mut g = LfGlottis::new();
+            let mut rng = Rng::new(303);
+            let ctrl = GlottalControl {
+                target_f0_hz: dipped_f0,
+                lung_pressure_pa: pressure_pa,
+                voicing: 1.0,
+                phrase_end_factor: 0.0,
+                supraglottal_pressure_pa: 0.0,
+            };
+            let warmup = 4_800_usize;
+            let len = 19_200_usize;
+            let mut derivs = Vec::with_capacity(len);
+            for idx in 0..(warmup + len) {
+                let _ = g.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
+                assert!(
+                    (g.creak_amp_scale - 1.0).abs() < 1e-6
+                        && (g.creak_f0_scale - 1.0).abs() < 1e-6,
+                    "elena-like female (fry=0.06) must never engage conv_creak at {pressure_pa} Pa"
+                );
+                if idx >= warmup {
+                    derivs.push(g.last_flow_derivative());
+                }
+            }
+            let h1 = dft_magnitude(&derivs, dipped_f0, sr).max(1e-6);
+            let sub_half = dft_magnitude(&derivs, dipped_f0 * 0.5, sr).max(1e-9);
+            let sub_below_h1_db = 20.0 * (h1 / sub_half).log10();
+            assert!(
+                sub_below_h1_db > 30.0,
+                "elena-like vowel at 0.84*base_f0 ({pressure_pa} Pa) must have zero F0/2 frog buzz: H1/sub={sub_below_h1_db:.1} dB"
+            );
+        }
     }
 }

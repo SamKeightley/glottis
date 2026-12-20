@@ -415,9 +415,9 @@ impl HighShelf {
 }
 
 /// Two-pole unity-magnitude allpass biquad (`|H(e^{jω})| = 1.0` identically across all
-/// frequencies) modeling the physical 15 mm traveling mucosal-wave zipper closure along the
-/// vocal folds (`~0.2–0.5 ms` group delay dispersion across `0.7–3.5 kHz`, removing synthetic
-/// zero-phase harmonic buzz without altering formant peaks or LTAS).
+/// frequencies) retained as a test-verified dispersion primitive (live mucosal-wave dispersion
+/// runs in `DsmExcitationStage` in `glottis.rs` so the vocal tract does not double-stack poles).
+#[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 struct BiquadAllpass {
     b0: f64,
@@ -429,6 +429,7 @@ struct BiquadAllpass {
     cached_sr: f32,
 }
 
+#[cfg(test)]
 impl BiquadAllpass {
     const fn new() -> Self {
         Self {
@@ -1280,14 +1281,14 @@ fn target_for_event(
         }
         Phoneme::H => {
             frame.av = 0.0;
-            frame.ah = 0.32 * (0.85 + 0.25 * frame.stress) * fric_prom_gain;
+            frame.ah = 0.46 * (0.85 + 0.25 * frame.stress) * fric_prom_gain;
             frame.af = 0.0;
         }
         Phoneme::S | Phoneme::Z => {
             let voiced = phoneme == Phoneme::Z;
             frame.av = if voiced { 0.52 * prom_gain } else { 0.0 };
             frame.ah = 0.0;
-            frame.af = (if voiced { 0.34 } else { 0.48 }) * fric_prom_gain;
+            frame.af = (if voiced { 0.30 } else { 0.43 }) * fric_prom_gain;
             frame.voice_mod_fric = if voiced { 0.60 } else { 0.0 };
             // Rounded upcoming vowels slightly lower sibilant peak frequency (coarticulation).
             let round_shift = if next_vowel_f[1] < 1050.0 { 0.90 } else { 1.0 };
@@ -1299,7 +1300,7 @@ fn target_for_event(
                 5750.0 * round_shift,
             ];
             frame.parallel_b = [200.0, 280.0, 420.0, 680.0, 1150.0];
-            frame.parallel_gains = [0.0, 0.0, 0.14, 0.44, 0.76, 0.05];
+            frame.parallel_gains = [0.0, 0.0, 0.24, 0.52, 0.54, 0.05];
             frame.fric_zero_hz = 2_850.0 * round_shift;
         }
         Phoneme::Sh | Phoneme::Zh => {
@@ -1356,13 +1357,14 @@ fn target_for_event(
                 0.0
             };
             frame.ah = 0.0;
-            frame.af = (if voiced { 0.24 } else { 0.31 })
-                * (if lenited { 0.62 } else { 1.0 })
+            frame.af = (if voiced { 0.16 } else { 0.28 })
+                * (if lenited { 0.50 } else { 1.0 })
                 * fric_prom_gain;
             frame.voice_mod_fric = if voiced { 0.55 } else { 0.0 };
-            frame.parallel_f = [1550.0, 2600.0, 3650.0, 4750.0, 5900.0];
-            frame.parallel_b = [240.0, 340.0, 480.0, 720.0, 1200.0];
-            frame.parallel_gains = [0.04, 0.12, 0.22, 0.28, 0.24, 0.36];
+            // Authentic diffuse broadband interdental spectrum (1.5–4.5 kHz, no sibilant whistle).
+            frame.parallel_f = [1450.0, 2350.0, 3350.0, 4400.0, 5400.0];
+            frame.parallel_b = [320.0, 420.0, 560.0, 820.0, 1300.0];
+            frame.parallel_gains = [0.10, 0.20, 0.24, 0.18, 0.10, 0.44];
         }
         Phoneme::P | Phoneme::B | Phoneme::T | Phoneme::D | Phoneme::K | Phoneme::G => {
             let voiceless = phoneme.is_voiceless();
@@ -1413,24 +1415,24 @@ fn target_for_event(
                             0.06
                         }) * fric_prom_gain;
                         frame.af = (if voiceless {
-                            0.50
+                            0.64
                         } else if lenited_voiced {
-                            0.31 * 0.50
+                            0.36 * 0.50
                         } else {
-                            0.31
+                            0.36
                         }) * fric_prom_gain;
                         match phoneme {
                             Phoneme::P | Phoneme::B => {
                                 // Low diffuse labial pop (~850 Hz sweeping up ~250 Hz as lips part).
                                 frame.parallel_f = [850.0, 1580.0, 2600.0, 3750.0, 5150.0];
                                 frame.parallel_b = [260.0, 320.0, 420.0, 600.0, 900.0];
-                                frame.parallel_gains = [0.68, 0.36, 0.14, 0.08, 0.06, 0.30];
+                                frame.parallel_gains = [0.78, 0.48, 0.14, 0.08, 0.06, 0.38];
                             }
                             Phoneme::T | Phoneme::D => {
-                                // Crisp high alveolar burst (~4.6–5.8 kHz dropping ~350 Hz on release).
+                                // Crisp alveolar burst with rich 2.5–4.8 kHz mid-body clarity.
                                 frame.parallel_f = [1800.0, 2750.0, 3600.0, 4650.0, 5800.0];
                                 frame.parallel_b = [220.0, 280.0, 360.0, 520.0, 820.0];
-                                frame.parallel_gains = [0.06, 0.18, 0.56, 0.68, 0.62, 0.22];
+                                frame.parallel_gains = [0.06, 0.28, 0.62, 0.62, 0.48, 0.22];
                             }
                             _ => {
                                 // Coarticulated velar burst tracking the exact F2–F3 pinch!
@@ -1438,14 +1440,14 @@ fn target_for_event(
                                 let vel_hi = (vel_center + 700.0).clamp(2100.0, 3900.0);
                                 frame.parallel_f = [vel_center, vel_hi, 3400.0, 4400.0, 5400.0];
                                 frame.parallel_b = [220.0, 280.0, 380.0, 540.0, 800.0];
-                                frame.parallel_gains = [0.82, 0.44, 0.16, 0.08, 0.04, 0.14];
+                                frame.parallel_gains = [0.90, 0.56, 0.24, 0.08, 0.04, 0.14];
                             }
                         }
                     }
                     ArticulationPhase::Aspiration => {
                         // English VOT aspiration shaped through the transitioning cascade formants!
                         frame.av = if voiceless { 0.0 } else { 0.68 * prom_gain };
-                        frame.ah = (if voiceless { 0.35 } else { 0.08 }) * fric_prom_gain;
+                        frame.ah = (if voiceless { 0.52 } else { 0.08 }) * fric_prom_gain;
                         frame.af = 0.0;
                     }
                     ArticulationPhase::Normal => {
@@ -1564,15 +1566,15 @@ fn apply_burst_dynamics(
     } else {
         1.0
     };
-    let base_fric = 0.48 * aero_contour * tail_taper;
+    let base_fric = 0.52 * aero_contour * tail_taper;
     let velar_spike2 = if plan.kind == PlannedKind::VelarBurst {
-        let onset_gate = smooth_cos((since_start / 0.0015).clamp(0.0, 1.0));
-        let d2 = (since_start - 0.0036) / 0.0011;
-        0.16 * (-0.5 * d2 * d2).exp() * onset_gate * tail_taper
+        let onset_gate = smooth_cos((since_start / 0.0018).clamp(0.0, 1.0));
+        let d2 = (since_start - 0.0038) / 0.0012;
+        0.13 * (-0.5 * d2 * d2).exp() * onset_gate * tail_taper
     } else {
         0.0
     };
-    let env = (base_fric * (1.0 + 0.55 * stage1_env) + velar_spike2).min(0.92);
+    let env = (base_fric * (1.0 + 0.28 * stage1_env) + velar_spike2).min(0.84);
     frame.af = plan.core.af * env;
     if stage1_env > 0.0 {
         frame.parallel_gains[5] = (plan.core.parallel_gains[5] + 0.17 * stage1_env).min(0.62);
@@ -2458,21 +2460,21 @@ pub struct FormantTract {
     r_vall: Resonator,
     /// Fant (1960) gentle analytical higher-pole correction (`k >= 11`) high-shelf.
     hpc_shelf: HighShelf,
-    /// Two-stage unity-magnitude mucosal-wave zipper phase disperser (`~0.35–0.55 ms` group delay
-    /// across `0.7–3.5 kHz`, softening electronic LF harmonic phase alignment with zero EQ drift).
-    mucosal_ap1: BiquadAllpass,
-    mucosal_ap2: BiquadAllpass,
     /// Parallel pharyngo-nasal resonance branch (`N1/N2/N3`, Fujimura 1962 / Stevens 1998) fed
     /// directly by glottal excitation so `/m, n, ŋ/` preserve realistic `-18..-26 dB` 1–3.5 kHz body.
     r_nasal: [ParallelResonator; 3],
     /// High-pass filter (`~3.4 kHz`) isolating smooth glottal-jet vowel air.
     hf_air_hpf: OnePoleLpf,
-    /// 2nd-order (`-12 dB/oct`) Butterworth lip-diffraction LPF (`6.6 kHz`) keeping vowel air
-    /// subliminal and silky with zero ultrasonic hiss.
+    /// 2nd-order (`-12 dB/oct`) Butterworth lip-diffraction LPF (`10.8 kHz`) shaping voiced oral
+    /// air sheen cleanly into realistic human studio air while rolling off ultrasonic hiss.
     hf_air_lpf: BiquadLpf,
     /// Syllable-rate (`~16 ms`) smoothed glottal airflow envelope gating vowel air smoothly without
     /// sample-by-sample `F0` square-wave chopping buzz.
     smooth_air_flow: f32,
+    /// Deterministic primary living-mucosa biomechanical micro-motion oscillator phase (`3.7 Hz`).
+    mucosa_phase_a: f32,
+    /// Deterministic secondary living-mucosa biomechanical micro-motion oscillator phase (`5.3 Hz`).
+    mucosa_phase_b: f32,
     /// Five peak-normalized zero-DC parallel resonators (`R2P..R6P`) for fricatives and bursts.
     r_par: [ParallelResonator; 5],
     /// Front-cavity fricative anti-resonance zero (`AntiR_fric`) + matched compensation pole.
@@ -2562,12 +2564,12 @@ impl FormantTract {
             anti_vall: AntiResonator::new(),
             r_vall: Resonator::new(),
             hpc_shelf: HighShelf::new(),
-            mucosal_ap1: BiquadAllpass::new(),
-            mucosal_ap2: BiquadAllpass::new(),
             r_nasal: [ParallelResonator::new(); 3],
             hf_air_hpf: OnePoleLpf::new(),
             hf_air_lpf: BiquadLpf::new(),
             smooth_air_flow: 0.0,
+            mucosa_phase_a: 0.0,
+            mucosa_phase_b: 0.0,
             r_par: [ParallelResonator::new(); 5],
             anti_fric: AntiResonator::new(),
             r_fric: Resonator::new(),
@@ -2623,14 +2625,14 @@ impl FormantTract {
         self.anti_vall.reset();
         self.r_vall.reset();
         self.hpc_shelf.reset();
-        self.mucosal_ap1.reset();
-        self.mucosal_ap2.reset();
         for r in &mut self.r_nasal {
             r.reset();
         }
         self.hf_air_hpf.reset();
         self.hf_air_lpf.reset();
         self.smooth_air_flow = 0.0;
+        self.mucosa_phase_a = 0.0;
+        self.mucosa_phase_b = 0.0;
         for r in &mut self.r_par {
             r.reset();
         }
@@ -2934,27 +2936,95 @@ impl FormantTract {
         }
         let mut eff_anatomy = *anatomy;
         eff_anatomy.gas_sound_speed_cm_s = self.smooth_gas_c;
-        let (f, mut b, freq_scale) =
+        let (mut f, mut b, freq_scale) =
             Self::resolve_formants_10(frame, &eff_anatomy, bio, accent, sr);
         let fs_sqrt = freq_scale.sqrt().clamp(0.7, 1.5);
         let twang = sanitize(anatomy.epilarynx_twang, 0.0, 1.0, 0.0);
         let gas_scale_sg = (eff_anatomy.gas_sound_speed_cm_s / REF_SOUND_SPEED_CM_S).clamp(0.24, 3.20);
 
-        // Living-mucosa compliant soft-wall & radiation formant damping in running speech
-        // (Hawks & Miller 1995; Stevens 1998; Fujimura & Lindqvist 1971): soft cheek/pharynx
-        // walls damp `B1..B2` (tapering at bony hard-palate `/i/` constrictions), while
-        // high-frequency radiation resistance (`R_rad ∝ f²`) smoothly damps `B3..B5` to
-        // eliminate metallic `2.8–4.5 kHz` vowel buzz without touching dry `step_impulse`.
+        // Advance deterministic living-mucosa biomechanical micro-motion oscillators (`3.7 Hz`, `5.3 Hz`).
+        self.mucosa_phase_a += 3.7 / sr;
+        if self.mucosa_phase_a >= 1.0 {
+            self.mucosa_phase_a -= 1.0;
+        }
+        self.mucosa_phase_b += 5.3 / sr;
+        if self.mucosa_phase_b >= 1.0 {
+            self.mucosa_phase_b -= 1.0;
+        }
+
+        // Living-mucosa compliant soft-wall & radiation formant damping, physiological 3D `F4..F6`
+        // articulatory co-movement (Takemoto et al. 2006; Story 2005), and subtle biomechanical
+        // `F1..F3` micro-motion in running speech without touching dry `step_impulse`.
         if frame.av > 0.05 && anatomy.wall_material == WallMaterial::LivingMucosa {
             let voice_w = ((frame.av - 0.05) / 0.15).clamp(0.0, 1.0);
             let mucosa_scale = fs_sqrt * voice_w * (1.0 - 0.35 * twang).clamp(0.55, 1.0);
-            let f2_norm = f[1] / freq_scale.max(0.25);
+            let inv_scale = 1.0 / freq_scale.max(0.25);
+            let f1_norm = f[0] * inv_scale;
+            let f2_norm = f[1] * inv_scale;
+            let f3_norm = f[2] * inv_scale;
             let hard_palate_stiff = 1.0 - 0.72 * ((f2_norm - 1_750.0) / 550.0).clamp(0.0, 1.0);
-            b[0] = (b[0] + 14.0 * mucosa_scale).clamp(48.0, 900.0);
-            b[1] = (b[1] + 10.0 * mucosa_scale * hard_palate_stiff).clamp(65.0, 1_200.0);
+            // Physical open-mouth lip-radiation damping (Stevens 1998): wide lip aperture on open
+            // vowels (`F1 > 440 Hz`) increases radiation resistance so open `/ɑ, ɔ/` sit in the
+            // real human `110–160 Hz` `B1` range (plus mild `B2` damping on back open vowels).
+            let open_f1_norm = ((f1_norm - 440.0) / 300.0).clamp(0.0, 1.25);
+            let open_rad_b1 = 38.0 * open_f1_norm * mucosa_scale;
+            let back_open_w = ((1_450.0 - f2_norm) / 250.0).clamp(0.0, 1.0);
+            let open_rad_b2 = 14.0 * open_f1_norm.min(1.0) * back_open_w * mucosa_scale;
+            // Hard-palate bone wall stiffness on close front vowels (`/i, ɪ/`): narrow front
+            // cavity bordered by rigid hard palate has lower viscous wall loss on `B2` (Stevens 1998).
+            let hard_palate_front_w = (((f2_norm - 1_900.0) / 380.0).clamp(0.0, 1.0)
+                * ((420.0 - f1_norm) / 140.0).clamp(0.0, 1.0)
+                * voice_w)
+                .clamp(0.0, 1.0);
+            b[0] = (b[0] + 14.0 * mucosa_scale + open_rad_b1).clamp(48.0, 900.0);
+            b[1] = ((b[1] + 10.0 * mucosa_scale * hard_palate_stiff + open_rad_b2)
+                * lerp(1.0, 0.78, hard_palate_front_w))
+            .clamp(65.0, 1_200.0);
             b[2] = (b[2] + 42.0 * mucosa_scale).clamp(90.0, 1_400.0);
             b[3] = (b[3] + 62.0 * mucosa_scale).clamp(120.0, 1_600.0);
             b[4] = (b[4] + 75.0 * mucosa_scale).clamp(160.0, 1_800.0);
+
+            // Dynamic 3D upper vocal-tract resonance co-movement with tongue fronting, lip
+            // openness/rounding, and rhotic retroflexion.
+            let front_u = ((f2_norm - 1_500.0) / 800.0).clamp(-1.0, 1.0);
+            let open_u = ((f1_norm - 500.0) / 300.0).clamp(-1.0, 1.0);
+            let rhotic_u = ((2_200.0 - f3_norm) / 600.0).clamp(0.0, 1.0);
+            let f4_scale = 1.0 + voice_w * (0.045 * front_u - 0.055 * rhotic_u + 0.025 * open_u);
+            let f5_scale = 1.0 + voice_w * (0.035 * front_u - 0.030 * rhotic_u);
+            let f6_scale = 1.0 + voice_w * (0.025 * front_u);
+
+            // Subtle living-mucosa biomechanical micro-motion (`±0.85% / ±0.95% / ±0.75%`).
+            let micro_w = voice_w * (0.6 + 0.4 * voice_w);
+            let (sin_a, cos_a) = (TAU * self.mucosa_phase_a).sin_cos();
+            let (sin_b, cos_b) = (TAU * self.mucosa_phase_b).sin_cos();
+            let drift_f1 = 0.65 * sin_a + 0.35 * sin_b;
+            let drift_f2 = 0.60 * cos_a - 0.40 * sin_b;
+            let drift_f3 = 0.55 * sin_a - 0.45 * cos_b;
+
+            let nyq_cap = sr * 0.42;
+            if f[0] < nyq_cap {
+                f[0] = (f[0] * (1.0 + 0.0085 * micro_w * drift_f1)).clamp(100.0, nyq_cap);
+            }
+            if f[1] < nyq_cap {
+                let lo = (f[0] + 80.0).min(nyq_cap);
+                f[1] = (f[1] * (1.0 + 0.0095 * micro_w * drift_f2)).clamp(lo, nyq_cap);
+            }
+            if f[2] < nyq_cap {
+                let lo = (f[1] + 80.0).min(nyq_cap);
+                f[2] = (f[2] * (1.0 + 0.0075 * micro_w * drift_f3)).clamp(lo, nyq_cap);
+            }
+            if f[3] < nyq_cap {
+                let lo = (f[2] + 80.0).min(nyq_cap);
+                f[3] = (f[3] * f4_scale).clamp(lo, nyq_cap);
+            }
+            if f[4] < nyq_cap {
+                let lo = (f[3] + 80.0).min(nyq_cap);
+                f[4] = (f[4] * f5_scale).clamp(lo, nyq_cap);
+            }
+            if f[5] < nyq_cap {
+                let lo = (f[4] + 80.0).min(nyq_cap);
+                f[5] = (f[5] * f6_scale).clamp(lo, nyq_cap);
+            }
         }
 
         // Sub-millisecond intra-cycle open-phase glottal coupling (Fant 1986; Stevens 1998;
@@ -2988,20 +3058,16 @@ impl FormantTract {
         // 1. Cascade excitation: analytical Fant LF / TwoMass voiced flow derivative (`AV`)
         //    plus 2nd-order (-12 dB/oct) band-limited glottal-phase-modulated aspiration (`AH`).
         let asp_env = if frame.av > 0.10 { asp_mod } else { 1.0 };
-        let asp_fc = if frame.av > 0.10 { 3_300.0 } else { 4_300.0 };
+        let asp_fc = if frame.av > 0.10 { 3_300.0 } else { 5_000.0 };
         let raw_asp = rng.next_bipolar() * sr_noise_scale * frame.ah.clamp(0.0, 1.2) * asp_env;
         let asp_lp1 = self.asp_lpf1.step(raw_asp, asp_fc, sr);
         let shaped_asp = self.asp_lpf2.step(asp_lp1, asp_fc, sr);
         let raw_v_in = sanitize(voiced_deriv, -2.5, 2.5, 0.0) * frame.av.clamp(0.0, 1.5);
-        // Physical traveling mucosal-wave zipper phase dispersion (Titze 1988; Drugman et al. 2012):
-        // unity-magnitude 2-stage allpass (`|H(ω)| == 1.0`) spreads closure harmonics over ~0.45 ms
-        // so voiced vowels sound warm and human instead of zero-phase electronically buzzy.
-        let disp_scale = freq_scale.sqrt().clamp(0.70, 1.45);
-        self.mucosal_ap1.configure(1_150.0 * disp_scale, 0.68, sr);
-        self.mucosal_ap2.configure(2_550.0 * disp_scale, 0.78, sr);
-        let v_disp = self.mucosal_ap2.step(self.mucosal_ap1.step(f64::from(raw_v_in)));
-        let v_in = v_disp as f32;
-        let mut casc = v_disp + f64::from(shaped_asp * 0.58);
+        // `DsmExcitationStage` in `glottis.rs` already applies 4 dynamic mucosal-wave allpass
+        // sections; pass `raw_v_in` directly here to avoid stacking 12 allpass poles at 2.4–2.55 kHz.
+        let v_disp = f64::from(raw_v_in);
+        let v_in = raw_v_in;
+        let mut casc = v_disp + f64::from(shaped_asp * 0.76);
 
         // 2. Pitch-synchronous Lulich (2010) subglottal tracheal pole–zero coupling
         //    (`Sg1 ≈ 600 * (12.5 / trachea_length_cm)`, `Sg2 ≈ 1450 * (12.5 / trachea_length_cm)`),
@@ -3013,8 +3079,8 @@ impl FormantTract {
             .clamp(0.0, 0.92);
         let sg1_f = (600.0 * sg_scale).clamp(240.0, sr * 0.40);
         let sg2_f = (1_450.0 * sg_scale).clamp(600.0, sr * 0.41);
-        let sg1_bw_z = lerp(190.0, 140.0, sg_depth);
-        let sg2_bw_z = lerp(280.0, 215.0, sg_depth);
+        let sg1_bw_z = lerp(190.0, 148.0, sg_depth);
+        let sg2_bw_z = lerp(280.0, 248.0, sg_depth);
         self.anti_sg1.configure(sg1_f, sg1_bw_z, sr);
         self.r_sg1.configure(sg1_f, 190.0, sr);
         self.anti_sg2.configure(sg2_f, sg2_bw_z, sr);
@@ -3162,20 +3228,33 @@ impl FormantTract {
             }
         }
 
-        // 7. Fant (1960) gentle analytical Higher-Pole Correction (`k >= 11`), epilarynx twang
-        //    shelf, and warm lip-horn radiation bias (`lip_protrusion_bias`). Lower `1.22 kHz`
-        //    corner with tamed `+7.4 dB` base fills the `1.6 kHz` vocal warmth band while cutting
-        //    harsh `3.15 kHz` metallic ring and preserving crisp `/i/ F2` intelligibility.
+        // 7. Fant (1960) analytical Higher-Pole Correction (`k >= 11`), epilarynx twang shelf,
+        //    and warm lip-horn radiation bias (`lip_protrusion_bias`). Anchoring the 2nd-order
+        //    shelf at `1.48 kHz (+7.8 dB)` fills `1.6 kHz` vocal body smoothly while restoring
+        //    crisp `/i/ F2` and `2.0–4.5 kHz` clarity without peaking `2.5 kHz`.
         let lip_bias = sanitize(eff_anatomy.lip_protrusion_bias, -1.0, 1.0, 0.0);
-        let hpc_db = (7.4 + 2.4 * twang - 0.9 * lip_bias).clamp(2.2, 10.8);
+        let hpc_db = (7.8 + 2.4 * twang - 0.9 * lip_bias).clamp(3.0, 11.0);
         self.hpc_shelf.configure(
-            (1_220.0 * freq_scale.clamp(0.65, 1.45)).clamp(900.0, 2_500.0),
+            (1_480.0 * freq_scale.clamp(0.65, 1.45)).clamp(1_080.0, 2_600.0),
             hpc_db,
             sr,
         );
         casc = self.hpc_shelf.step(casc);
 
-        let casc_audio = (casc as f32) * CASCADE_OUT_GAIN;
+        // Webster-horn acoustic-power conservation across open and closely bunched low-back vowels:
+        // unity-DC Klatt cascades `R1 * R2` otherwise amplify open `/ɑ, ɔ, æ, aɪ/` by +10..+12 dB.
+        let mut casc_audio = (casc as f32) * CASCADE_OUT_GAIN;
+        if frame.av > 0.02 {
+            let inv_scale = 1.0 / freq_scale.max(0.25);
+            let f1_norm = f[0] * inv_scale;
+            let f2_norm = f[1] * inv_scale;
+            let f1_excess = ((f1_norm - 420.0) / 310.0).clamp(0.0, 1.4);
+            let f1_f2_prox = ((820.0 - (f2_norm - f1_norm)) / 480.0).clamp(0.0, 1.0);
+            let prox_gate = smoothstep(380.0, 560.0, f1_norm);
+            let power_norm = 1.0 / (1.0 + 0.52 * f1_excess + 0.42 * prox_gate * f1_f2_prox);
+            let voice_norm_w = ((frame.av - 0.02) / 0.12).clamp(0.0, 1.0);
+            casc_audio *= lerp(1.0, power_norm, voice_norm_w);
+        }
 
         // 8. Shadle (1985/1990) aeroacoustic parallel frication & stop-burst branch
         //    (`+R2P - R3P + R4P - R5P + R6P - AB`) with smooth aerodynamic constriction-jet
@@ -3185,7 +3264,7 @@ impl FormantTract {
         //    Butterworth lip-diffraction LPF eliminating harsh `8–16 kHz` hiss.
         let target_fric_drive = frame.af.clamp(0.0, 1.6);
         let fric_tau_s = if frame.phoneme.is_plosive() {
-            0.0014 // ~4 ms 95%-rise fast aerodynamic plosive separation burst attack
+            0.0022 // ~5 ms smooth aerodynamic plosive separation attack (crisp, zero digital spike)
         } else {
             0.006 // ~14 ms 90%-rise/decay organic fricative jet envelope
         };
@@ -3320,39 +3399,42 @@ impl FormantTract {
         let muffled_lip = self.voice_bar_lpf.step(casc_audio, 340.0, sr);
         let lip_casc = lerp(casc_audio * oral_share, muffled_lip * 0.42, vbar);
 
-        // 10a. Silky syllable-smoothed glottal-jet vowel air (`3.4–6.6 kHz` with 2nd-order
-        //      Butterworth lip-diffraction roll-off and gentle `±14%` organic breath ripple —
-        //      never `F0` square-wave chopping or raw parallel glottal impulse bypass!) sitting at
-        //      a subliminal, hiss-free `-48..-55 dB` above 8 kHz while bridging vowels into
-        //      fricatives smoothly without any buzz.
+        // 10a. Continuous flow-modulated voiced high-band oral air sheen (`3.4 kHz` HPF ->
+        //      `10.8 kHz` 2-pole Butterworth LPF): restores silky studio-microphone oral airflow
+        //      (`-41..-44 dB` in `8–16 kHz`), fills the `4.0 kHz` presence band, and fuses vowels
+        //      with fricatives cleanly while rolling off ultrasonic hiss above `12 kHz`.
         let inst_flow = (glottal_flow_cm3_s / 170.0).clamp(0.0, 1.40).max(open_phi);
         let air_flow_alpha = (1.0 - (-1.0 / (sr * 0.016)).exp()).clamp(1e-4, 1.0);
         self.smooth_air_flow += (inst_flow - self.smooth_air_flow) * air_flow_alpha;
-        let vowel_air_gate = (frame.av.clamp(0.0, 1.3) * oral_share * (1.0 - vbar)).clamp(0.0, 1.3);
-        let hf_vowel_radiance = if vowel_air_gate > 0.02 && self.smooth_air_flow > 0.01 {
-            let vowel_openness = ((f[0] / (520.0 * freq_scale.max(0.4))).clamp(0.45, 1.45) * 0.45
-                + (f[1] / (1_500.0 * freq_scale.max(0.4))).clamp(0.55, 1.50) * 0.55)
+        let av_air_fade = ((frame.av - 0.05) / 0.10).clamp(0.0, 1.0);
+        let vowel_air_gate =
+            (frame.av.clamp(0.0, 1.3) * av_air_fade * oral_share * (1.0 - vbar)).clamp(0.0, 1.3);
+        let hf_vowel_radiance =
+            if frame.av > 0.05 && vowel_air_gate > 1e-4 && self.smooth_air_flow > 1e-4 {
+                let vowel_openness = ((f[0] / (520.0 * freq_scale.max(0.4))).clamp(0.45, 1.45)
+                    * 0.45
+                    + (f[1] / (1_500.0 * freq_scale.max(0.4))).clamp(0.55, 1.50) * 0.55)
                 .clamp(0.55, 1.40);
-            let lip_rad_scale = (1.0 - 0.14 * lip_bias).clamp(0.82, 1.18);
-            let air_white = rng.next_bipolar() * sr_noise_scale;
-            let air_low = self.hf_air_hpf.step(air_white, 3_400.0, sr);
-            let air_hp = air_white - air_low;
-            self.hf_air_lpf.configure(6_600.0, sr);
-            let air_band = self.hf_air_lpf.step(f64::from(air_hp)) as f32;
-            let gentle_ripple = 0.86 + 0.14 * open_phi;
-            let air_gain = 0.0042
-                * vowel_air_gate
-                * self.smooth_air_flow.clamp(0.0, 1.25)
-                * gentle_ripple
-                * (0.72 + 0.65 * breath_c + 0.25 * twang)
-                * vowel_openness
-                * lip_rad_scale;
-            air_band * air_gain
-        } else {
-            let _ = self.hf_air_hpf.step(0.0, 3_400.0, sr);
-            let _ = self.hf_air_lpf.step(0.0);
-            0.0
-        };
+                let lip_rad_scale = (1.0 - 0.14 * lip_bias).clamp(0.82, 1.18);
+                let air_white = rng.next_bipolar() * sr_noise_scale;
+                let air_low = self.hf_air_hpf.step(air_white, 3_400.0, sr);
+                let air_hp = air_white - air_low;
+                self.hf_air_lpf.configure(10_800.0, sr);
+                let air_band = self.hf_air_lpf.step(f64::from(air_hp)) as f32;
+                let flow_mod = 0.60 + 0.40 * asp_mod;
+                let air_gain = 0.0048
+                    * vowel_air_gate
+                    * self.smooth_air_flow.clamp(0.0, 1.25)
+                    * flow_mod
+                    * (0.72 + 0.65 * breath_c + 0.25 * twang)
+                    * vowel_openness
+                    * lip_rad_scale;
+                air_band * air_gain
+            } else {
+                let _ = self.hf_air_hpf.step(0.0, 3_400.0, sr);
+                let _ = self.hf_air_lpf.step(0.0);
+                0.0
+            };
 
         // 10b. Parallel pharyngo-nasal resonance branch (`N1/N2/N3`, Fujimura 1962 / Stevens 1998):
         //      drives nostril radiation directly from glottal flow so `/m, n, ŋ/` carry authentic
@@ -3401,16 +3483,16 @@ impl FormantTract {
         } else {
             self.nostril_lpf.step(0.0, 3_400.0, sr)
         };
-        let throat_in = casc_audio * (0.08 + 0.55 * vbar) + v_in * (0.055 * vbar) + wall_sig * 0.35;
-        let throat = self.throat_lpf.step(throat_in, lerp(280.0, 255.0, vbar), sr);
+        let throat_in = casc_audio * (0.10 + 0.50 * vbar) + v_in * (0.055 * vbar) + wall_sig * 0.35;
+        let throat = self.throat_lpf.step(throat_in, lerp(300.0, 255.0, vbar), sr);
         let chest = self
             .chest_lpf
-            .step(v_in * (0.042 * chest_amt), 180.0, sr);
+            .step(v_in * (0.044 * chest_amt), 200.0, sr);
 
-        // Apply 8-tap diffused vocal-booth reflections and 35 Hz DC blocker cleanly to lip path.
+        // Apply 8-tap diffused vocal-booth reflections and 68 Hz lip-radiation HPF cleanly to lip path.
         let lip = self.dc_block.step(
             self.booth.step(raw_lip, anatomy.room_mix, sr),
-            35.0,
+            68.0,
             sr,
         );
         let mono = (lip + nostril + throat + chest).clamp(-4.0, 4.0);
@@ -4028,7 +4110,7 @@ mod tests {
         let accent = ArticulatorySetting::neutral();
 
         // 1. BiquadAllpass must preserve exact unity magnitude (within 0.15 dB) across 200..8000 Hz
-        //    while smoothly dispersing harmonic phase.
+        //    while smoothly dispersing harmonic phase (and resets cleanly to zero state).
         let mut ap = BiquadAllpass::new();
         ap.configure(1_150.0, 0.68, sr as f32);
         let n = 4096_usize;
@@ -4037,6 +4119,8 @@ mod tests {
             let imp = if i == 0 { 1.0 } else { 0.0 };
             *slot = ap.step(imp);
         }
+        ap.reset();
+        assert!(ap.step(0.0).abs() < 1e-12);
         for &freq in &[200.0_f64, 600.0, 1_150.0, 2_550.0, 5_000.0, 8_000.0] {
             let mag = goertzel_mag(&ir, freq, sr);
             let db = 20.0 * mag.max(1e-9).log10();
@@ -5001,8 +5085,8 @@ mod tests {
             canon_burst_early.parallel_gains[5]
         );
 
-        // 2. Allophone::Lenited voiced fricatives (/v, ð/).
-        for ph in [Phoneme::V, Phoneme::Dh] {
+        // 2. Allophone::Lenited voiced fricatives (/v/ -> 62%, soft interdental /ð/ -> 50%).
+        for (ph, expected_ratio) in [(Phoneme::V, 0.62_f32), (Phoneme::Dh, 0.50_f32)] {
             let canon_ev = make_test_event(ph, ArticulationPhase::Normal, Allophone::Default, (0.0, 0.080), 0.0, neutral);
             let lenited_ev = make_test_event(ph, ArticulationPhase::Normal, Allophone::Lenited, (0.0, 0.080), 0.0, neutral);
             let canon_fric =
@@ -5011,8 +5095,8 @@ mod tests {
                 FormantTrack::from_scheduled(&[lenited_ev]).evaluate(0, 0.040, &lenited_ev, None);
             assert!(
                 (lenited_fric.av - 0.68).abs() < 0.01
-                    && (lenited_fric.af / canon_fric.af - 0.62).abs() < 0.02,
-                "lenited {ph:?} must raise av to 0.68 and soften af to 62%: av={:.3}, af_ratio={:.3}",
+                    && (lenited_fric.af / canon_fric.af - expected_ratio).abs() < 0.02,
+                "lenited {ph:?} must raise av to 0.68 and soften af to {expected_ratio:.2}: av={:.3}, af_ratio={:.3}",
                 lenited_fric.av,
                 lenited_fric.af / canon_fric.af
             );
@@ -5179,9 +5263,38 @@ mod tests {
             }
         }
 
-        // 2. Running-speech `step_hires` with LivingMucosa widens voiced `B1..B4` smoothly
-        //    compared to dry `resolve_formants_10` and softens F1 peak ringing, while strong
-        //    epilaryngeal twang tapers the extra mucosal damping for crisp projection.
+        // 2. Running-speech `step_hires` with LivingMucosa widens closed-vowel `/u/` `B1..B4`
+        //    by the baseline `[+14, +10, +42, +62] Hz`, adds physical open-mouth lip-radiation
+        //    damping onto open `/a/` (`B1 ≈ 138 Hz` instead of `88 Hz`, plus mild back-open `B2`),
+        //    and tapers the extra mucosal damping under strong epilaryngeal twang.
+        let oo = FormantFrame::canonical_for_phoneme(Phoneme::Oo, false);
+        let (_, dry_oo_b, _) = FormantTract::resolve_formants_10(&oo, &relaxed, &bio, &accent, sr);
+        let mut tr_oo_rel = FormantTract::new();
+        let mut tr_oo_twang = FormantTract::new();
+        let mut rng_oo_a = Rng::new(101);
+        let mut rng_oo_b = Rng::new(101);
+        let coupling = IntraCycleCoupling::default();
+        for i in 0..256 {
+            let exc = (TAU * 300.0 * (i as f32) / sr).sin() * 0.5;
+            let _ = tr_oo_rel.step_hires(&oo, exc, 0.0, coupling, &relaxed, &bio, &accent, sr, &mut rng_oo_a);
+            let _ = tr_oo_twang.step_hires(&oo, exc, 0.0, coupling, &projected, &bio, &accent, sr, &mut rng_oo_b);
+        }
+        for (k, delta) in [14.0_f32, 10.0, 42.0, 62.0].into_iter().enumerate() {
+            let got_bw = tr_oo_rel.r_casc[k].cached_bw;
+            let twang_bw = tr_oo_twang.r_casc[k].cached_bw;
+            assert!(
+                (got_bw - (dry_oo_b[k] + delta)).abs() < 1.5,
+                "living-mucosa closed /u/ B{} should widen by +{delta} Hz: got {got_bw:.1} vs dry {:.1}",
+                k + 1,
+                dry_oo_b[k]
+            );
+            assert!(
+                twang_bw < got_bw - 2.5,
+                "strong twang should taper living-mucosa B{} damping for projection: twang={twang_bw:.1}, relaxed={got_bw:.1}",
+                k + 1
+            );
+        }
+
         let ah = FormantFrame::canonical_for_phoneme(Phoneme::Ah, false);
         let (_, dry_b, _) = FormantTract::resolve_formants_10(&ah, &relaxed, &bio, &accent, sr);
 
@@ -5195,7 +5308,6 @@ mod tests {
         let mut rng_c = Rng::new(101);
         let mut e_voiced_norm = 0.0_f64;
         let mut e_low_av_norm = 0.0_f64;
-        let coupling = IntraCycleCoupling::default();
 
         for i in 0..1024 {
             let exc = (TAU * 730.0 * (i as f32) / sr).sin() * 0.5;
@@ -5211,18 +5323,21 @@ mod tests {
             }
         }
 
-        for (k, delta) in [14.0_f32, 10.0, 42.0, 62.0].into_iter().enumerate() {
+        let open_f1_norm = ((ah.f[0] - 440.0) / 300.0).clamp(0.0, 1.25);
+        let exp_b1_delta = 14.0 + 38.0 * open_f1_norm;
+        let exp_b2_delta = 10.0 + 14.0 * open_f1_norm.min(1.0);
+        for (k, delta) in [exp_b1_delta, exp_b2_delta, 42.0_f32, 62.0].into_iter().enumerate() {
             let got_bw = tr_relaxed.r_casc[k].cached_bw;
             let twang_bw = tr_twang.r_casc[k].cached_bw;
             assert!(
-                (got_bw - (dry_b[k] + delta)).abs() < 1.5,
-                "living-mucosa B{} should widen by +{delta} Hz in running speech: got {got_bw:.1} vs dry {:.1}",
+                (got_bw - (dry_b[k] + delta)).abs() < 2.0,
+                "living-mucosa open /a/ B{} should widen by +{delta:.1} Hz: got {got_bw:.1} vs dry {:.1}",
                 k + 1,
                 dry_b[k]
             );
             assert!(
                 twang_bw < got_bw - 2.5,
-                "strong twang should taper living-mucosa B{} damping for projection: twang={twang_bw:.1}, relaxed={got_bw:.1}",
+                "strong twang should taper open-vowel living-mucosa B{} damping: twang={twang_bw:.1}, relaxed={got_bw:.1}",
                 k + 1
             );
         }
@@ -5236,8 +5351,13 @@ mod tests {
     fn dry_crisp_stop_click_and_delicate_studio_fricatives_stay_balanced() {
         let labiodental_f = FormantFrame::canonical_for_phoneme(Phoneme::F, false);
         let dental_th = FormantFrame::canonical_for_phoneme(Phoneme::Th, false);
+        let voiced_interdental = FormantFrame::canonical_for_phoneme(Phoneme::Dh, false);
         let voiced_zh = FormantFrame::canonical_for_phoneme(Phoneme::Zh, false);
-        assert!((labiodental_f.af - 0.34).abs() < 1e-4 && (dental_th.af - 0.31).abs() < 1e-4);
+        assert!(
+            (labiodental_f.af - 0.34).abs() < 1e-4
+                && (dental_th.af - 0.28).abs() < 1e-4
+                && (voiced_interdental.af - 0.16).abs() < 1e-4
+        );
         assert!((voiced_zh.af - 0.27).abs() < 1e-4 && (voiced_zh.av - 0.56).abs() < 1e-4);
 
         let neutral = crate::prosody::EventDirectorMod::neutral();
@@ -5254,6 +5374,414 @@ mod tests {
             "dry 2.2 ms stop click must clearly dominate crisp exp(-2.2u) decay: click={:.3}, decay={:.3}",
             peak_click.af,
             late_decay.af
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn dynamic_upper_formants_and_mucosa_micro_motion_preserve_impulse_formants() {
+        let mut male = SpeakerProfile::neutral_male().anatomy;
+        male.room_mix = 0.0;
+        let bio = BiometricState::healthy();
+        let accent = ArticulatorySetting::neutral();
+        let sr = 48_000.0_f32;
+
+        // 1. Dynamic 3D F4, F5, F6 co-movement shifts upper poles up on front /i/, down on
+        //    rounded back /u/, and lower still on rhotic /r/, while resolve_formants_10 stays dry.
+        let probe_upper = |phoneme: Phoneme| -> ([f32; 3], [f32; 3]) {
+            let frame = FormantFrame::canonical_for_phoneme(phoneme, false);
+            let (dry_f, _, _) =
+                FormantTract::resolve_formants_10(&frame, &male, &bio, &accent, sr);
+            let mut tract = FormantTract::new();
+            let mut rng = Rng::new(73);
+            for _ in 0..16 {
+                let _ = tract.step_hires(
+                    &frame,
+                    0.0,
+                    0.0,
+                    IntraCycleCoupling::default(),
+                    &male,
+                    &bio,
+                    &accent,
+                    sr,
+                    &mut rng,
+                );
+            }
+            (
+                [dry_f[3], dry_f[4], dry_f[5]],
+                [
+                    tract.r_casc[3].cached_f,
+                    tract.r_casc[4].cached_f,
+                    tract.r_casc[5].cached_f,
+                ],
+            )
+        };
+
+        let (dry_ee, dyn_ee) = probe_upper(Phoneme::Ee);
+        let (dry_oo, dyn_oo) = probe_upper(Phoneme::Oo);
+        let (dry_r, dyn_r) = probe_upper(Phoneme::R);
+
+        assert!(
+            dyn_ee[0] > dry_ee[0] + 50.0
+                && dyn_ee[1] > dry_ee[1] + 100.0
+                && dyn_ee[2] > dry_ee[2] + 80.0,
+            "/i/ must dynamically lift F4..F6 above static poles: dyn={dyn_ee:?}, dry={dry_ee:?}"
+        );
+        assert!(
+            dyn_oo[0] < dry_oo[0] - 100.0
+                && dyn_oo[1] < dry_oo[1] - 80.0
+                && dyn_oo[2] < dry_oo[2] - 60.0,
+            "rounded /u/ must dynamically lower F4..F6 below static poles: dyn={dyn_oo:?}, dry={dry_oo:?}"
+        );
+        assert!(
+            dyn_r[0] < dry_r[0] - 150.0 && dyn_r[1] < dry_r[1] - 120.0,
+            "rhotic /r/ must dynamically lower F4 & F5: dyn={dyn_r:?}, dry={dry_r:?}"
+        );
+        assert!(
+            dyn_ee[0] > dyn_oo[0] + 450.0 && dyn_r[0] < dyn_oo[0] - 150.0,
+            "dynamic F4 ordering must satisfy /i/ > /u/ > /r/: ee={:.1}, oo={:.1}, r={:.1}",
+            dyn_ee[0],
+            dyn_oo[0],
+            dyn_r[0]
+        );
+
+        // 2. Subtle living-mucosa biomechanical micro-motion gently animates F1..F3 (< ±1.1%)
+        //    over 300 ms and resets deterministically.
+        let ah = FormantFrame::canonical_for_phoneme(Phoneme::Ah, false);
+        let (dry_ah, _, _) = FormantTract::resolve_formants_10(&ah, &male, &bio, &accent, sr);
+        let mut tract = FormantTract::new();
+        let mut rng = Rng::new(19);
+        let mut min_f = [f32::INFINITY; 3];
+        let mut max_f = [0.0_f32; 3];
+        for _ in 0..14_400 {
+            let _ = tract.step_hires(
+                &ah,
+                0.0,
+                0.0,
+                IntraCycleCoupling::default(),
+                &male,
+                &bio,
+                &accent,
+                sr,
+                &mut rng,
+            );
+            for k in 0..3 {
+                let fk = tract.r_casc[k].cached_f;
+                min_f[k] = min_f[k].min(fk);
+                max_f[k] = max_f[k].max(fk);
+            }
+        }
+        for k in 0..3 {
+            let span_pct = (max_f[k] - min_f[k]) / dry_ah[k];
+            let max_dev_pct = (max_f[k] - dry_ah[k])
+                .abs()
+                .max((min_f[k] - dry_ah[k]).abs())
+                / dry_ah[k];
+            assert!(
+                span_pct > 0.005 && max_dev_pct < 0.011,
+                "living-mucosa micro-motion on F{} must stay subtle (0.5%..1.1%): span={:.3}%, max_dev={:.3}%",
+                k + 1,
+                span_pct * 100.0,
+                max_dev_pct * 100.0
+            );
+        }
+        tract.reset();
+        assert_eq!(tract.mucosa_phase_a.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(tract.mucosa_phase_b.to_bits(), 0.0_f32.to_bits());
+
+        // 3. Dry anechoic step_impulse remains 100% invariant on canonical Peterson-Barney vowels.
+        for (phoneme, target) in [
+            (Phoneme::Ee, [270.0_f32, 2_290.0, 3_010.0]),
+            (Phoneme::Ah, [730.0, 1_090.0, 2_440.0]),
+            (Phoneme::Oo, [300.0, 870.0, 2_240.0]),
+        ] {
+            let got = measure_ir_formants(phoneme, false, &male);
+            for k in 0..3 {
+                assert!(
+                    (got[k] - target[k]).abs() <= 50.0,
+                    "dry impulse {phoneme:?} F{} drifted: got {:.1} vs {:.1} Hz",
+                    k + 1,
+                    got[k],
+                    target[k]
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn voiced_oral_air_sheen_lifts_high_band_while_attenuating_above_12khz_and_silencing_pauses() {
+        let mut male = SpeakerProfile::neutral_male().anatomy;
+        male.room_mix = 0.0;
+        let bio = BiometricState::healthy();
+        let accent = ArticulatorySetting::neutral();
+        let ah = FormantFrame::canonical_for_phoneme(Phoneme::Ah, false);
+
+        // 1. At 96 kHz (isolated voiced airflow sheen), verify > 12 kHz ultrasonic roll-off vs 5–10 kHz.
+        let sr_96k = 96_000.0_f64;
+        let n_96 = 16_384_usize;
+        let mut tr_96 = FormantTract::new();
+        let mut rng_96 = Rng::new(404);
+        let air_coupling = IntraCycleCoupling {
+            open_phase_norm: 0.65,
+            aspiration_mod: 1.0,
+            breathiness: 0.10,
+        };
+        for _ in 0..4_800 {
+            let _ = tr_96.step_hires(
+                &ah,
+                0.0,
+                220.0,
+                air_coupling,
+                &male,
+                &bio,
+                &accent,
+                sr_96k as f32,
+                &mut rng_96,
+            );
+        }
+        let mut air_buf = vec![0.0_f64; n_96];
+        let denom_96 = (n_96 - 1) as f64;
+        for (i, slot) in air_buf.iter_mut().enumerate() {
+            let rad = tr_96.step_hires(
+                &ah,
+                0.0,
+                220.0,
+                air_coupling,
+                &male,
+                &bio,
+                &accent,
+                sr_96k as f32,
+                &mut rng_96,
+            );
+            let win = 0.5 - 0.5 * (std::f64::consts::TAU * (i as f64) / denom_96).cos();
+            *slot = f64::from(rad.lip) * win;
+        }
+        let mean_pow = |buf: &[f64], freqs: &[f64], sr_hz: f64| -> f64 {
+            let total: f64 = freqs
+                .iter()
+                .map(|&freq| {
+                    let m = goertzel_mag(buf, freq, sr_hz);
+                    m * m
+                })
+                .sum();
+            total / (freqs.len() as f64)
+        };
+        let band_5_10k = mean_pow(&air_buf, &[5_500.0, 6_500.0, 7_500.0, 8_500.0, 9_500.0], sr_96k);
+        let band_ultra = mean_pow(
+            &air_buf,
+            &[13_000.0, 16_000.0, 20_000.0, 25_000.0, 30_000.0, 36_000.0, 42_000.0],
+            sr_96k,
+        );
+        let ultra_db = 10.0 * (band_ultra / band_5_10k.max(1e-24)).log10();
+        assert!(
+            band_5_10k > 1e-6 && ultra_db < -6.5,
+            "voiced oral air sheen must carry 5–10 kHz air while rolling off >12 kHz at 96 kHz: 5-10k={band_5_10k:.3e}, ultra={ultra_db:+.2} dB"
+        );
+
+        // 2. At 48 kHz on realistic modal voiced /a/, active oral air elevates 5–10 kHz cleanly
+        //    and places 8–16 kHz voiced air squarely in realistic human studio range (-52..-32 dB).
+        let sr_48k = 48_000.0_f64;
+        let render_voiced = |flow: f32, open_phi: f32| -> (Vec<f32>, f64) {
+            let mut tr = FormantTract::new();
+            let mut rng = Rng::new(808);
+            let warmup = 2_400_usize;
+            let count = 9_600_usize;
+            let mut out = Vec::with_capacity(count);
+            let mut win_buf = Vec::with_capacity(count);
+            let denom = (count - 1) as f64;
+            for i in 0..(warmup + count) {
+                let t = (i as f32) / (sr_48k as f32);
+                let exc = 0.85 * (TAU * 120.0 * t).sin()
+                    + 0.45 * (TAU * 240.0 * t).sin()
+                    + 0.25 * (TAU * 360.0 * t).sin();
+                let rad = tr.step_hires(
+                    &ah,
+                    exc,
+                    flow,
+                    IntraCycleCoupling {
+                        open_phase_norm: open_phi,
+                        aspiration_mod: 1.0,
+                        breathiness: 0.10,
+                    },
+                    &male,
+                    &bio,
+                    &accent,
+                    sr_48k as f32,
+                    &mut rng,
+                );
+                if i >= warmup {
+                    let idx = i - warmup;
+                    let win = 0.5 - 0.5 * (std::f64::consts::TAU * (idx as f64) / denom).cos();
+                    out.push(rad.mono);
+                    win_buf.push(f64::from(rad.mono) * win);
+                }
+            }
+            let p5_10 = mean_pow(&win_buf, &[5_500.0, 6_500.0, 7_500.0, 8_500.0, 9_500.0], sr_48k);
+            (out, p5_10)
+        };
+        let (dry_voiced, dry_5_10) = render_voiced(0.0, 0.0);
+        let (airy_voiced, airy_5_10) = render_voiced(200.0, 0.50);
+        let lift_5_10_db = 10.0 * (airy_5_10 / dry_5_10.max(1e-24)).log10();
+        let forensics = crate::benchmark::analyze_audio_forensics(&airy_voiced, sr_48k as f32, "air");
+        assert!(
+            dry_voiced.len() == airy_voiced.len() && lift_5_10_db > 20.0,
+            "active voiced airflow must elevate 5–10 kHz oral air cleanly: lift={lift_5_10_db:+.1} dB"
+        );
+        assert!(
+            (-52.0..=-32.0).contains(&forensics.voiced_air_8k_db),
+            "modal voiced 8–16 kHz air must sit in realistic human studio range (-52..-32 dB), got {:+.2} dB",
+            forensics.voiced_air_8k_db
+        );
+
+        // 3. Silence emits exact 0.0 even when non-zero glottal flow metadata is supplied.
+        let sil = FormantFrame::canonical_for_phoneme(Phoneme::Silence, false);
+        let mut tr_sil = FormantTract::new();
+        let mut rng_sil = Rng::new(99);
+        for _ in 0..512 {
+            let rad = tr_sil.step_hires(
+                &sil,
+                0.0,
+                220.0,
+                air_coupling,
+                &male,
+                &bio,
+                &accent,
+                sr_48k as f32,
+                &mut rng_sil,
+            );
+            assert_eq!(
+                rad.mono.to_bits(),
+                0.0_f32.to_bits(),
+                "silence must emit exact 0.0 with zero oral air bleed, got {}",
+                rad.mono
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn open_vowel_power_conservation_and_consonant_clarity_behave_physically() {
+        let mut male = SpeakerProfile::neutral_male().anatomy;
+        male.room_mix = 0.0;
+        let bio = BiometricState::healthy();
+        let accent = ArticulatorySetting::neutral();
+        let sr = 48_000.0_f64;
+
+        // 1. Open vowels (/a/, /aw/) stay within a realistic human loudness spread (~0..+5.5 dB)
+        //    above close vowels (/i/, /u/) instead of exploding by +10..+12 dB in 0.5–1.2 kHz.
+        let measure_vowel_rms = |phoneme: Phoneme| -> f64 {
+            let frame = FormantFrame::canonical_for_phoneme(phoneme, false);
+            let mut total_sq = 0.0_f64;
+            let mut total_n = 0_usize;
+            for &f0 in &[113.0_f32, 137.0_f32] {
+                let mut tr = FormantTract::new();
+                let mut rng = Rng::new(2026);
+                let warmup = 2_400_usize;
+                let count = 7_200_usize;
+                let mut phase = 0.0_f32;
+                for i in 0..(warmup + count) {
+                    // Realistic modal Fant LF glottal flow-derivative spectrum (+6 dB/oct to ~210 Hz,
+                    // -6 dB/oct above ~250 Hz across 20 harmonics).
+                    let mut exc = 0.0_f32;
+                    for h in 1..=20_u32 {
+                        let fh = (h as f32) * f0;
+                        let amp = (fh / 220.0) / (1.0 + (fh / 220.0).powi(2));
+                        exc += (TAU * (h as f32) * phase).sin() * amp;
+                    }
+                    phase = (phase + f0 / (sr as f32)).fract();
+                    let rad = tr.step_hires(
+                        &frame,
+                        exc,
+                        180.0,
+                        IntraCycleCoupling {
+                            open_phase_norm: if phase < 0.55 { 0.65 } else { 0.0 },
+                            aspiration_mod: 1.0,
+                            breathiness: 0.08,
+                        },
+                        &male,
+                        &bio,
+                        &accent,
+                        sr as f32,
+                        &mut rng,
+                    );
+                    if i >= warmup {
+                        total_sq += f64::from(rad.mono) * f64::from(rad.mono);
+                        total_n += 1;
+                    }
+                }
+            }
+            (total_sq / (total_n as f64)).sqrt()
+        };
+
+        let rms_ee = measure_vowel_rms(Phoneme::Ee);
+        let rms_oo = measure_vowel_rms(Phoneme::Oo);
+        let rms_ah = measure_vowel_rms(Phoneme::Ah);
+        let rms_open_o = measure_vowel_rms(Phoneme::Aw);
+        let ah_vs_oo_db = 20.0 * (rms_ah / rms_oo.max(1e-12)).log10();
+        let aw_vs_ee_db = 20.0 * (rms_open_o / rms_ee.max(1e-12)).log10();
+        assert!(
+            (-2.0..=5.5).contains(&ah_vs_oo_db) && (-2.0..=5.5).contains(&aw_vs_ee_db),
+            "Webster-horn power conservation must tame open-vowel cascade explosion (-2..+5.5 dB): ah/oo={ah_vs_oo_db:+.2} dB, aw/ee={aw_vs_ee_db:+.2} dB"
+        );
+
+        // 2. Broadened /s/ retains >4.5 kHz centroid while enriching 3.55–4.65 kHz body;
+        //    interdental /th/ is softer and lower-centroid broadband (no sibilant whistle);
+        //    /h/ carries audible 1.2–4.8 kHz glottal breath clarity.
+        let measure_noise_spectrum = |phoneme: Phoneme| -> (f64, f64, f64) {
+            let mut frame = FormantFrame::canonical_for_phoneme(phoneme, false);
+            frame.av = 0.0;
+            let mut tr = FormantTract::new();
+            let mut rng = Rng::new(77);
+            let warmup = 2_400_usize;
+            let len = 8_192_usize;
+            for _ in 0..warmup {
+                let _ = tr.step(&frame, 0.0, 0.0, &male, &bio, &accent, sr as f32, &mut rng);
+            }
+            let mut buf = vec![0.0_f64; len];
+            let mut sq = 0.0_f64;
+            for (i, slot) in buf.iter_mut().enumerate() {
+                let r = tr.step(&frame, 0.0, 0.0, &male, &bio, &accent, sr as f32, &mut rng);
+                let v = f64::from(r.lip);
+                sq += v * v;
+                let win = 0.5 - 0.5 * (std::f64::consts::TAU * (i as f64) / ((len - 1) as f64)).cos();
+                *slot = v * win;
+            }
+            let mut wsum = 0.0_f64;
+            let mut psum = 0.0_f64;
+            let mut mid_p = 0.0_f64;
+            let mut freq = 1_000.0_f64;
+            while freq <= 8_000.0 {
+                let m = goertzel_mag(&buf, freq, sr);
+                let p = m * m;
+                wsum += freq * p;
+                psum += p;
+                if (1_200.0..=4_500.0).contains(&freq) {
+                    mid_p += p;
+                }
+                freq += 250.0;
+            }
+            (
+                (sq / (len as f64)).sqrt(),
+                wsum / psum.max(1e-24),
+                mid_p / psum.max(1e-24),
+            )
+        };
+
+        let (s_rms, s_cent, _) = measure_noise_spectrum(Phoneme::S);
+        let (th_rms, th_cent, th_mid_frac) = measure_noise_spectrum(Phoneme::Th);
+        let (h_rms, _, h_mid_frac) = measure_noise_spectrum(Phoneme::H);
+        assert!(
+            s_cent > 4_500.0 && s_rms > 0.02,
+            "broadened /s/ must keep crisp >4.5 kHz centroid: cent={s_cent:.0} Hz, rms={s_rms:.4}"
+        );
+        assert!(
+            th_cent < s_cent - 700.0 && th_rms < s_rms * 0.65 && th_mid_frac > 0.55,
+            "interdental /th/ must be soft diffuse broadband (not sibilant): cent={th_cent:.0} Hz vs /s/ {s_cent:.0} Hz, rms={th_rms:.4} vs {s_rms:.4}, mid_frac={th_mid_frac:.2}"
+        );
+        assert!(
+            h_rms > 0.015 && h_mid_frac > 0.55,
+            "glottal /h/ must carry audible broadband 1.2–4.5 kHz breath air: rms={h_rms:.4}, mid_frac={h_mid_frac:.2}"
         );
     }
 }
