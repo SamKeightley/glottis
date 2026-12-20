@@ -113,6 +113,72 @@ pub enum Allophone {
     AffricateFric,
     /// Glottally reinforced / pre-glottalized coda stop (`[ʔt̚]` before syllabic nasals or casual pauses).
     Glottalized,
+    /// Softened intervocalic voiced obstruent (`/b, d, g, v, ð/`) with reduced constriction
+    /// and gentle voicing continuity.
+    Lenited,
+    /// Syllabic coda sonorant (`/n̩, l̩, r̩/` as in *"button"*, *"little"*, *"settles"*, *"water"*)
+    /// with sustained resonant nucleus duration.
+    Syllabic,
+}
+
+/// Native English diphthong trajectory class for single-nucleus gliding formant synthesis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiphthongKind {
+    /// Pure monophthong (no diphthong offglide).
+    #[default]
+    None,
+    /// `/aɪ/` as in *"time"*, *"price"*, *"my"*.
+    Ai,
+    /// `/eɪ/` as in *"say"*, *"face"*, *"day"*.
+    Ei,
+    /// `/oʊ/` as in *"go"*, *"home"*, *"no"*.
+    Ou,
+    /// `/aʊ/` as in *"now"*, *"mouth"*, *"sound"*.
+    Au,
+    /// `/ɔɪ/` as in *"voice"*, *"choice"*, *"boy"*.
+    Oi,
+}
+
+impl DiphthongKind {
+    /// Returns `true` when this vowel carries a native diphthong offglide trajectory.
+    #[must_use]
+    pub const fn is_diphthong(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Returns the canonical offglide target formants `[F1, F2, F3, F4]` in Hz for this
+    /// diphthong class (neutral central schwa formants for [`DiphthongKind::None`]).
+    #[must_use]
+    pub const fn offglide_formants(self) -> [f32; 4] {
+        match self {
+            Self::None => [500.0, 1500.0, 2500.0, 3500.0],
+            Self::Ai => [360.0, 2120.0, 2780.0, 3550.0],
+            Self::Ei => [340.0, 2180.0, 2820.0, 3550.0],
+            Self::Ou => [380.0, 820.0, 2280.0, 3300.0],
+            Self::Au => [390.0, 860.0, 2280.0, 3300.0],
+            Self::Oi => [360.0, 2100.0, 2760.0, 3520.0],
+        }
+    }
+}
+
+/// Discourse-level intonational melody contour tag for expressive pitch and phrasing control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiscourseMelody {
+    /// Standard unmarked clause melody.
+    #[default]
+    Normal,
+    /// Non-final item in a spoken list (`"A, B, ..."`), receiving a continuation pitch lift.
+    ListItem,
+    /// Final item in a spoken list (`"... and C"`), receiving decisive nuclear closure.
+    ListFinal,
+    /// Parenthetical aside or age appositive (`", eighteen,"`, `"( ... )"`), dropped in pitch and effort.
+    Parenthetical,
+    /// Clause-final conversational tag question (`", right?"`, `", isn't it?"`) with rising cue.
+    TagQuestion,
+    /// Opening vocative or greeting (`"Hello dear,"`, `"Good morning."`) with warm friendly lift.
+    Vocative,
+    /// Contrastive focal target elevated after a discourse pivot (`"but"`, `"however"`).
+    ContrastTarget,
 }
 
 /// Spoken vs. non-speech physical vocalization mode for an event.
@@ -208,6 +274,15 @@ pub struct EventDirectorMod {
     pub nasality: f32,
     /// Narrow/contrastive focus prominence boost (`0.0..=1.0`) triggering `L+H*` accent & post-focal compression.
     pub focus_boost: f32,
+    /// Native single-nucleus diphthong offglide trajectory class (`DiphthongKind::None` for monophthongs).
+    pub diphthong: DiphthongKind,
+    /// Discourse-level intonational melody tag (`DiscourseMelody::Normal` by default).
+    pub discourse_melody: DiscourseMelody,
+    /// Unified linguistic prominence (`0.0..=1.5`, default `0.75`) driving pitch, lung pressure,
+    /// spectral clarity, and duration cohesively.
+    pub prominence: f32,
+    /// Marks a coda sonorant (`/n̩, l̩, r̩/`) as a syllabic nucleus (`Allophone::Syllabic`).
+    pub is_syllabic: bool,
 }
 
 /// Parses a regional or character accent name into its numeric [`EventDirectorMod::accent_code`].
@@ -278,6 +353,10 @@ impl EventDirectorMod {
             register_tension: 0.0,
             nasality: 0.0,
             focus_boost: 0.0,
+            diphthong: DiphthongKind::None,
+            discourse_melody: DiscourseMelody::Normal,
+            prominence: 0.75,
+            is_syllabic: false,
         }
     }
 
@@ -318,12 +397,17 @@ impl EventDirectorMod {
             register_tension: self.register_tension.clamp(-1.0, 1.0),
             nasality: self.nasality.clamp(-0.5, 0.5),
             focus_boost: self.focus_boost.clamp(0.0, 1.0),
+            diphthong: self.diphthong,
+            discourse_melody: self.discourse_melody,
+            prominence: self.prominence.clamp(0.0, 1.5),
+            is_syllabic: self.is_syllabic,
         }
     }
 
     /// Merges any non-neutral overrides from `other` into `self`.
     ///
     /// Fields in `other` equal to [`EventDirectorMod::neutral`] leave `self` unchanged.
+    #[allow(clippy::too_many_lines)]
     pub fn merge_from(&mut self, other: &Self) {
         let neutral = Self::neutral();
         if (other.twang - neutral.twang).abs() > 1e-6 {
@@ -421,6 +505,16 @@ impl EventDirectorMod {
         if (other.focus_boost - neutral.focus_boost).abs() > 1e-6 {
             self.focus_boost = other.focus_boost;
         }
+        if other.diphthong != neutral.diphthong {
+            self.diphthong = other.diphthong;
+        }
+        if other.discourse_melody != neutral.discourse_melody {
+            self.discourse_melody = other.discourse_melody;
+        }
+        if (other.prominence - neutral.prominence).abs() > 1e-6 {
+            self.prominence = other.prominence;
+        }
+        self.is_syllabic |= other.is_syllabic;
     }
 
     /// Looks up canonical director physics modifiers for a named emotion preset
@@ -583,6 +677,22 @@ impl EventDirectorMod {
             register_tension: mix(self.register_tension, other.register_tension),
             nasality: mix(self.nasality, other.nasality),
             focus_boost: mix(self.focus_boost, other.focus_boost),
+            diphthong: if t < 0.5 {
+                self.diphthong
+            } else {
+                other.diphthong
+            },
+            discourse_melody: if t < 0.5 {
+                self.discourse_melody
+            } else {
+                other.discourse_melody
+            },
+            prominence: mix(self.prominence, other.prominence),
+            is_syllabic: if t < 0.5 {
+                self.is_syllabic
+            } else {
+                other.is_syllabic
+            },
         }
     }
 }
@@ -1417,6 +1527,77 @@ fn is_flapped_alveolar(events: &[PhonemeEvent], idx: usize) -> bool {
     next_is_unstressed && prev_prominent
 }
 
+fn is_lenited_voiced_obstruent(events: &[PhonemeEvent], idx: usize) -> bool {
+    let ev = events[idx];
+    if ev.director.vocal_kind != VocalEventKind::Speech
+        || ev.duration_s.is_some()
+        || !matches!(
+            ev.phoneme,
+            Phoneme::B | Phoneme::D | Phoneme::G | Phoneme::V | Phoneme::Dh
+        )
+        || idx == 0
+        || idx + 1 >= events.len()
+    {
+        return false;
+    }
+    let prev = events[idx - 1];
+    let next = events[idx + 1];
+    if prev.director.vocal_kind != VocalEventKind::Speech
+        || next.director.vocal_kind != VocalEventKind::Speech
+        || !prev.phoneme.is_vowel()
+        || !next.phoneme.is_vowel()
+    {
+        return false;
+    }
+    let next_stress = next.stress.clamp(0.0, 1.0);
+    let weak_onset = !ev.director.word_initial
+        || ev.director.is_function_word
+        || next_stress < 0.35;
+    next_stress < 0.45 && weak_onset
+}
+
+fn is_syllabic_sonorant(events: &[PhonemeEvent], idx: usize) -> bool {
+    let ev = events[idx];
+    if ev.director.vocal_kind != VocalEventKind::Speech
+        || !matches!(ev.phoneme, Phoneme::N | Phoneme::L | Phoneme::R | Phoneme::M)
+    {
+        return false;
+    }
+    if ev.director.is_syllabic {
+        return true;
+    }
+    if ev.duration_s.is_some()
+        || ev.director.word_initial
+        || !matches!(ev.phoneme, Phoneme::N | Phoneme::L)
+        || idx == 0
+    {
+        return false;
+    }
+    let prev = events[idx - 1];
+    let prev_obstruent = prev.director.vocal_kind == VocalEventKind::Speech
+        && matches!(
+            prev.phoneme,
+            Phoneme::P
+                | Phoneme::B
+                | Phoneme::T
+                | Phoneme::D
+                | Phoneme::K
+                | Phoneme::G
+                | Phoneme::F
+                | Phoneme::V
+                | Phoneme::S
+                | Phoneme::Z
+                | Phoneme::Sh
+                | Phoneme::Zh
+        );
+    let next_same_word_vowel = events.get(idx + 1).is_some_and(|n| {
+        n.director.vocal_kind == VocalEventKind::Speech
+            && !n.director.word_initial
+            && n.phoneme.is_vowel()
+    });
+    prev_obstruent && !next_same_word_vowel
+}
+
 fn is_phrase_break(event: &PhonemeEvent) -> bool {
     event.clause_kind.is_some()
         || event.phoneme == Phoneme::Breath
@@ -1504,6 +1685,7 @@ fn upcoming_onset_phrase_break(events: &[PhonemeEvent], cons_idx: usize) -> Phra
     if ev.duration_s.is_some()
         || ev.phoneme.is_vowel()
         || ev.phoneme.is_plosive()
+        || ev.director.is_syllabic
         || matches!(ev.phoneme, Phoneme::Silence | Phoneme::Breath)
         || ev.director.vocal_kind != VocalEventKind::Speech
     {
@@ -2115,6 +2297,37 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                 continue;
             }
 
+            // Rule 3b: Intervocalic weak voiced stop lenition (`/b, d, g/` -> brief 0.76× closure
+            // + softened 7 ms burst with smooth voicing continuity and no aspiration gap).
+            if plan == PlosivePlan::Normal && is_lenited_voiced_obstruent(&utterance.events, idx) {
+                let closure_dur = (0.048 * 0.76) / local_rate;
+                let burst_dur = 0.007 / local_rate;
+                for (phase, dur) in [
+                    (ArticulationPhase::Closure, closure_dur),
+                    (ArticulationPhase::Burst, burst_dur),
+                ] {
+                    out.push(ScheduledPhoneme {
+                        phoneme: ev.phoneme,
+                        phase,
+                        allophone: Allophone::Lenited,
+                        start_s: cursor,
+                        end_s: cursor + dur,
+                        stress,
+                        is_nuclear_accent: false,
+                        whisper: ev.whisper,
+                        nasal_anticipate: 0.0,
+                        gravel_boost: 0.0,
+                        clause_start_s,
+                        clause_end_s: cursor + dur,
+                        clause_kind: ClauseKind::Statement,
+                        director: ev.director,
+                    });
+                    cursor += dur;
+                }
+                last_speech_end_s = cursor;
+                continue;
+            }
+
             let voiceless = ev.phoneme.is_voiceless();
             let prev_ph = prev_ev.map(|p| p.phoneme);
             let preceded_by_s = prev_ph == Some(Phoneme::S);
@@ -2231,6 +2444,10 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
         });
         let allophone = if is_affricate_fric {
             Allophone::AffricateFric
+        } else if is_syllabic_sonorant(&utterance.events, idx) {
+            Allophone::Syllabic
+        } else if is_lenited_voiced_obstruent(&utterance.events, idx) {
+            Allophone::Lenited
         } else if ev.phoneme == Phoneme::L
             && !next_ev.is_some_and(|n| {
                 n.director.vocal_kind == VocalEventKind::Speech && n.phoneme.is_vowel()
@@ -2246,12 +2463,18 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             .duration_s
             .unwrap_or_else(|| ev.phoneme.intrinsic_duration_s());
 
-        let is_diphthong_nucleus = ev.duration_s.is_none()
+        let is_native_diphthong =
+            ev.duration_s.is_none() && ev.phoneme.is_vowel() && ev.director.diphthong.is_diphthong();
+        let is_diphthong_nucleus = !is_native_diphthong
+            && ev.duration_s.is_none()
             && ev.phoneme.is_vowel()
             && next_ev.is_some_and(|n| is_diphthong_pair(ev.phoneme, n.phoneme));
-        let is_diphthong_offglide = ev.duration_s.is_none()
+        let is_diphthong_offglide = !is_native_diphthong
+            && ev.duration_s.is_none()
             && ev.phoneme.is_vowel()
-            && prev_ev.is_some_and(|p| is_diphthong_pair(p.phoneme, ev.phoneme));
+            && prev_ev.is_some_and(|p| {
+                !p.director.diphthong.is_diphthong() && is_diphthong_pair(p.phoneme, ev.phoneme)
+            });
 
         // Keep diphthong offglides smoothly energized instead of dropping abruptly.
         let effective_stress = if is_diphthong_offglide {
@@ -2286,10 +2509,25 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             } else {
                 0.84 + 0.28 * stress
             };
-            let diphthong_scale = if is_diphthong_nucleus {
+            let diphthong_scale = if is_native_diphthong {
+                if effective_stress >= 0.45 {
+                    1.42
+                } else {
+                    1.22
+                }
+            } else if is_diphthong_nucleus {
                 0.80
             } else if is_diphthong_offglide {
                 0.60
+            } else {
+                1.0
+            };
+            let allophone_dur_scale = if ev.duration_s.is_none() {
+                match allophone {
+                    Allophone::Syllabic => 1.35,
+                    Allophone::Lenited => 0.76,
+                    _ => 1.0,
+                }
             } else {
                 1.0
             };
@@ -2324,9 +2562,11 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                 } else {
                     1.0
                 };
-            // Consonant-cluster compression (`0.84×`) on adjacent non-affricate consonants.
+            // Consonant-cluster compression (`0.84×`) on adjacent non-affricate consonants
+            // (excluding syllabic nuclei and lenited intervocalic obstruents).
             let cluster_scale = if ev.duration_s.is_none()
                 && !ev.phoneme.is_vowel()
+                && !matches!(allophone, Allophone::Syllabic | Allophone::Lenited)
                 && is_in_consonant_cluster(&utterance.events, &plosive_plans, idx)
             {
                 0.84
@@ -2368,6 +2608,7 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             let unscaled = base
                 * stress_scale
                 * diphthong_scale
+                * allophone_dur_scale
                 * coda_scale
                 * poly_scale
                 * cluster_scale
@@ -2418,7 +2659,12 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             } else {
                 rhythmic
             };
-            elastic / local_rate
+            let final_base = if ev.duration_s.is_none() && allophone == Allophone::Syllabic {
+                elastic.max(0.072)
+            } else {
+                elastic
+            };
+            final_base / local_rate
         };
 
         let nasal_anticipate = if ev.phoneme.is_vowel() {
@@ -2624,9 +2870,11 @@ pub fn evaluate_f0_hz(
 /// (`0.0..=1.0`).
 ///
 /// Models two coupled respiratory forces (Ladefoged 1967; Lieberman 1967; Strik & Boves 1995):
-/// 1. **Syllable-nucleus chest pulse**: primary stressed and nuclear vowels receive a smooth
-///    raised-sine `+12%` diaphragm push peaking across the vowel core, while unstressed vowels
-///    relax smoothly by `-14%` for effortless stress-timed gliding.
+/// 1. **Syllable-nucleus chest pulse**: primary stressed, nuclear, and linguistically prominent
+///    content vowels (`director.prominence`) receive a smooth raised-sine diaphragm push
+///    (`+12%` at neutral prominence, swelling to `+18%..+28%` on focused/contrastive peaks),
+///    while unstressed function words and [`DiscourseMelody::Parenthetical`] asides relax
+///    smoothly by `-14%..-22%` for effortless stress-timed gliding.
 /// 2. **Breath-group phrase-final taper**: gradual elastic recoil across the clause followed
 ///    by a smoothstep terminal subglottal pressure decay whose depth tracks [`ClauseKind`]
 ///    (deepest on declarative statements, well-supported on yes/no questions and continuations).
@@ -2649,26 +2897,44 @@ pub fn subglottal_pressure_arc_scale(
         1.0
     };
     let stress = active.stress.clamp(0.0, 1.0);
+    let salience = if active.director.prominence.is_finite() {
+        active.director.prominence.clamp(0.0, 1.5)
+    } else {
+        0.75
+    };
 
-    // 1. Syllable-nucleus respiratory swell (smooth raised-sine arch peaking at vowel core).
+    // 1. Syllable-nucleus respiratory swell coupled to linguistic prominence & discourse melody.
     let nucleus_arch = (std::f32::consts::PI * u_clamped).sin();
     let syllable_scale = if active.phoneme.is_vowel() {
-        if active.is_nuclear_accent || stress >= 0.75 {
+        if active.director.discourse_melody == DiscourseMelody::Parenthetical {
+            let drop = (0.16 + 0.08 * (0.75 - salience).clamp(0.0, 0.60)) * dyn_w;
+            (1.0 - drop.min(0.24)) * (0.96 + 0.04 * nucleus_arch)
+        } else if active.is_nuclear_accent || stress >= 0.75 || salience >= 1.05 {
             let prom_w = if active.is_nuclear_accent {
                 1.0
-            } else {
+            } else if stress >= 0.75 {
                 ((stress - 0.65) / 0.20).clamp(0.5, 1.0)
+            } else {
+                0.65
             };
             let focus_extra = 0.04 * active.director.focus_boost.clamp(0.0, 1.0);
-            let push = (0.12 * prom_w + focus_extra) * dyn_w;
+            let prom_extra = (salience - 0.75).max(0.0) * 0.24;
+            let push = (0.12 * prom_w + focus_extra + prom_extra) * dyn_w;
             1.0 + push * (0.30 + 0.70 * nucleus_arch)
         } else if stress < 0.45 {
             let unstr_w = ((0.55 - stress) / 0.25).clamp(0.0, 1.0);
-            let relax = 0.14 * unstr_w * dyn_w;
+            let prom_drop = (0.75 - salience).max(0.0) * 0.11;
+            let fn_drop = if active.director.is_function_word {
+                0.01
+            } else {
+                0.0
+            };
+            let relax = (0.14 * unstr_w + prom_drop + fn_drop).min(0.24) * dyn_w;
             (1.0 - relax) * (0.97 + 0.03 * nucleus_arch)
         } else {
             let blend = ((stress - 0.45) / 0.30).clamp(0.0, 1.0);
-            let mid_offset = (-0.056 + 0.116 * blend) * dyn_w;
+            let prom_shift = (salience - 0.75) * 0.18;
+            let mid_offset = (-0.056 + 0.116 * blend + prom_shift) * dyn_w;
             1.0 + mid_offset * (0.40 + 0.60 * nucleus_arch)
         }
     } else {
@@ -2687,7 +2953,7 @@ pub fn subglottal_pressure_arc_scale(
     };
     let phrase_scale = (1.0 - (recoil + final_drop * tail_smooth) * dyn_w).clamp(0.65, 1.05);
 
-    (syllable_scale * phrase_scale).clamp(0.55, 1.25)
+    (syllable_scale * phrase_scale).clamp(0.55, 1.32)
 }
 
 #[cfg(test)]
@@ -3723,5 +3989,221 @@ mod tests {
                 && (level_dramatic - 0.90).abs() < 1e-5,
             "scheduled breath intensity must carry breath_intake_level cleanly"
         );
+    }
+
+    #[test]
+    fn native_diphthong_scales_duration_for_stressed_and_unstressed_nuclei() {
+        let habits = SpeakerProfile::neutral_male().habits;
+
+        let assert_formants = |got: [f32; 4], expected: [f32; 4]| {
+            for (g, e) in got.into_iter().zip(expected) {
+                assert!((g - e).abs() < 1e-4, "expected {e}, got {g}");
+            }
+        };
+        assert!(!DiphthongKind::None.is_diphthong());
+        assert!(DiphthongKind::Ai.is_diphthong());
+        assert_formants(
+            DiphthongKind::Ai.offglide_formants(),
+            [360.0, 2120.0, 2780.0, 3550.0],
+        );
+        assert_formants(
+            DiphthongKind::Ei.offglide_formants(),
+            [340.0, 2180.0, 2820.0, 3550.0],
+        );
+        assert_formants(
+            DiphthongKind::Ou.offglide_formants(),
+            [380.0, 820.0, 2280.0, 3300.0],
+        );
+        assert_formants(
+            DiphthongKind::Au.offglide_formants(),
+            [390.0, 860.0, 2280.0, 3300.0],
+        );
+        assert_formants(
+            DiphthongKind::Oi.offglide_formants(),
+            [360.0, 2100.0, 2760.0, 3520.0],
+        );
+
+        let measure_first_ah = |stress: f32, diph: DiphthongKind| -> f32 {
+            let mut dir = EventDirectorMod::neutral();
+            dir.diphthong = diph;
+            let utt = Utterance {
+                events: vec![
+                    PhonemeEvent::new(Phoneme::M, 0.25),
+                    PhonemeEvent::new(Phoneme::Ah, stress).with_director(dir),
+                    PhonemeEvent::new(Phoneme::N, 0.25),
+                    PhonemeEvent::new(Phoneme::Ee, 0.85),
+                ],
+                is_question: false,
+            };
+            let sched = schedule_utterance(&utt, &habits);
+            let ah = sched.iter().find(|s| s.phoneme == Phoneme::Ah).expect("Ah");
+            ah.end_s - ah.start_s
+        };
+
+        let stressed_mono = measure_first_ah(0.85, DiphthongKind::None);
+        let stressed_diph = measure_first_ah(0.85, DiphthongKind::Ai);
+        assert!(
+            ((stressed_diph / stressed_mono) - 1.42).abs() < 0.02,
+            "stressed native diphthong should scale ~1.42x: mono={stressed_mono:.4}, diph={stressed_diph:.4}"
+        );
+
+        let unstr_mono = measure_first_ah(0.25, DiphthongKind::None);
+        let unstr_diph = measure_first_ah(0.25, DiphthongKind::Ou);
+        assert!(
+            ((unstr_diph / unstr_mono) - 1.22).abs() < 0.02,
+            "unstressed native diphthong should scale ~1.22x: mono={unstr_mono:.4}, diph={unstr_diph:.4}"
+        );
+    }
+
+    #[test]
+    fn schedules_lenited_voiced_obstruents_and_syllabic_sonorants() {
+        let habits = SpeakerProfile::neutral_male().habits;
+
+        // 1. Intervocalic weak voiced stop `/b/` ("maybe" /m eh b ee(0.25)/) lenites to
+        //    brief 0.76x closure + softened 7 ms burst without aspiration gap.
+        let weak_b = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::M, 0.25),
+                PhonemeEvent::new(Phoneme::Eh, 0.85),
+                PhonemeEvent::new(Phoneme::B, 0.25),
+                PhonemeEvent::new(Phoneme::Ee, 0.25),
+            ],
+            is_question: false,
+        };
+        let b_sched = schedule_utterance(&weak_b, &habits);
+        let b_spans: Vec<_> = b_sched.iter().filter(|s| s.phoneme == Phoneme::B).collect();
+        assert_eq!(b_spans.len(), 2, "lenited /b/ emits brief closure + soft burst");
+        assert_eq!(b_spans[0].allophone, Allophone::Lenited);
+        assert_eq!(b_spans[0].phase, ArticulationPhase::Closure);
+        assert!((b_spans[0].end_s - b_spans[0].start_s - 0.048 * 0.76).abs() < 1e-5);
+        assert_eq!(b_spans[1].allophone, Allophone::Lenited);
+        assert_eq!(b_spans[1].phase, ArticulationPhase::Burst);
+        assert!((b_spans[1].end_s - b_spans[1].start_s - 0.007).abs() < 1e-5);
+
+        // 2. Intervocalic weak voiced fricative `/v/` ("over") lenites to 0.76x duration,
+        //    while `/v/` before a stressed vowel remains canonical `Allophone::Default`.
+        let weak_v = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::Oh, 0.85),
+                PhonemeEvent::new(Phoneme::V, 0.25),
+                PhonemeEvent::new(Phoneme::Er, 0.25),
+                PhonemeEvent::new(Phoneme::M, 0.25),
+                PhonemeEvent::new(Phoneme::Ah, 0.85),
+            ],
+            is_question: false,
+        };
+        let strong_v = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::Oh, 0.25),
+                PhonemeEvent::new(Phoneme::V, 0.25),
+                PhonemeEvent::new(Phoneme::Er, 0.85),
+                PhonemeEvent::new(Phoneme::M, 0.25),
+                PhonemeEvent::new(Phoneme::Ah, 0.85),
+            ],
+            is_question: false,
+        };
+        let v_len = schedule_utterance(&weak_v, &habits)
+            .into_iter()
+            .find(|s| s.phoneme == Phoneme::V)
+            .expect("weak V");
+        let v_def = schedule_utterance(&strong_v, &habits)
+            .into_iter()
+            .find(|s| s.phoneme == Phoneme::V)
+            .expect("strong V");
+        assert_eq!(v_len.allophone, Allophone::Lenited);
+        assert_eq!(v_def.allophone, Allophone::Default);
+        let v_ratio = (v_len.end_s - v_len.start_s) / (v_def.end_s - v_def.start_s);
+        assert!(
+            (v_ratio - 0.76).abs() < 0.02,
+            "lenited /v/ should scale ~0.76x: ratio={v_ratio:.3}"
+        );
+
+        // 3. Syllabic sonorant (`is_syllabic = true`) gets ~1.35x duration with >= 72 ms floor.
+        let mut syl_dir = EventDirectorMod::neutral();
+        syl_dir.is_syllabic = true;
+        let utt_syl = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::L, 0.25),
+                PhonemeEvent::new(Phoneme::Ih, 0.85),
+                PhonemeEvent::new(Phoneme::T, 0.25),
+                PhonemeEvent::new(Phoneme::L, 0.25).with_director(syl_dir),
+                PhonemeEvent::new(Phoneme::M, 0.25),
+                PhonemeEvent::new(Phoneme::Ah, 0.85),
+                PhonemeEvent::new(Phoneme::N, 0.25),
+                PhonemeEvent::new(Phoneme::Eh, 0.85),
+            ],
+            is_question: false,
+        };
+        let syl_sched = schedule_utterance(&utt_syl, &habits);
+        let syl_l = syl_sched
+            .iter()
+            .find(|s| s.phoneme == Phoneme::L && s.allophone == Allophone::Syllabic)
+            .expect("syllabic /l/");
+        let syllabic_len = syl_l.end_s - syl_l.start_s;
+        assert!(
+            syllabic_len >= 0.072 - 1e-5,
+            "syllabic /l/ must meet 72 ms floor: {syllabic_len:.4}"
+        );
+        let plain_l_dur = syl_sched[0].end_s - syl_sched[0].start_s;
+        assert!(
+            (syllabic_len / plain_l_dur - 1.35).abs() < 0.03,
+            "syllabic /l/ should stretch ~1.35x over plain onset /l/: syl={syllabic_len:.4}, plain={plain_l_dur:.4}"
+        );
+    }
+
+    #[test]
+    fn prominence_coupled_subglottal_pressure_arc_widens_expressive_contrast() {
+        let make_vowel = |stress: f32, nuclear: bool, director: EventDirectorMod| {
+            ScheduledPhoneme {
+                phoneme: Phoneme::Ah,
+                phase: ArticulationPhase::Normal,
+                allophone: Allophone::Default,
+                start_s: 0.0,
+                end_s: 0.12,
+                stress,
+                is_nuclear_accent: nuclear,
+                whisper: false,
+                nasal_anticipate: 0.0,
+                gravel_boost: 0.0,
+                clause_start_s: 0.0,
+                clause_end_s: 1.0,
+                clause_kind: ClauseKind::Statement,
+                director,
+            }
+        };
+
+        // Focused / prominent content word swells +18..+28%.
+        let mut focus_dir = EventDirectorMod::neutral();
+        focus_dir.prominence = 1.25;
+        focus_dir.discourse_melody = DiscourseMelody::ContrastTarget;
+        let focused = make_vowel(0.92, true, focus_dir);
+        let focus_scale = subglottal_pressure_arc_scale(&focused, 0.5, 0.0, 1.0);
+        assert!(
+            (1.18..=1.28).contains(&focus_scale),
+            "focused prominent vowel should swell +18..+28%, got {focus_scale:.3}"
+        );
+
+        // Unstressed function word relaxes -14..-22%.
+        let mut fn_dir = EventDirectorMod::neutral();
+        fn_dir.is_function_word = true;
+        fn_dir.prominence = 0.22;
+        let func = make_vowel(0.20, false, fn_dir);
+        let func_scale = subglottal_pressure_arc_scale(&func, 0.5, 0.0, 1.0);
+        assert!(
+            (0.78..=0.86).contains(&func_scale),
+            "unstressed function word should drop -14..-22%, got {func_scale:.3}"
+        );
+
+        // Parenthetical aside relaxes -14..-22% even with lexical stress.
+        let mut paren_dir = EventDirectorMod::neutral();
+        paren_dir.discourse_melody = DiscourseMelody::Parenthetical;
+        paren_dir.prominence = 0.52;
+        let paren = make_vowel(0.80, false, paren_dir);
+        let paren_scale = subglottal_pressure_arc_scale(&paren, 0.5, 0.0, 1.0);
+        assert!(
+            (0.78..=0.86).contains(&paren_scale),
+            "parenthetical aside should drop -14..-22%, got {paren_scale:.3}"
+        );
+        assert!(focus_scale > paren_scale + 0.35 && focus_scale > func_scale + 0.35);
     }
 }

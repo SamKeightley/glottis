@@ -1658,6 +1658,232 @@ pub fn measure_hiss_to_core_db(samples: &[f32], sample_rate_hz: f32) -> f32 {
     (10.0 * (hiss_power.max(1e-24) / core_power.max(1e-24)).log10()) as f32
 }
 
+/// Center frequencies (Hz) for the 4-band cycle-to-cycle voiced periodicity analyzer.
+const BAND_PERIODICITY_CENTERS_HZ: [f64; 4] = [500.0, 1_500.0, 3_000.0, 5_500.0];
+
+/// Applies a zero-DC, 0 dB peak-gain 4th-order cascaded RBJ bandpass filter (`Q = 2.0` x 2,
+/// `-24 dB/oct` skirts) at `fc_hz` so high-frequency bands (`3.0 / 5.5 kHz`) reject `+30 dB`
+/// low-frequency `F1` speech energy cleanly without skirt bleed-through.
+fn bandpass_q15(samples: &[f32], fc_hz: f64, sr_hz: f64) -> Vec<f32> {
+    let mut out = vec![0.0_f32; samples.len()];
+    if fc_hz <= 10.0 || fc_hz >= sr_hz * 0.48 {
+        return out;
+    }
+    let q = 2.0_f64;
+    let w0 = TAU * fc_hz / sr_hz;
+    let (sin_w0, cos_w0) = w0.sin_cos();
+    let alpha = sin_w0 / (2.0 * q);
+    let a0 = 1.0 + alpha;
+    let b0 = alpha / a0;
+    let b2 = -alpha / a0;
+    let a1 = (-2.0 * cos_w0) / a0;
+    let a2 = (1.0 - alpha) / a0;
+
+    let use_preemph = fc_hz >= 1_200.0;
+    let mut prev_raw = 0.0_f64;
+    let mut x1a = 0.0_f64;
+    let mut x2a = 0.0_f64;
+    let mut y1a = 0.0_f64;
+    let mut y2a = 0.0_f64;
+    let mut x1b = 0.0_f64;
+    let mut x2b = 0.0_f64;
+    let mut y1b = 0.0_f64;
+    let mut y2b = 0.0_f64;
+    for (slot, &s) in out.iter_mut().zip(samples) {
+        let raw = if s.is_finite() { f64::from(s) } else { 0.0 };
+        let x0a = if use_preemph {
+            let pe = raw - 0.97 * prev_raw;
+            prev_raw = raw;
+            pe
+        } else {
+            raw
+        };
+        let y0a = b0 * x0a + b2 * x2a - a1 * y1a - a2 * y2a;
+        let clean_a = if y0a.abs() < 1e-24 { 0.0 } else { y0a };
+        x2a = x1a;
+        x1a = x0a;
+        y2a = y1a;
+        y1a = clean_a;
+
+        let y0b = b0 * clean_a + b2 * x2b - a1 * y1b - a2 * y2b;
+        let clean_b = if y0b.abs() < 1e-24 { 0.0 } else { y0b };
+        x2b = x1b;
+        x1b = clean_a;
+        y2b = y1b;
+        y1b = clean_b;
+        *slot = clean_b as f32;
+    }
+    out
+}
+
+/// Computes exact normalized lag-`lag` correlation across `slice[..len - lag]` vs `slice[lag..]`.
+fn normalized_lag_correlation(slice: &[f32], lag: usize) -> f64 {
+    let overlap = slice.len().saturating_sub(lag);
+    if overlap < 16 {
+        return 0.0;
+    }
+    let mut dot = 0.0_f64;
+    let mut e1 = 0.0_f64;
+    let mut e2 = 0.0_f64;
+    for (&left, &right) in slice[..overlap].iter().zip(&slice[lag..lag + overlap]) {
+        let a = f64::from(left);
+        let b = f64::from(right);
+        dot += a * b;
+        e1 += a * a;
+        e2 += b * b;
+    }
+    let denom = (e1 * e2).sqrt();
+    if denom > 1e-18 {
+        (dot / denom).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Finds the fundamental pitch lag `T0` on a `500 Hz` band window via exact FFT cross-correlation
+/// and prefix-sum energy normalization, returning `Some((lag, corr_500))` when `corr_500 > 0.72`.
+fn find_band0_pitch_lag(
+    slice: &[f32],
+    min_lag: usize,
+    max_lag: usize,
+    re: &mut [f64],
+    im: &mut [f64],
+    prefix_sq: &mut [f64],
+) -> Option<(usize, f64)> {
+    let win_len = slice.len();
+    prefix_sq[0] = 0.0;
+    re.fill(0.0);
+    im.fill(0.0);
+    for i in 0..win_len {
+        let v = f64::from(slice[i]);
+        re[i] = v;
+        prefix_sq[i + 1] = prefix_sq[i] + v * v;
+    }
+    let total_e = prefix_sq[win_len];
+    if total_e < 1e-12 {
+        return None;
+    }
+
+    fft_radix2(re, im, false);
+    for (r, m) in re.iter_mut().zip(im.iter_mut()) {
+        *r = (*r) * (*r) + (*m) * (*m);
+        *m = 0.0;
+    }
+    fft_radix2(re, im, true);
+
+    let min_lag_f = min_lag as f64;
+    let mut best_lag = 0_usize;
+    let mut best_score = f64::NEG_INFINITY;
+    let mut best_corr = 0.0_f64;
+    for lag in min_lag..=max_lag {
+        let e1 = prefix_sq[win_len - lag];
+        let e2 = total_e - prefix_sq[lag];
+        let denom = (e1 * e2).sqrt();
+        if denom <= 1e-18 {
+            continue;
+        }
+        let corr = (re[lag] / denom).clamp(-1.0, 1.0);
+        if corr > 0.72 {
+            let octave_penalty = 0.015 * ((lag as f64) / min_lag_f).log2();
+            let score = corr - octave_penalty;
+            if score > best_score {
+                best_score = score;
+                best_lag = lag;
+                best_corr = corr;
+            }
+        }
+    }
+
+    if best_lag > 0 {
+        Some((best_lag, best_corr))
+    } else {
+        None
+    }
+}
+
+/// Pure-Rust 4-band cycle-to-cycle voiced periodicity analyzer across
+/// `[500.0, 1_500.0, 3_000.0, 5_500.0] Hz`.
+///
+/// Filters the input through four 2-pole `Q = 1.5` bandpass channels, steps `35 ms` active voiced
+/// windows (`50%` overlap), identifies the fundamental pitch lag `T0` in `70..=340 Hz` on the
+/// `500 Hz` band whenever `corr_500 > 0.72`, and returns the mean normalized lag-`T0` correlation
+/// across all four frequency bands (`[0.0; 4]` on silence or unvoiced audio).
+#[must_use]
+pub fn measure_band_periodicity(samples: &[f32], sample_rate_hz: f32) -> [f32; 4] {
+    if !sample_rate_hz.is_finite() || sample_rate_hz < 8_000.0 {
+        return [0.0; 4];
+    }
+    let sr = f64::from(sample_rate_hz);
+    let max_abs = samples.iter().fold(0.0_f32, |acc, &s| {
+        if s.is_finite() {
+            acc.max(s.abs())
+        } else {
+            acc
+        }
+    });
+    let win_len = ((sr * 0.035).round() as usize).clamp(128, 4_096);
+    if samples.len() < win_len || max_abs < 1e-6 {
+        return [0.0; 4];
+    }
+
+    let min_lag = ((sr / 340.0).floor() as usize).max(4);
+    let max_lag = ((sr / 70.0).ceil() as usize).min(win_len / 2);
+    if min_lag + 2 >= max_lag {
+        return [0.0; 4];
+    }
+
+    let bands: [Vec<f32>; 4] =
+        std::array::from_fn(|b| bandpass_q15(samples, BAND_PERIODICITY_CENTERS_HZ[b], sr));
+
+    let hop_len = (win_len / 2).max(64);
+    let n_fft = (win_len * 2).next_power_of_two();
+    let active_gate = f64::from((max_abs * 0.04).max(1e-4));
+
+    let mut re = vec![0.0_f64; n_fft];
+    let mut im = vec![0.0_f64; n_fft];
+    let mut prefix_sq = vec![0.0_f64; win_len + 1];
+    let mut sums = [0.0_f64; 4];
+    let mut voiced_windows = 0_usize;
+
+    let mut pos = 0_usize;
+    while pos + win_len <= samples.len() {
+        let raw_slice = &samples[pos..pos + win_len];
+        let mut sq = 0.0_f64;
+        for &s in raw_slice {
+            let v = if s.is_finite() { f64::from(s) } else { 0.0 };
+            sq += v * v;
+        }
+        if (sq / (win_len as f64)).sqrt() >= active_gate
+            && let Some((lag, corr0)) = find_band0_pitch_lag(
+                &bands[0][pos..pos + win_len],
+                min_lag,
+                max_lag,
+                &mut re,
+                &mut im,
+                &mut prefix_sq,
+            )
+        {
+            sums[0] += corr0;
+            for (sum, band) in sums.iter_mut().zip(&bands).skip(1) {
+                *sum += normalized_lag_correlation(&band[pos..pos + win_len], lag);
+            }
+            voiced_windows += 1;
+        }
+        pos += hop_len;
+    }
+
+    if voiced_windows == 0 {
+        return [0.0; 4];
+    }
+    let inv = 1.0 / (voiced_windows as f64);
+    [
+        (sums[0] * inv).clamp(0.0, 1.0) as f32,
+        (sums[1] * inv).clamp(0.0, 1.0) as f32,
+        (sums[2] * inv).clamp(0.0, 1.0) as f32,
+        (sums[3] * inv).clamp(0.0, 1.0) as f32,
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1855,9 +2081,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn character_catalog_all_20_voices_meet_naturalness_and_pitch_targets() {
         const DECLARATIVE_TEST_SENTENCE: &str =
-            "The warm morning light moved across the quiet garden.";
+            "The clear studio signal moves across each syllable with natural balance and steady precision.";
 
         let catalog = SpeakerProfile::character_catalog();
         assert_eq!(catalog.len(), 20, "expected all 20 base characters");
@@ -1945,6 +2172,140 @@ mod tests {
                 hiss_db < -12.0,
                 "character `{}` 8–16 kHz hiss too hot vs 0.1–4 kHz core: {hiss_db:+.2} dB",
                 info.id
+            );
+
+            let bp = measure_band_periodicity(&samples, sr);
+            assert!(
+                bp[0] > 0.72 && bp[3] < 0.40,
+                "character `{}` band periodicity out of natural bounds: 500Hz={:.3}, 5500Hz={:.3} (all={bp:?})",
+                info.id,
+                bp[0],
+                bp[3]
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn dsm_band_periodicity_and_expressive_discourse_quality_gate() {
+        let sr = 44_100.0_f32;
+
+        // Sanity-check `measure_band_periodicity` on silence and on a strictly periodic harmonic
+        // buzz (must detect > 0.90 periodicity across all 4 bands so the gate can never pass
+        // vacuously).
+        assert_eq!(measure_band_periodicity(&[], sr), [0.0; 4]);
+        assert_eq!(measure_band_periodicity(&[0.0; 4_096], sr), [0.0; 4]);
+        let periodic_buzz: Vec<f32> = (0..22_050)
+            .map(|i| {
+                let phase = f64::from(i) * 147.0 / f64::from(sr);
+                let mut acc = 0.0_f64;
+                for h in 1..=45 {
+                    acc += (TAU * f64::from(h) * phase).sin() / f64::from(h).sqrt();
+                }
+                (acc * 0.08) as f32
+            })
+            .collect();
+        let buzz_bp = measure_band_periodicity(&periodic_buzz, sr);
+        assert!(
+            buzz_bp.iter().all(|&v| v > 0.90),
+            "pure periodic harmonic signal must measure > 0.90 across all 4 bands: {buzz_bp:?}"
+        );
+
+        let config = SynthConfig::default();
+        let synth_sr = config.sample_rate as f32;
+        let cases = [
+            (
+                "elena",
+                "Good morning, I'm Elena, thirty. The clear autumn wind moves quietly through the valley while every word feels natural, warm, and easy, right?",
+            ),
+            (
+                "marcus",
+                "I'd pay. But where's the guarantee you actually let my men go?",
+            ),
+            (
+                "veteran",
+                "I'd pay. But where's the guarantee you actually let my men go?",
+            ),
+        ];
+
+        for (profile_name, sentence) in cases {
+            let profile = SpeakerProfile::by_name(profile_name)
+                .unwrap_or_else(|| panic!("missing profile `{profile_name}`"));
+            let base_f0 = profile.habits.base_f0_hz;
+            let utt = text_to_utterance(sentence);
+            let samples = Synthesizer::new(profile, config).synthesize(&utt);
+            assert!(
+                !samples.is_empty(),
+                "profile `{profile_name}` synthesized empty audio"
+            );
+
+            let mut peak = 0.0_f32;
+            let mut sq_sum = 0.0_f64;
+            let mut max_jump = 0.0_f32;
+            let mut prev = 0.0_f32;
+            for (idx, &s) in samples.iter().enumerate() {
+                assert!(
+                    s.is_finite(),
+                    "profile `{profile_name}` emitted non-finite sample at {idx}"
+                );
+                peak = peak.max(s.abs());
+                sq_sum += f64::from(s) * f64::from(s);
+                if idx > 0 {
+                    max_jump = max_jump.max((s - prev).abs());
+                }
+                prev = s;
+            }
+            let rms = (sq_sum / (samples.len() as f64)).sqrt() as f32;
+            assert!(
+                (0.15..=1.0).contains(&peak) && rms >= 0.03,
+                "profile `{profile_name}` unhealthy loudness dynamics: peak={peak:.4}, rms={rms:.4}"
+            );
+            assert!(
+                max_jump <= 0.65,
+                "profile `{profile_name}` exceeded pop limit (0.65): max_jump={max_jump:.4}"
+            );
+
+            // Band-wise periodicity anti-robot gate: crisp voiced low-band periodicity with
+            // genuine human high-frequency aperiodicity (< 0.35 at 5500 Hz) and >= 0.45 drop.
+            let bp = measure_band_periodicity(&samples, synth_sr);
+            assert!(
+                bp.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
+                "profile `{profile_name}` produced invalid band periodicity: {bp:?}"
+            );
+            assert!(
+                bp[0] > 0.78,
+                "profile `{profile_name}` 500 Hz periodicity too low: {:.3} (all={bp:?})",
+                bp[0]
+            );
+            assert!(
+                bp[3] < 0.35,
+                "profile `{profile_name}` 5500 Hz periodicity exceeded anti-robot cap 0.35: {:.3} (all={bp:?})",
+                bp[3]
+            );
+            assert!(
+                bp[3] < bp[0] - 0.45,
+                "profile `{profile_name}` band periodicity must drop >= 0.45 from 500 Hz to 5500 Hz: 500Hz={:.3}, 5500Hz={:.3} (all={bp:?})",
+                bp[0],
+                bp[3]
+            );
+
+            // Expressive conversational pitch dynamics: no deadpan (< 5 st), no explosion (> 15.5 st),
+            // and median F0 firmly anchored around speaker baseline.
+            let (median_f0_hz, f0_span_st, mean_hnr_db) =
+                measure_voiced_f0_span_and_hnr(&samples, synth_sr);
+            assert!(
+                median_f0_hz.is_finite() && f0_span_st.is_finite() && mean_hnr_db.is_finite(),
+                "profile `{profile_name}` produced non-finite pitch/HNR metrics"
+            );
+            assert!(
+                (5.0..=15.5).contains(&f0_span_st),
+                "profile `{profile_name}` p95-p05 pitch span must sit in 5.0..=15.5 st, got {f0_span_st:.2} st (median F0={median_f0_hz:.1} Hz)"
+            );
+            let f0_lo = base_f0 * 0.78;
+            let f0_hi = base_f0 * 1.28;
+            assert!(
+                (f0_lo..=f0_hi).contains(&median_f0_hz),
+                "profile `{profile_name}` median F0 {median_f0_hz:.1} Hz drifted outside {f0_lo:.1}..={f0_hi:.1} Hz"
             );
         }
     }

@@ -7,8 +7,8 @@
 use std::f32::consts::{PI, TAU};
 
 use crate::glottis::{
-    GlottalControl, GlottalCycleState, GlottalOutput, GlottalVoiceQuality, aerodynamic_soft_bound,
-    klatt_tilt_pole,
+    DEFAULT_MAX_VOICED_FREQ_HZ, DsmExcitationStage, DsmParams, GlottalControl, GlottalCycleState,
+    GlottalOutput, GlottalVoiceQuality, aerodynamic_soft_bound, klatt_tilt_pole,
 };
 use crate::profile::{Anatomy, SpeakingHabits};
 use crate::rng::{PinkNoise, Rng};
@@ -183,7 +183,7 @@ impl LfCycleCoeffs {
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(1.0, 5.0));
         let oq_off = if m.oq_offset.is_finite() {
-            m.oq_offset.clamp(-0.12, 0.12)
+            m.oq_offset.clamp(-0.14, 0.18)
         } else {
             0.0
         };
@@ -595,6 +595,14 @@ pub struct LfGlottis {
     cycle_ra_scale: f32,
     /// Correlated per-cycle random-walk state driving `cycle_ra_scale`.
     cycle_ra_walk: f32,
+    /// Organic per-cycle glottal-closure `Te` micro-randomization offset (`±0.6–1.4%`).
+    cycle_te_micro: f32,
+    /// Hysteresis arming flag set when voicing drops below `0.15` to trigger the breathy
+    /// voicing-startup transient on the next transition above `0.50`.
+    voicing_onset_armed: bool,
+    /// Finite-duration decay phase in `[0.0, 1.0]` for the breathy voicing-startup transient
+    /// (first 2–3 glottal cycles, `18–32 ms` scaled by `voicing_onset_softness`).
+    startup_breathy_phase: f32,
     /// One-pole low-pass filter (~1.4 kHz) for false-fold ventricular rasp noise.
     rumble_lpf: f32,
     /// One-pole high-pass state (~320 Hz) removing sub-bass mud from false-fold rasp noise.
@@ -628,6 +636,8 @@ pub struct LfGlottis {
     wavetable_bank: Option<Box<GlottalWavetableBank>>,
     /// Fine-grained Klatt & Klatt (1990) glottal voice-quality controls.
     voice_quality: GlottalVoiceQuality,
+    /// Drugman DSM / Stylianou HNM band-wise stochastic excitation & phase-dispersion stage.
+    dsm: DsmExcitationStage,
     /// One-pole Klatt spectral-tilt low-pass filter state.
     tilt_lpf: f32,
     /// Deterministic logistic-map chaos state driving irregular creaky/glottalized double-pulsing.
@@ -674,6 +684,9 @@ impl LfGlottis {
             drift_noise: PinkNoise::new(),
             cycle_ra_scale: 1.0,
             cycle_ra_walk: 0.0,
+            cycle_te_micro: 0.0,
+            voicing_onset_armed: true,
+            startup_breathy_phase: 0.0,
             rumble_lpf: 0.0,
             rumble_hpf: 0.0,
             lf_coeffs: LfCycleCoeffs::uninitialized(),
@@ -695,6 +708,7 @@ impl LfGlottis {
                 tilt_db: 0.0,
                 glottalization: 0.0,
             },
+            dsm: DsmExcitationStage::new(),
             tilt_lpf: 0.0,
             glot_chaos_state: 0.53,
             last_cycle: GlottalCycleState {
@@ -702,6 +716,8 @@ impl LfGlottis {
                 open_phase_norm: 0.0,
                 glottal_area_norm: 0.0,
                 aspiration_mod: 0.0,
+                stochastic_glottal: 0.0,
+                max_voiced_freq_hz: DEFAULT_MAX_VOICED_FREQ_HZ,
             },
             prev_wt_pulse: 0.0,
             wt_deriv_lpf: 0.0,
@@ -940,18 +956,15 @@ impl LfGlottis {
         (f0_mult, rd_offset, oq_offset)
     }
 
-    /// Updates cycle-level diplophonia (`F0/2`, `F0/3`), left/right vocal-fold asymmetry
-    /// bifurcations, `F0`–`F1` register-crossing bifurcations, ventricular collision occlusion,
-    /// irregular creaky-voice double-pulsing, return-phase `Ta` micro-perturbation, and chaotic
-    /// gravel modulation on phase wrap.
-    fn update_cycle_modulation(
+    /// Updates per-cycle return-phase `Ta` AR(1) walk and stochastic `Te`/`Ta`
+    /// micro-randomization (`±0.6–1.4%`, scaled by `neuromuscular_drift + 0.5 * mucosal_ripple`),
+    /// strictly gated off when both `jitter_amount == 0.0` and `neuromuscular_drift == 0.0`.
+    fn update_micro_cycle_perturbation(
         &mut self,
         anatomy: &Anatomy,
         habits: &SpeakingHabits,
-        params: CycleModParams,
         rng: &mut Rng,
     ) {
-        self.cycle_index = self.cycle_index.wrapping_add(1);
         let drift_amt = if habits.neuromuscular_drift.is_finite() {
             habits.neuromuscular_drift.clamp(0.0, 1.0)
         } else {
@@ -966,6 +979,42 @@ impl LfGlottis {
             self.cycle_ra_walk = 0.0;
             self.cycle_ra_scale = 1.0;
         }
+
+        let jitter_amt = if habits.jitter_amount.is_finite() {
+            habits.jitter_amount.max(0.0)
+        } else {
+            0.0
+        };
+        let ripple_amt = if anatomy.mucosal_ripple.is_finite() {
+            anatomy.mucosal_ripple.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if jitter_amt > 1e-6 || drift_amt > 1e-4 {
+            let micro_scale = (drift_amt + 0.5 * ripple_amt).clamp(0.0, 1.0);
+            let close_micro_amp = 0.0075 * micro_scale;
+            let return_micro_amp = 0.014 * micro_scale;
+            self.cycle_te_micro = (close_micro_amp * rng.next_bipolar()).clamp(-0.009, 0.009);
+            let return_jitter = return_micro_amp * rng.next_bipolar();
+            self.cycle_ra_scale = (self.cycle_ra_scale + return_jitter).clamp(0.88, 1.12);
+        } else {
+            self.cycle_te_micro = 0.0;
+        }
+    }
+
+    /// Updates cycle-level diplophonia (`F0/2`, `F0/3`), left/right vocal-fold asymmetry
+    /// bifurcations, `F0`–`F1` register-crossing bifurcations, ventricular collision occlusion,
+    /// irregular creaky-voice double-pulsing, return-phase `Ta` micro-perturbation, and chaotic
+    /// gravel modulation on phase wrap.
+    fn update_cycle_modulation(
+        &mut self,
+        anatomy: &Anatomy,
+        habits: &SpeakingHabits,
+        params: CycleModParams,
+        rng: &mut Rng,
+    ) {
+        self.cycle_index = self.cycle_index.wrapping_add(1);
+        self.update_micro_cycle_perturbation(anatomy, habits, rng);
 
         let gravel = params.eff_gravel.clamp(0.0, 1.0);
         let sub = habits.subharmonic.clamp(0.0, 1.0);
@@ -1121,6 +1170,31 @@ impl LfGlottis {
             0.0
         };
         self.smooth_voicing += (target_voicing - self.smooth_voicing) * voice_alpha;
+
+        // Breathy voicing-startup transient (first 2–3 glottal cycles): arm whenever voicing
+        // falls below `0.15` and decay smoothly over `18–32 ms` (scaled by
+        // `voicing_onset_softness`) upon rising above `0.50`, transiently widening `OQ` by
+        // `+0.07 * env` and lowering `F_m` by `-650 Hz * env`.
+        if target_voicing < 0.15 {
+            self.voicing_onset_armed = true;
+        }
+        if self.voicing_onset_armed && target_voicing > 0.50 {
+            self.startup_breathy_phase = 1.0;
+            self.voicing_onset_armed = false;
+        }
+        let startup_breathy_env = if self.startup_breathy_phase > 0.0 {
+            let phase_rem = self.startup_breathy_phase;
+            let env = phase_rem * phase_rem * (3.0 - 2.0 * phase_rem);
+            let startup_dur_s = 0.018 + 0.014 * onset_soft;
+            if dt > 0.0 {
+                self.startup_breathy_phase =
+                    (self.startup_breathy_phase - dt / startup_dur_s).max(0.0);
+            }
+            env
+        } else {
+            0.0
+        };
+        let startup_oq_offset = 0.07 * startup_breathy_env;
 
         // Dynamic vocal-fold fatigue accumulator.
         self.update_fatigue(lung_pressure_pa, habits, dt);
@@ -1300,7 +1374,10 @@ impl LfGlottis {
             skew_mod: total_skew,
             oq_override: self.voice_quality.oq_override,
             sq_override: self.voice_quality.sq_override,
-            oq_offset: tension_oq_offset + drift_oq_offset,
+            oq_offset: tension_oq_offset
+                + drift_oq_offset
+                + self.cycle_te_micro
+                + startup_oq_offset,
             sq_offset: tension_sq_offset,
             ra_scale: self.cycle_ra_scale,
             glottal_skew_bias: anatomy.glottal_skew_bias,
@@ -1537,8 +1614,28 @@ impl LfGlottis {
         };
         let amp_scale = (peak_flow / 420.0).clamp(0.0, 1.6) * self.smooth_voicing;
         let voiced_asp = hp_asp * self.smooth_voicing;
+        let closing_peak = f32::midpoint(self.lf_coeffs.tp, self.lf_coeffs.te);
+        let closure_gate = (0.5 + 0.5 * (TAU * (phase_eff - closing_peak)).cos()).clamp(0.0, 1.0);
+        let (voiced_dsm, stochastic_glottal, max_voiced_freq_hz) = self.dsm.process(
+            combined_deriv * amp_scale,
+            DsmParams {
+                rd,
+                breathiness: eff_breathiness,
+                vocal_effort: effort,
+                phonation_tension: tension,
+                epilarynx_twang: twang,
+                age_years: anatomy.age_years,
+                mucosal_ripple: anatomy.mucosal_ripple,
+                glottal_skew_bias: anatomy.glottal_skew_bias,
+                startup_breathy_env,
+                voicing: self.smooth_voicing,
+                closure_gate,
+            },
+            rng,
+            dt,
+        );
         let raw_flow_deriv = aerodynamic_soft_bound(
-            combined_deriv * amp_scale + voiced_asp * 0.72 + throat_rasp * 1.15,
+            voiced_dsm + voiced_asp * 0.72 + throat_rasp * 1.15,
         );
         let flow_derivative = if self.voice_quality.tilt_db > 0.05 {
             let tilt_a = klatt_tilt_pole(self.voice_quality.tilt_db, dt);
@@ -1564,6 +1661,8 @@ impl LfGlottis {
             open_phase_norm,
             glottal_area_norm,
             aspiration_mod,
+            stochastic_glottal,
+            max_voiced_freq_hz,
         };
 
         GlottalOutput {
@@ -3236,6 +3335,226 @@ mod tests {
         assert!(
             rd_early > rd_default + 0.01 && rd_default > rd_late + 0.025,
             "earlier phrase_final_creak_onset must engage stronger phrase-end Rd relaxation: early={rd_early:.4}, default={rd_default:.4}, late={rd_late:.4}"
+        );
+    }
+
+    /// Runs a 2nd-order constant-peak-gain bandpass biquad over `signal` and returns
+    /// `(normalized_lag_corr, band_rms)` after skipping the first 40 ms filter ring-in.
+    fn bandpass_lag_autocorr(
+        signal: &[f32],
+        center_hz: f64,
+        quality: f64,
+        sample_rate_hz: f64,
+        lag: usize,
+    ) -> (f64, f64) {
+        let omega = std::f64::consts::TAU * (center_hz / sample_rate_hz);
+        let (sin_w, cos_w) = omega.sin_cos();
+        let alpha = sin_w / (2.0 * quality);
+        let inv_a0 = 1.0 / (1.0 + alpha);
+        let b0 = alpha * inv_a0;
+        let b2 = -b0;
+        let a1 = -2.0 * cos_w * inv_a0;
+        let a2 = (1.0 - alpha) * inv_a0;
+
+        let mut z1 = 0.0_f64;
+        let mut z2 = 0.0_f64;
+        let skip = ((sample_rate_hz * 0.04) as usize).min(signal.len() / 4);
+        let mut steady = Vec::with_capacity(signal.len().saturating_sub(skip));
+        for (idx, &sample) in signal.iter().enumerate() {
+            let x = f64::from(sample);
+            let y = b0 * x + z1;
+            z1 = -a1 * y + z2;
+            z2 = b2 * x - a2 * y;
+            if idx >= skip {
+                steady.push(y);
+            }
+        }
+
+        if lag >= steady.len() {
+            return (0.0, 0.0);
+        }
+        let count = steady.len() - lag;
+        let mut num = 0.0_f64;
+        let mut energy_cur = 0.0_f64;
+        let mut energy_lag = 0.0_f64;
+        for (&cur, &shifted) in steady.iter().zip(&steady[lag..]) {
+            num += cur * shifted;
+            energy_cur += cur * cur;
+            energy_lag += shifted * shifted;
+        }
+        let corr = num / (energy_cur * energy_lag).sqrt().max(1e-12);
+        let band_rms = (energy_cur / (count as f64)).sqrt();
+        (corr, band_rms)
+    }
+
+    #[test]
+    fn dsm_excitation_drops_high_band_periodicity_while_preserving_low_band_and_ltas() {
+        let profile = SpeakerProfile::neutral_male();
+        let sample_rate = 48_000.0_f64;
+        let dt = (1.0 / sample_rate) as f32;
+        let f0_hz = 120.0_f32;
+        let lag_t0 = 400_usize; // Exact 48_000 / 120 samples per pitch period.
+        let ctrl = GlottalControl {
+            target_f0_hz: f0_hz,
+            lung_pressure_pa: 950.0,
+            voicing: 1.0,
+            phrase_end_factor: 0.0,
+            supraglottal_pressure_pa: 0.0,
+        };
+
+        let mut glottis = LfGlottis::new();
+        let mut rng = Rng::new(2026);
+        let warmup = 4_800_usize;
+        let count = 24_000_usize; // 0.5 s at 48 kHz
+        let mut derivs = Vec::with_capacity(count);
+        let mut deriv_sum = 0.0_f64;
+        let mut stoch_sq_sum = 0.0_f64;
+        let mut modal_fm = 0.0_f32;
+
+        for idx in 0..(warmup + count) {
+            let out = glottis.step(ctrl, &profile.anatomy, &profile.habits, &mut rng, dt);
+            let st = glottis.last_cycle_state();
+            assert!(out.excitation.is_finite());
+            assert!(st.flow_derivative.is_finite() && st.flow_derivative.abs() <= 2.5 + 1e-5);
+            assert!(st.stochastic_glottal.is_finite());
+            assert!(
+                (1_800.0..=4_600.0).contains(&st.max_voiced_freq_hz),
+                "max_voiced_freq_hz out of bounds: {}",
+                st.max_voiced_freq_hz
+            );
+            if idx >= warmup {
+                derivs.push(st.flow_derivative);
+                deriv_sum += f64::from(st.flow_derivative);
+                stoch_sq_sum += f64::from(st.stochastic_glottal).powi(2);
+                modal_fm = st.max_voiced_freq_hz;
+            }
+        }
+
+        let mean = (deriv_sum / (count as f64)).abs();
+        let stoch_rms = (stoch_sq_sum / (count as f64)).sqrt();
+        assert!(mean < 0.03, "DSM LF flow_derivative must be zero-DC: mean={mean:.5}");
+        assert!(
+            stoch_rms > 0.003,
+            "DSM must emit power-matched stochastic glottal jet energy: rms={stoch_rms:.5}"
+        );
+        assert!(
+            (2_900.0..=3_900.0).contains(&modal_fm),
+            "modal male F_m should sit near ~3.4 kHz, got {modal_fm:.1} Hz"
+        );
+
+        let (low_band_corr, _) = bandpass_lag_autocorr(&derivs, 500.0, 2.0, sample_rate, lag_t0);
+        let (high_band_corr, high_band_rms) =
+            bandpass_lag_autocorr(&derivs, 5_500.0, 3.0, sample_rate, lag_t0);
+
+        assert!(
+            low_band_corr > 0.85,
+            "500 Hz band must preserve strong voicing periodicity: corr={low_band_corr:.3}"
+        );
+        assert!(
+            high_band_corr < 0.30,
+            "5.5 kHz band periodicity must drop below 0.30 (smashing robotic 0.63): corr={high_band_corr:.3}"
+        );
+        assert!(
+            high_band_rms > 0.002,
+            "5.5 kHz LTAS power must remain intact via power-matched stochastic jet: rms={high_band_rms:.5}"
+        );
+
+        // Verify silence safety mutes stochastic_glottal cleanly when voicing drops to 0.
+        let silent = GlottalControl {
+            voicing: 0.0,
+            lung_pressure_pa: 0.0,
+            ..ctrl
+        };
+        for _ in 0..960 {
+            let _ = glottis.step(silent, &profile.anatomy, &profile.habits, &mut rng, dt);
+        }
+        assert!(
+            glottis.last_cycle_state().stochastic_glottal.abs() < 1e-6,
+            "silence must mute stochastic_glottal cleanly"
+        );
+    }
+
+    #[test]
+    fn dsm_dynamic_fm_and_breathy_voicing_startup_transient() {
+        let sr = 48_000.0_f32;
+        let dt = 1.0 / sr;
+        let ctrl = GlottalControl {
+            target_f0_hz: 120.0,
+            lung_pressure_pa: 950.0,
+            voicing: 1.0,
+            phrase_end_factor: 0.0,
+            supraglottal_pressure_pa: 0.0,
+        };
+
+        let measure_steady_fm = |prof: &SpeakerProfile| -> f32 {
+            let mut g = LfGlottis::new();
+            let mut rng = Rng::new(51);
+            for _ in 0..4_800 {
+                let _ = g.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
+            }
+            g.last_cycle_state().max_voiced_freq_hz
+        };
+
+        let modal = SpeakerProfile::neutral_male();
+        let mut breathy = modal.clone();
+        breathy.habits.glottal_rd = 1.60;
+        breathy.habits.breathiness = 0.25;
+        breathy.habits.vocal_effort = 0.20;
+        breathy.habits.phonation_tension = -0.60;
+        breathy.anatomy.age_years = 78.0;
+
+        let mut projected = modal.clone();
+        projected.habits.glottal_rd = 0.48;
+        projected.habits.breathiness = 0.02;
+        projected.habits.vocal_effort = 0.90;
+        projected.habits.phonation_tension = 0.70;
+        projected.anatomy.epilarynx_twang = 0.80;
+
+        let modal_fm = measure_steady_fm(&modal);
+        let breathy_fm = measure_steady_fm(&breathy);
+        let projected_fm = measure_steady_fm(&projected);
+        assert!(
+            breathy_fm < 2_600.0 && (3_000.0..=3_750.0).contains(&modal_fm) && projected_fm > 3_850.0,
+            "F_m must scale physically with voice quality: breathy={breathy_fm:.1}, modal={modal_fm:.1}, projected={projected_fm:.1}"
+        );
+
+        // Verify breathy voicing-startup transient widens OQ and lowers F_m on post-stop onset.
+        let mut onset_prof = modal;
+        onset_prof.habits.jitter_amount = 0.0;
+        onset_prof.habits.shimmer_amount = 0.0;
+        onset_prof.habits.neuromuscular_drift = 0.0;
+        onset_prof.habits.gravel = 0.0;
+        onset_prof.habits.subharmonic = 0.0;
+        onset_prof.habits.voicing_onset_softness = 0.80;
+
+        let mut g = LfGlottis::new();
+        let mut rng = Rng::new(77);
+        let silent = GlottalControl {
+            voicing: 0.0,
+            ..ctrl
+        };
+        for _ in 0..240 {
+            let _ = g.step(silent, &onset_prof.anatomy, &onset_prof.habits, &mut rng, dt);
+        }
+
+        let mut max_onset_te = 0.0_f32;
+        let mut min_onset_fm = f32::INFINITY;
+        for idx in 0..4_800 {
+            let _ = g.step(ctrl, &onset_prof.anatomy, &onset_prof.habits, &mut rng, dt);
+            if idx < 960 {
+                max_onset_te = max_onset_te.max(g.lf_coeffs.te);
+                min_onset_fm = min_onset_fm.min(g.last_cycle_state().max_voiced_freq_hz);
+            }
+        }
+        let steady_te = g.lf_coeffs.te;
+        let steady_fm = g.last_cycle_state().max_voiced_freq_hz;
+        assert!(
+            max_onset_te > steady_te + 0.04,
+            "voicing startup transient must widen OQ during first cycles: onset={max_onset_te:.4}, steady={steady_te:.4}"
+        );
+        assert!(
+            min_onset_fm < steady_fm - 150.0,
+            "voicing startup transient must lower F_m on onset: onset={min_onset_fm:.1}, steady={steady_fm:.1}"
         );
     }
 }
