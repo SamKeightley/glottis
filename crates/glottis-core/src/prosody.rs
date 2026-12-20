@@ -111,6 +111,8 @@ pub enum Allophone {
     AffricateStop,
     /// Crisp fricative release portion of a fused English affricate (`/tʃ/`, `/dʒ/`).
     AffricateFric,
+    /// Glottally reinforced / pre-glottalized coda stop (`[ʔt̚]` before syllabic nasals or casual pauses).
+    Glottalized,
 }
 
 /// Spoken vs. non-speech physical vocalization mode for an event.
@@ -200,6 +202,12 @@ pub struct EventDirectorMod {
     pub is_function_word: bool,
     /// `true` on the first phoneme of each spoken word for onset glottalization and cluster rules.
     pub word_initial: bool,
+    /// Laver (1980) phonation tension override (`-1.0` = slack/breathy, `0.0` = neutral, `+1.0` = pressed/tense).
+    pub register_tension: f32,
+    /// Dynamic nasality coupling override (`-0.5..=0.5`, `0.0` = neutral).
+    pub nasality: f32,
+    /// Narrow/contrastive focus prominence boost (`0.0..=1.0`) triggering `L+H*` accent & post-focal compression.
+    pub focus_boost: f32,
 }
 
 /// Parses a regional or character accent name into its numeric [`EventDirectorMod::accent_code`].
@@ -267,6 +275,9 @@ impl EventDirectorMod {
             rate_scale: 1.0,
             is_function_word: false,
             word_initial: false,
+            register_tension: 0.0,
+            nasality: 0.0,
+            focus_boost: 0.0,
         }
     }
 
@@ -304,6 +315,9 @@ impl EventDirectorMod {
             rate_scale: self.rate_scale.clamp(0.45, 2.0),
             is_function_word: self.is_function_word,
             word_initial: self.word_initial,
+            register_tension: self.register_tension.clamp(-1.0, 1.0),
+            nasality: self.nasality.clamp(-0.5, 0.5),
+            focus_boost: self.focus_boost.clamp(0.0, 1.0),
         }
     }
 
@@ -398,6 +412,15 @@ impl EventDirectorMod {
         }
         self.is_function_word |= other.is_function_word;
         self.word_initial |= other.word_initial;
+        if (other.register_tension - neutral.register_tension).abs() > 1e-6 {
+            self.register_tension = other.register_tension;
+        }
+        if (other.nasality - neutral.nasality).abs() > 1e-6 {
+            self.nasality = other.nasality;
+        }
+        if (other.focus_boost - neutral.focus_boost).abs() > 1e-6 {
+            self.focus_boost = other.focus_boost;
+        }
     }
 
     /// Looks up canonical director physics modifiers for a named emotion preset
@@ -557,6 +580,9 @@ impl EventDirectorMod {
             } else {
                 other.word_initial
             },
+            register_tension: mix(self.register_tension, other.register_tension),
+            nasality: mix(self.nasality, other.nasality),
+            focus_boost: mix(self.focus_boost, other.focus_boost),
         }
     }
 }
@@ -1039,6 +1065,9 @@ pub enum ClauseKind {
     WhQuestion,
     /// Exclamatory clause (`!`): expanded dynamic pitch range with energetic high onset.
     Exclamation,
+    /// Syntactic intermediate phrase (`ip`, `ToBI` break index 3): subtle pre-boundary lengthening
+    /// and gentle continuation phrase accent (`H-`) inside long clauses without punctuation.
+    IntermediatePhrase,
 }
 
 /// A single timed phoneme event with prosodic stress weight, whisper flag, and director modifiers.
@@ -1261,6 +1290,78 @@ const fn is_diphthong_pair(first: Phoneme, second: Phoneme) -> bool {
     )
 }
 
+const fn is_homorganic_stop_pair(first: Phoneme, second: Phoneme) -> bool {
+    matches!(
+        (first, second),
+        (Phoneme::P | Phoneme::B, Phoneme::P | Phoneme::B)
+            | (Phoneme::T | Phoneme::D, Phoneme::T | Phoneme::D)
+            | (Phoneme::K | Phoneme::G, Phoneme::K | Phoneme::G)
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PlosivePlan {
+    Normal,
+    ElideTrapped,
+    FuseIntoNext,
+    GeminateHeld { closure_mult: f32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PhraseBreakKind {
+    None,
+    Intermediate,
+    FullIp,
+}
+
+fn weighted_rhythm_scale(base_scale: f32, prosodic_dynamics: f32) -> f32 {
+    let dyn_w = if prosodic_dynamics.is_finite() {
+        prosodic_dynamics.clamp(0.4, 1.8)
+    } else {
+        1.0
+    };
+    (1.0 + (base_scale - 1.0) * dyn_w).clamp(0.55, 1.45)
+}
+
+fn is_glottalized_t(events: &[PhonemeEvent], idx: usize) -> bool {
+    let ev = events[idx];
+    if ev.director.vocal_kind != VocalEventKind::Speech
+        || ev.phoneme != Phoneme::T
+        || ev.duration_s.is_some()
+    {
+        return false;
+    }
+
+    // Word-internal `/t/` immediately before a syllabic nasal (`T + Schwa + N` or `T + N`,
+    // e.g. "button", "mountain", "important", "written", "certain", "sentence").
+    if let Some(next) = events.get(idx + 1)
+        && next.director.vocal_kind == VocalEventKind::Speech
+        && !next.director.word_initial
+    {
+        if next.phoneme == Phoneme::N {
+            return true;
+        }
+        if next.phoneme == Phoneme::Schwa
+            && next.stress.clamp(0.0, 1.0) < 0.45
+            && let Some(next2) = events.get(idx + 2)
+            && next2.director.vocal_kind == VocalEventKind::Speech
+            && !next2.director.word_initial
+            && next2.phoneme == Phoneme::N
+        {
+            return true;
+        }
+    }
+
+    // Phrase-final post-nasal `/t/` before a pause or utterance end (e.g. "didn't", "can't").
+    let prev_is_n = idx > 0
+        && events[idx - 1].director.vocal_kind == VocalEventKind::Speech
+        && events[idx - 1].phoneme == Phoneme::N;
+    let next_is_pause = events
+        .get(idx + 1)
+        .is_none_or(|n| matches!(n.phoneme, Phoneme::Silence | Phoneme::Breath) || n.clause_kind.is_some());
+    prev_is_n && next_is_pause
+}
+
 fn is_flapped_alveolar(events: &[PhonemeEvent], idx: usize) -> bool {
     let ev = events[idx];
     if ev.director.vocal_kind != VocalEventKind::Speech
@@ -1294,8 +1395,12 @@ fn is_flapped_alveolar(events: &[PhonemeEvent], idx: usize) -> bool {
     let next_stress = next.stress.clamp(0.0, 1.0);
 
     let next_is_unstressed = next_stress < 0.45;
+    // Cross-word resyllabification: word-final `/t, d/` after any vowel before an unstressed
+    // vowel-initial word ("let it", "what a", "get a", "at a", "put it", "not a") always flaps.
+    let cross_word_flap = !ev.director.word_initial && next.director.word_initial;
     let prev_prominent = prev_eff_stress >= 0.45
         || prev_is_diphthong_offglide
+        || cross_word_flap
         || (prev.phoneme != Phoneme::Schwa
             && next.phoneme == Phoneme::Schwa
             && prev_eff_stress >= 0.25);
@@ -1325,6 +1430,319 @@ fn is_in_phrase_final_syllable(events: &[PhonemeEvent], vowel_idx: usize) -> boo
     true
 }
 
+fn upcoming_vowel_phrase_break(events: &[PhonemeEvent], vowel_idx: usize) -> PhraseBreakKind {
+    if !is_in_phrase_final_syllable(events, vowel_idx) {
+        return PhraseBreakKind::None;
+    }
+    for ev in &events[vowel_idx + 1..] {
+        if is_phrase_break(ev) {
+            return if ev.clause_kind == Some(ClauseKind::IntermediatePhrase) {
+                PhraseBreakKind::Intermediate
+            } else {
+                PhraseBreakKind::FullIp
+            };
+        }
+    }
+    if vowel_idx + 2 >= events.len() {
+        PhraseBreakKind::FullIp
+    } else {
+        PhraseBreakKind::None
+    }
+}
+
+fn upcoming_coda_phrase_break(events: &[PhonemeEvent], cons_idx: usize) -> PhraseBreakKind {
+    let ev = events[cons_idx];
+    if ev.duration_s.is_some()
+        || ev.phoneme.is_vowel()
+        || matches!(ev.phoneme, Phoneme::Silence | Phoneme::Breath)
+        || ev.director.vocal_kind != VocalEventKind::Speech
+    {
+        return PhraseBreakKind::None;
+    }
+
+    // Must follow at least one vowel in the same clause to be a rhyme coda consonant.
+    let mut has_preceding_vowel = false;
+    for prev in events[..cons_idx].iter().rev() {
+        if is_phrase_break(prev) {
+            break;
+        }
+        if prev.director.vocal_kind == VocalEventKind::Speech && prev.phoneme.is_vowel() {
+            has_preceding_vowel = true;
+            break;
+        }
+    }
+    if !has_preceding_vowel {
+        return PhraseBreakKind::None;
+    }
+
+    for next in &events[cons_idx + 1..] {
+        if is_phrase_break(next) {
+            return if next.clause_kind == Some(ClauseKind::IntermediatePhrase) {
+                PhraseBreakKind::Intermediate
+            } else {
+                PhraseBreakKind::FullIp
+            };
+        }
+        if next.director.vocal_kind == VocalEventKind::Speech && next.phoneme.is_vowel() {
+            return PhraseBreakKind::None;
+        }
+    }
+
+    if ev.phoneme.is_plosive() {
+        PhraseBreakKind::None
+    } else {
+        PhraseBreakKind::FullIp
+    }
+}
+
+fn compute_word_syllable_counts(events: &[PhonemeEvent]) -> Vec<usize> {
+    let len = events.len();
+    if !events.iter().any(|e| e.director.word_initial) {
+        return vec![1; len];
+    }
+
+    let mut counts = vec![1usize; len];
+    let mut idx = 0usize;
+    while idx < len {
+        let ev = events[idx];
+        let is_speech = ev.director.vocal_kind == VocalEventKind::Speech
+            && !matches!(ev.phoneme, Phoneme::Silence | Phoneme::Breath);
+        if !is_speech {
+            idx += 1;
+            continue;
+        }
+
+        let start = idx;
+        idx += 1;
+        while idx < len {
+            let cur = events[idx];
+            let cur_speech = cur.director.vocal_kind == VocalEventKind::Speech
+                && !matches!(cur.phoneme, Phoneme::Silence | Phoneme::Breath);
+            if !cur_speech || cur.director.word_initial {
+                break;
+            }
+            idx += 1;
+        }
+
+        let mut syl_count = 0usize;
+        let mut j = start;
+        while j < idx {
+            if events[j].phoneme.is_vowel() {
+                syl_count += 1;
+                if j + 1 < idx
+                    && events[j + 1].phoneme.is_vowel()
+                    && is_diphthong_pair(events[j].phoneme, events[j + 1].phoneme)
+                {
+                    j += 2;
+                    continue;
+                }
+            }
+            j += 1;
+        }
+
+        let final_count = syl_count.max(1);
+        for slot in &mut counts[start..idx] {
+            *slot = final_count;
+        }
+    }
+
+    counts
+}
+
+fn compute_foot_scales(events: &[PhonemeEvent], prosodic_dynamics: f32) -> Vec<f32> {
+    let len = events.len();
+    let mut scales = vec![1.0_f32; len];
+    let mut idx = 0usize;
+
+    while idx < len {
+        if is_phrase_break(&events[idx])
+            || matches!(events[idx].phoneme, Phoneme::Silence | Phoneme::Breath)
+        {
+            idx += 1;
+            continue;
+        }
+
+        let phrase_start = idx;
+        while idx < len && !is_phrase_break(&events[idx]) {
+            idx += 1;
+        }
+        let phrase_end = idx;
+
+        // Collect syllable vowel nuclei `(start_idx, end_idx_excl, max_stress)` inside this phrase.
+        let mut nuclei: Vec<(usize, usize, f32)> = Vec::new();
+        let mut j = phrase_start;
+        while j < phrase_end {
+            let ev = events[j];
+            if ev.director.vocal_kind == VocalEventKind::Speech && ev.phoneme.is_vowel() {
+                let mut end = j + 1;
+                let mut s = ev.stress.clamp(0.0, 1.0);
+                if end < phrase_end
+                    && events[end].director.vocal_kind == VocalEventKind::Speech
+                    && events[end].phoneme.is_vowel()
+                    && is_diphthong_pair(ev.phoneme, events[end].phoneme)
+                {
+                    s = s.max(events[end].stress.clamp(0.0, 1.0));
+                    end += 1;
+                }
+                nuclei.push((j, end, s));
+                j = end;
+            } else {
+                j += 1;
+            }
+        }
+
+        // Group into stress-timed metrical feet: stressed head (`>= 0.55`) + trailing unstressed
+        // syllables up to the next stressed beat or phrase end.
+        let mut k = 0usize;
+        while k < nuclei.len() {
+            if nuclei[k].2 < 0.55 {
+                k += 1;
+                continue;
+            }
+            let tail_start = k + 1;
+            let mut m = tail_start;
+            while m < nuclei.len() && nuclei[m].2 < 0.55 {
+                m += 1;
+            }
+            let unstressed_count = m - tail_start;
+            if unstressed_count >= 2 {
+                let base = if unstressed_count == 2 { 0.86 } else { 0.78 };
+                let vowel_scale = weighted_rhythm_scale(base, prosodic_dynamics);
+                let cons_scale = f32::midpoint(1.0, vowel_scale);
+                let tail_ev_start = nuclei[k].1;
+                let tail_ev_end = nuclei[m - 1].1;
+                for slot in &mut scales[tail_ev_start..tail_ev_end] {
+                    *slot = cons_scale;
+                }
+                for &(ns, ne, _) in &nuclei[tail_start..m] {
+                    for slot in &mut scales[ns..ne] {
+                        *slot = vowel_scale;
+                    }
+                }
+            }
+            k = m;
+        }
+    }
+
+    scales
+}
+
+fn compute_plosive_plans(events: &[PhonemeEvent]) -> Vec<PlosivePlan> {
+    let len = events.len();
+    let mut plans = vec![PlosivePlan::Normal; len];
+
+    // Pass 1: Triple-cluster coronal stop elision (`S+T+N`, `K+S+T+D`, `S+T+P`, etc.),
+    // preserving affricates (`T+Sh`, `D+Zh`) and word-initial stops.
+    for i in 1..len.saturating_sub(1) {
+        let ev = events[i];
+        if ev.director.vocal_kind != VocalEventKind::Speech
+            || ev.duration_s.is_some()
+            || !matches!(ev.phoneme, Phoneme::T | Phoneme::D)
+            || ev.director.word_initial
+            || plans[i - 1] == PlosivePlan::ElideTrapped
+        {
+            continue;
+        }
+        let prev = events[i - 1];
+        let next = events[i + 1];
+        if prev.director.vocal_kind == VocalEventKind::Speech
+            && next.director.vocal_kind == VocalEventKind::Speech
+            && is_obstruent_or_nasal(prev.phoneme)
+            && is_obstruent_or_nasal(next.phoneme)
+            && !is_affricate_pair(ev.phoneme, next.phoneme)
+        {
+            plans[i] = PlosivePlan::ElideTrapped;
+        }
+    }
+
+    // Pass 2: Homorganic geminate stop fusion (`P+P`, `P+B`, `T+T`, `T+D`, `K+K`, `K+G`)
+    // into a single 1.35× held closure followed by the second stop's release.
+    for i in 0..len.saturating_sub(1) {
+        if plans[i] != PlosivePlan::Normal || plans[i + 1] != PlosivePlan::Normal {
+            continue;
+        }
+        let first = events[i];
+        let second = events[i + 1];
+        if first.director.vocal_kind != VocalEventKind::Speech
+            || second.director.vocal_kind != VocalEventKind::Speech
+            || first.duration_s.is_some()
+            || second.duration_s.is_some()
+            || !first.phoneme.is_plosive()
+            || !second.phoneme.is_plosive()
+            || !is_homorganic_stop_pair(first.phoneme, second.phoneme)
+        {
+            continue;
+        }
+        let second_is_affricate = events.get(i + 2).is_some_and(|n2| {
+            n2.director.vocal_kind == VocalEventKind::Speech
+                && is_affricate_pair(second.phoneme, n2.phoneme)
+        });
+        if second_is_affricate {
+            continue;
+        }
+        plans[i] = PlosivePlan::FuseIntoNext;
+        plans[i + 1] = PlosivePlan::GeminateHeld { closure_mult: 1.35 };
+    }
+
+    plans
+}
+
+fn is_non_affricate_consonant(events: &[PhonemeEvent], plans: &[PlosivePlan], idx: usize) -> bool {
+    let ev = events[idx];
+    if ev.director.vocal_kind != VocalEventKind::Speech
+        || ev.phoneme.is_vowel()
+        || matches!(ev.phoneme, Phoneme::Silence | Phoneme::Breath)
+        || matches!(
+            plans[idx],
+            PlosivePlan::ElideTrapped | PlosivePlan::FuseIntoNext
+        )
+    {
+        return false;
+    }
+    let starts_affricate = events.get(idx + 1).is_some_and(|n| {
+        n.director.vocal_kind == VocalEventKind::Speech && is_affricate_pair(ev.phoneme, n.phoneme)
+    });
+    let ends_affricate = idx > 0
+        && events[idx - 1].director.vocal_kind == VocalEventKind::Speech
+        && is_affricate_pair(events[idx - 1].phoneme, ev.phoneme);
+    !starts_affricate && !ends_affricate
+}
+
+fn is_in_consonant_cluster(events: &[PhonemeEvent], plans: &[PlosivePlan], idx: usize) -> bool {
+    if !is_non_affricate_consonant(events, plans, idx) {
+        return false;
+    }
+    let mut prev_idx = idx;
+    while prev_idx > 0 {
+        prev_idx -= 1;
+        if matches!(
+            plans[prev_idx],
+            PlosivePlan::ElideTrapped | PlosivePlan::FuseIntoNext
+        ) {
+            continue;
+        }
+        if is_non_affricate_consonant(events, plans, prev_idx) {
+            return true;
+        }
+        break;
+    }
+    let mut next_idx = idx + 1;
+    while next_idx < events.len() {
+        if matches!(
+            plans[next_idx],
+            PlosivePlan::ElideTrapped | PlosivePlan::FuseIntoNext
+        ) {
+            next_idx += 1;
+            continue;
+        }
+        if is_non_affricate_consonant(events, plans, next_idx) {
+            return true;
+        }
+        break;
+    }
+    false
+}
+
 fn finalize_clause(
     items: &mut [ScheduledPhoneme],
     from_idx: usize,
@@ -1340,25 +1758,42 @@ fn finalize_clause(
         item.clause_kind = kind;
     }
 
-    // Nuclear clause accent focus: identify the last non-function stressed content vowel
-    // nucleus in this clause and boost its stress (×1.15, clamped to 1.0) and F0 prominence.
-    let mut nuclear_idx: Option<usize> = None;
-    for i in (0..clause.len()).rev() {
-        let item = clause[i];
-        if item.director.vocal_kind == VocalEventKind::Speech
-            && item.phoneme.is_vowel()
-            && item.stress >= 0.40
-        {
-            if i > 0
-                && clause[i - 1].director.vocal_kind == VocalEventKind::Speech
-                && is_diphthong_pair(clause[i - 1].phoneme, item.phoneme)
-                && clause[i - 1].stress >= 0.40
+    // Nuclear clause accent focus: prefer explicit contrastive `[focus]` vowels when present,
+    // otherwise identify the last stressed content vowel nucleus in this clause and boost its
+    // stress (×1.15, clamped to 1.0) and F0 prominence.
+    let mut nuclear_idx: Option<usize> = clause
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            item.director.vocal_kind == VocalEventKind::Speech
+                && item.phoneme.is_vowel()
+                && item.director.focus_boost > 0.05
+        })
+        .max_by(|(ia, a), (ib, b)| {
+            a.stress
+                .total_cmp(&b.stress)
+                .then_with(|| ia.cmp(ib))
+        })
+        .map(|(i, _)| i);
+
+    if nuclear_idx.is_none() {
+        for i in (0..clause.len()).rev() {
+            let item = clause[i];
+            if item.director.vocal_kind == VocalEventKind::Speech
+                && item.phoneme.is_vowel()
+                && item.stress >= 0.40
             {
-                nuclear_idx = Some(i - 1);
-            } else {
-                nuclear_idx = Some(i);
+                if i > 0
+                    && clause[i - 1].director.vocal_kind == VocalEventKind::Speech
+                    && is_diphthong_pair(clause[i - 1].phoneme, item.phoneme)
+                    && clause[i - 1].stress >= 0.40
+                {
+                    nuclear_idx = Some(i - 1);
+                } else {
+                    nuclear_idx = Some(i);
+                }
+                break;
             }
-            break;
         }
     }
 
@@ -1376,8 +1811,10 @@ fn finalize_clause(
 }
 
 /// Resolves an [`Utterance`] into concrete Klatt-scaled timestamps, applying connected English
-/// allophonic phonology (unreleased stops, single-closure affricates, intervocalic flapping,
-/// dark `/l/`, nuclear clause focus) and grouping phonemes into intonational clauses.
+/// allophonic phonology (unreleased stops, glottalized coda `/t/`, single-closure affricates,
+/// homorganic geminate stop fusion, triple-cluster coronal elision, intervocalic/cross-word
+/// flapping, dark `/l/`, stress-timed metrical foot compression, polysyllabic shortening,
+/// pre-fortis clipping, progressive pre-boundary lengthening, and nuclear clause focus).
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec<ScheduledPhoneme> {
@@ -1385,6 +1822,10 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
     let total_events = utterance.events.len();
     let mut cursor = 0.0_f32;
     let mut out = Vec::with_capacity(total_events + total_events / 2);
+
+    let word_syllables = compute_word_syllable_counts(&utterance.events);
+    let foot_scales = compute_foot_scales(&utterance.events, habits.prosodic_dynamics);
+    let plosive_plans = compute_plosive_plans(&utterance.events);
 
     // Track clause spans (indices into `out`) so each clause receives its own F0 contour arc.
     let mut clause_first_idx = 0usize;
@@ -1447,6 +1888,11 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
         }
 
         if ev.phoneme.is_plosive() {
+            let plan = plosive_plans[idx];
+            if matches!(plan, PlosivePlan::ElideTrapped | PlosivePlan::FuseIntoNext) {
+                continue;
+            }
+
             let next_speech = next_ev.filter(|n| n.director.vocal_kind == VocalEventKind::Speech);
 
             // Rule 2: True single-closure affricates `/tʃ, dʒ/` (38 ms Closure + 8 ms Burst,
@@ -1480,9 +1926,40 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                 continue;
             }
 
-            // Rule 3: Intervocalic alveolar flapping (`T`/`D` between stressed and unstressed
-            // vowels -> single ultra-fast 24 ms voiced alveolar tap `/ɾ/`).
-            if is_flapped_alveolar(&utterance.events, idx) {
+            // Rule 2b: Glottalized coda `/t/` (`[ʔt̚]`) before syllabic nasals or phrase-final `-nt`
+            // ("button", "mountain", "important", "written", "certain", "didn't") -> 42 ms closure
+            // + 10 ms glottalized phase.
+            if plan == PlosivePlan::Normal && is_glottalized_t(&utterance.events, idx) {
+                let closure_dur = 0.042 / local_rate;
+                let glot_dur = 0.010 / local_rate;
+                for (phase, dur, gravel) in [
+                    (ArticulationPhase::Closure, closure_dur, 0.25_f32),
+                    (ArticulationPhase::Normal, glot_dur, 0.55_f32),
+                ] {
+                    out.push(ScheduledPhoneme {
+                        phoneme: ev.phoneme,
+                        phase,
+                        allophone: Allophone::Glottalized,
+                        start_s: cursor,
+                        end_s: cursor + dur,
+                        stress,
+                        is_nuclear_accent: false,
+                        whisper: ev.whisper,
+                        nasal_anticipate: 0.0,
+                        gravel_boost: gravel,
+                        clause_start_s,
+                        clause_end_s: cursor + dur,
+                        clause_kind: ClauseKind::Statement,
+                        director: ev.director,
+                    });
+                    cursor += dur;
+                }
+                last_speech_end_s = cursor;
+                continue;
+            }
+
+            // Rule 3: Intervocalic & cross-word alveolar flapping (`T`/`D` -> 24 ms voiced tap `/ɾ/`).
+            if plan == PlosivePlan::Normal && is_flapped_alveolar(&utterance.events, idx) {
                 let flap_dur = 0.024 / local_rate;
                 out.push(ScheduledPhoneme {
                     phoneme: ev.phoneme,
@@ -1510,12 +1987,16 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             let preceded_by_s = prev_ph == Some(Phoneme::S);
             let preceded_by_s_or_n = matches!(prev_ph, Some(Phoneme::S | Phoneme::N));
             let closure_scale = if preceded_by_s_or_n { 0.75 } else { 1.0 };
+            let geminate_mult = match plan {
+                PlosivePlan::GeminateHeld { closure_mult } => closure_mult,
+                _ => 1.0,
+            };
             let base_closure = if voiceless { 0.052 } else { 0.048 };
 
             // Rule 1: Unreleased pre-consonantal stops (`p̚, t̚, k̚, b̚, d̚, g̚`) before another
             // stop, nasal, or obstruent -> shortened 0.85× Closure + 6 ms gentle release (no burst/VOT).
             if next_speech.is_some_and(|n| is_obstruent_or_nasal(n.phoneme)) {
-                let closure_dur = base_closure * closure_scale * 0.85 / local_rate;
+                let closure_dur = base_closure * closure_scale * geminate_mult * 0.85 / local_rate;
                 let release_dur = 0.006 / local_rate;
                 for (phase, dur) in [
                     (ArticulationPhase::Closure, closure_dur),
@@ -1544,7 +2025,13 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             }
 
             // Standard released 3-phase plosive (before vowels, approximants, or phrase boundary).
-            let closure_dur = base_closure * closure_scale / local_rate;
+            let coda_boundary_scale = match upcoming_coda_phrase_break(&utterance.events, idx) {
+                PhraseBreakKind::FullIp => 1.18,
+                PhraseBreakKind::Intermediate => 1.08,
+                PhraseBreakKind::None => 1.0,
+            };
+            let closure_dur =
+                base_closure * closure_scale * geminate_mult * coda_boundary_scale / local_rate;
             let burst_dur = 0.011 / local_rate;
             // English voiceless stops after /s/ ("speak", "stress", "stop") are unaspirated.
             let aspiration_dur = if voiceless {
@@ -1609,8 +2096,17 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             && ev.phoneme.is_vowel()
             && prev_ev.is_some_and(|p| is_diphthong_pair(p.phoneme, ev.phoneme));
 
-        // Klatt-style lengthening: crisp unstressed syllables, fluid diphthong glides,
-        // pre-voiceless vowel shortening, crisp 58 ms affricate fricatives, and clause-final lengthening.
+        // Keep diphthong offglides smoothly energized instead of dropping abruptly.
+        let effective_stress = if is_diphthong_offglide {
+            let prev_s = prev_ev.map_or(stress, |p| p.stress.clamp(0.0, 1.0));
+            stress.max(prev_s * 0.62)
+        } else {
+            stress
+        };
+
+        // Klatt & stress-timed English rhythm scaling: polysyllabic shortening, metrical foot
+        // compression, true pre-fortis clipping (0.74× vs 1.16×), consonant-cluster compression,
+        // and progressive pre-boundary final rhyme lengthening (vowel + trailing coda consonant).
         let dur = if is_affricate_fric {
             ev.duration_s.unwrap_or(0.058) / local_rate
         } else {
@@ -1626,12 +2122,16 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             } else {
                 1.0
             };
+            // True English pre-fortis clipping: shorten vowels before same-word voiceless coda
+            // obstruents (`0.74×`) and lengthen before voiced coda obstruents (`1.16×`).
             let coda_scale = if ev.duration_s.is_none() && ev.phoneme.is_vowel() {
-                if let Some(n) = next_ev {
+                if let Some(n) = next_ev.filter(|n| {
+                    n.director.vocal_kind == VocalEventKind::Speech && !n.director.word_initial
+                }) {
                     if n.phoneme.is_voiceless() && n.phoneme != Phoneme::H {
-                        0.85
+                        0.74
                     } else if is_voiced_obstruent(n.phoneme) {
-                        1.12
+                        1.16
                     } else {
                         1.0
                     }
@@ -1641,38 +2141,73 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             } else {
                 1.0
             };
-            let clause_final = ev.duration_s.is_none()
-                && ev.phoneme.is_vowel()
-                && is_in_phrase_final_syllable(&utterance.events, idx)
-                && utterance.events[idx + 1..].iter().any(is_phrase_break);
-            let final_scale = if (idx + 2 >= total_events || clause_final)
-                && !matches!(ev.phoneme, Phoneme::Silence | Phoneme::Breath)
+            // Polysyllabic shortening on stressed vowels weighted by `habits.prosodic_dynamics`.
+            let poly_scale =
+                if ev.duration_s.is_none() && ev.phoneme.is_vowel() && effective_stress >= 0.45 {
+                    let base_poly = match word_syllables[idx] {
+                        0 | 1 => 1.0,
+                        2 => 0.90,
+                        _ => 0.81,
+                    };
+                    weighted_rhythm_scale(base_poly, habits.prosodic_dynamics)
+                } else {
+                    1.0
+                };
+            // Consonant-cluster compression (`0.84×`) on adjacent non-affricate consonants.
+            let cluster_scale = if ev.duration_s.is_none()
+                && !ev.phoneme.is_vowel()
+                && is_in_consonant_cluster(&utterance.events, &plosive_plans, idx)
             {
-                1.22
+                0.84
             } else {
                 1.0
             };
-            let unscaled = base * stress_scale * diphthong_scale * coda_scale * final_scale;
-            // Gentle natural English rhythm compression on unstressed function-word vowels/schwas
-            // while preserving a realistic 34 ms minimum vowel floor.
+            // Progressive pre-boundary final rhyme lengthening (vowel nucleus + trailing coda).
+            let final_scale = if matches!(ev.phoneme, Phoneme::Silence | Phoneme::Breath) {
+                1.0
+            } else if ev.phoneme.is_vowel() {
+                match upcoming_vowel_phrase_break(&utterance.events, idx) {
+                    PhraseBreakKind::FullIp => 1.26,
+                    PhraseBreakKind::Intermediate => 1.12,
+                    PhraseBreakKind::None => 1.0,
+                }
+            } else {
+                match upcoming_coda_phrase_break(&utterance.events, idx) {
+                    PhraseBreakKind::FullIp => 1.18,
+                    PhraseBreakKind::Intermediate => 1.08,
+                    PhraseBreakKind::None => 1.0,
+                }
+            };
+
+            let unscaled = base
+                * stress_scale
+                * diphthong_scale
+                * coda_scale
+                * poly_scale
+                * cluster_scale
+                * final_scale;
+            // Apply stress-timed metrical foot compression (respecting the 34 ms vowel floor)
+            // and unstressed function-word compression.
+            let footed = if ev.duration_s.is_none() && (foot_scales[idx] - 1.0).abs() > 1e-4 {
+                let scaled = unscaled * foot_scales[idx];
+                if ev.phoneme.is_vowel() {
+                    scaled.max(0.034_f32.min(unscaled))
+                } else {
+                    scaled
+                }
+            } else {
+                unscaled
+            };
             let rhythmic = if ev.director.is_function_word
                 && stress < 0.35
                 && ev.phoneme.is_vowel()
                 && ev.duration_s.is_none()
             {
-                (unscaled * 0.88).max(0.034_f32.min(unscaled))
+                (footed * 0.88).max(0.034_f32.min(footed))
             } else {
-                unscaled
+                footed
             };
             rhythmic / local_rate
-        };
-
-        // Keep diphthong offglides smoothly energized instead of dropping abruptly.
-        let effective_stress = if is_diphthong_offglide {
-            let prev_s = prev_ev.map_or(stress, |p| p.stress.clamp(0.0, 1.0));
-            stress.max(prev_s * 0.62)
-        } else {
-            stress
         };
 
         let nasal_anticipate = if ev.phoneme.is_vowel() {
@@ -1840,6 +2375,16 @@ pub fn evaluate_f0_hz(
             // Exclamation: energetic high onset (+2.6 st), expanded arch, and decisive fall.
             let arch = (progress * std::f32::consts::PI).sin() * 1.4;
             2.6 + arch - 5.2 * progress
+        }
+        ClauseKind::IntermediatePhrase => {
+            // Syntactic intermediate phrase: smooth declination with subtle H- continuation cue.
+            let base = 1.0 - 1.8 * progress;
+            let lift = if progress > 0.80 {
+                ((progress - 0.80) / 0.20) * 1.0
+            } else {
+                0.0
+            };
+            base + lift
         }
     };
 
@@ -2413,6 +2958,284 @@ mod tests {
         assert!(
             (func_ih - content_ih * 0.88).abs() < 1e-5,
             "unstressed function vowel should compress by 0.88x: content={content_ih}, func={func_ih}"
+        );
+    }
+
+    #[test]
+    fn elides_trapped_coronals_fuses_geminate_stops_and_glottalizes_coda_t() {
+        let habits = SpeakerProfile::neutral_male().habits;
+
+        // 1. Triple-cluster coronal stop elision: S + T + N ("last night"), K + S + T + D ("next day").
+        let last_night = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::L, 0.25),
+                PhonemeEvent::new(Phoneme::Ae, 0.85),
+                PhonemeEvent::new(Phoneme::S, 0.25),
+                PhonemeEvent::new(Phoneme::T, 0.25),
+                PhonemeEvent::new(Phoneme::N, 0.25),
+                PhonemeEvent::new(Phoneme::Ah, 0.85),
+                PhonemeEvent::new(Phoneme::Ee, 0.30),
+            ],
+            is_question: false,
+        };
+        let ln_sched = schedule_utterance(&last_night, &habits);
+        assert!(
+            !ln_sched.iter().any(|s| s.phoneme == Phoneme::T),
+            "trapped coronal /t/ in S+T+N must be elided cleanly"
+        );
+
+        let mut word_init = EventDirectorMod::neutral();
+        word_init.word_initial = true;
+        let next_day = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::N, 0.25).with_director(word_init),
+                PhonemeEvent::new(Phoneme::Eh, 0.85),
+                PhonemeEvent::new(Phoneme::K, 0.25),
+                PhonemeEvent::new(Phoneme::S, 0.25),
+                PhonemeEvent::new(Phoneme::T, 0.25),
+                PhonemeEvent::new(Phoneme::D, 0.25).with_director(word_init),
+                PhonemeEvent::new(Phoneme::Eh, 0.85),
+                PhonemeEvent::new(Phoneme::Ee, 0.30),
+            ],
+            is_question: false,
+        };
+        let nd_sched = schedule_utterance(&next_day, &habits);
+        assert!(
+            !nd_sched.iter().any(|s| s.phoneme == Phoneme::T),
+            "trapped /t/ in K+S+T+D must be elided"
+        );
+        assert_eq!(
+            nd_sched.iter().filter(|s| s.phoneme == Phoneme::D).count(),
+            3,
+            "following word-initial /d/ before vowel must release cleanly in 3 phases"
+        );
+
+        // 2. Homorganic geminate stop fusion: "black cat" (K+K) and "red door" (D+D).
+        let black_cat = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::B, 0.25).with_director(word_init),
+                PhonemeEvent::new(Phoneme::L, 0.25),
+                PhonemeEvent::new(Phoneme::Ae, 0.85),
+                PhonemeEvent::new(Phoneme::K, 0.25),
+                PhonemeEvent::new(Phoneme::K, 0.25).with_director(word_init),
+                PhonemeEvent::new(Phoneme::Ae, 0.85),
+                PhonemeEvent::new(Phoneme::T, 0.25),
+            ],
+            is_question: false,
+        };
+        let bc_sched = schedule_utterance(&black_cat, &habits);
+        let k_closures: Vec<_> = bc_sched
+            .iter()
+            .filter(|s| s.phoneme == Phoneme::K && s.phase == ArticulationPhase::Closure)
+            .collect();
+        let k_bursts: Vec<_> = bc_sched
+            .iter()
+            .filter(|s| s.phoneme == Phoneme::K && s.phase == ArticulationPhase::Burst)
+            .collect();
+        assert_eq!(k_closures.len(), 1, "geminate K+K must fuse into one closure");
+        assert_eq!(k_bursts.len(), 1, "geminate K+K must emit zero double burst");
+        assert!(
+            (k_closures[0].end_s - k_closures[0].start_s - 0.052 * 1.35).abs() < 1e-5,
+            "fused K+K closure must hold 1.35x duration"
+        );
+
+        // 3. Glottalized coda /t/ before syllabic nasal ("button": B Uh T Schwa N).
+        let button = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::B, 0.25).with_director(word_init),
+                PhonemeEvent::new(Phoneme::Uh, 0.85),
+                PhonemeEvent::new(Phoneme::T, 0.25),
+                PhonemeEvent::new(Phoneme::Schwa, 0.25),
+                PhonemeEvent::new(Phoneme::N, 0.25),
+            ],
+            is_question: false,
+        };
+        let btn_sched = schedule_utterance(&button, &habits);
+        let t_glot: Vec<_> = btn_sched.iter().filter(|s| s.phoneme == Phoneme::T).collect();
+        assert_eq!(t_glot.len(), 2, "glottalized /t/ must emit 42 ms closure + 10 ms glottal phase");
+        assert_eq!(t_glot[0].allophone, Allophone::Glottalized);
+        assert_eq!(t_glot[0].phase, ArticulationPhase::Closure);
+        assert!((t_glot[0].end_s - t_glot[0].start_s - 0.042).abs() < 1e-5);
+        assert_eq!(t_glot[1].allophone, Allophone::Glottalized);
+        assert_eq!(t_glot[1].phase, ArticulationPhase::Normal);
+        assert!((t_glot[1].end_s - t_glot[1].start_s - 0.010).abs() < 1e-5);
+    }
+
+    #[test]
+    fn enforces_pre_fortis_clipping_and_polysyllabic_shortening() {
+        let habits = SpeakerProfile::neutral_male().habits;
+        let mut word_init = EventDirectorMod::neutral();
+        word_init.word_initial = true;
+
+        // 1. True pre-fortis clipping: "bet" (0.74x) markedly shorter than "bed" (1.16x).
+        let bet = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::B, 0.25).with_director(word_init),
+                PhonemeEvent::new(Phoneme::Eh, 0.85),
+                PhonemeEvent::new(Phoneme::T, 0.25),
+                PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.16)
+                    .with_clause_kind(ClauseKind::Statement),
+            ],
+            is_question: false,
+        };
+        let bed = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::B, 0.25).with_director(word_init),
+                PhonemeEvent::new(Phoneme::Eh, 0.85),
+                PhonemeEvent::new(Phoneme::D, 0.25),
+                PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.16)
+                    .with_clause_kind(ClauseKind::Statement),
+            ],
+            is_question: false,
+        };
+        let voiceless_eh = schedule_utterance(&bet, &habits)
+            .into_iter()
+            .find(|s| s.phoneme == Phoneme::Eh)
+            .expect("bet /eh/");
+        let voiced_eh = schedule_utterance(&bed, &habits)
+            .into_iter()
+            .find(|s| s.phoneme == Phoneme::Eh)
+            .expect("bed /eh/");
+        let ratio = (voiced_eh.end_s - voiced_eh.start_s)
+            / (voiceless_eh.end_s - voiceless_eh.start_s);
+        assert!(
+            (ratio - (1.16 / 0.74)).abs() < 0.02,
+            "expected ~1.57x voiced/voiceless pre-fortis ratio, got {ratio:.3}"
+        );
+
+        // 2. Polysyllabic shortening: 1-syl > 2-syl > 3-syl stressed vowel duration.
+        let one_syl = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::M, 0.25).with_director(word_init),
+                PhonemeEvent::new(Phoneme::Ae, 0.85),
+                PhonemeEvent::new(Phoneme::N, 0.25),
+                PhonemeEvent::new(Phoneme::M, 0.25).with_director(word_init),
+                PhonemeEvent::new(Phoneme::Ah, 0.85),
+            ],
+            is_question: false,
+        };
+        let two_syl = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::M, 0.25).with_director(word_init),
+                PhonemeEvent::new(Phoneme::Ae, 0.85),
+                PhonemeEvent::new(Phoneme::N, 0.25),
+                PhonemeEvent::new(Phoneme::Er, 0.30),
+                PhonemeEvent::new(Phoneme::M, 0.25).with_director(word_init),
+                PhonemeEvent::new(Phoneme::Ah, 0.85),
+            ],
+            is_question: false,
+        };
+        let three_syl = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::M, 0.25).with_director(word_init),
+                PhonemeEvent::new(Phoneme::Ae, 0.85),
+                PhonemeEvent::new(Phoneme::N, 0.25),
+                PhonemeEvent::new(Phoneme::Schwa, 0.25),
+                PhonemeEvent::new(Phoneme::L, 0.25),
+                PhonemeEvent::new(Phoneme::Ee, 0.30),
+                PhonemeEvent::new(Phoneme::M, 0.25).with_director(word_init),
+                PhonemeEvent::new(Phoneme::Ah, 0.85),
+            ],
+            is_question: false,
+        };
+        let dur_ae = |u: &Utterance| -> f32 {
+            let s = schedule_utterance(u, &habits)
+                .into_iter()
+                .find(|s| s.phoneme == Phoneme::Ae)
+                .expect("Ae");
+            s.end_s - s.start_s
+        };
+        let d1 = dur_ae(&one_syl);
+        let d2 = dur_ae(&two_syl);
+        let d3 = dur_ae(&three_syl);
+        assert!(
+            d1 > d2 && d2 > d3,
+            "polysyllabic shortening must order 1-syl ({d1:.4}) > 2-syl ({d2:.4}) > 3-syl ({d3:.4})"
+        );
+        assert!((d2 / d1 - 0.90).abs() < 0.01);
+        assert!((d3 / d1 - 0.81).abs() < 0.01);
+    }
+
+    #[test]
+    fn compresses_stress_timed_feet_and_lengthens_pre_boundary_rhymes() {
+        let habits = SpeakerProfile::neutral_male().habits;
+
+        // 1. Stress-timed metrical foot compression: 3 unstressed syllables compress more than 1.
+        let one_unstr = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::M, 0.25),
+                PhonemeEvent::new(Phoneme::Ah, 0.85),
+                PhonemeEvent::new(Phoneme::N, 0.25),
+                PhonemeEvent::new(Phoneme::Ih, 0.20),
+                PhonemeEvent::new(Phoneme::M, 0.25),
+                PhonemeEvent::new(Phoneme::Ah, 0.85),
+            ],
+            is_question: false,
+        };
+        let three_unstr = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::M, 0.25),
+                PhonemeEvent::new(Phoneme::Ah, 0.85),
+                PhonemeEvent::new(Phoneme::N, 0.25),
+                PhonemeEvent::new(Phoneme::Ih, 0.20),
+                PhonemeEvent::new(Phoneme::L, 0.25),
+                PhonemeEvent::new(Phoneme::Eh, 0.20),
+                PhonemeEvent::new(Phoneme::N, 0.25),
+                PhonemeEvent::new(Phoneme::Uh, 0.20),
+                PhonemeEvent::new(Phoneme::M, 0.25),
+                PhonemeEvent::new(Phoneme::Ah, 0.85),
+            ],
+            is_question: false,
+        };
+        let ih_1 = schedule_utterance(&one_unstr, &habits)
+            .into_iter()
+            .find(|s| s.phoneme == Phoneme::Ih)
+            .expect("Ih 1");
+        let ih_3 = schedule_utterance(&three_unstr, &habits)
+            .into_iter()
+            .find(|s| s.phoneme == Phoneme::Ih)
+            .expect("Ih 3");
+        let dur_ih_1 = ih_1.end_s - ih_1.start_s;
+        let dur_ih_3 = ih_3.end_s - ih_3.start_s;
+        assert!(
+            dur_ih_3 < dur_ih_1 * 0.85 && dur_ih_3 >= 0.034 - 1e-5,
+            "3-unstressed foot should compress /ih/ cleanly above 34 ms floor: 1={dur_ih_1:.4}, 3={dur_ih_3:.4}"
+        );
+
+        // 2. Progressive pre-boundary rhyme lengthening (vowel + coda): medial < Intermediate < FullIp.
+        let make_phrase = |boundary: Option<ClauseKind>| {
+            let mut evs = vec![
+                PhonemeEvent::new(Phoneme::M, 0.25),
+                PhonemeEvent::new(Phoneme::Ee, 0.85),
+                PhonemeEvent::new(Phoneme::N, 0.25),
+            ];
+            if let Some(kind) = boundary {
+                let dur = if kind == ClauseKind::IntermediatePhrase { 0.032 } else { 0.16 };
+                evs.push(PhonemeEvent::with_duration(Phoneme::Silence, 0.0, dur).with_clause_kind(kind));
+            }
+            evs.push(PhonemeEvent::new(Phoneme::M, 0.25));
+            evs.push(PhonemeEvent::new(Phoneme::Ah, 0.85));
+            Utterance {
+                events: evs,
+                is_question: false,
+            }
+        };
+        let measure_rhyme = |u: &Utterance| -> (f32, f32) {
+            let sc = schedule_utterance(u, &habits);
+            let v = sc.iter().find(|s| s.phoneme == Phoneme::Ee).expect("Ee");
+            let c = sc.iter().find(|s| s.phoneme == Phoneme::N).expect("N");
+            (v.end_s - v.start_s, c.end_s - c.start_s)
+        };
+        let (v_med, c_med) = measure_rhyme(&make_phrase(None));
+        let (v_ip, c_ip) = measure_rhyme(&make_phrase(Some(ClauseKind::IntermediatePhrase)));
+        let (v_full, c_full) = measure_rhyme(&make_phrase(Some(ClauseKind::Statement)));
+        assert!(
+            v_med < v_ip && v_ip < v_full,
+            "vowel must lengthen progressively: med={v_med:.4}, ip={v_ip:.4}, full={v_full:.4}"
+        );
+        assert!(
+            c_med < c_ip && c_ip < c_full,
+            "coda consonant must lengthen progressively: med={c_med:.4}, ip={c_ip:.4}, full={c_full:.4}"
         );
     }
 }

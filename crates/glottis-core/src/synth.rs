@@ -2,6 +2,8 @@
 //! respiratory lung biomechanics, multi-speed gestural articulators, two-way coupled
 //! vocal folds, in-tract aeroacoustics, and 4-radiator spatial physics.
 
+use std::collections::VecDeque;
+
 use crate::aero::{JetIncisorAero, OralPressureChamber};
 use crate::area_tables::{
     AreaSpringBank, MRI_SEGMENTS, VowelSubstrate, blend_anticipatory_closure, consonant_gesture,
@@ -266,7 +268,7 @@ impl Synthesizer {
             Some(&mut mono),
             None,
         );
-        normalize_mono_loudness(&mut mono);
+        normalize_mono_loudness(&mut mono, self.config.sample_rate.max(8_000) as f32);
         mono
     }
 
@@ -302,7 +304,7 @@ impl Synthesizer {
             None,
             Some(&mut stereo),
         );
-        normalize_stereo_loudness(&mut stereo);
+        normalize_stereo_loudness(&mut stereo, self.config.sample_rate.max(8_000) as f32);
         stereo
     }
 
@@ -351,7 +353,7 @@ impl Synthesizer {
             Some(&mut mono),
             None,
         );
-        normalize_mono_loudness(&mut mono);
+        normalize_mono_loudness(&mut mono, self.config.sample_rate.max(8_000) as f32);
         mono
     }
 
@@ -383,7 +385,7 @@ impl Synthesizer {
             None,
             Some(&mut stereo),
         );
-        normalize_stereo_loudness(&mut stereo);
+        normalize_stereo_loudness(&mut stereo, self.config.sample_rate.max(8_000) as f32);
         stereo
     }
 
@@ -825,6 +827,11 @@ impl Synthesizer {
                 dir_state.vibrato_depth = dir_state.vibrato_depth.max(track_state.vibrato_depth);
                 dir_state.precision = (dir_state.precision * track_state.precision).clamp(0.4, 1.6);
                 dir_state.exertion = dir_state.exertion.max(track_state.exertion);
+                dir_state.register_tension = (dir_state.register_tension
+                    + track_state.register_tension)
+                    .clamp(-1.0, 1.0);
+                dir_state.nasality =
+                    (dir_state.nasality + track_state.nasality).clamp(-0.5, 0.5);
                 if (dir_state.mic_distance_m - crate::prosody::NEUTRAL_MIC_DISTANCE_M).abs() < 1e-3
                 {
                     dir_state.mic_distance_m = track_state.mic_distance_m;
@@ -1004,16 +1011,19 @@ impl Synthesizer {
                             target.voicing = 0.90;
                             target.lung_pressure_pa = 780.0;
                             stiffness *= 2.3;
-                        } else if active.allophone == Allophone::Unreleased {
+                        } else if matches!(
+                            active.allophone,
+                            Allophone::Unreleased | Allophone::Glottalized
+                        ) {
                             target.voicing = if active.phoneme.is_voiceless() {
                                 0.0
                             } else {
-                                0.35
+                                0.30
                             };
                             target.lung_pressure_pa = if active.phoneme.is_voiceless() {
                                 120.0
                             } else {
-                                360.0
+                                320.0
                             };
                         } else if active.phoneme == Phoneme::H
                             && let Some(next_v) = scheduled.get(event_idx + 1)
@@ -1324,10 +1334,10 @@ impl Synthesizer {
                 } else {
                     0.0
                 };
-                let effort_scale =
-                    (0.78 + 0.44 * sample_profile.habits.vocal_effort).clamp(0.55, 1.35);
-                f_frame.ah *= effort_scale;
-                f_frame.af *= effort_scale;
+                let noise_effort_scale =
+                    (0.85 + 0.25 * sample_profile.habits.vocal_effort).clamp(0.65, 1.15);
+                f_frame.ah *= noise_effort_scale;
+                f_frame.af *= noise_effort_scale;
 
                 let mut lip_out = 0.0_f32;
                 let mut nostril_out = 0.0_f32;
@@ -1451,7 +1461,7 @@ impl Synthesizer {
                 let noise = if non_speech_frame.is_some()
                     || matches!(
                         active.allophone,
-                        Allophone::Unreleased | Allophone::Flapped
+                        Allophone::Unreleased | Allophone::Flapped | Allophone::Glottalized
                     ) {
                     None
                 } else {
@@ -1631,9 +1641,111 @@ fn estimate_phoneme_f1_hz(phoneme: Phoneme, tract_length_cm: f32, gas_c_cm_s: f3
     (base_f1 * len_scale * gas_scale).clamp(180.0, 1400.0)
 }
 
-/// Studio RMS-aware loudness leveling with smooth soft-knee limiting (healthy ~10–13 dB crest
-/// factor so vowels stay rich and clear without transient spikes burying speech).
-fn normalize_mono_loudness(output: &mut [f32]) {
+/// Strictly linear safety guard below `0.90`; smooth asymptotic soft-knee compression in
+/// `[0.90, 0.98)` only if a sample ever exceeds `0.90`.
+#[inline]
+fn limiter_safety_guard(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    let ax = x.abs();
+    if ax <= 0.90 {
+        x
+    } else {
+        x.signum() * (0.90 + 0.08 * ((ax - 0.90) / 0.08).tanh())
+    }
+}
+
+/// Applies one causal O(N) moving-average smoothing pass of window length `win` in `f64`
+/// precision, padding indices before `0` with `src[0]` so initial peaks stay strictly bounded.
+fn causal_boxcar_smooth(src: &[f32], win: usize, dst: &mut [f32]) {
+    let n = src.len();
+    if n == 0 {
+        return;
+    }
+    if win <= 1 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let inv_win = 1.0 / (win as f64);
+    let head = f64::from(src[0]);
+    let mut sum = head * (win as f64);
+    for i in 0..n {
+        let leaving = if i >= win { f64::from(src[i - win]) } else { head };
+        sum += f64::from(src[i]) - leaving;
+        dst[i] = (sum * inv_win).clamp(0.0, 1.0) as f32;
+    }
+}
+
+/// Computes an O(N) mastering-grade look-ahead peak-riding gain envelope (`ceiling = 0.89`,
+/// `2.5 ms` C¹ pre-ducking attack ramp, `55 ms` smooth exponential release).
+///
+/// Guarantees `gain[i] * abs_scaled[i] <= 0.89` at every sample with zero waveshaper distortion
+/// and exact `1.0` unity transparency whenever peaks remain below `0.89`.
+fn compute_lookahead_gain_envelope(abs_scaled: &[f32], sample_rate_hz: f32) -> Vec<f32> {
+    const CEILING: f32 = 0.89;
+    let n = abs_scaled.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let sr = sample_rate_hz.max(8_000.0);
+    let lookahead = ((sr * 0.0025).round() as usize).max(2);
+
+    // O(N) forward sliding maximum over `[i, min(n - 1, i + lookahead)]` via monotonic deque.
+    let mut peak_ahead = vec![0.0_f32; n];
+    let mut deque: VecDeque<usize> = VecDeque::with_capacity(lookahead + 2);
+    for i in (0..n).rev() {
+        let win_end = i + lookahead;
+        while let Some(&front) = deque.front() {
+            if front > win_end {
+                deque.pop_front();
+            } else {
+                break;
+            }
+        }
+        let v = abs_scaled[i];
+        while let Some(&back) = deque.back() {
+            if abs_scaled[back] <= v {
+                deque.pop_back();
+            } else {
+                break;
+            }
+        }
+        deque.push_back(i);
+        peak_ahead[i] = abs_scaled[*deque.front().unwrap_or(&i)];
+    }
+
+    // Instantaneous required gain + smooth 55 ms exponential release.
+    let mut g_env = vec![1.0_f32; n];
+    let release_coeff = (-1.0 / (sr * 0.055)).exp();
+    let mut cur = 1.0_f32;
+    for i in 0..n {
+        let g_req = if peak_ahead[i] > CEILING {
+            CEILING / peak_ahead[i]
+        } else {
+            1.0
+        };
+        if g_req < cur {
+            cur = g_req;
+        } else {
+            cur = g_req + (cur - g_req) * release_coeff;
+        }
+        g_env[i] = cur;
+    }
+
+    // Two cascaded causal boxcar passes of width `m = lookahead / 2` (total kernel support
+    // `2*m - 1 <= lookahead`) create a silky C¹ S-curve 2.5 ms pre-ducking attack ramp while
+    // mathematically guaranteeing zero peak overshoot above `CEILING`.
+    let half_win = (lookahead / 2).max(1);
+    let mut tmp = vec![1.0_f32; n];
+    causal_boxcar_smooth(&g_env, half_win, &mut tmp);
+    causal_boxcar_smooth(&tmp, half_win, &mut g_env);
+    g_env
+}
+
+/// Transparent studio RMS-aware loudness leveling with zero-distortion look-ahead envelope peak
+/// limiting (`-12.5 dBFS` active RMS target, `0.89` look-ahead ceiling, `[-0.98, 0.98]` guard).
+fn normalize_mono_loudness(output: &mut [f32], sample_rate_hz: f32) {
     let mut active_sq_sum = 0.0_f64;
     let mut active_count = 0u64;
     let peak = output.iter().fold(0.0_f32, |acc, &s| {
@@ -1652,20 +1764,26 @@ fn normalize_mono_loudness(output: &mut [f32]) {
     }
     if active_count > 0 && peak > 1e-6 {
         let active_rms = (active_sq_sum / (active_count as f64)).sqrt() as f32;
-        let rms_gain = (0.28 / active_rms.max(1e-5)).min(3.8 / peak);
-        for sample in output.iter_mut() {
+        let rms_gain = (0.23 / active_rms.max(1e-5)).min(1.65 / peak);
+        let abs_scaled: Vec<f32> = output
+            .iter()
+            .map(|&s| if s.is_finite() { (s * rms_gain).abs() } else { 0.0 })
+            .collect();
+        let gain_env = compute_lookahead_gain_envelope(&abs_scaled, sample_rate_hz);
+        for (sample, &g) in output.iter_mut().zip(&gain_env) {
             let scaled = if sample.is_finite() {
-                *sample * rms_gain
+                *sample * rms_gain * g
             } else {
                 0.0
             };
-            *sample = scaled.tanh() * 0.90;
+            *sample = limiter_safety_guard(scaled);
         }
     }
 }
 
-/// Stereo-linked RMS-aware loudness leveling preserving exact binaural ILD balance between ears.
-fn normalize_stereo_loudness(output: &mut [[f32; 2]]) {
+/// Stereo-linked transparent look-ahead RMS loudness leveling preserving exact binaural ILD
+/// balance between left and right ears (`max(|L|, |R|)` linked detector).
+fn normalize_stereo_loudness(output: &mut [[f32; 2]], sample_rate_hz: f32) {
     let mut active_sq_sum = 0.0_f64;
     let mut active_count = 0u64;
     let peak = output.iter().fold(0.0_f32, |acc, &[l, r]| {
@@ -1685,12 +1803,21 @@ fn normalize_stereo_loudness(output: &mut [[f32; 2]]) {
     }
     if active_count > 0 && peak > 1e-6 {
         let active_rms = (active_sq_sum / (active_count as f64)).sqrt() as f32;
-        let rms_gain = (0.24 / active_rms.max(1e-5)).min(3.0 / peak);
-        for [l, r] in output.iter_mut() {
-            let sl = if l.is_finite() { *l * rms_gain } else { 0.0 };
-            let sr = if r.is_finite() { *r * rms_gain } else { 0.0 };
-            *l = sl.tanh() * 0.90;
-            *r = sr.tanh() * 0.90;
+        let rms_gain = (0.22 / active_rms.max(1e-5)).min(1.65 / peak);
+        let abs_scaled: Vec<f32> = output
+            .iter()
+            .map(|&[l, r]| {
+                let ml = if l.is_finite() { (l * rms_gain).abs() } else { 0.0 };
+                let mr = if r.is_finite() { (r * rms_gain).abs() } else { 0.0 };
+                ml.max(mr)
+            })
+            .collect();
+        let gain_env = compute_lookahead_gain_envelope(&abs_scaled, sample_rate_hz);
+        for ([l, r], &g) in output.iter_mut().zip(&gain_env) {
+            let sl = if l.is_finite() { *l * rms_gain * g } else { 0.0 };
+            let sr = if r.is_finite() { *r * rms_gain * g } else { 0.0 };
+            *l = limiter_safety_guard(sl);
+            *r = limiter_safety_guard(sr);
         }
     }
 }
@@ -2028,5 +2155,119 @@ mod tests {
         assert!(rendered.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
         let rms = (rendered.iter().map(|s| s * s).sum::<f32>() / (rendered.len() as f32)).sqrt();
         assert!(rms > 0.05, "expected audible gtrack render, rms={rms:.4}");
+    }
+
+    #[test]
+    fn lookahead_studio_limiter_preserves_sine_purity_bounds_transients_and_preserves_stereo_ild() {
+        let sr = 44_100.0_f32;
+        let f_hz = 440.0_f32;
+        let n = 8_820_usize; // 200 ms
+
+        // 1. Loud pure sine wave with an embedded sharp transient burst well above ceiling:
+        //    limiter must keep every sample in [-0.98, 0.98] while maintaining near-zero THD
+        //    on the steady sine wave!
+        let mut buf: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = (i as f32) / sr;
+                let base = 0.35 * (std::f32::consts::TAU * f_hz * t).sin();
+                // Add a sudden 5 ms 4.5x loud crest burst near the beginning (10..15 ms).
+                if (441..661).contains(&i) {
+                    base * 4.5
+                } else {
+                    base
+                }
+            })
+            .collect();
+        normalize_mono_loudness(&mut buf, sr);
+        let peak = buf.iter().copied().fold(0.0_f32, |a, s| a.max(s.abs()));
+        assert!(
+            buf.iter().all(|s| s.is_finite() && (-0.98..=0.98).contains(s)),
+            "look-ahead limiter must keep all samples strictly within [-0.98, 0.98], peak={peak}"
+        );
+        assert!(
+            peak <= 0.91,
+            "look-ahead limiter should cap peaks cleanly near 0.89 ceiling, got peak={peak:.4}"
+        );
+
+        // Measure THD on the steady-state tail (100..200 ms) using exact DFT bins at f, 2f, 3f, 5f.
+        let steady = &buf[(n / 2)..];
+        let dft_mag = |freq: f32| -> f64 {
+            let len = steady.len();
+            let denom = ((len - 1).max(1)) as f64;
+            let w = std::f64::consts::TAU * f64::from(freq) / f64::from(sr);
+            let (mut re, mut im) = (0.0_f64, 0.0_f64);
+            for (k, &s) in steady.iter().enumerate() {
+                let win = 0.5 - 0.5 * (std::f64::consts::TAU * (k as f64) / denom).cos();
+                let (sn, cs) = (w * (k as f64)).sin_cos();
+                let v = f64::from(s) * win;
+                re += v * cs;
+                im -= v * sn;
+            }
+            (re * re + im * im).sqrt()
+        };
+        let fund = dft_mag(f_hz).max(1e-12);
+        let h2 = dft_mag(f_hz * 2.0);
+        let h3 = dft_mag(f_hz * 3.0);
+        let h5 = dft_mag(f_hz * 5.0);
+        let thd = (h2 * h2 + h3 * h3 + h5 * h5).sqrt() / fund;
+        assert!(
+            thd < 0.005,
+            "transparent look-ahead limiter must preserve pure linear sine with THD < 0.5%, got {:.4}%",
+            thd * 100.0
+        );
+
+        // Also test a loud steady-state clipped-drive sine directly through `compute_lookahead_gain_envelope`.
+        let loud_sine: Vec<f32> = (0..n)
+            .map(|i| 1.45 * (std::f32::consts::TAU * f_hz * (i as f32) / sr).sin())
+            .collect();
+        let abs_loud: Vec<f32> = loud_sine.iter().map(|s| s.abs()).collect();
+        let env = compute_lookahead_gain_envelope(&abs_loud, sr);
+        let limited: Vec<f32> = loud_sine
+            .iter()
+            .zip(&env)
+            .map(|(&s, &g)| limiter_safety_guard(s * g))
+            .collect();
+        assert!(limited.iter().all(|s| (-0.90..=0.90).contains(s)));
+        let steady_lim = &limited[(n / 2)..];
+        let dft_lim = |freq: f32| -> f64 {
+            let len = steady_lim.len();
+            let denom = ((len - 1).max(1)) as f64;
+            let w = std::f64::consts::TAU * f64::from(freq) / f64::from(sr);
+            let (mut re, mut im) = (0.0_f64, 0.0_f64);
+            for (k, &s) in steady_lim.iter().enumerate() {
+                let win = 0.5 - 0.5 * (std::f64::consts::TAU * (k as f64) / denom).cos();
+                let (sn, cs) = (w * (k as f64)).sin_cos();
+                let v = f64::from(s) * win;
+                re += v * cs;
+                im -= v * sn;
+            }
+            (re * re + im * im).sqrt()
+        };
+        let thd_lim = (dft_lim(f_hz * 3.0).hypot(dft_lim(f_hz * 5.0))) / dft_lim(f_hz).max(1e-12);
+        assert!(
+            thd_lim < 0.005,
+            "look-ahead limiter must avoid waveshaper fuzz even when attenuating a 1.45x sine, got THD={:.4}%",
+            thd_lim * 100.0
+        );
+
+        // 2. Stereo-linked limiter preserves exact L/R binaural ILD ratio even across loud transients.
+        let mut stereo: Vec<[f32; 2]> = (0..n)
+            .map(|i| {
+                let s = 0.40 * (std::f32::consts::TAU * f_hz * (i as f32) / sr).sin();
+                let burst = if (1000..1300).contains(&i) { 4.0 } else { 1.0 };
+                [s * burst, s * burst * 0.5]
+            })
+            .collect();
+        normalize_stereo_loudness(&mut stereo, sr);
+        for &[l, r] in &stereo {
+            assert!(l.is_finite() && r.is_finite() && (-0.98..=0.98).contains(&l) && (-0.98..=0.98).contains(&r));
+            if l.abs() > 1e-4 {
+                let ratio = r / l;
+                assert!(
+                    (ratio - 0.5).abs() < 1e-4,
+                    "stereo-linked limiter must preserve exact ILD ratio 0.5, got {ratio:.6}"
+                );
+            }
+        }
     }
 }

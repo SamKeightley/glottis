@@ -38,8 +38,9 @@ const REF_TRACT_LENGTH_CM: f32 = 17.5;
 const REF_SOUND_SPEED_CM_S: f32 = 35_000.0;
 /// Overall output scale for the cascade branch so modal vowels sit comfortably near `0.20` RMS.
 const CASCADE_OUT_GAIN: f32 = 0.215;
-/// Overall output scale for the parallel fricative/burst branch (calibrated to natural English CVR).
-const PARALLEL_OUT_GAIN: f32 = 0.92;
+/// Overall output scale for the parallel fricative/burst branch (calibrated for sample-rate-
+/// invariant noise PSD referenced at `44.1 kHz`, matching natural English CVR at all sample rates).
+const PARALLEL_OUT_GAIN: f32 = 0.65;
 /// Fixed power-of-two ring buffer length for 8-tap diffused studio reflections (supports up to 192 kHz).
 const BOOTH_BUF_LEN: usize = 16_384;
 /// Bitmask for wrap-around indexing into [`BOOTH_BUF_LEN`].
@@ -79,6 +80,17 @@ fn smooth_cos(u: f32) -> f32 {
 #[inline]
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
+}
+
+/// Smooth Hermite step mapping `x` across `[edge0, edge1]` (supports decreasing `edge0 > edge1`).
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let denom = edge1 - edge0;
+    if denom.abs() < 1e-6 {
+        return if x >= edge0 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / denom).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// Exact Klatt (1980) unity-DC 2-pole digital resonator in `f64` precision for drift-free
@@ -879,8 +891,8 @@ fn target_for_event(
     let is_nasal = matches!(phoneme, Phoneme::M | Phoneme::N | Phoneme::Ng);
 
     // Choose the vowel context that governs consonant coarticulation (upcoming vowel for onsets
-    // and bursts; preceding vowel for unreleased codas).
-    let coart_vowel_f = if allophone == Allophone::Unreleased {
+    // and bursts; preceding vowel for unreleased and glottalized codas).
+    let coart_vowel_f = if matches!(allophone, Allophone::Unreleased | Allophone::Glottalized) {
         prev_vowel_f
     } else {
         next_vowel_f
@@ -902,11 +914,18 @@ fn target_for_event(
             [95.0, 120.0, 160.0, 240.0],
         )
     } else {
-        let locus = consonant_locus(phoneme, coart_vowel_f);
+        let mut locus = consonant_locus(phoneme, coart_vowel_f);
         let bw = if is_nasal {
             [110.0, 165.0, 210.0, 260.0]
         } else if phase == ArticulationPhase::Closure {
-            [120.0, 160.0, 210.0, 260.0]
+            if phoneme.is_plosive() && !phoneme.is_voiceless() {
+                // Voiced stop occlusion voice bar: low-frequency F1 ≈ 195 Hz wall compliance resonance
+                // with wide damped upper formants behind the sealed oral constriction.
+                locus[0] = 195.0;
+                [95.0, 220.0, 280.0, 340.0]
+            } else {
+                [120.0, 160.0, 210.0, 260.0]
+            }
         } else if phase == ArticulationPhase::Aspiration {
             [170.0, 130.0, 165.0, 250.0]
         } else {
@@ -1053,12 +1072,18 @@ fn target_for_event(
                 frame.av = if voiceless { 0.0 } else { 0.16 };
                 frame.ah = 0.0;
                 frame.af = 0.0;
+            } else if allophone == Allophone::Glottalized {
+                // Glottally reinforced coda stop `[ʔt̚]`: unreleased formant locus, zero noisy
+                // release burst, brief suppressed voicing dip during glottal closure.
+                frame.av = if voiceless { 0.04 } else { 0.10 };
+                frame.ah = 0.0;
+                frame.af = 0.0;
             } else {
                 match phase {
                     ArticulationPhase::Closure => {
-                        // True clean silent stop gap for voiceless stops; subtle -16 dB voice bar
-                        // for voiced stops (`/b, d, g/`).
-                        frame.av = if voiceless { 0.0 } else { 0.16 };
+                        // True clean silent stop gap for voiceless stops; physical occlusion voice
+                        // bar (`F1 ≈ 195 Hz`, damped smoothly by supraglottal buildup) for `/b, d, g/`.
+                        frame.av = if voiceless { 0.0 } else { 0.24 };
                         frame.ah = 0.0;
                         frame.af = 0.0;
                     }
@@ -1122,6 +1147,8 @@ fn target_for_event(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlannedKind {
     Normal,
+    VoicedClosure,
+    Glottalized,
     Burst,
     VelarBurst,
     Breath,
@@ -1148,6 +1175,62 @@ struct PlannedEvent {
     left_fnz: f32,
     right_fnz: f32,
     kind: PlannedKind,
+}
+
+/// Evaluates a non-speech respiratory vocalization (`sigh`, `laugh`, `grunt`, `throat-clear`,
+/// `gasp`) into a canonical [`FormantFrame`].
+fn evaluate_non_speech_frame(active: &ScheduledPhoneme, ns: NonSpeechFrame) -> FormantFrame {
+    let mut frame = FormantFrame::neutral_schwa();
+    frame.phoneme = active.phoneme;
+    let open = ns.jaw_open.clamp(0.0, 1.0);
+    frame.f = [
+        lerp(460.0, 740.0, open),
+        lerp(1480.0, 1140.0, open),
+        2450.0,
+        3450.0,
+        4500.0,
+        5500.0,
+        6600.0,
+        7750.0,
+    ];
+    frame.b = [95.0, 125.0, 165.0, 220.0, 310.0, 430.0, 560.0, 720.0];
+    let p_scale = (ns.lung_pressure_pa / 850.0).clamp(0.0, 1.4);
+    frame.av = (ns.voicing * p_scale).clamp(0.0, 1.2);
+    frame.ah = if active.director.vocal_kind == VocalEventKind::Gasp
+        || active.director.vocal_kind == VocalEventKind::Sigh
+    {
+        (0.55 * (1.0 - ns.voicing * 0.6) * p_scale.max(0.35)).clamp(0.0, 0.85)
+    } else {
+        (ns.breathiness_boost * 0.75 * p_scale).clamp(0.0, 0.65)
+    };
+    frame
+}
+
+/// Applies Fant (1966) non-uniform pharynx-to-mouth cavity scaling normalized to the adult male
+/// reference `pharynx_ratio = 0.50` (exact `1.000` identity at `0.50`).
+fn apply_fant_cavity_scaling(f: &mut [f32; 8], f1_ref: f32, f2_ref: f32, pharynx: f32) {
+    let s_phar = (0.50 / pharynx).clamp(0.75, 1.45);
+    let s_oral = (0.50 / (1.0 - pharynx)).clamp(0.75, 1.45);
+    let mean_cav = f32::midpoint(s_phar, s_oral).max(1e-4);
+    let eff_phar = 1.0 + 0.45 * (s_phar / mean_cav - 1.0);
+    let eff_oral = 1.0 + 0.45 * (s_oral / mean_cav - 1.0);
+
+    let w_high_front = smoothstep(1_600.0, 2_100.0, f2_ref) * smoothstep(520.0, 340.0, f1_ref);
+    let w_open_low = smoothstep(540.0, 660.0, f1_ref);
+    let w_back_round = smoothstep(1_250.0, 950.0, f2_ref) * smoothstep(620.0, 450.0, f1_ref);
+    let w_sum = w_high_front + w_open_low + w_back_round;
+    let w_neut = (1.0 - w_sum).max(0.0);
+    let inv_w = 1.0 / (w_sum + w_neut).max(1e-6);
+
+    let phar_w1 =
+        (0.65 * w_high_front + 0.78 * w_open_low + 0.45 * w_back_round + 0.50 * w_neut) * inv_w;
+    let phar_w2 =
+        (0.22 * w_high_front + 0.35 * w_open_low + 0.72 * w_back_round + 0.50 * w_neut) * inv_w;
+    let phar_w3 =
+        (0.35 * w_high_front + 0.45 * w_open_low + 0.40 * w_back_round + 0.50 * w_neut) * inv_w;
+    f[0] *= lerp(eff_oral, eff_phar, phar_w1).clamp(0.84, 1.18);
+    f[1] *= lerp(eff_oral, eff_phar, phar_w2).clamp(0.84, 1.18);
+    f[2] *= lerp(eff_oral, eff_phar, phar_w3).clamp(0.88, 1.14);
 }
 
 /// Precomputed Holmes–Mattingly–Shearme (1964) continuous formant & excitation trajectory over an
@@ -1365,7 +1448,15 @@ impl FormantTrack {
                 core.fnz
             };
 
-            let kind = if ev.phase == ArticulationPhase::Burst {
+            let kind = if ev.allophone == Allophone::Glottalized {
+                PlannedKind::Glottalized
+            } else if ev.phase == ArticulationPhase::Closure
+                && ev.phoneme.is_plosive()
+                && !ev.phoneme.is_voiceless()
+                && !matches!(ev.allophone, Allophone::Unreleased | Allophone::Flapped)
+            {
+                PlannedKind::VoicedClosure
+            } else if ev.phase == ArticulationPhase::Burst {
                 if matches!(ev.phoneme, Phoneme::K | Phoneme::G) {
                     PlannedKind::VelarBurst
                 } else {
@@ -1422,30 +1513,7 @@ impl FormantTrack {
 
         // Non-speech respiratory vocalization override (sigh, laugh, grunt, throat clear, gasp).
         if let Some(ns) = non_speech {
-            let mut frame = FormantFrame::neutral_schwa();
-            frame.phoneme = active.phoneme;
-            let open = ns.jaw_open.clamp(0.0, 1.0);
-            frame.f = [
-                lerp(460.0, 740.0, open),
-                lerp(1480.0, 1140.0, open),
-                2450.0,
-                3450.0,
-                4500.0,
-                5500.0,
-                6600.0,
-                7750.0,
-            ];
-            frame.b = [95.0, 125.0, 165.0, 220.0, 310.0, 430.0, 560.0, 720.0];
-            let p_scale = (ns.lung_pressure_pa / 850.0).clamp(0.0, 1.4);
-            frame.av = (ns.voicing * p_scale).clamp(0.0, 1.2);
-            frame.ah = if active.director.vocal_kind == VocalEventKind::Gasp
-                || active.director.vocal_kind == VocalEventKind::Sigh
-            {
-                (0.55 * (1.0 - ns.voicing * 0.6) * p_scale.max(0.35)).clamp(0.0, 0.85)
-            } else {
-                (ns.breathiness_boost * 0.75 * p_scale).clamp(0.0, 0.65)
-            };
-            return frame;
+            return evaluate_non_speech_frame(active, ns);
         }
 
         let mut frame = plan.core;
@@ -1468,19 +1536,50 @@ impl FormantTrack {
         // 2. Smooth 7 ms excitation & velum ramps at segment boundaries (eliminates any step click).
         let amp_ramp = (dur * 0.35).min(0.0075);
         if matches!(plan.kind, PlannedKind::Burst | PlannedKind::VelarBurst) {
-            // Crisp physical plosive release burst: fast 1.3 ms rise + exponential decay, plus
-            // authentic secondary velar micro-burst spike (~4.6 ms) on `/k, g/` releases!
-            let rise = 1.0 - (-since_start / 0.0013).exp();
-            let decay = (-since_start / 0.0050).exp();
+            // 4-Stage Stevens (1998) stop release burst: crisp ~1.8 ms aerodynamic plosive
+            // transient impulse + 2..12 ms constriction frication envelope, plus authentic
+            // secondary velar micro-burst spike (~4.8 ms) on `/k, g/` releases.
+            let trans_rise = 1.0 - (-since_start / 0.0007).exp();
+            let trans_decay = (-since_start / 0.0018).exp();
+            let transient = 1.15 * trans_rise * trans_decay;
+
+            let fric_in = smooth_cos((since_start - 0.0010) / 0.0020);
+            let fric_decay = (-((since_start - 0.0020).max(0.0)) / 0.0065).exp();
+            let frication = 0.62 * fric_in * fric_decay;
+
             let spike2 = if plan.kind == PlannedKind::VelarBurst {
-                let d2 = (since_start - 0.0046) / 0.0013;
-                0.42 * (-0.5 * d2 * d2).exp()
+                let d2 = (since_start - 0.0048) / 0.0014;
+                0.40 * (-0.5 * d2 * d2).exp()
             } else {
                 0.0
             };
-            frame.af = plan.core.af * (rise * decay + spike2).min(1.25);
-            frame.ah = plan.core.ah * (1.0 - (-since_start / 0.0025).exp());
+            frame.af = plan.core.af * (transient + frication + spike2).min(1.30);
+            frame.ah = plan.core.ah * smooth_cos((since_start - 0.0015) / 0.0040);
             frame.av = lerp(plan.left_av, plan.core.av, smooth_cos(u));
+        } else if plan.kind == PlannedKind::VoicedClosure {
+            // Physical supraglottal cavity pressure buildup during voiced stop occlusion (/b, d, g/):
+            // smoothly damps transglottal voicing over closure (`exp(-since_start / 0.042)`) while
+            // holding low-frequency `F1 ≈ 195 Hz` occlusion resonance.
+            let onset_w = if since_start < 0.006 {
+                smooth_cos(since_start / 0.006)
+            } else {
+                1.0
+            };
+            let buildup_decay = (-since_start / 0.042).exp();
+            let base_av = lerp(plan.left_av, plan.core.av, onset_w);
+            frame.av = (base_av * buildup_decay).max(0.025);
+            frame.f[0] = lerp(plan.left_f[0], 195.0, onset_w);
+            frame.ah = 0.0;
+            frame.af = 0.0;
+        } else if plan.kind == PlannedKind::Glottalized {
+            // Glottally reinforced coda stop `[ʔt̚]`: brief suppressed `av` dip during glottal
+            // closure with clean unreleased formant locus and zero noisy burst/aspiration.
+            let dip = (PI * u).sin();
+            let glot_env = (1.0 - 0.92 * dip * dip).clamp(0.0, 1.0);
+            let edge_av = lerp(plan.left_av, plan.right_av, u).max(plan.core.av);
+            frame.av = edge_av * glot_env * 0.45;
+            frame.ah = 0.0;
+            frame.af = 0.0;
         } else if plan.kind == PlannedKind::Breath {
             // Soft raised-sine inhalation swell so pre-phrase breath is gentle and natural.
             let env = (PI * u).sin();
@@ -1596,6 +1695,14 @@ pub struct FormantTract {
     r_np: Resonator,
     /// Nasal side-branch anti-resonance zero (`AntiR_NZ`, cancels `r_np` identically when oral).
     anti_nz: AntiResonator,
+    /// Paranasal maxillary sinus Helmholtz zero (`~720 Hz`, active during nasals/nasalized vowels).
+    anti_sinus: AntiResonator,
+    /// Matched compensation pole ensuring exact unity pass-through when oral or congested.
+    r_sinus_comp: Resonator,
+    /// Matched compensation zero for the `~1480 Hz` paranasal maxillary mask resonance.
+    anti_sinus_comp: AntiResonator,
+    /// Paranasal maxillary mask resonance (`~1480 Hz`, subtle warmth during open-velum nasals).
+    r_sinus: Resonator,
     /// Pitch-synchronous first subglottal tracheal pole–zero pair (`~600 Hz`, open phase only).
     anti_sg1: AntiResonator,
     r_sg1: Resonator,
@@ -1606,10 +1713,22 @@ pub struct FormantTract {
     anti_lat: AntiResonator,
     /// Matched compensation pole for smooth lateral anti-resonance mixing.
     r_lat: Resonator,
-    /// Anatomical piriform-fossa side-branch anti-resonance (~4160 Hz in adult male air).
-    anti_piri: AntiResonator,
-    /// Matched compensation pole controlling piriform notch depth.
-    r_piri: Resonator,
+    /// Sublingual cavity anti-resonance (`~1.85–2.25 kHz` on `/r, ɝ, ʃ, ʒ/` and affricates).
+    anti_subling: AntiResonator,
+    /// Matched compensation pole for smooth sublingual anti-resonance mixing.
+    r_subling: Resonator,
+    /// Left anatomical piriform-fossa side-branch anti-resonance (Dang & Honda 1997).
+    anti_piri_l: AntiResonator,
+    /// Matched compensation pole controlling left piriform notch depth (~4.5 dB).
+    r_piri_l: Resonator,
+    /// Right anatomical piriform-fossa side-branch anti-resonance (asymmetric speaker fingerprint).
+    anti_piri_r: AntiResonator,
+    /// Matched compensation pole controlling right piriform notch depth (~4.5 dB).
+    r_piri_r: Resonator,
+    /// Epiglottal vallecula side-branch anti-resonance (`~3.3–3.8 kHz`, Takemoto et al. 2013).
+    anti_vall: AntiResonator,
+    /// Epiglottal vallecula side-branch pole imparting subtle individual laryngeal timbre.
+    r_vall: Resonator,
     /// Fant (1960) analytical higher-pole correction (`k >= 9`) high-shelf.
     hpc_shelf: HighShelf,
     /// Five peak-normalized zero-DC parallel resonators (`R2P..R6P`) for fricatives and bursts.
@@ -1621,15 +1740,23 @@ pub struct FormantTract {
     wall_res1: ParallelResonator,
     /// Metamaterial wall-body secondary resonator.
     wall_res2: ParallelResonator,
-    /// Low-pass filter shaping cascade glottal aspiration noise (~4.6 kHz).
-    asp_lpf: OnePoleLpf,
+    /// First stage of 2nd-order (`-12 dB/oct`) cascade glottal aspiration low-pass filter.
+    asp_lpf1: OnePoleLpf,
+    /// Second stage of 2nd-order (`-12 dB/oct`) cascade glottal aspiration low-pass filter.
+    asp_lpf2: OnePoleLpf,
     /// High-pass DC-remover on parallel turbulent noise (~450 Hz).
     fric_hpf_lpf: OnePoleLpf,
     /// Broadband bypass high-pass (~1400 Hz) for diffuse labiodental/dental fricatives (`AB`).
     ab_hpf_lpf: OnePoleLpf,
+    /// First stage of 2nd-order (`-12 dB/oct`) physical lip-diffraction LPF (`6.8 kHz`) on `AB`.
+    ab_lpf1: OnePoleLpf,
+    /// Second stage of 2nd-order (`-12 dB/oct`) physical lip-diffraction LPF (`6.8 kHz`) on `AB`.
+    ab_lpf2: OnePoleLpf,
+    /// Muffled low-pass lip compliance filter for voiced-stop occlusion voice bar (`~340 Hz`).
+    voice_bar_lpf: OnePoleLpf,
     /// Nostril radiator low-pass filter (~2.6 kHz).
     nostril_lpf: OnePoleLpf,
-    /// External throat/cheek wall radiation low-pass filter (~280 Hz).
+    /// External throat/cheek wall radiation low-pass filter (~255–280 Hz).
     throat_lpf: OnePoleLpf,
     /// External subglottal chest radiation low-pass filter (~180 Hz).
     chest_lpf: OnePoleLpf,
@@ -1639,6 +1766,10 @@ pub struct FormantTract {
     booth: Box<BoothReverb>,
     /// Final 35 Hz DC blocker preserving deep chest fundamentals while stripping DC offset.
     dc_block: DcBlocker,
+    /// Smoothed sublingual cavity anti-resonance coupling (`0.0..=1.0`).
+    smooth_subling: f32,
+    /// Smoothed voiced-stop occlusion voice-bar blend (`0.0..=1.0`).
+    smooth_voice_bar: f32,
     /// Cached formant frequencies for smooth streaming interpolation.
     smooth_f: [f32; 4],
     /// Whether `smooth_f` has been initialized.
@@ -1663,29 +1794,45 @@ impl FormantTract {
             r_casc: [Resonator::new(); 8],
             r_np: Resonator::new(),
             anti_nz: AntiResonator::new(),
+            anti_sinus: AntiResonator::new(),
+            r_sinus_comp: Resonator::new(),
+            anti_sinus_comp: AntiResonator::new(),
+            r_sinus: Resonator::new(),
             anti_sg1: AntiResonator::new(),
             r_sg1: Resonator::new(),
             anti_sg2: AntiResonator::new(),
             r_sg2: Resonator::new(),
             anti_lat: AntiResonator::new(),
             r_lat: Resonator::new(),
-            anti_piri: AntiResonator::new(),
-            r_piri: Resonator::new(),
+            anti_subling: AntiResonator::new(),
+            r_subling: Resonator::new(),
+            anti_piri_l: AntiResonator::new(),
+            r_piri_l: Resonator::new(),
+            anti_piri_r: AntiResonator::new(),
+            r_piri_r: Resonator::new(),
+            anti_vall: AntiResonator::new(),
+            r_vall: Resonator::new(),
             hpc_shelf: HighShelf::new(),
             r_par: [ParallelResonator::new(); 5],
             anti_fric: AntiResonator::new(),
             r_fric: Resonator::new(),
             wall_res1: ParallelResonator::new(),
             wall_res2: ParallelResonator::new(),
-            asp_lpf: OnePoleLpf::new(),
+            asp_lpf1: OnePoleLpf::new(),
+            asp_lpf2: OnePoleLpf::new(),
             fric_hpf_lpf: OnePoleLpf::new(),
             ab_hpf_lpf: OnePoleLpf::new(),
+            ab_lpf1: OnePoleLpf::new(),
+            ab_lpf2: OnePoleLpf::new(),
+            voice_bar_lpf: OnePoleLpf::new(),
             nostril_lpf: OnePoleLpf::new(),
             throat_lpf: OnePoleLpf::new(),
             chest_lpf: OnePoleLpf::new(),
             supra_lpf: OnePoleLpf::new(),
             booth: BoothReverb::new_boxed(),
             dc_block: DcBlocker::new(),
+            smooth_subling: 0.0,
+            smooth_voice_bar: 0.0,
             smooth_f: [500.0, 1500.0, 2500.0, 3500.0],
             smooth_init: false,
             smooth_gas_c: REF_SOUND_SPEED_CM_S,
@@ -1700,14 +1847,24 @@ impl FormantTract {
         }
         self.r_np.reset();
         self.anti_nz.reset();
+        self.anti_sinus.reset();
+        self.r_sinus_comp.reset();
+        self.anti_sinus_comp.reset();
+        self.r_sinus.reset();
         self.anti_sg1.reset();
         self.r_sg1.reset();
         self.anti_sg2.reset();
         self.r_sg2.reset();
         self.anti_lat.reset();
         self.r_lat.reset();
-        self.anti_piri.reset();
-        self.r_piri.reset();
+        self.anti_subling.reset();
+        self.r_subling.reset();
+        self.anti_piri_l.reset();
+        self.r_piri_l.reset();
+        self.anti_piri_r.reset();
+        self.r_piri_r.reset();
+        self.anti_vall.reset();
+        self.r_vall.reset();
         self.hpc_shelf.reset();
         for r in &mut self.r_par {
             r.reset();
@@ -1716,15 +1873,21 @@ impl FormantTract {
         self.r_fric.reset();
         self.wall_res1.reset();
         self.wall_res2.reset();
-        self.asp_lpf.reset();
+        self.asp_lpf1.reset();
+        self.asp_lpf2.reset();
         self.fric_hpf_lpf.reset();
         self.ab_hpf_lpf.reset();
+        self.ab_lpf1.reset();
+        self.ab_lpf2.reset();
+        self.voice_bar_lpf.reset();
         self.nostril_lpf.reset();
         self.throat_lpf.reset();
         self.chest_lpf.reset();
         self.supra_lpf.reset();
         self.booth.reset();
         self.dc_block.reset();
+        self.smooth_subling = 0.0;
+        self.smooth_voice_bar = 0.0;
         self.smooth_init = false;
         self.smooth_gas_init = false;
     }
@@ -1748,7 +1911,9 @@ impl FormantTract {
         );
         let larynx = sanitize(anatomy.larynx_height, -1.0, 1.0, 0.0);
         let twang = sanitize(anatomy.epilarynx_twang, 0.0, 1.0, 0.0);
-        let pharynx = sanitize(anatomy.pharynx_ratio, 0.35, 0.62, 0.47);
+        let pharynx = sanitize(anatomy.pharynx_ratio, 0.35, 0.62, 0.50);
+        let palatal_vault = sanitize(anatomy.palatal_vault, -1.0, 1.0, 0.0);
+        let lip_bias = sanitize(anatomy.lip_protrusion_bias, -1.0, 1.0, 0.0);
         let eig = anatomy.tract_eigenmodes;
 
         // Primary physical scaling: inversely proportional to tract length, directly to sound speed.
@@ -1757,7 +1922,8 @@ impl FormantTract {
         let larynx_scale = (1.0 + 0.085 * larynx).clamp(0.86, 1.15);
         let base_scale = (len_scale * gas_scale * larynx_scale).clamp(0.22, 3.40);
 
-        // Start from canonical male formants and apply accent, biometrics, eigenmodes, and twang.
+        // Start from canonical male formants and apply accent, Fant non-uniform scaling,
+        // biometrics, eigenmodes, palate arch, lip protrusion, and twang.
         let mut f = frame.f;
 
         // Articulatory Setting regional/character accent sculpting (Honikman 1964 / Laver 1980).
@@ -1774,14 +1940,22 @@ impl FormantTract {
             f[2] = lerp(2350.0, f[2], rhotic);
         }
 
-        // Speaker-specific 4-mode MRI eigenmodes + pharynx-to-oral cavity ratio across F1..F8.
-        let phar_delta = pharynx - 0.47;
+        // Fant (1966) non-uniform pharynx-to-mouth cavity scaling normalized to adult male 0.50.
+        apply_fant_cavity_scaling(&mut f, frame.f[0], frame.f[1], pharynx);
+
+        // Speaker-specific palatal arch/vault height & resting lip protrusion/fullness bias.
+        f[0] *= (1.0 - 0.045 * lip_bias).clamp(0.92, 1.08);
+        f[1] *= ((1.0 + 0.045 * palatal_vault) * (1.0 - 0.055 * lip_bias)).clamp(0.88, 1.12);
+        f[2] *= ((1.0 + 0.055 * palatal_vault) * (1.0 - 0.040 * lip_bias)).clamp(0.88, 1.12);
+        f[3] *= (1.0 + 0.025 * palatal_vault).clamp(0.95, 1.05);
+
+        // Speaker-specific 4-mode MRI eigenmodes across F1..F8.
         let e0 = sanitize(eig[0], -0.5, 0.5, 0.0);
         let e1 = sanitize(eig[1], -0.5, 0.5, 0.0);
         let e2 = sanitize(eig[2], -0.5, 0.5, 0.0);
         let e3 = sanitize(eig[3], -0.5, 0.5, 0.0);
-        f[0] *= (1.0 + 0.16 * e1 - 0.35 * phar_delta).clamp(0.82, 1.22);
-        f[1] *= (1.0 + 0.18 * e0 - 0.45 * phar_delta).clamp(0.80, 1.24);
+        f[0] *= (1.0 + 0.16 * e1).clamp(0.84, 1.20);
+        f[1] *= (1.0 + 0.18 * e0).clamp(0.82, 1.22);
         f[2] *= (1.0 + 0.14 * e2).clamp(0.84, 1.18);
         f[3] *= (1.0 + 0.12 * e3).clamp(0.86, 1.16);
         f[4] *= (1.0 + 0.08 * e2 - 0.05 * e0).clamp(0.88, 1.12);
@@ -1831,13 +2005,18 @@ impl FormantTract {
             } else {
                 1.0
             };
+            let vault_narrow = if k == 1 || k == 2 {
+                (1.0 - 0.14 * palatal_vault).clamp(0.80, 1.20)
+            } else {
+                1.0
+            };
             // High-frequency radiation damping widens poles smoothly above 6.5 kHz.
             let hf_damp = if f[k] > 6_500.0 {
                 ((f[k] - 6_500.0) / 2_500.0).clamp(0.0, 2.2) * 450.0
             } else {
                 0.0
             };
-            *bw = (*bw * bw_base_scale * twang_narrow + hf_damp).clamp(32.0, 2200.0);
+            *bw = (*bw * bw_base_scale * twang_narrow * vault_narrow + hf_damp).clamp(32.0, 2200.0);
         }
 
         (f, b, base_scale)
@@ -1946,13 +2125,18 @@ impl FormantTract {
             b[1] = (b[1] + delta_b2).clamp(36.0, 1200.0);
         }
 
+        // Sample-rate-invariant white-noise PSD scaling (1.0 at 44.1 kHz, +3 dB/oct across 48/96/192 kHz).
+        let sr_noise_scale = (sr / 44_100.0).sqrt().clamp(0.5, 2.5);
+
         // 1. Cascade excitation: analytical Fant LF / TwoMass voiced flow derivative (`AV`)
-        //    plus glottal-phase-modulated aspiration noise (`AH`).
+        //    plus 2nd-order (-12 dB/oct) band-limited glottal-phase-modulated aspiration (`AH`).
         let asp_env = if frame.av > 0.10 { asp_mod } else { 1.0 };
-        let raw_asp = rng.next_bipolar() * frame.ah.clamp(0.0, 1.2) * asp_env;
-        let shaped_asp = self.asp_lpf.step(raw_asp, 4_600.0, sr);
+        let asp_fc = if frame.av > 0.10 { 3_300.0 } else { 4_300.0 };
+        let raw_asp = rng.next_bipolar() * sr_noise_scale * frame.ah.clamp(0.0, 1.2) * asp_env;
+        let asp_lp1 = self.asp_lpf1.step(raw_asp, asp_fc, sr);
+        let shaped_asp = self.asp_lpf2.step(asp_lp1, asp_fc, sr);
         let v_in = sanitize(voiced_deriv, -2.5, 2.5, 0.0) * frame.av.clamp(0.0, 1.5);
-        let mut casc = f64::from(v_in + shaped_asp * 0.72);
+        let mut casc = f64::from(v_in + shaped_asp * 0.58);
 
         // 2. Pitch-synchronous subglottal tracheal pole–zero coupling (`~600 Hz` & `~1450 Hz`):
         //    strictly unity during glottal closed phase (`open_phi == 0`), gently carving natural
@@ -1972,21 +2156,53 @@ impl FormantTract {
         casc = self.anti_sg2.step(casc);
         casc = self.r_sg2.step(casc);
 
-        // 3. Nasal pole–zero coupling (modulated physically by biometric `sinus_congestion`).
+        // 3. Nasal pole–zero coupling (modulated physically by `sinus_congestion` and speaker
+        //    `nasal_coupling_bias`) + paranasal maxillary sinus pole–zero pair (`~720 Hz` zero /
+        //    `~1480 Hz` subtle mask resonance).
         let congestion = sanitize(bio.sinus_congestion, 0.0, 1.0, 0.0);
-        let eff_velum = (frame.velum_open * (1.0 - 0.88 * congestion)).clamp(0.0, 1.0);
+        let nasal_bias = sanitize(eff_anatomy.nasal_coupling_bias, -0.5, 0.5, 0.0);
+        let biased_velum = if nasal_bias >= 0.0 {
+            (frame.velum_open + nasal_bias * 0.30).clamp(0.0, 1.0)
+        } else {
+            (frame.velum_open * (1.0 + 0.60 * nasal_bias)).clamp(0.0, 1.0)
+        };
+        let eff_velum = (biased_velum * (1.0 - 0.88 * congestion)).clamp(0.0, 1.0);
         let fnp = (frame.fnp * freq_scale).clamp(140.0, sr * 0.42);
         let bnp = (frame.bnp * freq_scale.sqrt()).clamp(45.0, 450.0);
-        let fnz = (lerp(frame.fnp, frame.fnz, 1.0 - 0.85 * congestion) * freq_scale)
+        let mut eff_zero_hz = frame.fnz;
+        let mut eff_zero_bw = frame.bnz;
+        if nasal_bias > 0.01 && frame.velum_open < 0.08 {
+            eff_zero_hz = lerp(frame.fnp, (frame.fnp + 260.0).min(760.0), nasal_bias * 0.36);
+            eff_zero_bw = lerp(frame.bnp, frame.bnp + 38.0, nasal_bias * 0.36);
+        } else if nasal_bias < -0.01 {
+            eff_zero_hz = lerp(frame.fnz, frame.fnp, (-nasal_bias) * 0.50);
+            eff_zero_bw = lerp(frame.bnz, frame.bnp, (-nasal_bias) * 0.50);
+        }
+        let fnz = (lerp(frame.fnp, eff_zero_hz, 1.0 - 0.85 * congestion) * freq_scale)
             .clamp(140.0, sr * 0.42);
-        let bnz = (lerp(frame.bnp, frame.bnz, 1.0 - 0.85 * congestion) * freq_scale.sqrt())
+        let bnz = (lerp(frame.bnp, eff_zero_bw, 1.0 - 0.85 * congestion) * freq_scale.sqrt())
             .clamp(45.0, 500.0);
         self.anti_nz.configure(fnz, bnz, sr);
         self.r_np.configure(fnp, bnp, sr);
         casc = self.anti_nz.step(casc);
         casc = self.r_np.step(casc);
 
-        // 4. Lateral `/l/` side-branch anti-resonance (~2150 Hz scaled by tract length/gas).
+        // Paranasal maxillary sinus Helmholtz zero (~720 Hz) + mask resonance (~1480 Hz);
+        // exact unity transfer function when oral (`eff_velum == 0`) or congested (`congestion == 1`).
+        let sinus_amt = (eff_velum * (1.0 - congestion)).clamp(0.0, 1.0);
+        let sinus_notch_hz = (720.0 * freq_scale.clamp(0.55, 1.85)).clamp(280.0, sr * 0.40);
+        let sinus_mask_hz = (1_480.0 * freq_scale.clamp(0.55, 1.85)).clamp(520.0, sr * 0.42);
+        self.anti_sinus
+            .configure(sinus_notch_hz, lerp(240.0, 135.0, sinus_amt), sr);
+        self.r_sinus_comp.configure(sinus_notch_hz, 240.0, sr);
+        self.anti_sinus_comp.configure(sinus_mask_hz, 340.0, sr);
+        self.r_sinus
+            .configure(sinus_mask_hz, lerp(340.0, 200.0, sinus_amt), sr);
+        casc = self.r_sinus_comp.step(self.anti_sinus.step(casc));
+        casc = self.r_sinus.step(self.anti_sinus_comp.step(casc));
+
+        // 4. Lateral `/l/` side-branch anti-resonance (~2150 Hz) + sublingual cavity anti-resonance
+        //    (`~1.85–2.25 kHz` on `/r, ɝ, ʃ, ʒ/` and affricates).
         let lat_f = (2150.0 * freq_scale).clamp(400.0, sr * 0.42);
         let lat_bw_z = lerp(260.0, 125.0, frame.lateral_mix.clamp(0.0, 1.0));
         self.anti_lat.configure(lat_f, lat_bw_z, sr);
@@ -1994,14 +2210,51 @@ impl FormantTract {
         casc = self.anti_lat.step(casc);
         casc = self.r_lat.step(casc);
 
-        // 5. Anatomical piriform-fossa notch (`c / (4 * L_piriform)` ≈ 4160 Hz in adult male).
+        let subling_target = match frame.phoneme {
+            Phoneme::R | Phoneme::Er => 0.85_f32,
+            Phoneme::Sh | Phoneme::Zh => 0.75_f32,
+            Phoneme::T | Phoneme::D if frame.af > 0.10 && frame.parallel_f[1] < 2_680.0 => 0.45_f32,
+            _ => 0.0_f32,
+        };
+        let sub_alpha = (1.0 - (-1.0 / (sr * 0.008)).exp()).clamp(1e-4, 1.0);
+        self.smooth_subling += (subling_target - self.smooth_subling) * sub_alpha;
+        let base_subling_f = match frame.phoneme {
+            Phoneme::R | Phoneme::Er => 1_950.0,
+            Phoneme::Sh | Phoneme::Zh => 2_150.0,
+            _ => 2_050.0,
+        };
+        let subling_f = (base_subling_f * freq_scale).clamp(700.0, sr * 0.42);
+        self.anti_subling
+            .configure(subling_f, lerp(280.0, 145.0, self.smooth_subling), sr);
+        self.r_subling.configure(subling_f, 280.0, sr);
+        casc = self.r_subling.step(self.anti_subling.step(casc));
+
+        // 5. Twin asymmetric piriform fossae (Dang & Honda 1997, ~3.8–5.2 kHz, ~4.5 dB each)
+        //    and epiglottal vallecula side-branch (Takemoto et al. 2013, ~3.3–3.8 kHz).
         let piri_len = sanitize(eff_anatomy.piriform_length_cm, 1.4, 2.8, 2.1);
+        let piri_asym = sanitize(eff_anatomy.piriform_asymmetry_cm, 0.0, 0.9, 0.30);
         let gas_c = eff_anatomy.gas_sound_speed_cm_s;
-        let piri_f = (gas_c / (4.0 * piri_len)).clamp(1500.0, sr * 0.43);
-        self.anti_piri.configure(piri_f, 320.0, sr);
-        self.r_piri.configure(piri_f, 460.0, sr);
-        casc = self.anti_piri.step(casc);
-        casc = self.r_piri.step(casc);
+        let len_l = (piri_len - 0.5 * piri_asym).clamp(1.2, 3.2);
+        let len_r = (piri_len + 0.5 * piri_asym).clamp(1.2, 3.4);
+        let piri_f_l = (gas_c / (4.0 * len_l)).clamp(1_500.0, sr * 0.43);
+        let piri_f_r = (gas_c / (4.0 * len_r)).clamp(1_500.0, sr * 0.43);
+        self.anti_piri_l.configure(piri_f_l, 240.0, sr);
+        self.r_piri_l.configure(piri_f_l, 405.0, sr);
+        casc = self.r_piri_l.step(self.anti_piri_l.step(casc));
+        self.anti_piri_r.configure(piri_f_r, 240.0, sr);
+        self.r_piri_r.configure(piri_f_r, 405.0, sr);
+        casc = self.r_piri_r.step(self.anti_piri_r.step(casc));
+
+        let vall_depth = sanitize(eff_anatomy.vallecula_depth_cm, 0.6, 2.4, 1.30);
+        let vall_len_scale = (REF_TRACT_LENGTH_CM
+            / sanitize(eff_anatomy.tract_length_cm, 8.0, 45.0, REF_TRACT_LENGTH_CM))
+        .powf(0.25)
+        .clamp(0.75, 1.35);
+        let vall_f = ((gas_c / (4.0 * vall_depth * 1.95)) * vall_len_scale).clamp(1_400.0, sr * 0.41);
+        let vall_pole_f = (vall_f * 1.03).clamp(1_440.0, sr * 0.42);
+        self.anti_vall.configure(vall_f, 260.0, sr);
+        self.r_vall.configure(vall_pole_f, 355.0, sr);
+        casc = self.r_vall.step(self.anti_vall.step(casc));
 
         // 6. Eight cascaded oral vocal-tract resonators (`R8 -> R7 -> ... -> R1`), smoothly
         //    fading upper poles to bypass above `fade_lo..max_res_f` so Helium never stacks poles.
@@ -2023,9 +2276,11 @@ impl FormantTract {
             }
         }
 
-        // 7. Fant (1960) analytical Higher-Pole Correction (`k >= 9`) + epilarynx twang shelf.
+        // 7. Fant (1960) analytical Higher-Pole Correction (`k >= 9`), epilarynx twang shelf,
+        //    and warm lip-horn radiation bias (`lip_protrusion_bias`).
         let twang = sanitize(anatomy.epilarynx_twang, 0.0, 1.0, 0.0);
-        let hpc_db = (7.4 + 2.2 * twang).clamp(4.0, 10.5);
+        let lip_bias = sanitize(eff_anatomy.lip_protrusion_bias, -1.0, 1.0, 0.0);
+        let hpc_db = (7.4 + 2.2 * twang - 0.9 * lip_bias).clamp(4.0, 10.5);
         self.hpc_shelf.configure(
             (1_550.0 * freq_scale.clamp(0.65, 1.45)).clamp(1_050.0, 3_200.0),
             hpc_db,
@@ -2036,7 +2291,8 @@ impl FormantTract {
         let casc_audio = (casc as f32) * CASCADE_OUT_GAIN;
 
         // 8. Parallel frication & stop-burst branch (`+R2P - R3P + R4P - R5P + R6P - AB`) with
-        //    front-cavity fricative anti-resonance zero (`AntiR_fric`) below the sibilant pole.
+        //    sample-rate-invariant noise PSD, 2nd-order 6.8 kHz lip-diffraction LPF on `AB`,
+        //    `sibilant_sharpness` sculpting, and front-cavity fricative anti-resonance zero.
         let fric_drive = frame.af.clamp(0.0, 1.6);
         let mut par_audio = 0.0_f32;
         if fric_drive > 1e-5 {
@@ -2046,31 +2302,39 @@ impl FormantTract {
             } else {
                 1.0
             };
-            let white = rng.next_bipolar();
+            let white = rng.next_bipolar() * sr_noise_scale;
             let low_cut = self.fric_hpf_lpf.step(white, 450.0, sr);
             let fric_src = f64::from((white - low_cut) * fric_drive * flow_mod);
 
-            // Subtle dentalization shifts coronal sibilant/burst resonances slightly brighter.
+            // Subtle dentalization + speaker dentition `sibilant_sharpness` (±11% centroid, ∓22% BW).
             let dent_shift = (1.0 + 0.06 * sanitize(accent.dentalization, -1.0, 1.0, 0.0))
                 .clamp(0.90, 1.10);
-            let par_scale = (freq_scale.powf(0.65) * dent_shift).clamp(0.45, 2.2);
+            let sib_sharp = sanitize(eff_anatomy.sibilant_sharpness, -1.0, 1.0, 0.0);
+            let sib_f_scale = (1.0 + 0.11 * sib_sharp).clamp(0.85, 1.15);
+            let sib_bw_scale = (1.0 - 0.22 * sib_sharp).clamp(0.72, 1.28);
+            let par_scale = (freq_scale.powf(0.65) * dent_shift * sib_f_scale).clamp(0.45, 2.3);
 
             let signs = [1.0_f64, -1.0, 1.0, -1.0, 1.0];
             let mut sum = 0.0_f64;
             for idx in 0..5 {
                 let gain = frame.parallel_gains[idx];
                 let pf = (frame.parallel_f[idx] * par_scale).clamp(400.0, sr * 0.44);
-                let pb = (frame.parallel_b[idx] * par_scale.sqrt()).clamp(80.0, 2200.0);
+                let pb = (frame.parallel_b[idx] * par_scale.sqrt() * sib_bw_scale)
+                    .clamp(65.0, 2200.0);
                 self.r_par[idx].configure(pf, pb, sr);
                 let band_out = self.r_par[idx].step(fric_src);
                 if gain > 1e-5 {
                     sum += signs[idx] * f64::from(gain) * band_out;
                 }
             }
-            // Broadband bypass `AB` for diffuse labiodental/dental/labial noise (/f, v, th, dh, p/).
+            // Band-limited broadband bypass `AB` (`1.4 kHz` HPF + 2nd-order `6.8 kHz` physical
+            // lip-diffraction LPF) eliminating ultrasonic hiss above 10 kHz on `/f, v, th, dh, p/`.
             let ab_gain = frame.parallel_gains[5];
             let ab_low = self.ab_hpf_lpf.step(white, 1_400.0, sr);
-            let ab_out = f64::from((white - ab_low) * fric_drive * flow_mod * ab_gain * 0.36);
+            let ab_hp = white - ab_low;
+            let ab_lp1 = self.ab_lpf1.step(ab_hp, 6_800.0, sr);
+            let ab_lp2 = self.ab_lpf2.step(ab_lp1, 6_800.0, sr);
+            let ab_out = f64::from(ab_lp2 * fric_drive * flow_mod * ab_gain * 0.42);
             sum -= ab_out;
 
             // Physical front-cavity anti-resonance zero below the fricative pole (`/s, ʃ, f/`).
@@ -2086,6 +2350,7 @@ impl FormantTract {
             for r in &mut self.r_par {
                 let _ = r.step(0.0);
             }
+            let _ = self.ab_lpf2.step(self.ab_lpf1.step(0.0, 6_800.0, sr), 6_800.0, sr);
         }
 
         // 9. Acoustic metamaterial wall-body resonance (transparent for `LivingMucosa`).
@@ -2101,15 +2366,30 @@ impl FormantTract {
             0.0
         };
 
-        // 10. Physically decomposed 4-radiator outputs (`lip`, `nostril`, `throat`, `chest`).
+        // 10. Physically decomposed 4-radiator outputs (`lip`, `nostril`, `throat`, `chest`),
+        //     including authentic voiced-stop occlusion voice bar (warm 200–270 Hz cheek/throat
+        //     wall hum + muffled lip compliance radiation during `/b, d, g/` closure).
+        let is_voiced_closure = matches!(frame.phoneme, Phoneme::B | Phoneme::D | Phoneme::G)
+            && frame.af < 0.05
+            && frame.av > 0.01
+            && frame.av < 0.35
+            && frame.f[0] < 235.0;
+        let vb_alpha = (1.0 - (-1.0 / (sr * 0.005)).exp()).clamp(1e-4, 1.0);
+        let vb_target = if is_voiced_closure { 1.0_f32 } else { 0.0_f32 };
+        self.smooth_voice_bar += (vb_target - self.smooth_voice_bar) * vb_alpha;
+        let vbar = self.smooth_voice_bar;
+
         let oral_share = (1.0 - 0.72 * eff_velum).clamp(0.22, 1.0);
-        let raw_lip = casc_audio * oral_share + par_audio + wall_sig * 0.75;
+        let muffled_lip = self.voice_bar_lpf.step(casc_audio, 340.0, sr);
+        let lip_casc = lerp(casc_audio * oral_share, muffled_lip * 0.42, vbar);
+        let raw_lip = lip_casc + par_audio + wall_sig * 0.75;
         let nostril = if eff_velum > 1e-4 {
             self.nostril_lpf.step(casc_audio * (0.85 * eff_velum), 2_600.0, sr)
         } else {
             self.nostril_lpf.step(0.0, 2_600.0, sr)
         };
-        let throat = self.throat_lpf.step(casc_audio * 0.08 + wall_sig * 0.35, 280.0, sr);
+        let throat_in = casc_audio * (0.08 + 0.55 * vbar) + v_in * (0.055 * vbar) + wall_sig * 0.35;
+        let throat = self.throat_lpf.step(throat_in, lerp(280.0, 255.0, vbar), sr);
         let chest = self
             .chest_lpf
             .step(v_in * (0.042 * chest_amt), 180.0, sr);
@@ -2483,6 +2763,245 @@ mod tests {
         assert!(
             ratio_db > 35.0,
             "2x anti-alias decimator should reject 35 kHz by >35 dB vs 2 kHz, got {ratio_db:.1} dB"
+        );
+    }
+
+    #[test]
+    fn ab_noise_is_attenuated_above_12khz_at_96khz_and_noise_rms_is_sr_invariant() {
+        let male = SpeakerProfile::neutral_male().anatomy;
+        let bio = BiometricState::healthy();
+        let accent = ArticulatorySetting::neutral();
+
+        // (a) Pure AB broadband bypass noise at 96 kHz: verify >12 kHz PSD is attenuated > 18 dB vs mid-band.
+        let mut ab_frame = FormantFrame::canonical_for_phoneme(Phoneme::F, false);
+        ab_frame.av = 0.0;
+        ab_frame.ah = 0.0;
+        ab_frame.af = 1.0;
+        ab_frame.parallel_gains = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        ab_frame.fric_zero_hz = 0.0;
+
+        let sr_96k = 96_000.0_f64;
+        let mut tract_96 = FormantTract::new();
+        let mut rng_96 = Rng::new(31415);
+        let n = 16_384_usize;
+        let mut sig = vec![0.0_f64; n];
+        for (i, slot) in sig.iter_mut().enumerate() {
+            let rad = tract_96.step(
+                &ab_frame,
+                0.0,
+                0.0,
+                &male,
+                &bio,
+                &accent,
+                sr_96k as f32,
+                &mut rng_96,
+            );
+            let win = 0.5 - 0.5 * (std::f64::consts::TAU * (i as f64) / ((n - 1) as f64)).cos();
+            *slot = f64::from(rad.lip) * win;
+        }
+        let mean_band_power = |freqs_hz: &[f64]| -> f64 {
+            let sum: f64 = freqs_hz
+                .iter()
+                .map(|&f| {
+                    let m = goertzel_mag(&sig, f, sr_96k);
+                    m * m
+                })
+                .sum();
+            sum / (freqs_hz.len() as f64)
+        };
+        let mid_pow = mean_band_power(&[2_200.0, 3_000.0, 3_800.0, 4_600.0, 5_400.0]);
+        let hi_pow = mean_band_power(&[
+            13_000.0, 16_000.0, 20_000.0, 25_000.0, 30_000.0, 36_000.0, 42_000.0,
+        ]);
+        let atten_db = 10.0 * (hi_pow / mid_pow.max(1e-18)).log10();
+        assert!(
+            atten_db < -18.0,
+            "AB noise above 12 kHz at 96 kHz must be < -18 dB vs mid-band, got {atten_db:.2} dB"
+        );
+
+        // (b) Sample-rate PSD invariance across 44.1 / 48 / 96 kHz for both /s/ frication & /h/ aspiration.
+        for frame in [
+            FormantFrame::canonical_for_phoneme(Phoneme::S, false),
+            FormantFrame::canonical_for_phoneme(Phoneme::F, false),
+            FormantFrame::canonical_for_phoneme(Phoneme::H, false),
+        ] {
+            let mut rms_by_sr = [0.0_f32; 3];
+            for (idx, &sr) in [44_100.0_f32, 48_000.0, 96_000.0].iter().enumerate() {
+                let mut tr = FormantTract::new();
+                let mut rng = Rng::new(2025);
+                let warmup = (sr * 0.04) as usize;
+                let count = (sr * 0.25) as usize;
+                let mut sq = 0.0_f64;
+                for i in 0..(warmup + count) {
+                    let rad = tr.step(&frame, 0.0, 0.0, &male, &bio, &accent, sr, &mut rng);
+                    if i >= warmup {
+                        sq += f64::from(rad.lip) * f64::from(rad.lip);
+                    }
+                }
+                rms_by_sr[idx] = (sq / (count as f64)).sqrt() as f32;
+            }
+            let min_r = rms_by_sr.iter().copied().fold(f32::INFINITY, f32::min).max(1e-7);
+            let max_r = rms_by_sr.iter().copied().fold(0.0_f32, f32::max);
+            let spread_db = 20.0 * (max_r / min_r).log10();
+            assert!(
+                spread_db <= 2.5,
+                "noise RMS for {:?} must be sample-rate invariant within ±2.5 dB across 44.1/48/96 kHz, got {spread_db:.2} dB ({rms_by_sr:?})",
+                frame.phoneme
+            );
+        }
+    }
+
+    #[test]
+    fn fant_non_uniform_pharynx_ratio_shifts_front_vs_back_differentially_and_is_identity_at_0_50() {
+        let mut ref_male = SpeakerProfile::neutral_male().anatomy;
+        ref_male.pharynx_ratio = 0.50;
+        ref_male.lip_protrusion_bias = 0.0;
+        ref_male.palatal_vault = 0.0;
+        ref_male.epilarynx_twang = 0.0;
+
+        let mut short_phar = ref_male;
+        short_phar.pharynx_ratio = 0.40;
+
+        let bio = BiometricState::healthy();
+        let accent = ArticulatorySetting::neutral();
+
+        let ee = FormantFrame::canonical_for_phoneme(Phoneme::Ee, false);
+        let oo = FormantFrame::canonical_for_phoneme(Phoneme::Oo, false);
+        let ah = FormantFrame::canonical_for_phoneme(Phoneme::Ah, false);
+
+        let (ee_ref, _, _) = FormantTract::resolve_formants(&ee, &ref_male, &bio, &accent, 44_100.0);
+        let (oo_ref, _, _) = FormantTract::resolve_formants(&oo, &ref_male, &bio, &accent, 44_100.0);
+        let (ah_ref, _, _) = FormantTract::resolve_formants(&ah, &ref_male, &bio, &accent, 44_100.0);
+
+        // Exact identity at pharynx_ratio = 0.50 on neutral anatomy.
+        assert!((ee_ref[0] - ee.f[0]).abs() < 1e-3 && (ee_ref[1] - ee.f[1]).abs() < 1e-3);
+        assert!((oo_ref[0] - oo.f[0]).abs() < 1e-3 && (oo_ref[1] - oo.f[1]).abs() < 1e-3);
+        assert!((ah_ref[0] - ah.f[0]).abs() < 1e-3 && (ah_ref[1] - ah.f[1]).abs() < 1e-3);
+
+        let (ee_sp, _, _) = FormantTract::resolve_formants(&ee, &short_phar, &bio, &accent, 44_100.0);
+        let (oo_sp, _, _) = FormantTract::resolve_formants(&oo, &short_phar, &bio, &accent, 44_100.0);
+        let (ah_sp, _, _) = FormantTract::resolve_formants(&ah, &short_phar, &bio, &accent, 44_100.0);
+
+        let ee_f2_ratio = ee_sp[1] / ee_ref[1];
+        let oo_f2_ratio = oo_sp[1] / oo_ref[1];
+        let ah_f1_ratio = ah_sp[0] / ah_ref[0];
+        let oo_f1_ratio = oo_sp[0] / oo_ref[0];
+
+        assert!(
+            oo_f2_ratio > 1.02 && ee_f2_ratio < 0.98,
+            "shorter pharynx ratio must shift back /u/ F2 up vs front /i/ F2 down: oo={oo_f2_ratio:.3}, ee={ee_f2_ratio:.3}"
+        );
+        assert!(
+            ah_f1_ratio > oo_f1_ratio + 0.04,
+            "open /a/ F1 (pharyngeal) must rise more than /u/ F1 (oral/lip): ah={ah_f1_ratio:.3}, oo={oo_f1_ratio:.3}"
+        );
+    }
+
+    #[test]
+    fn side_branches_voice_bar_and_glottalized_allophone_behave_cleanly() {
+        let male = SpeakerProfile::neutral_male().anatomy;
+        let bio = BiometricState::healthy();
+        let accent = ArticulatorySetting::neutral();
+        let sr = 44_100.0_f64;
+        let n = 4096_usize;
+
+        // 1. Twin asymmetric piriform fossae + vallecula carve distinct upper-tract fingerprint.
+        let mut sym = male;
+        sym.piriform_asymmetry_cm = 0.0;
+        sym.vallecula_depth_cm = 1.30;
+        let mut asym = male;
+        asym.piriform_asymmetry_cm = 0.65;
+        asym.vallecula_depth_cm = 0.85;
+
+        let measure_resp = |anat: &Anatomy, frame: &FormantFrame, b_state: &BiometricState| -> Vec<f64> {
+            let mut tr = FormantTract::new();
+            let mut rng = Rng::new(7);
+            let mut buf = vec![0.0_f64; n];
+            for (i, slot) in buf.iter_mut().enumerate() {
+                let imp = if i == 0 { 1.0 } else { 0.0 };
+                let r = tr.step(frame, imp, 0.0, anat, b_state, &accent, sr as f32, &mut rng);
+                let win = 0.5 - 0.5 * (std::f64::consts::TAU * (i as f64) / ((n - 1) as f64)).cos();
+                *slot = f64::from(r.lip) * win;
+            }
+            buf
+        };
+
+        let schwa = FormantFrame::canonical_for_phoneme(Phoneme::Schwa, false);
+        let resp_sym = measure_resp(&sym, &schwa, &bio);
+        let resp_split = measure_resp(&asym, &schwa, &bio);
+        let sym_36 = goertzel_mag(&resp_sym, 3_600.0, sr);
+        let asym_36 = goertzel_mag(&resp_split, 3_600.0, sr);
+        assert!(
+            (sym_36 - asym_36).abs() / sym_36.max(1e-9) > 0.08,
+            "asymmetric piriform + vallecula should shift upper-tract fingerprint cleanly"
+        );
+
+        // 2. Paranasal maxillary sinus (720 Hz zero / 1480 Hz mask resonance) active when velum is
+        //    open and sinuses are clear, and cancelled cleanly when oral or heavily congested.
+        let mut sinus_probe = FormantFrame::canonical_for_phoneme(Phoneme::Schwa, false);
+        sinus_probe.velum_open = 0.90;
+        let ir_clear = measure_resp(&male, &sinus_probe, &bio);
+        let ir_cold = measure_resp(&male, &sinus_probe, &BiometricState::head_cold());
+        let ratio_clear =
+            goertzel_mag(&ir_clear, 1_480.0, sr) / goertzel_mag(&ir_clear, 720.0, sr).max(1e-9);
+        let ratio_cold =
+            goertzel_mag(&ir_cold, 1_480.0, sr) / goertzel_mag(&ir_cold, 720.0, sr).max(1e-9);
+        assert!(
+            ratio_clear > ratio_cold * 1.80,
+            "clear maxillary sinus should boost 1480 Hz / 720 Hz contrast vs congested: clear={ratio_clear:.2}, cold={ratio_cold:.2}"
+        );
+
+        // 3. Voiced-stop occlusion voice bar damps over closure and routes warm wall hum into throat.
+        let mut ev_b = ScheduledPhoneme {
+            phoneme: Phoneme::B,
+            phase: ArticulationPhase::Closure,
+            allophone: Allophone::Default,
+            start_s: 0.0,
+            end_s: 0.080,
+            stress: 0.5,
+            is_nuclear_accent: false,
+            whisper: false,
+            nasal_anticipate: 0.0,
+            gravel_boost: 0.0,
+            clause_start_s: 0.0,
+            clause_end_s: 0.5,
+            clause_kind: crate::prosody::ClauseKind::Statement,
+            director: crate::prosody::EventDirectorMod::neutral(),
+        };
+        let track_b = FormantTrack::from_scheduled(&[ev_b]);
+        let f_early = track_b.evaluate(0, 0.010, &ev_b, None);
+        let f_late = track_b.evaluate(0, 0.070, &ev_b, None);
+        assert!(
+            f_early.av > f_late.av * 1.8 && f_early.f[0] < 210.0,
+            "voiced stop closure must decay via supraglottal buildup with F1≈195 Hz: early={:.3}, late={:.3}, F1={:.1}",
+            f_early.av,
+            f_late.av,
+            f_early.f[0]
+        );
+        let mut tr_vb = FormantTract::new();
+        let mut rng_vb = Rng::new(5);
+        let mut throat_sq = 0.0_f64;
+        for i in 0..882 {
+            let exc = (TAU * 120.0 * (i as f32) / 44_100.0).sin() * 0.7;
+            let rad = tr_vb.step(&f_early, exc, 120.0, &male, &bio, &accent, 44_100.0, &mut rng_vb);
+            if i >= 220 {
+                throat_sq += f64::from(rad.throat) * f64::from(rad.throat);
+            }
+        }
+        assert!(
+            throat_sq > 1e-5,
+            "voiced stop closure must radiate warm wall hum through throat radiator"
+        );
+
+        // 4. Allophone::Glottalized produces clean zero-burst suppressed-av glottal closure.
+        ev_b.phoneme = Phoneme::T;
+        ev_b.phase = ArticulationPhase::Normal;
+        ev_b.allophone = Allophone::Glottalized;
+        let track_g = FormantTrack::from_scheduled(&[ev_b]);
+        let f_glot = track_g.evaluate(0, 0.040, &ev_b, None);
+        assert!(
+            f_glot.af <= 1e-6 && f_glot.ah <= 1e-6 && f_glot.av < 0.05,
+            "glottalized coda stop must have zero noisy burst and suppressed av: {f_glot:?}"
         );
     }
 }

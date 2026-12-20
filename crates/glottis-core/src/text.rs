@@ -81,12 +81,59 @@ enum AutoKind {
     Larynx,
     Twang,
     Rate,
+    Tension,
+    Nasality,
 }
 
 #[derive(Debug, Clone, Copy)]
 enum SavedAutoValue {
     Opt(Option<f32>),
     Scalar(f32),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SavedVoiceState {
+    register_tension: f32,
+    oq: Option<f32>,
+    tilt_db: Option<f32>,
+    twang: f32,
+    larynx_height: f32,
+    false_fold_engagement: f32,
+    f0_shift_st: f32,
+}
+
+impl SavedVoiceState {
+    const fn capture(director: &EventDirectorMod) -> Self {
+        Self {
+            register_tension: director.register_tension,
+            oq: director.oq,
+            tilt_db: director.tilt_db,
+            twang: director.twang,
+            larynx_height: director.larynx_height,
+            false_fold_engagement: director.false_fold_engagement,
+            f0_shift_st: director.f0_shift_st,
+        }
+    }
+
+    const fn restore(self, director: &mut EventDirectorMod) {
+        director.register_tension = self.register_tension;
+        director.oq = self.oq;
+        director.tilt_db = self.tilt_db;
+        director.twang = self.twang;
+        director.larynx_height = self.larynx_height;
+        director.false_fold_engagement = self.false_fold_engagement;
+        director.f0_shift_st = self.f0_shift_st;
+    }
+
+    const fn reset_neutral(director: &mut EventDirectorMod) {
+        director.register_tension = 0.0;
+        director.oq = None;
+        director.tilt_db = None;
+        director.twang = 0.0;
+        director.larynx_height = 0.0;
+        director.false_fold_engagement = 0.0;
+        director.f0_shift_st = 0.0;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +150,7 @@ struct TagParserState {
     force_stress_next: bool,
     director: EventDirectorMod,
     open_spans: Vec<AutomationSpan>,
+    saved_voice: Option<SavedVoiceState>,
 }
 
 fn parse_finite_f32(val: &str) -> Option<f32> {
@@ -143,6 +191,8 @@ const fn get_auto_value(director: &EventDirectorMod, kind: AutoKind) -> SavedAut
         AutoKind::Larynx => SavedAutoValue::Scalar(director.larynx_height),
         AutoKind::Twang => SavedAutoValue::Scalar(director.twang),
         AutoKind::Rate => SavedAutoValue::Scalar(director.rate_scale),
+        AutoKind::Tension => SavedAutoValue::Scalar(director.register_tension),
+        AutoKind::Nasality => SavedAutoValue::Scalar(director.nasality),
     }
 }
 
@@ -160,6 +210,8 @@ const fn restore_auto_value(
         (AutoKind::Larynx, SavedAutoValue::Scalar(v)) => director.larynx_height = v,
         (AutoKind::Twang, SavedAutoValue::Scalar(v)) => director.twang = v,
         (AutoKind::Rate, SavedAutoValue::Scalar(v)) => director.rate_scale = v,
+        (AutoKind::Tension, SavedAutoValue::Scalar(v)) => director.register_tension = v,
+        (AutoKind::Nasality, SavedAutoValue::Scalar(v)) => director.nasality = v,
         _ => {}
     }
 }
@@ -174,6 +226,8 @@ const fn reset_auto_neutral(director: &mut EventDirectorMod, kind: AutoKind) {
         AutoKind::Larynx => director.larynx_height = 0.0,
         AutoKind::Twang => director.twang = 0.0,
         AutoKind::Rate => director.rate_scale = 1.0,
+        AutoKind::Tension => director.register_tension = 0.0,
+        AutoKind::Nasality => director.nasality = 0.0,
     }
 }
 
@@ -187,6 +241,70 @@ const fn apply_auto_scalar(director: &mut EventDirectorMod, kind: AutoKind, val:
         AutoKind::Larynx => director.larynx_height = val,
         AutoKind::Twang => director.twang = val,
         AutoKind::Rate => director.rate_scale = val,
+        AutoKind::Tension => director.register_tension = val,
+        AutoKind::Nasality => director.nasality = val,
+    }
+}
+
+fn apply_voice_quality_preset(
+    name: &str,
+    state: &mut TagParserState,
+    events: &mut [PhonemeEvent],
+) -> bool {
+    let _ = close_open_span(AutoKind::Tension, state, events);
+    match name {
+        "modal" | "neutral" | "normal" | "default" => {
+            if let Some(saved) = state.saved_voice.take() {
+                saved.restore(&mut state.director);
+            } else {
+                SavedVoiceState::reset_neutral(&mut state.director);
+            }
+            true
+        }
+        "breathy" | "pressed" | "tense" | "slack" | "creaky" | "fry" | "vocal-fry"
+        | "vocal_fry" | "pharyngeal" | "pharyngealized" | "falsetto" => {
+            if let Some(saved) = state.saved_voice {
+                saved.restore(&mut state.director);
+            } else {
+                state.saved_voice = Some(SavedVoiceState::capture(&state.director));
+            }
+            match name {
+                "breathy" => {
+                    state.director.register_tension = -0.65;
+                    state.director.oq = Some(0.72);
+                    state.director.tilt_db = Some(9.0);
+                }
+                "pressed" | "tense" => {
+                    state.director.register_tension = 0.65;
+                    state.director.oq = Some(0.42);
+                    state.director.twang = 0.20;
+                }
+                "slack" => {
+                    state.director.register_tension = -0.50;
+                    state.director.oq = Some(0.66);
+                    state.director.tilt_db = Some(6.0);
+                }
+                "creaky" | "fry" | "vocal-fry" | "vocal_fry" => {
+                    state.director.register_tension = 0.35;
+                    state.director.oq = Some(0.38);
+                    state.director.false_fold_engagement = 0.35;
+                }
+                "pharyngeal" | "pharyngealized" => {
+                    state.director.register_tension = 0.55;
+                    state.director.larynx_height = -0.30;
+                    state.director.twang = 0.35;
+                }
+                "falsetto" => {
+                    state.director.register_tension = -0.45;
+                    state.director.oq = Some(0.76);
+                    state.director.tilt_db = Some(11.0);
+                    state.director.f0_shift_st = 7.0;
+                }
+                _ => {}
+            }
+            true
+        }
+        _ => false,
     }
 }
 
@@ -367,6 +485,31 @@ fn apply_inline_tag(tag: &str, state: &mut TagParserState, events: &mut Vec<Phon
             handle_auto_close(AutoKind::Rate, state, events);
             return true;
         }
+        "[/tension]" => {
+            handle_auto_close(AutoKind::Tension, state, events);
+            return true;
+        }
+        "[/nasality]" => {
+            handle_auto_close(AutoKind::Nasality, state, events);
+            return true;
+        }
+        "[/voice]" => {
+            let _ = close_open_span(AutoKind::Tension, state, events);
+            if let Some(saved) = state.saved_voice.take() {
+                saved.restore(&mut state.director);
+            } else {
+                SavedVoiceState::reset_neutral(&mut state.director);
+            }
+            return true;
+        }
+        "[focus]" => {
+            state.director.focus_boost = 1.0;
+            return true;
+        }
+        "[/focus]" => {
+            state.director.focus_boost = 0.0;
+            return true;
+        }
         "[/gas]" => {
             state.director.gas_override = None;
             return true;
@@ -449,6 +592,33 @@ fn apply_inline_tag(tag: &str, state: &mut TagParserState, events: &mut Vec<Phon
             {
                 let dur = (ms / 1000.0).clamp(0.02, 3.0);
                 events.push(PhonemeEvent::with_duration(Phoneme::Silence, 0.0, dur));
+                return true;
+            }
+        }
+        "voice" => {
+            if apply_voice_quality_preset(val, state, events) {
+                return true;
+            }
+        }
+        "tension" => {
+            if let Some(knots) =
+                parse_knots(val, |s| parse_finite_f32(s).map(|v| v.clamp(-1.0, 1.0)))
+            {
+                handle_auto_open(AutoKind::Tension, knots, state, events);
+                return true;
+            }
+        }
+        "nasality" => {
+            if let Some(knots) =
+                parse_knots(val, |s| parse_finite_f32(s).map(|v| v.clamp(-0.5, 0.5)))
+            {
+                handle_auto_open(AutoKind::Nasality, knots, state, events);
+                return true;
+            }
+        }
+        "focus" => {
+            if let Some(v) = parse_finite_f32(val) {
+                state.director.focus_boost = v.clamp(0.0, 1.0);
                 return true;
             }
         }
@@ -668,6 +838,10 @@ fn is_closing_state_tag(token: &str) -> bool {
             | "[/larynx]"
             | "[/twang]"
             | "[/rate]"
+            | "[/tension]"
+            | "[/nasality]"
+            | "[/voice]"
+            | "[/focus]"
             | "[/emotion]"
             | "[/gas]"
             | "[/material]"
@@ -678,10 +852,252 @@ fn is_closing_state_tag(token: &str) -> bool {
     )
 }
 
+fn is_barrier_inline_tag(tag_lower: &str) -> bool {
+    matches!(
+        tag_lower,
+        "[breath]"
+            | "[sigh]"
+            | "[laugh]"
+            | "[grunt]"
+            | "[throat-clear]"
+            | "[throat_clear]"
+            | "[clear-throat]"
+            | "[clear_throat]"
+            | "[gasp]"
+    ) || tag_lower.starts_with("[pause:")
+}
+
+fn is_recognized_inline_tag(tag_lower: &str) -> bool {
+    let mut probe_state = TagParserState {
+        whisper_mode: false,
+        emotion_whisper: false,
+        force_stress_next: false,
+        director: EventDirectorMod::neutral(),
+        open_spans: Vec::new(),
+        saved_voice: None,
+    };
+    let mut probe_events = Vec::new();
+    apply_inline_tag(tag_lower, &mut probe_state, &mut probe_events)
+}
+
+fn is_syntactic_boundary_trigger(word: &str) -> bool {
+    matches!(
+        word,
+        "but"
+            | "because"
+            | "while"
+            | "although"
+            | "though"
+            | "which"
+            | "where"
+            | "when"
+            | "until"
+            | "unless"
+            | "however"
+            | "whereas"
+    )
+}
+
+enum ParsedToken<'a> {
+    Tag {
+        tag_lower: String,
+        is_barrier: bool,
+        trailing_punct: Option<char>,
+    },
+    Word {
+        raw: &'a str,
+        clean: String,
+        trailing_punct: Option<char>,
+    },
+    PunctOnly(char),
+}
+
+fn parse_token_stream<'a>(tokens: &[&'a str]) -> Vec<ParsedToken<'a>> {
+    let mut out = Vec::with_capacity(tokens.len());
+    for &raw_token in tokens {
+        if raw_token.starts_with('[')
+            && let Some(close_idx) = raw_token.find(']')
+        {
+            let tag_str = raw_token[..=close_idx].to_ascii_lowercase();
+            let after_tag = &raw_token[close_idx + 1..];
+            if is_recognized_inline_tag(&tag_str) {
+                let mut trailing_punct = None;
+                for ch in after_tag.chars() {
+                    if matches!(ch, '.' | ',' | '!' | '?' | ';' | ':') {
+                        trailing_punct = Some(ch);
+                    }
+                }
+                let is_barrier = is_barrier_inline_tag(&tag_str);
+                out.push(ParsedToken::Tag {
+                    tag_lower: tag_str,
+                    is_barrier,
+                    trailing_punct,
+                });
+                continue;
+            }
+        }
+
+        let mut word_clean = String::new();
+        let mut trailing_punct = None;
+        for ch in raw_token.chars() {
+            if ch.is_ascii_alphabetic() || ch == '\'' {
+                word_clean.push(ch.to_ascii_lowercase());
+            } else if matches!(ch, '.' | ',' | '!' | '?' | ';' | ':') {
+                trailing_punct = Some(ch);
+            }
+        }
+        if !word_clean.is_empty() {
+            out.push(ParsedToken::Word {
+                raw: raw_token,
+                clean: word_clean,
+                trailing_punct,
+            });
+        } else if let Some(p) = trailing_punct {
+            out.push(ParsedToken::PunctOnly(p));
+        }
+    }
+    out
+}
+
+fn next_word_in_clause(parsed: &[ParsedToken<'_>], cur_idx: usize) -> Option<usize> {
+    for (offset, tok) in parsed[cur_idx + 1..].iter().enumerate() {
+        match tok {
+            ParsedToken::Word { .. } => return Some(cur_idx + 1 + offset),
+            ParsedToken::PunctOnly(_) => return None,
+            ParsedToken::Tag {
+                is_barrier,
+                trailing_punct,
+                ..
+            } => {
+                if *is_barrier || trailing_punct.is_some() {
+                    return None;
+                }
+            }
+        }
+    }
+    None
+}
+
+fn count_words_after_in_clause(parsed: &[ParsedToken<'_>], cur_idx: usize) -> usize {
+    let mut count = 0usize;
+    for tok in &parsed[cur_idx + 1..] {
+        match tok {
+            ParsedToken::Word { trailing_punct, .. } => {
+                count += 1;
+                if trailing_punct.is_some() {
+                    break;
+                }
+            }
+            ParsedToken::PunctOnly(_) => break,
+            ParsedToken::Tag {
+                is_barrier,
+                trailing_punct,
+                ..
+            } => {
+                if *is_barrier || trailing_punct.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+    count
+}
+
+fn resolve_function_word_form(
+    word: &str,
+    strong: bool,
+    next_initial: Option<Phoneme>,
+    next_is_content: bool,
+) -> Option<(&'static [Phoneme], usize, Option<usize>)> {
+    use Phoneme::{Ae, Ah, Aw, B, D, Dh, Ee, Er, F, H, K, M, N, Oo, R, Schwa, T, Uh, V, Y, Z};
+    let next_is_vowel = next_initial.is_some_and(Phoneme::is_vowel);
+    let next_is_cons = next_initial.is_some_and(|p| !p.is_vowel());
+
+    match word {
+        "the" => Some(if strong || next_is_vowel {
+            (&[Dh, Ee], 0, None)
+        } else {
+            (&[Dh, Schwa], 0, None)
+        }),
+        "to" => Some(if strong || next_is_vowel {
+            (&[T, Oo], 0, None)
+        } else {
+            (&[T, Schwa], 0, None)
+        }),
+        "for" => Some(if strong {
+            (&[F, Aw, R], 0, None)
+        } else {
+            (&[F, Er], 0, None)
+        }),
+        "and" => Some(if strong {
+            (&[Ae, N, D], 0, None)
+        } else if next_is_vowel {
+            (&[Schwa, N, D], 0, None)
+        } else {
+            (&[Schwa, N], 0, None)
+        }),
+        "of" => Some(if strong {
+            (&[Uh, V], 0, None)
+        } else {
+            (&[Schwa, V], 0, None)
+        }),
+        "from" => Some(if strong {
+            (&[F, R, Uh, M], 0, None)
+        } else {
+            (&[F, R, Schwa, M], 0, None)
+        }),
+        "but" => Some(if strong {
+            (&[B, Uh, T], 0, None)
+        } else {
+            (&[B, Schwa, T], 0, None)
+        }),
+        "can" => Some(if strong {
+            (&[K, Ae, N], 0, None)
+        } else {
+            (&[K, Schwa, N], 0, None)
+        }),
+        "at" => Some(if strong {
+            (&[Ae, T], 0, None)
+        } else {
+            (&[Schwa, T], 0, None)
+        }),
+        "as" => Some(if strong {
+            (&[Ae, Z], 0, None)
+        } else {
+            (&[Schwa, Z], 0, None)
+        }),
+        "that" => Some(if strong {
+            (&[Dh, Ae, T], 0, None)
+        } else {
+            (&[Dh, Schwa, T], 0, None)
+        }),
+        "you" => Some(if !strong && next_is_cons {
+            (&[Y, Schwa], 0, None)
+        } else {
+            (&[Y, Oo], 0, None)
+        }),
+        "are" => Some(if !strong && next_is_cons {
+            (&[Er], 0, None)
+        } else {
+            (&[Ah, R], 0, None)
+        }),
+        "have" => Some(if !strong && next_is_content {
+            (&[H, Schwa, V], 0, None)
+        } else {
+            (&[H, Ae, V], 0, None)
+        }),
+        _ => None,
+    }
+}
+
 /// Converts arbitrary English text into a timed, prosodically stressed [`Utterance`].
 ///
-/// Supports inline SSML-lite Director, Biometric, Material, Non-Speech & Multi-Knot Automation tags:
-/// - `[breath]`, `[pause:250ms]`, `[stress]`, `[whisper]` / `[/whisper]`
+/// Supports inline SSML-lite Director, Voice-Quality, Focus, Biometric, Material, Non-Speech &
+/// Multi-Knot Automation tags:
+/// - `[breath]`, `[pause:250ms]`, `[stress]`, `[focus]` / `[/focus]`, `[whisper]` / `[/whisper]`
+/// - `[voice:modal|breathy|creaky|pressed|tense|slack|falsetto|pharyngeal]` / `[/voice]`
+/// - `[tension:-0.8]` / `[tension:-0.5->0.7]` / `[/tension]`
+/// - `[nasality:0.35]` / `[nasality:0.0->0.4]` / `[/nasality]`
 /// - `[emotion:authority|whisper|shout|exhausted|terrified|singing|neutral]` / `[/emotion]`
 /// - `[twang:0.8]` / `[twang:0.1->0.8]` / `[/twang]`, `[larynx:-0.4]` / `[larynx:-0.5->+0.4]` / `[/larynx]`
 /// - `[oq:0.55]` / `[oq:0.42->0.78]` / `[/oq]`, `[sq:2.2]` / `[sq:1.5->3.5]` / `[/sq]`
@@ -715,9 +1131,12 @@ pub fn text_to_utterance(text: &str) -> Utterance {
         force_stress_next: false,
         director: EventDirectorMod::neutral(),
         open_spans: Vec::new(),
+        saved_voice: None,
     };
     let mut emitted_word = false;
     let mut clause_has_wh = false;
+    let mut words_since_boundary = 0usize;
+    let mut pending_coalesce_y: Option<Phoneme> = None;
     let mut final_clause_kind = if is_question {
         ClauseKind::YesNoQuestion
     } else if trimmed.ends_with('!') {
@@ -729,117 +1148,234 @@ pub fn text_to_utterance(text: &str) -> Utterance {
     // Subtle pre-phrase inhalation breath at the start of a sentence.
     events.push(PhonemeEvent::with_duration(Phoneme::Breath, 0.0, 0.11));
 
-    let tokens = split_tokens_with_tags(trimmed);
-    for (idx, raw_token) in tokens.iter().enumerate() {
-        let mut word_clean = String::new();
-        let mut trailing_punct: Option<char> = None;
+    let raw_tokens = split_tokens_with_tags(trimmed);
+    let parsed = parse_token_stream(&raw_tokens);
 
-        // Check for inline bracketed tag (optionally followed by trailing punctuation like `[sigh],`).
-        if raw_token.starts_with('[')
-            && let Some(close_idx) = raw_token.find(']')
-        {
-            let tag_str = raw_token[..=close_idx].to_ascii_lowercase();
-            let after_tag = &raw_token[close_idx + 1..];
-            if apply_inline_tag(&tag_str, &mut tag_state, &mut events) {
-                for ch in after_tag.chars() {
-                    if matches!(ch, '.' | ',' | '!' | '?' | ';' | ':') {
-                        trailing_punct = Some(ch);
-                    }
+    for (idx, token) in parsed.iter().enumerate() {
+        let trailing_punct = match token {
+            ParsedToken::Tag {
+                tag_lower,
+                is_barrier,
+                trailing_punct,
+            } => {
+                let _ = apply_inline_tag(tag_lower, &mut tag_state, &mut events);
+                if *is_barrier {
+                    words_since_boundary = 0;
+                    pending_coalesce_y = None;
                 }
-                if trailing_punct.is_none() {
-                    continue;
-                }
-            } else {
-                for ch in raw_token.chars() {
-                    if ch.is_ascii_alphabetic() || ch == '\'' {
-                        word_clean.push(ch.to_ascii_lowercase());
-                    } else if matches!(ch, '.' | ',' | '!' | '?' | ';' | ':') {
-                        trailing_punct = Some(ch);
-                    }
-                }
+                *trailing_punct
             }
-        } else {
-            for ch in raw_token.chars() {
-                if ch.is_ascii_alphabetic() || ch == '\'' {
-                    word_clean.push(ch.to_ascii_lowercase());
-                } else if matches!(ch, '.' | ',' | '!' | '?' | ';' | ':') {
-                    trailing_punct = Some(ch);
+            ParsedToken::PunctOnly(p) => Some(*p),
+            ParsedToken::Word {
+                raw,
+                clean,
+                trailing_punct,
+            } => {
+                // Syntactic IntermediatePhrase auto-phrasing inside long unpunctuated stretches
+                // (>= 5 words since last clause boundary) before conjunctions/relativizers when
+                // at least 2 words follow in the clause.
+                if words_since_boundary >= 5
+                    && is_syntactic_boundary_trigger(clean)
+                    && count_words_after_in_clause(&parsed, idx) >= 2
+                {
+                    events.push(
+                        PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.032)
+                            .with_clause_kind(ClauseKind::IntermediatePhrase),
+                    );
+                    words_since_boundary = 0;
+                    pending_coalesce_y = None;
                 }
-            }
-        }
 
-        if !word_clean.is_empty() {
-            if WH_WORDS.contains(&word_clean.as_str()) {
-                clause_has_wh = true;
-            }
-            let is_function = FUNCTION_WORDS.contains(&word_clean.as_str());
-            let is_repeated = !is_function && !seen_content_words.insert(word_clean.clone());
-            let forced_stress = tag_state.force_stress_next;
-            let is_unforced_function = is_function && !forced_stress;
-            let is_emphatic = forced_stress
-                || (raw_token.len() > 1
-                    && raw_token
+                if WH_WORDS.contains(&clean.as_str()) {
+                    clause_has_wh = true;
+                }
+
+                // Lookahead to the immediately following spoken word in the same prosodic phrase.
+                let next_word_idx = if trailing_punct.is_some() {
+                    None
+                } else {
+                    next_word_in_clause(&parsed, idx)
+                };
+                let next_word_clean = next_word_idx.and_then(|ni| match &parsed[ni] {
+                    ParsedToken::Word { clean: nc, .. } => Some((ni, nc.as_str())),
+                    _ => None,
+                });
+                let next_breaks_ip = next_word_clean.is_some_and(|(ni, nc)| {
+                    words_since_boundary + 1 >= 5
+                        && is_syntactic_boundary_trigger(nc)
+                        && count_words_after_in_clause(&parsed, ni) >= 2
+                });
+                let adj_next_clean = if next_breaks_ip {
+                    None
+                } else {
+                    next_word_clean.map(|(_, nc)| nc)
+                };
+                let adj_next_initial =
+                    adj_next_clean.and_then(|nc| word_to_phonemes_with_stress(nc).0.first().copied());
+                let adj_next_is_content =
+                    adj_next_clean.is_some_and(|nc| !FUNCTION_WORDS.contains(&nc));
+
+                let is_function = FUNCTION_WORDS.contains(&clean.as_str());
+                let is_repeated = !is_function && !seen_content_words.insert(clean.clone());
+                let forced_stress = tag_state.force_stress_next;
+                let focus_active = tag_state.director.focus_boost > 0.05;
+                let is_all_caps = raw.len() > 1
+                    && raw
                         .chars()
                         .filter(char::is_ascii_alphabetic)
-                        .all(|c| c.is_ascii_uppercase()));
-            tag_state.force_stress_next = false;
+                        .all(|c| c.is_ascii_uppercase());
+                let is_emphatic = forced_stress || focus_active || is_all_caps;
+                let is_unforced_function = is_function && !is_emphatic;
+                let is_clause_final = trailing_punct.is_some() || adj_next_clean.is_none();
+                tag_state.force_stress_next = false;
 
-            let word_stress = if is_emphatic {
-                1.0
-            } else if is_function {
-                0.15
-            } else if is_repeated {
-                0.45
-            } else {
-                0.85
-            };
-
-            let (phonemes, primary_vowel_idx) = word_to_phonemes_with_stress(&word_clean);
-            // Connected speech flows across word boundaries without artificial silent gaps;
-            // insert a brief hiatus micro-gap only before vowel-initial words so adjacent
-            // vowels ("hello again", "you actually") stay distinct without telegraph choppiness.
-            if emitted_word
-                && phonemes.first().copied().is_some_and(Phoneme::is_vowel)
-                && !matches!(
-                    events.last().map(|e| e.phoneme),
-                    Some(Phoneme::Silence | Phoneme::Breath)
-                )
-                && events
-                    .last()
-                    .is_none_or(|e| e.director.vocal_kind == VocalEventKind::Speech)
-            {
-                events.push(PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.024));
-            }
-
-            let effective_whisper = tag_state.whisper_mode || tag_state.emotion_whisper;
-            let mut speech_director = tag_state.director;
-            speech_director.vocal_kind = VocalEventKind::Speech;
-
-            let mut vowel_idx = 0usize;
-            for (ph_idx, ph) in phonemes.into_iter().enumerate() {
-                let ph_stress = if ph.is_vowel() {
-                    let stress = if vowel_idx == primary_vowel_idx {
-                        word_stress
-                    } else {
-                        word_stress * 0.35
-                    };
-                    vowel_idx += 1;
-                    stress
+                let word_stress = if is_emphatic {
+                    1.0
+                } else if is_function {
+                    0.15
+                } else if is_repeated {
+                    0.45
                 } else {
-                    word_stress * 0.30
+                    0.85
                 };
-                let mut ph_director = speech_director;
-                ph_director.word_initial = ph_idx == 0;
-                ph_director.is_function_word = is_unforced_function;
-                let mut ev = PhonemeEvent::new(ph, ph_stress).with_director(ph_director);
-                ev.whisper = effective_whisper;
-                events.push(ev);
+
+                let (mut phonemes, primary_vowel_idx, secondary_vowel_idx) = if is_function {
+                    let strong = is_emphatic || is_clause_final;
+                    if let Some((lex, pri, sec)) = resolve_function_word_form(
+                        clean,
+                        strong,
+                        adj_next_initial,
+                        adj_next_is_content,
+                    ) {
+                        (lex.to_vec(), pri, sec)
+                    } else {
+                        word_to_phonemes_with_stress(clean)
+                    }
+                } else {
+                    word_to_phonemes_with_stress(clean)
+                };
+
+                // Apply pending coalescent palatalization (`T+Y->T+Sh`, `D+Y->D+Zh`, `S+Y->Sh`, `Z+Y->Zh`).
+                if let Some(replacement) = pending_coalesce_y.take()
+                    && phonemes.first() == Some(&Phoneme::Y)
+                {
+                    phonemes[0] = replacement;
+                }
+
+                // Cross-word coalescent palatalization & nasal place assimilation lookahead.
+                if let Some(next_ph) = adj_next_initial {
+                    if next_ph == Phoneme::Y {
+                        match phonemes.last().copied() {
+                            Some(Phoneme::T) => {
+                                pending_coalesce_y = Some(Phoneme::Sh);
+                            }
+                            Some(Phoneme::D) => {
+                                pending_coalesce_y = Some(Phoneme::Zh);
+                            }
+                            Some(Phoneme::S) if phonemes.len() >= 2 => {
+                                phonemes.pop();
+                                pending_coalesce_y = Some(Phoneme::Sh);
+                            }
+                            Some(Phoneme::Z) if phonemes.len() >= 2 => {
+                                phonemes.pop();
+                                pending_coalesce_y = Some(Phoneme::Zh);
+                            }
+                            _ => {}
+                        }
+                    } else if phonemes.last() == Some(&Phoneme::N) {
+                        match next_ph {
+                            Phoneme::P | Phoneme::B | Phoneme::M => {
+                                if let Some(last) = phonemes.last_mut() {
+                                    *last = Phoneme::M;
+                                }
+                            }
+                            Phoneme::K | Phoneme::G => {
+                                if let Some(last) = phonemes.last_mut() {
+                                    *last = Phoneme::Ng;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                let effective_whisper = tag_state.whisper_mode || tag_state.emotion_whisper;
+                let mut speech_director = tag_state.director;
+                speech_director.vocal_kind = VocalEventKind::Speech;
+
+                // Connected-speech vowel-to-vowel transitions (V#V): linking `/w/` after rounded
+                // vowels ("hello again", "you actually", "to ask"), linking `/j/` after front
+                // high/mid vowels ("the only", "be able"), and brief 20 ms hiatus after open/central
+                // vowels ("extra effort"). Consonant-to-vowel boundaries resyllabify with zero gap.
+                if emitted_word
+                    && phonemes.first().copied().is_some_and(Phoneme::is_vowel)
+                    && let Some(prev_ev) = events.last().copied()
+                    && prev_ev.director.vocal_kind == VocalEventKind::Speech
+                    && prev_ev.phoneme.is_vowel()
+                {
+                    let mut glide_dir = speech_director;
+                    glide_dir.word_initial = false;
+                    glide_dir.is_function_word = false;
+                    match prev_ev.phoneme {
+                        Phoneme::Oo | Phoneme::Uu | Phoneme::Oh | Phoneme::Aw => {
+                            let mut glide =
+                                PhonemeEvent::with_duration(Phoneme::W, 0.20, 0.032)
+                                    .with_director(glide_dir);
+                            glide.whisper = effective_whisper;
+                            events.push(glide);
+                        }
+                        Phoneme::Ee | Phoneme::Ih | Phoneme::Eh => {
+                            let mut glide =
+                                PhonemeEvent::with_duration(Phoneme::Y, 0.20, 0.032)
+                                    .with_director(glide_dir);
+                            glide.whisper = effective_whisper;
+                            events.push(glide);
+                        }
+                        _ => {
+                            events.push(PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.020));
+                        }
+                    }
+                }
+
+                let mut vowel_idx = 0usize;
+                for (ph_idx, ph) in phonemes.into_iter().enumerate() {
+                    let ph_stress = if ph.is_vowel() {
+                        let stress = if vowel_idx == primary_vowel_idx {
+                            word_stress
+                        } else if secondary_vowel_idx == Some(vowel_idx) {
+                            word_stress * 0.62
+                        } else if ph == Phoneme::Schwa {
+                            word_stress * 0.30
+                        } else {
+                            word_stress * 0.35
+                        };
+                        vowel_idx += 1;
+                        stress
+                    } else {
+                        word_stress * 0.30
+                    };
+                    let mut ph_director = speech_director;
+                    ph_director.word_initial = ph_idx == 0;
+                    ph_director.is_function_word = is_unforced_function;
+                    let mut ev = PhonemeEvent::new(ph, ph_stress).with_director(ph_director);
+                    ev.whisper = effective_whisper;
+                    events.push(ev);
+                }
+                emitted_word = true;
+                words_since_boundary += 1;
+                *trailing_punct
             }
-            emitted_word = true;
-        }
+        };
 
         if let Some(punct) = trailing_punct {
-            let is_last = tokens[idx + 1..].iter().all(|t| is_closing_state_tag(t));
+            let is_last = parsed[idx + 1..].iter().all(|t| match t {
+                ParsedToken::Tag {
+                    tag_lower,
+                    trailing_punct,
+                    ..
+                } => trailing_punct.is_none() && is_closing_state_tag(tag_lower),
+                _ => false,
+            });
             let clause_kind = match punct {
                 ',' | ';' | ':' => ClauseKind::Continuation,
                 '!' => ClauseKind::Exclamation,
@@ -873,6 +1409,8 @@ pub fn text_to_utterance(text: &str) -> Utterance {
                 }
             }
             clause_has_wh = false;
+            words_since_boundary = 0;
+            pending_coalesce_y = None;
         }
     }
 
@@ -898,18 +1436,49 @@ pub fn word_to_phonemes(word: &str) -> Vec<Phoneme> {
     word_to_phonemes_with_stress(word).0
 }
 
-/// Converts a single lowercase English word into `(phonemes, primary_stress_vowel_index)`.
-fn word_to_phonemes_with_stress(word: &str) -> (Vec<Phoneme>, usize) {
-    if let Some((lex, stress_idx)) = lookup_lexicon(word) {
-        return (lex.to_vec(), stress_idx);
+/// Converts a single lowercase English word into
+/// `(phonemes, primary_stress_vowel_idx, secondary_stress_vowel_idx)`.
+fn word_to_phonemes_with_stress(word: &str) -> (Vec<Phoneme>, usize, Option<usize>) {
+    if let Some((lex, primary, secondary)) = lookup_lexicon(word) {
+        return (lex.to_vec(), primary, secondary);
     }
-    (apply_g2p_rules(word), 0)
+    if let Some(morph) = analyze_morphology(word) {
+        return morph;
+    }
+    let phs = apply_g2p_rules(word);
+    let (primary, secondary) = estimate_oov_stress(word, &phs);
+    (phs, primary, secondary)
 }
 
-/// Built-in English lexicon returning `(phonemes, primary_stress_vowel_index)` where the
-/// stress index counts vowel phonemes (`0`-based, including both elements of diphthong glides).
+/// Built-in English lexicon returning
+/// `(phonemes, primary_stress_vowel_idx, secondary_stress_vowel_idx)` where stress indices count
+/// vowel phonemes (`0`-based, including both elements of diphthong glides).
+fn lookup_lexicon(word: &str) -> Option<(&'static [Phoneme], usize, Option<usize>)> {
+    let (phs, primary) = lookup_lexicon_base(word)?;
+    Some((phs, primary, lookup_secondary_stress(word)))
+}
+
+/// Secondary lexical stress vowel indices for multi-syllabic built-in lexicon words.
+fn lookup_secondary_stress(word: &str) -> Option<usize> {
+    match word {
+        "almost" | "always" | "someone" | "something" | "sometimes" | "somewhere"
+        | "electricity" | "pronunciation" | "articulation" => Some(1),
+        "calibrated" | "synthesizer" | "synthesized" | "everybody" | "everything" | "everyone"
+        | "anyone" | "nobody" | "interesting" | "outside" | "nowhere" | "waveguide"
+        | "yesterday" | "television" | "educate" | "celebrate" | "operate" | "terrified" => {
+            Some(2)
+        }
+        "guarantee" | "understand" | "understanding" | "information" | "conversation"
+        | "university" | "impossible" | "atmospheric" | "goodbye" | "however" | "myself"
+        | "yourself" | "already" | "although" | "whereas" | "engineer" | "employee"
+        | "referee" => Some(0),
+        _ => None,
+    }
+}
+
+/// Base built-in English lexicon returning `(phonemes, primary_stress_vowel_index)`.
 #[allow(clippy::too_many_lines)]
-fn lookup_lexicon(word: &str) -> Option<(&'static [Phoneme], usize)> {
+fn lookup_lexicon_base(word: &str) -> Option<(&'static [Phoneme], usize)> {
     use Phoneme::{
         Ae, Ah, Aw, B, D, Dh, Ee, Eh, Er, F, G, H, Ih, K, L, M, N, Ng, Oh, Oo, P, R, S, Schwa, Sh,
         T, Th, Uh, Uu, V, W, Y, Z, Zh,
@@ -1622,8 +2191,749 @@ fn lookup_lexicon(word: &str) -> Option<(&'static [Phoneme], usize)> {
         "upward" => Some((&[Uh, P, W, Er, D], 0)),
         "valley" => Some((&[V, Ae, L, Ee], 0)),
         "skull" => Some((&[S, K, Uh, L], 0)),
+
+        // Expanded high-frequency spoken English, multi-syllabic 3-tier, and irregular vocabulary
+        "achieve" => Some((&[Schwa, T, Sh, Ee, V], 1)),
+        "act" => Some((&[Ae, K, T], 0)),
+        "action" => Some((&[Ae, K, Sh, Schwa, N], 0)),
+        "active" => Some((&[Ae, K, T, Ih, V], 0)),
+        "agree" => Some((&[Schwa, G, R, Ee], 1)),
+        "although" => Some((&[Aw, L, Dh, Oh, Uu], 1)),
+        "appear" => Some((&[Schwa, P, Ih, R], 1)),
+        "apple" => Some((&[Ae, P, Schwa, L], 0)),
+        "aren't" => Some((&[Ah, R, N, T], 0)),
+        "articulation" => Some((&[Ah, R, T, Ih, K, Y, Schwa, L, Eh, Ee, Sh, Schwa, N], 3)),
+        "atom" => Some((&[Ae, T, Schwa, M], 0)),
+        "base" => Some((&[B, Eh, Ee, S], 0)),
+        "bead" => Some((&[B, Ee, D], 0)),
+        "beat" => Some((&[B, Ee, T], 0)),
+        "bed" => Some((&[B, Eh, D], 0)),
+        "bet" => Some((&[B, Eh, T], 0)),
+        "bid" => Some((&[B, Ih, D], 0)),
+        "bit" => Some((&[B, Ih, T], 0)),
+        "bottle" => Some((&[B, Ah, T, Schwa, L], 0)),
+        "bought" => Some((&[B, Aw, T], 0)),
+        "box" => Some((&[B, Ah, K, S], 0)),
+        "brought" => Some((&[B, R, Aw, T], 0)),
+        "built" => Some((&[B, Ih, L, T], 0)),
+        "bus" => Some((&[B, Uh, S], 0)),
+        "busy" => Some((&[B, Ih, Z, Ee], 0)),
+        "button" => Some((&[B, Uh, T, Schwa, N], 0)),
+        "cab" => Some((&[K, Ae, B], 0)),
+        "cap" => Some((&[K, Ae, P], 0)),
+        "care" => Some((&[K, Eh, R], 0)),
+        "case" => Some((&[K, Eh, Ee, S], 0)),
+        "castle" => Some((&[K, Ae, S, Schwa, L], 0)),
+        "cat" => Some((&[K, Ae, T], 0)),
+        "catch" => Some((&[K, Ae, T, Sh], 0)),
+        "caught" => Some((&[K, Aw, T], 0)),
+        "celebrate" => Some((&[S, Eh, L, Schwa, B, R, Eh, Ee, T], 0)),
+        "certain" => Some((&[S, Er, T, Schwa, N], 0)),
+        "check" => Some((&[T, Sh, Eh, K], 0)),
+        "choose" => Some((&[T, Sh, Oo, Z], 0)),
+        "clean" => Some((&[K, L, Ee, N], 0)),
+        "climb" => Some((&[K, L, Ah, Ee, M], 0)),
+        "collect" => Some((&[K, Schwa, L, Eh, K, T], 1)),
+        "condition" => Some((&[K, Schwa, N, D, Ih, Sh, Schwa, N], 1)),
+        "connect" => Some((&[K, Schwa, N, Eh, K, T], 1)),
+        "conversation" => Some((&[K, Ah, N, V, Er, S, Eh, Ee, Sh, Schwa, N], 2)),
+        "cool" => Some((&[K, Oo, L], 0)),
+        "correct" => Some((&[K, Er, Eh, K, T], 1)),
+        "cough" => Some((&[K, Aw, F], 0)),
+        "curious" => Some((&[K, Y, Uu, R, Ee, Schwa, S], 0)),
+        "daughter" => Some((&[D, Aw, T, Er], 0)),
+        "debt" => Some((&[D, Eh, T], 0)),
+        "decision" => Some((&[D, Ih, S, Ih, Zh, Schwa, N], 1)),
+        "detect" => Some((&[D, Ih, T, Eh, K, T], 1)),
+        "direct" => Some((&[D, Er, Eh, K, T], 1)),
+        "dog" => Some((&[D, Aw, G], 0)),
+        "door" => Some((&[D, Aw, R], 0)),
+        "doubt" => Some((&[D, Ah, Oo, T], 0)),
+        "drama" => Some((&[D, R, Ah, M, Schwa], 0)),
+        "drop" => Some((&[D, R, Ah, P], 0)),
+        "economy" => Some((&[Ih, K, Ah, N, Schwa, M, Ee], 1)),
+        "educate" => Some((&[Eh, D, Zh, Schwa, K, Eh, Ee, T], 0)),
+        "effort" => Some((&[Eh, F, Er, T], 0)),
+        "either" => Some((&[Ee, Dh, Er], 0)),
+        "electric" => Some((&[Ih, L, Eh, K, T, R, Ih, K], 1)),
+        "electricity" => Some((&[Ih, L, Eh, K, T, R, Ih, S, Schwa, T, Ee], 2)),
+        "emotion" => Some((&[Ih, M, Oh, Uu, Sh, Schwa, N], 1)),
+        "employee" => Some((&[Ih, M, P, L, Aw, Ee, Ee], 3)),
+        "engineer" => Some((&[Eh, N, D, Zh, Schwa, N, Ih, R], 2)),
+        "equal" => Some((&[Ee, K, W, Schwa, L], 0)),
+        "extra" => Some((&[Eh, K, S, T, R, Schwa], 0)),
+        "felt" => Some((&[F, Eh, L, T], 0)),
+        "forest" => Some((&[F, Aw, R, Ih, S, T], 0)),
+        "formal" => Some((&[F, Aw, R, M, Schwa, L], 0)),
+        "fought" => Some((&[F, Aw, T], 0)),
+        "gonna" => Some((&[G, Uh, N, Schwa], 0)),
+        "got" => Some((&[G, Ah, T], 0)),
+        "grab" => Some((&[G, R, Ae, B], 0)),
+        "guard" => Some((&[G, Ah, R, D], 0)),
+        "guess" => Some((&[G, Eh, S], 0)),
+        "guest" => Some((&[G, Eh, S, T], 0)),
+        "guide" => Some((&[G, Ah, Ee, D], 0)),
+        "heard" => Some((&[H, Er, D], 0)),
+        "history" => Some((&[H, Ih, S, T, Er, Ee], 0)),
+        "impossible" => Some((&[Ih, M, P, Ah, S, Schwa, B, Schwa, L], 1)),
+        "inform" => Some((&[Ih, N, F, Aw, R, M], 1)),
+        "interesting" => Some((&[Ih, N, T, R, Schwa, S, T, Ih, Ng], 0)),
+        "invent" => Some((&[Ih, N, V, Eh, N, T], 1)),
+        "island" => Some((&[Ah, Ee, L, Schwa, N, D], 0)),
+        "jump" => Some((&[D, Zh, Uh, M, P], 0)),
+        "knee" => Some((&[N, Ee], 0)),
+        "knife" => Some((&[N, Ah, Ee, F], 0)),
+        "knock" => Some((&[N, Ah, K], 0)),
+        "known" => Some((&[N, Oh, Uu, N], 0)),
+        "laugh" => Some((&[L, Ae, F], 0)),
+        "logic" => Some((&[L, Ah, D, Zh, Ih, K], 0)),
+        "lose" => Some((&[L, Oo, Z], 0)),
+        "magic" => Some((&[M, Ae, D, Zh, Ih, K], 0)),
+        "magnet" => Some((&[M, Ae, G, N, Ih, T], 0)),
+        "matter" => Some((&[M, Ae, T, Er], 0)),
+        "method" => Some((&[M, Eh, Th, Schwa, D], 0)),
+        "miss" => Some((&[M, Ih, S], 0)),
+        "motion" => Some((&[M, Oh, Uu, Sh, Schwa, N], 0)),
+        "nation" => Some((&[N, Eh, Ee, Sh, Schwa, N], 0)),
+        "naturally" => Some((&[N, Ae, T, Sh, Er, Schwa, L, Ee], 0)),
+        "neither" => Some((&[N, Ee, Dh, Er], 0)),
+        "normal" => Some((&[N, Aw, R, M, Schwa, L], 0)),
+        "obvious" => Some((&[Ah, B, V, Ee, Schwa, S], 0)),
+        "official" => Some((&[Schwa, F, Ih, Sh, Schwa, L], 1)),
+        "operate" => Some((&[Ah, P, Er, Eh, Ee, T], 0)),
+        "paint" => Some((&[P, Eh, Ee, N, T], 0)),
+        "pass" => Some((&[P, Ae, S], 0)),
+        "phonetics" => Some((&[F, Schwa, N, Eh, T, Ih, K, S], 1)),
+        "position" => Some((&[P, Schwa, Z, Ih, Sh, Schwa, N], 1)),
+        "pretty" => Some((&[P, R, Ih, T, Ee], 0)),
+        "probable" => Some((&[P, R, Ah, B, Schwa, B, Schwa, L], 0)),
+        "pronunciation" => Some((&[P, R, Schwa, N, Uh, N, S, Ee, Eh, Ee, Sh, Schwa, N], 3)),
+        "protect" => Some((&[P, R, Schwa, T, Eh, K, T], 1)),
+        "prove" => Some((&[P, R, Oo, V], 0)),
+        "pull" => Some((&[P, Uu, L], 0)),
+        "purpose" => Some((&[P, Er, P, Schwa, S], 0)),
+        "push" => Some((&[P, Uu, Sh], 0)),
+        "quite" => Some((&[K, W, Ah, Ee, T], 0)),
+        "rather" => Some((&[R, Ae, Dh, Er], 0)),
+        "reach" => Some((&[R, Ee, T, Sh], 0)),
+        "receive" => Some((&[R, Ih, S, Ee, V], 1)),
+        "red" => Some((&[R, Eh, D], 0)),
+        "referee" => Some((&[R, Eh, F, Er, Ee], 2)),
+        "robot" => Some((&[R, Oh, Uu, B, Ah, T], 0)),
+        "rough" => Some((&[R, Uh, F], 0)),
+        "sentence" => Some((&[S, Eh, N, T, Schwa, N, S], 0)),
+        "serious" => Some((&[S, Ih, R, Ee, Schwa, S], 0)),
+        "shoes" => Some((&[Sh, Oo, Z], 0)),
+        "social" => Some((&[S, Oh, Uu, Sh, Schwa, L], 0)),
+        "sofa" => Some((&[S, Oh, Uu, F, Schwa], 0)),
+        "spoke" => Some((&[S, P, Oh, Uu, K], 0)),
+        "station" => Some((&[S, T, Eh, Ee, Sh, Schwa, N], 0)),
+        "step" => Some((&[S, T, Eh, P], 0)),
+        "subtle" => Some((&[S, Uh, T, Schwa, L], 0)),
+        "sugar" => Some((&[Sh, Uu, G, Er], 0)),
+        "taught" => Some((&[T, Aw, T], 0)),
+        "teach" => Some((&[T, Ee, T, Sh], 0)),
+        "television" => Some((&[T, Eh, L, Schwa, V, Ih, Zh, Schwa, N], 0)),
+        "though" => Some((&[Dh, Oh, Uu], 0)),
+        "thumb" => Some((&[Th, Uh, M], 0)),
+        "touch" => Some((&[T, Uh, T, Sh], 0)),
+        "tough" => Some((&[T, Uh, F], 0)),
+        "toward" => Some((&[T, Aw, R, D], 0)),
+        "towards" => Some((&[T, Aw, R, D, Z], 0)),
+        "train" => Some((&[T, R, Eh, Ee, N], 0)),
+        "understanding" => Some((&[Uh, N, D, Er, S, T, Ae, N, D, Ih, Ng], 2)),
+        "university" => Some((&[Y, Oo, N, Schwa, V, Er, S, Schwa, T, Ee], 2)),
+        "unless" => Some((&[Uh, N, L, Eh, S], 1)),
+        "view" => Some((&[V, Y, Oo], 0)),
+        "wanna" => Some((&[W, Ah, N, Schwa], 0)),
+        "wash" => Some((&[W, Ah, Sh], 0)),
+        "whereas" => Some((&[W, Eh, R, Ae, Z], 1)),
+        "whether" => Some((&[W, Eh, Dh, Er], 0)),
+        "whistle" => Some((&[W, Ih, S, Schwa, L], 0)),
+        "whom" => Some((&[H, Oo, M], 0)),
+        "whose" => Some((&[H, Oo, Z], 0)),
+        "within" => Some((&[W, Ih, Dh, Ih, N], 1)),
+        "wrap" => Some((&[R, Ae, P], 0)),
+        "written" => Some((&[R, Ih, T, Schwa, N], 0)),
+        "wrong" => Some((&[R, Aw, Ng], 0)),
+        "yesterday" => Some((&[Y, Eh, S, T, Er, D, Eh, Ee], 0)),
         _ => None,
     }
+}
+
+const fn is_diphthong_pair(first: Phoneme, second: Phoneme) -> bool {
+    matches!(
+        (first, second),
+        (Phoneme::Ah | Phoneme::Eh | Phoneme::Aw, Phoneme::Ee)
+            | (Phoneme::Oh, Phoneme::Uu)
+            | (Phoneme::Ah, Phoneme::Oo)
+    )
+}
+
+fn syllable_nucleus_vowel_indices(phs: &[Phoneme]) -> Vec<usize> {
+    let mut nuclei = Vec::new();
+    let mut v_idx = 0usize;
+    let mut i = 0usize;
+    while i < phs.len() {
+        if phs[i].is_vowel() {
+            nuclei.push(v_idx);
+            if i + 1 < phs.len() && phs[i + 1].is_vowel() && is_diphthong_pair(phs[i], phs[i + 1]) {
+                v_idx += 2;
+                i += 2;
+            } else {
+                v_idx += 1;
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    nuclei
+}
+
+fn has_ascii_vowel(s: &str) -> bool {
+    s.bytes()
+        .any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y'))
+}
+
+fn undouble_trailing_consonant(stem: &str) -> Option<&str> {
+    let bytes = stem.as_bytes();
+    if bytes.len() >= 3 {
+        let last = bytes[bytes.len() - 1];
+        let prev = bytes[bytes.len() - 2];
+        if last == prev && !matches!(last, b'a' | b'e' | b'i' | b'o' | b'u' | b's' | b'l' | b'f') {
+            return Some(&stem[..bytes.len() - 1]);
+        }
+    }
+    None
+}
+
+fn resolve_stem_candidates(
+    candidates: &[String],
+    allow_g2p_min_len: Option<usize>,
+) -> Option<(Vec<Phoneme>, usize, Option<usize>)> {
+    for cand in candidates {
+        if cand.len() >= 2
+            && let Some((lex, pri, sec)) = lookup_lexicon(cand)
+        {
+            return Some((lex.to_vec(), pri, sec));
+        }
+    }
+    if let Some(min_len) = allow_g2p_min_len
+        && let Some(first) = candidates.first()
+        && first.len() >= min_len
+        && has_ascii_vowel(first)
+    {
+        let phs = apply_g2p_rules(first);
+        let (pri, sec) = estimate_oov_stress(first, &phs);
+        return Some((phs, pri, sec));
+    }
+    None
+}
+
+fn unreduce_last_stem_vowel(phs: &mut [Phoneme]) {
+    if let Some(last_v) = phs.iter_mut().rev().find(|p| p.is_vowel())
+        && *last_v == Phoneme::Schwa
+    {
+        *last_v = Phoneme::Ah;
+    }
+}
+
+/// Productive English morphological analyzer decomposing productive prefixes and inflectional /
+/// derivational suffixes (with Chomsky–Halle stress-shifting rules and exact English allomorphic
+/// voicing for `-s/-es` and `-ed/-d`) before falling back to raw G2P.
+fn analyze_morphology(word: &str) -> Option<(Vec<Phoneme>, usize, Option<usize>)> {
+    if word.len() < 4 || word.contains('\'') {
+        return None;
+    }
+    if let Some(res) = try_analyze_prefix(word) {
+        return Some(res);
+    }
+    try_analyze_suffix(word, false)
+}
+
+fn try_analyze_prefix(word: &str) -> Option<(Vec<Phoneme>, usize, Option<usize>)> {
+    use Phoneme::{Ah, D, Ee, Er, Ih, M, N, Oh, Oo, P, R, S, T, Uh, Uu, V};
+    const PREFIXES: &[(&str, &[Phoneme])] = &[
+        ("under", &[Uh, N, D, Er]),
+        ("over", &[Oh, Uu, V, Er]),
+        ("dis", &[D, Ih, S]),
+        ("pre", &[P, R, Ee]),
+        ("mis", &[M, Ih, S]),
+        ("out", &[Ah, Oo, T]),
+        ("un", &[Uh, N]),
+        ("re", &[R, Ee]),
+    ];
+
+    for &(prefix, pre_phs) in PREFIXES {
+        let Some(rest) = word.strip_prefix(prefix) else {
+            continue;
+        };
+        if rest.len() < 3 {
+            continue;
+        }
+        let root = if let Some((lex, pri, _)) = lookup_lexicon(rest) {
+            Some((lex.to_vec(), pri))
+        } else if let Some((phs, pri, _)) = try_analyze_suffix(rest, true) {
+            Some((phs, pri))
+        } else {
+            None
+        };
+        if let Some((root_phs, root_pri)) = root {
+            let pre_vowels = pre_phs.iter().filter(|p| p.is_vowel()).count();
+            let mut combined = Vec::with_capacity(pre_phs.len() + root_phs.len());
+            combined.extend_from_slice(pre_phs);
+            combined.extend_from_slice(&root_phs);
+            let primary = root_pri + pre_vowels;
+            let secondary = (pre_vowels > 0 && primary > 0).then_some(0);
+            return Some((combined, primary, secondary));
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_lines)]
+fn try_analyze_suffix(
+    word: &str,
+    lexicon_root_only: bool,
+) -> Option<(Vec<Phoneme>, usize, Option<usize>)> {
+    use Phoneme::{Ae, B, D, Ee, Eh, Er, F, Ih, K, L, M, N, Ng, P, R, S, Schwa, Sh, T, Th, Uu, Z, Zh};
+
+    let g2p_min = |min_len: usize| (!lexicon_root_only).then_some(min_len);
+
+    // 1. Stress-shifting `-tion` / `-ation` (primary stress on immediately preceding syllable).
+    if let Some(stem) = word.strip_suffix("tion")
+        && stem.len() >= 3
+    {
+        let mut cands = vec![format!("{stem}t"), format!("{stem}te"), stem.to_string()];
+        if let Some((mut phs, _, _)) = resolve_stem_candidates(&cands, None) {
+            if phs.last() == Some(&T) {
+                phs.pop();
+            }
+            let nuclei = syllable_nucleus_vowel_indices(&phs);
+            let primary = nuclei.last().copied().unwrap_or(0);
+            let secondary = (nuclei.len() >= 3).then_some(nuclei[0]);
+            phs.extend_from_slice(&[Sh, Schwa, N]);
+            return Some((phs, primary, secondary));
+        }
+        if let Some(astem) = word.strip_suffix("ation")
+            && astem.len() >= 3
+        {
+            cands = vec![astem.to_string(), format!("{astem}e")];
+            if let Some((mut phs, _, _)) = resolve_stem_candidates(&cands, g2p_min(3)) {
+                let nuclei = syllable_nucleus_vowel_indices(&phs);
+                let primary = phs.iter().filter(|p| p.is_vowel()).count();
+                let secondary = (!nuclei.is_empty()).then_some(nuclei[0]);
+                phs.extend_from_slice(&[Eh, Ee, Sh, Schwa, N]);
+                return Some((phs, primary, secondary));
+            }
+        }
+        if let Some((mut phs, _, _)) =
+            resolve_stem_candidates(&[stem.to_string()], g2p_min(3))
+        {
+            if phs.last() == Some(&T) {
+                phs.pop();
+            }
+            let nuclei = syllable_nucleus_vowel_indices(&phs);
+            let primary = nuclei.last().copied().unwrap_or(0);
+            let secondary = (nuclei.len() >= 3).then_some(nuclei[0]);
+            phs.extend_from_slice(&[Sh, Schwa, N]);
+            return Some((phs, primary, secondary));
+        }
+    }
+
+    // 2. Stress-shifting `-sion` (`/ʒən/` after vowel, `/ʃən/` after consonant; preceding stress).
+    if let Some(stem) = word.strip_suffix("sion")
+        && stem.len() >= 3
+    {
+        let cands = vec![
+            format!("{stem}de"),
+            format!("{stem}d"),
+            format!("{stem}se"),
+            format!("{stem}ss"),
+            format!("{stem}s"),
+            stem.to_string(),
+        ];
+        if let Some((mut phs, _, _)) = resolve_stem_candidates(&cands, g2p_min(3)) {
+            if matches!(phs.last(), Some(D | T | S | Z)) {
+                phs.pop();
+            }
+            let nuclei = syllable_nucleus_vowel_indices(&phs);
+            let primary = nuclei.last().copied().unwrap_or(0);
+            let secondary = (nuclei.len() >= 3).then_some(nuclei[0]);
+            let fric = if phs.last().copied().is_some_and(Phoneme::is_vowel) {
+                Zh
+            } else {
+                Sh
+            };
+            phs.extend_from_slice(&[fric, Schwa, N]);
+            return Some((phs, primary, secondary));
+        }
+    }
+
+    // 3. Stress-shifting `-ity` (`/əti/`, primary stress on immediately preceding syllable).
+    if let Some(stem) = word.strip_suffix("ity")
+        && stem.len() >= 3
+    {
+        let mut cands = vec![stem.to_string(), format!("{stem}e")];
+        if let Some(b_stem) = stem.strip_suffix("il") {
+            cands.push(format!("{b_stem}le"));
+        }
+        if let Some(o_stem) = stem.strip_suffix("os") {
+            cands.push(format!("{o_stem}ous"));
+        }
+        if let Some((mut phs, _, _)) = resolve_stem_candidates(&cands, g2p_min(3)) {
+            let n = phs.len();
+            if n >= 3 && phs[n - 3] == B && phs[n - 2] == Schwa && phs[n - 1] == L {
+                phs[n - 2] = Ih;
+            } else if n >= 2 && phs[n - 2] == Schwa && phs[n - 1] == L {
+                phs[n - 2] = Ae;
+            } else if phs.last() == Some(&K) {
+                // Chomsky-Halle velar softening (`electric -> electricity`, `elastic -> elasticity`).
+                if let Some(last) = phs.last_mut() {
+                    *last = S;
+                }
+            }
+            let nuclei = syllable_nucleus_vowel_indices(&phs);
+            let primary = nuclei.last().copied().unwrap_or(0);
+            let secondary = (nuclei.len() >= 3).then_some(nuclei[0]);
+            phs.extend_from_slice(&[Schwa, T, Ee]);
+            return Some((phs, primary, secondary));
+        }
+    }
+
+    // 4. Stress-shifting `-ical` (`/ɪkəl/`) and `-ic` (`/ɪk/`): primary on immediately preceding syllable.
+    if let Some(stem) = word.strip_suffix("ical")
+        && stem.len() >= 3
+    {
+        let ic_word = format!("{stem}ic");
+        if let Some((lex, pri, sec)) = lookup_lexicon(&ic_word) {
+            let mut phs = lex.to_vec();
+            phs.extend_from_slice(&[Schwa, L]);
+            return Some((phs, pri, sec));
+        }
+        let cands = vec![
+            stem.to_string(),
+            format!("{stem}y"),
+            format!("{stem}e"),
+        ];
+        if let Some((mut phs, _, _)) = resolve_stem_candidates(&cands, g2p_min(3)) {
+            if lookup_lexicon(&format!("{stem}y")).is_some() && phs.last() == Some(&Ee) {
+                phs.pop();
+            }
+            unreduce_last_stem_vowel(&mut phs);
+            let nuclei = syllable_nucleus_vowel_indices(&phs);
+            let primary = nuclei.last().copied().unwrap_or(0);
+            let secondary = (nuclei.len() >= 3).then_some(nuclei[0]);
+            phs.extend_from_slice(&[Ih, K, Schwa, L]);
+            return Some((phs, primary, secondary));
+        }
+    }
+    if let Some(stem) = word.strip_suffix("ic")
+        && stem.len() >= 3
+    {
+        let cands = vec![
+            stem.to_string(),
+            format!("{stem}e"),
+            format!("{stem}y"),
+            format!("{stem}a"),
+        ];
+        if let Some((mut phs, _, _)) = resolve_stem_candidates(&cands, g2p_min(3)) {
+            if lookup_lexicon(&format!("{stem}y")).is_some() && phs.last() == Some(&Ee) {
+                phs.pop();
+            }
+            unreduce_last_stem_vowel(&mut phs);
+            let nuclei = syllable_nucleus_vowel_indices(&phs);
+            let primary = nuclei.last().copied().unwrap_or(0);
+            let secondary = (nuclei.len() >= 3).then_some(nuclei[0]);
+            phs.extend_from_slice(&[Ih, K]);
+            return Some((phs, primary, secondary));
+        }
+    }
+
+    // 5. Stress-shifting `-eer` (`/ɪr/`) & `-ee` (`/i/`): primary on final suffix syllable, secondary on 0.
+    if let Some(stem) = word.strip_suffix("eer")
+        && stem.len() >= 3
+        && let Some((mut phs, _, _)) =
+            resolve_stem_candidates(&[stem.to_string(), format!("{stem}e")], g2p_min(3))
+    {
+        let v_before = phs.iter().filter(|p| p.is_vowel()).count();
+        phs.extend_from_slice(&[Ih, R]);
+        let secondary = (v_before > 0).then_some(0);
+        return Some((phs, v_before, secondary));
+    }
+    if let Some(stem) = word.strip_suffix("ee")
+        && stem.len() >= 3
+        && let Some((mut phs, _, _)) =
+            resolve_stem_candidates(&[stem.to_string(), format!("{stem}e")], g2p_min(4))
+    {
+        let v_before = phs.iter().filter(|p| p.is_vowel()).count();
+        phs.push(Ee);
+        let secondary = (v_before > 0).then_some(0);
+        return Some((phs, v_before, secondary));
+    }
+
+    // 6. Stress-neutral derivational suffixes.
+    if let Some(stem) = word.strip_suffix("ness")
+        && stem.len() >= 3
+    {
+        let mut cands = vec![stem.to_string()];
+        if let Some(i_stem) = stem.strip_suffix('i') {
+            cands.push(format!("{i_stem}y"));
+        }
+        if let Some((mut phs, pri, sec)) = resolve_stem_candidates(&cands, g2p_min(3)) {
+            phs.extend_from_slice(&[N, Schwa, S]);
+            return Some((phs, pri, sec));
+        }
+    }
+    if let Some(stem) = word.strip_suffix("ment")
+        && stem.len() >= 3
+    {
+        let cands = vec![stem.to_string(), format!("{stem}e")];
+        if let Some((mut phs, pri, sec)) = resolve_stem_candidates(&cands, g2p_min(3)) {
+            phs.extend_from_slice(&[M, Schwa, N, T]);
+            return Some((phs, pri, sec));
+        }
+    }
+    if let Some(stem) = word.strip_suffix("ful")
+        && stem.len() >= 3
+    {
+        let mut cands = vec![stem.to_string()];
+        if let Some(i_stem) = stem.strip_suffix('i') {
+            cands.push(format!("{i_stem}y"));
+        }
+        if let Some((mut phs, pri, sec)) = resolve_stem_candidates(&cands, g2p_min(3)) {
+            phs.extend_from_slice(&[F, Uu, L]);
+            return Some((phs, pri, sec));
+        }
+    }
+    if let Some(stem) = word.strip_suffix("less")
+        && stem.len() >= 3
+    {
+        let mut cands = vec![stem.to_string()];
+        if let Some(i_stem) = stem.strip_suffix('i') {
+            cands.push(format!("{i_stem}y"));
+        }
+        if let Some((mut phs, pri, sec)) = resolve_stem_candidates(&cands, g2p_min(3)) {
+            phs.extend_from_slice(&[L, Schwa, S]);
+            return Some((phs, pri, sec));
+        }
+    }
+    if let Some(stem) = word
+        .strip_suffix("able")
+        .or_else(|| word.strip_suffix("ible"))
+        && stem.len() >= 3
+    {
+        let mut cands = vec![stem.to_string(), format!("{stem}e")];
+        if let Some(i_stem) = stem.strip_suffix('i') {
+            cands.push(format!("{i_stem}y"));
+        }
+        if let Some(und) = undouble_trailing_consonant(stem) {
+            cands.push(und.to_string());
+        }
+        if let Some((mut phs, pri, sec)) = resolve_stem_candidates(&cands, g2p_min(3)) {
+            phs.extend_from_slice(&[Schwa, B, Schwa, L]);
+            return Some((phs, pri, sec));
+        }
+    }
+    if let Some(stem) = word.strip_suffix("ing")
+        && stem.len() >= 3
+    {
+        let mut cands = vec![stem.to_string(), format!("{stem}e")];
+        if let Some(und) = undouble_trailing_consonant(stem) {
+            cands.push(und.to_string());
+        }
+        if let Some((mut phs, pri, sec)) = resolve_stem_candidates(&cands, g2p_min(3)) {
+            phs.extend_from_slice(&[Ih, Ng]);
+            return Some((phs, pri, sec));
+        }
+    }
+    if let Some(stem) = word.strip_suffix("ly")
+        && stem.len() >= 3
+    {
+        if let Some(b_stem) = stem.strip_suffix('b')
+            && let Some((lex, pri, sec)) = lookup_lexicon(&format!("{b_stem}ble"))
+        {
+            let mut phs = lex.to_vec();
+            if phs.ends_with(&[Schwa, L]) {
+                phs.truncate(phs.len() - 2);
+            }
+            phs.extend_from_slice(&[L, Ee]);
+            return Some((phs, pri, sec));
+        }
+        let mut cands = vec![stem.to_string()];
+        if let Some(i_stem) = stem.strip_suffix('i') {
+            cands.push(format!("{i_stem}y"));
+        }
+        if let Some((mut phs, pri, sec)) = resolve_stem_candidates(&cands, g2p_min(3)) {
+            if phs.last() == Some(&L) {
+                phs.push(Ee);
+            } else {
+                phs.extend_from_slice(&[L, Ee]);
+            }
+            return Some((phs, pri, sec));
+        }
+    }
+    if let Some(stem) = word.strip_suffix("est")
+        && stem.len() >= 3
+    {
+        let mut cands = vec![stem.to_string(), format!("{stem}e")];
+        if let Some(i_stem) = stem.strip_suffix('i') {
+            cands.push(format!("{i_stem}y"));
+        }
+        if let Some(und) = undouble_trailing_consonant(stem) {
+            cands.push(und.to_string());
+        }
+        if let Some((mut phs, pri, sec)) = resolve_stem_candidates(&cands, g2p_min(4)) {
+            phs.extend_from_slice(&[Schwa, S, T]);
+            return Some((phs, pri, sec));
+        }
+    }
+    if let Some(stem) = word.strip_suffix("er")
+        && stem.len() >= 3
+    {
+        let mut cands = vec![stem.to_string(), format!("{stem}e")];
+        if let Some(i_stem) = stem.strip_suffix('i') {
+            cands.push(format!("{i_stem}y"));
+        }
+        if let Some(und) = undouble_trailing_consonant(stem) {
+            cands.push(und.to_string());
+        }
+        if let Some((mut phs, pri, sec)) = resolve_stem_candidates(&cands, g2p_min(4)) {
+            phs.push(Er);
+            return Some((phs, pri, sec));
+        }
+    }
+
+    // 7. Inflectional `-ed` / `-d` with exact English allomorphic voicing (`/ɪd/`, `/t/`, `/d/`).
+    if let Some(stem) = word.strip_suffix("ed")
+        && stem.len() >= 2
+    {
+        let mut cands = Vec::with_capacity(4);
+        if let Some(i_stem) = stem.strip_suffix('i') {
+            cands.push(format!("{i_stem}y"));
+        }
+        cands.push(stem.to_string());
+        cands.push(format!("{stem}e"));
+        if let Some(und) = undouble_trailing_consonant(stem) {
+            cands.push(und.to_string());
+        }
+        if let Some((mut phs, pri, sec)) = resolve_stem_candidates(&cands, g2p_min(3)) {
+            match phs.last().copied() {
+                Some(T | D) => phs.extend_from_slice(&[Ih, D]),
+                Some(P | K | F | Th | S | Sh) => phs.push(T),
+                _ => phs.push(D),
+            }
+            return Some((phs, pri, sec));
+        }
+    }
+
+    // 8. Inflectional `-s` / `-es` with exact English allomorphic voicing (`/ɪz/`, `/s/`, `/z/`).
+    if let Some(stem) = word.strip_suffix('s')
+        && stem.len() >= 2
+        && !word.ends_with("ss")
+        && !word.ends_with("us")
+        && !word.ends_with("is")
+        && !word.ends_with("ous")
+    {
+        let mut cands = Vec::with_capacity(3);
+        if let Some(i_stem) = word.strip_suffix("ies")
+            && i_stem.len() >= 2
+        {
+            cands.push(format!("{i_stem}y"));
+        }
+        if let Some(e_stem) = word.strip_suffix("es")
+            && e_stem.len() >= 2
+        {
+            cands.push(e_stem.to_string());
+        }
+        cands.push(stem.to_string());
+        if let Some((mut phs, pri, sec)) = resolve_stem_candidates(&cands, g2p_min(4)) {
+            match phs.last().copied() {
+                Some(S | Z | Sh | Zh) => phs.extend_from_slice(&[Ih, Z]),
+                Some(P | T | K | F | Th) => phs.push(S),
+                _ => phs.push(Z),
+            }
+            return Some((phs, pri, sec));
+        }
+    }
+
+    None
+}
+
+/// Linguistically grounded English primary/secondary stress estimator for out-of-vocabulary
+/// words produced by `apply_g2p_rules` (penultimate heavy/Latinate stress and prefix avoidance).
+fn estimate_oov_stress(word: &str, phs: &[Phoneme]) -> (usize, Option<usize>) {
+    const UNSTRESSED_PREFIXES: &[&str] = &[
+        "con", "com", "dis", "per", "pre", "pro", "sub", "be", "de", "en", "ex", "im", "in", "ob",
+        "re", "un", "a",
+    ];
+
+    let nuclei = syllable_nucleus_vowel_indices(phs);
+    let syl_count = nuclei.len();
+    if syl_count <= 1 {
+        return (0, None);
+    }
+
+    let has_unstressed_prefix = word.len() >= 5
+        && UNSTRESSED_PREFIXES
+            .iter()
+            .any(|p| word.starts_with(p) && word.len() >= p.len() + 3);
+
+    let pri_syl = if syl_count == 2 {
+        usize::from(has_unstressed_prefix)
+    } else {
+        let penult_is_latinate = [
+            "a", "o", "us", "um", "is", "on", "en", "al", "ar", "or", "er", "ive", "ous", "ent",
+            "ant",
+        ]
+        .iter()
+        .any(|end| word.ends_with(end));
+
+        // Check whether the penultimate syllable is heavy (diphthong or followed by consonant cluster).
+        let penult_v_idx = nuclei[syl_count - 2];
+        let mut penult_ph_pos = 0usize;
+        let mut seen_v = 0usize;
+        for (i, &p) in phs.iter().enumerate() {
+            if p.is_vowel() {
+                if seen_v == penult_v_idx {
+                    penult_ph_pos = i;
+                    break;
+                }
+                seen_v += 1;
+            }
+        }
+        let penult_diphthong = penult_ph_pos + 1 < phs.len()
+            && phs[penult_ph_pos + 1].is_vowel()
+            && is_diphthong_pair(phs[penult_ph_pos], phs[penult_ph_pos + 1]);
+        let after_penult = penult_ph_pos + if penult_diphthong { 2 } else { 1 };
+        let inter_cons = phs[after_penult..]
+            .iter()
+            .take_while(|p| !p.is_vowel())
+            .count();
+        let penult_heavy = penult_diphthong || inter_cons >= 2;
+
+        if penult_heavy || penult_is_latinate {
+            syl_count - 2
+        } else {
+            let ante = syl_count - 3;
+            if ante == 0 && has_unstressed_prefix {
+                1
+            } else {
+                ante
+            }
+        }
+    };
+
+    let primary = nuclei[pri_syl];
+    let secondary = if pri_syl >= 2 {
+        Some(nuclei[0])
+    } else if pri_syl == 0 && syl_count >= 3 {
+        Some(nuclei[2])
+    } else {
+        None
+    };
+    (primary, secondary)
 }
 
 /// Rule-based letter-to-sound fallback for arbitrary out-of-vocabulary English words.
@@ -1824,11 +3134,33 @@ mod tests {
 
     #[test]
     fn inserts_micro_gap_before_vowel_initial_words() {
+        // Rounded vowel + vowel ("hello again") inserts a brief linking /w/ glide.
         let utt = text_to_utterance("hello again");
         assert!(
             utt.events
                 .iter()
-                .any(|e| e.phoneme == Phoneme::Silence && e.duration_s == Some(0.024))
+                .any(|e| e.phoneme == Phoneme::W && e.duration_s == Some(0.032)),
+            "expected linking /w/ glide in `hello again`"
+        );
+
+        // Front high/mid vowel + vowel ("be able") inserts a brief linking /j/ glide.
+        let utt_y = text_to_utterance("be able");
+        assert!(
+            utt_y
+                .events
+                .iter()
+                .any(|e| e.phoneme == Phoneme::Y && e.duration_s == Some(0.032)),
+            "expected linking /j/ glide in `be able`"
+        );
+
+        // Open/central vowel + vowel ("extra effort") keeps a brief 20 ms hiatus boundary.
+        let utt_hiatus = text_to_utterance("extra effort");
+        assert!(
+            utt_hiatus
+                .events
+                .iter()
+                .any(|e| e.phoneme == Phoneme::Silence && e.duration_s == Some(0.020)),
+            "expected brief 20 ms hiatus silence in `extra effort`"
         );
 
         let utt_single = text_to_utterance("again");
@@ -1836,7 +3168,13 @@ mod tests {
             !utt_single
                 .events
                 .iter()
-                .any(|e| e.phoneme == Phoneme::Silence && e.duration_s == Some(0.024))
+                .any(|e| e.phoneme == Phoneme::Silence && e.duration_s == Some(0.020))
+        );
+        assert!(
+            !utt_single
+                .events
+                .iter()
+                .any(|e| matches!(e.phoneme, Phoneme::W | Phoneme::Y) && e.duration_s == Some(0.032))
         );
     }
 
@@ -1950,7 +3288,7 @@ mod tests {
             "synthesizer",
         ];
         for word in required {
-            let Some((phs, stress_idx)) = lookup_lexicon(word) else {
+            let Some((phs, stress_idx, secondary_idx)) = lookup_lexicon(word) else {
                 panic!("missing required lexicon word: {word}");
             };
             let vowel_count = phs.iter().filter(|p| p.is_vowel()).count();
@@ -1958,6 +3296,12 @@ mod tests {
                 stress_idx < vowel_count,
                 "invalid stress index {stress_idx} for {word} ({vowel_count} vowels)"
             );
+            if let Some(sec) = secondary_idx {
+                assert!(
+                    sec < vowel_count && sec != stress_idx,
+                    "invalid secondary stress index {sec} for {word} (primary={stress_idx}, vowels={vowel_count})"
+                );
+            }
         }
     }
 
@@ -1967,17 +3311,17 @@ mod tests {
         use crate::prosody::schedule_utterance;
         use Phoneme::{Ae, Ah, D, Ee, Eh, G, K, L, N, Oo, R, Schwa, Sh, T, W, Z};
 
-        assert_eq!(lookup_lexicon("i'd"), Some((&[Ah, Ee, D][..], 0)));
-        assert_eq!(lookup_lexicon("id"), Some((&[Ah, Ee, D][..], 0)));
-        assert_eq!(lookup_lexicon("where's"), Some((&[W, Eh, R, Z][..], 0)));
-        assert_eq!(lookup_lexicon("wheres"), Some((&[W, Eh, R, Z][..], 0)));
+        assert_eq!(lookup_lexicon("i'd"), Some((&[Ah, Ee, D][..], 0, None)));
+        assert_eq!(lookup_lexicon("id"), Some((&[Ah, Ee, D][..], 0, None)));
+        assert_eq!(lookup_lexicon("where's"), Some((&[W, Eh, R, Z][..], 0, None)));
+        assert_eq!(lookup_lexicon("wheres"), Some((&[W, Eh, R, Z][..], 0, None)));
         assert_eq!(
             lookup_lexicon("guarantee"),
-            Some((&[G, Eh, R, Schwa, N, T, Ee][..], 2))
+            Some((&[G, Eh, R, Schwa, N, T, Ee][..], 2, Some(0)))
         );
         assert_eq!(
             lookup_lexicon("actually"),
-            Some((&[Ae, K, T, Sh, Oo, Schwa, L, Ee][..], 0))
+            Some((&[Ae, K, T, Sh, Oo, Schwa, L, Ee][..], 0, None))
         );
 
         let utt = text_to_utterance("men");
@@ -2218,7 +3562,7 @@ mod tests {
             "syrinx",
         ];
         for word in words {
-            let Some((phs, stress_idx)) = lookup_lexicon(word) else {
+            let Some((phs, stress_idx, secondary_idx)) = lookup_lexicon(word) else {
                 panic!("missing enriched lexicon word: {word}");
             };
             let vowel_count = phs.iter().filter(|p| p.is_vowel()).count();
@@ -2226,6 +3570,12 @@ mod tests {
                 stress_idx < vowel_count,
                 "invalid stress index {stress_idx} for {word} ({vowel_count} vowels)"
             );
+            if let Some(sec) = secondary_idx {
+                assert!(
+                    sec < vowel_count && sec != stress_idx,
+                    "invalid secondary stress index {sec} for {word} (primary={stress_idx}, vowels={vowel_count})"
+                );
+            }
         }
     }
 
@@ -2520,5 +3870,333 @@ mod tests {
                 "[stress] before function word must clear is_function_word"
             );
         }
+    }
+
+    #[test]
+    fn parses_voice_quality_tension_nasality_and_focus_tags() {
+        let speech_of = |utt: &Utterance| -> Vec<PhonemeEvent> {
+            utt.events
+                .iter()
+                .copied()
+                .filter(|e| {
+                    e.director.vocal_kind == VocalEventKind::Speech
+                        && !matches!(e.phoneme, Phoneme::Silence | Phoneme::Breath)
+                })
+                .collect()
+        };
+        let plain_phs: Vec<Phoneme> = speech_of(&text_to_utterance("hello world"))
+            .iter()
+            .map(|e| e.phoneme)
+            .collect();
+
+        // 1. Voice-quality presets & clean reset on [/voice] / [voice:modal].
+        let script = "[voice:breathy] hello [voice:pressed] world [voice:creaky] sound \
+                      [voice:pharyngeal] clear [voice:falsetto] voice [voice:slack] smooth \
+                      [/voice] time";
+        let utt = text_to_utterance(script);
+        let find_v = |ph: Phoneme| {
+            utt.events
+                .iter()
+                .find(|e| e.phoneme == ph)
+                .expect("missing test vowel")
+                .director
+        };
+        let d_breathy = find_v(Phoneme::Oh);
+        assert!((d_breathy.register_tension - (-0.65)).abs() < 1e-5);
+        assert_eq!(d_breathy.tilt_db, Some(9.0));
+        let d_pressed = find_v(Phoneme::Er);
+        assert!((d_pressed.register_tension - 0.65).abs() < 1e-5);
+        assert!((d_pressed.twang - 0.20).abs() < 1e-5);
+        assert_eq!(d_pressed.tilt_db, None);
+        let d_creaky = find_v(Phoneme::Oo);
+        assert!((d_creaky.register_tension - 0.35).abs() < 1e-5);
+        assert!((d_creaky.false_fold_engagement - 0.35).abs() < 1e-5);
+        let d_phar = find_v(Phoneme::Ih);
+        assert!((d_phar.register_tension - 0.55).abs() < 1e-5);
+        assert!((d_phar.larynx_height - (-0.30)).abs() < 1e-5);
+        assert!((d_phar.twang - 0.35).abs() < 1e-5);
+        let d_falsetto = find_v(Phoneme::Aw);
+        assert!((d_falsetto.register_tension - (-0.45)).abs() < 1e-5);
+        assert!((d_falsetto.f0_shift_st - 7.0).abs() < 1e-5);
+        let d_modal = utt
+            .events
+            .iter()
+            .rfind(|e| e.phoneme == Phoneme::Ah)
+            .expect("time /ah/")
+            .director;
+        assert!(d_modal.register_tension.abs() < 1e-5);
+        assert_eq!(d_modal.tilt_db, None);
+        assert!(d_modal.f0_shift_st.abs() < 1e-5);
+
+        // 2. Multi-knot `[tension:...]` & `[nasality:...]` curves without tag leakage.
+        let curves = text_to_utterance(
+            "[tension:-0.5->0.7] [nasality:0.0->0.4] hello world [/nasality] [/tension]",
+        );
+        let curve_speech = speech_of(&curves);
+        assert_eq!(
+            curve_speech.iter().map(|e| e.phoneme).collect::<Vec<_>>(),
+            plain_phs
+        );
+        assert!((curve_speech[0].director.register_tension - (-0.5)).abs() < 1e-5);
+        assert!((curve_speech.last().expect("last").director.register_tension - 0.7).abs() < 1e-5);
+        assert!(curve_speech.windows(2).all(|w| w[1].director.register_tension > w[0].director.register_tension));
+        assert!((curve_speech[0].director.nasality - 0.0).abs() < 1e-5);
+        assert!((curve_speech.last().expect("last").director.nasality - 0.4).abs() < 1e-5);
+        assert!(curve_speech.windows(2).all(|w| w[1].director.nasality > w[0].director.nasality));
+
+        // 3. Static `[tension:-0.8]` / `[nasality:0.35]` and contrastive `[focus]...[/focus]`.
+        let focus_utt = text_to_utterance(
+            "[tension:-0.8] [nasality:0.35] the [focus] red [/focus] door [/tension] [/nasality]",
+        );
+        let red_eh = focus_utt
+            .events
+            .iter()
+            .find(|e| e.phoneme == Phoneme::Eh)
+            .expect("red /eh/");
+        let door_aw = focus_utt
+            .events
+            .iter()
+            .find(|e| e.phoneme == Phoneme::Aw)
+            .expect("door /aw/");
+        assert!((red_eh.director.register_tension - (-0.8)).abs() < 1e-5);
+        assert!((red_eh.director.nasality - 0.35).abs() < 1e-5);
+        assert!((red_eh.director.focus_boost - 1.0).abs() < 1e-5);
+        assert!((red_eh.stress - 1.0).abs() < 1e-5);
+        assert!(door_aw.director.focus_boost.abs() < 1e-5);
+    }
+
+    #[test]
+    fn assigns_three_tier_lexical_stress_and_morphological_decomposition() {
+        use Phoneme::{Ae, Aw, D, Ee, Eh, G, Ih, K, L, M, N, Oh, P, R, S, Schwa, Sh, T, Uh, Uu, Z};
+
+        // 1. 3-tier lexical stress on multi-syllabic words: Primary (1.0x) > Secondary (0.62x) > Unstressed (0.30x).
+        let guar = text_to_utterance("guarantee");
+        let vowels: Vec<_> = guar
+            .events
+            .iter()
+            .filter(|e| e.phoneme.is_vowel())
+            .collect();
+        assert_eq!(vowels.len(), 3); // Eh (sec), Schwa (unstr), Ee (pri)
+        assert!((vowels[0].stress - 0.85 * 0.62).abs() < 1e-5);
+        assert!((vowels[1].stress - 0.85 * 0.30).abs() < 1e-5);
+        assert!((vowels[2].stress - 0.85).abs() < 1e-5);
+
+        for word in [
+            "guarantee",
+            "calibrated",
+            "synthesizer",
+            "understanding",
+            "electricity",
+            "information",
+            "conversation",
+            "pronunciation",
+            "articulation",
+            "university",
+            "everybody",
+            "everything",
+            "impossible",
+            "interesting",
+        ] {
+            let (phs, pri, sec) = word_to_phonemes_with_stress(word);
+            let vc = phs.iter().filter(|p| p.is_vowel()).count();
+            assert!(pri < vc, "invalid primary stress for {word}");
+            let sec_idx = sec.unwrap_or_else(|| panic!("expected secondary stress for {word}"));
+            assert!(sec_idx < vc && sec_idx != pri, "invalid secondary stress for {word}");
+        }
+
+        // 2. Inflectional `-s/-es` allomorphic voicing: /s/ vs /z/ vs /ɪz/.
+        assert_eq!(word_to_phonemes("cats"), vec![K, Ae, T, S]);
+        assert_eq!(word_to_phonemes("dogs"), vec![D, Aw, G, Z]);
+        assert!(word_to_phonemes("buses").ends_with(&[S, Ih, Z]));
+        assert!(word_to_phonemes("boxes").ends_with(&[K, S, Ih, Z]));
+        assert!(word_to_phonemes("watches").ends_with(&[T, Sh, Ih, Z]));
+
+        // 3. Inflectional `-ed/-d` allomorphic voicing: /t/ vs /d/ vs /ɪd/.
+        assert!(word_to_phonemes("walked").ends_with(&[K, T]));
+        assert!(word_to_phonemes("stopped").ends_with(&[P, T]));
+        assert!(word_to_phonemes("played").ends_with(&[Eh, Ee, D]));
+        assert!(word_to_phonemes("planned").ends_with(&[N, D]));
+        assert!(word_to_phonemes("wanted").ends_with(&[T, Ih, D]));
+        assert!(word_to_phonemes("needed").ends_with(&[D, Ih, D]));
+
+        // 4. Chomsky-Halle stress-shifting suffixes (`-tion`, `-ic`, `-ity`, `-ee`).
+        let (creation_phs, creation_pri, _) = word_to_phonemes_with_stress("creation");
+        assert!(creation_phs.ends_with(&[Sh, Schwa, N]));
+        assert_eq!(creation_pri, 1, "primary stress in `creation` falls before -tion");
+
+        let (atomic_phs, atomic_pri, _) = word_to_phonemes_with_stress("atomic");
+        assert!(atomic_phs.ends_with(&[M, Ih, K]));
+        assert_eq!(atomic_pri, 1, "primary stress in `atomic` falls before -ic");
+
+        let (reality_phs, reality_pri, _) = word_to_phonemes_with_stress("reality");
+        assert!(reality_phs.ends_with(&[Ae, L, Schwa, T, Ee]));
+        assert_eq!(reality_pri, 1, "primary stress in `reality` falls before -ity");
+
+        let (trainee_phs, trainee_pri, trainee_sec) = word_to_phonemes_with_stress("trainee");
+        assert!(trainee_phs.ends_with(&[N, Ee]));
+        assert_eq!(trainee_pri, 2, "primary stress in `trainee` falls on final -ee");
+        assert_eq!(trainee_sec, Some(0), "secondary stress in `trainee` falls on syllable 0");
+
+        // 5. Productive prefixes (`un-`, `re-`, `over-`) preserve root stress + prefix secondary.
+        let (unhappy_phs, unhappy_pri, unhappy_sec) = word_to_phonemes_with_stress("unhappy");
+        assert!(unhappy_phs.starts_with(&[Uh, N]));
+        assert_eq!(unhappy_pri, 1);
+        assert_eq!(unhappy_sec, Some(0));
+
+        let (rebuild_phs, rebuild_pri, rebuild_sec) = word_to_phonemes_with_stress("rebuild");
+        assert!(rebuild_phs.starts_with(&[R, Ee]));
+        assert_eq!(rebuild_pri, 1);
+        assert_eq!(rebuild_sec, Some(0));
+
+        let (overcome_phs, overcome_pri, overcome_sec) = word_to_phonemes_with_stress("overcome");
+        assert!(overcome_phs.starts_with(&[Oh, Uu]));
+        assert_eq!(overcome_pri, 3);
+        assert_eq!(overcome_sec, Some(0));
+    }
+
+    #[test]
+    fn selects_context_sensitive_weak_and_strong_function_words() {
+        use Phoneme::{Ae, Aw, Dh, Ee, Er, F, K, N, Oo, R, Schwa, T, Y};
+
+        let speech_phs = |text: &str| -> Vec<Phoneme> {
+            text_to_utterance(text)
+                .events
+                .into_iter()
+                .filter(|e| {
+                    e.director.vocal_kind == VocalEventKind::Speech
+                        && !matches!(e.phoneme, Phoneme::Silence | Phoneme::Breath)
+                })
+                .map(|e| e.phoneme)
+                .collect()
+        };
+
+        // "the apple" -> [Dh, Ee, Y(linking), ...] vs "the guarantee" -> [Dh, Schwa, ...].
+        assert!(speech_phs("the apple").starts_with(&[Dh, Ee, Y]));
+        assert!(speech_phs("the guarantee").starts_with(&[Dh, Schwa]));
+
+        // "to ask" -> [T, Oo, W(linking), ...] vs "to speak" -> [T, Schwa, ...].
+        assert!(speech_phs("to ask").starts_with(&[T, Oo, Phoneme::W]));
+        assert!(speech_phs("to speak").starts_with(&[T, Schwa]));
+        assert!(speech_phs("I want to.").ends_with(&[T, Oo]));
+
+        // "I can speak." (weak /kən/) vs "Yes I can." (strong /kæn/) vs "[focus] can [/focus] speak".
+        let weak_can = speech_phs("I can speak.");
+        assert!(weak_can.windows(3).any(|w| w == [K, Schwa, N]));
+        assert!(speech_phs("Yes I can.").ends_with(&[K, Ae, N]));
+        assert!(speech_phs("[focus] can [/focus] speak").starts_with(&[K, Ae, N]));
+
+        // "for" weak /fɚ/ vs strong /fɔr/ clause-final; "from" weak vs strong.
+        assert!(speech_phs("for time").starts_with(&[F, Er]));
+        assert!(speech_phs("What is it for?").ends_with(&[F, Aw, R]));
+        assert!(speech_phs("from home").starts_with(&[F, R, Schwa, Phoneme::M]));
+        assert!(speech_phs("Where is it from?").ends_with(&[F, R, Phoneme::Uh, Phoneme::M]));
+
+        // "and" drops /d/ before consonant ("men and women"), keeps /d/ before vowel ("and all").
+        let men_and = speech_phs("men and women");
+        assert!(men_and.windows(3).any(|w| w == [Schwa, N, Phoneme::W]));
+        let and_all = speech_phs("and all");
+        assert!(and_all.starts_with(&[Schwa, N, Phoneme::D]));
+
+        // "you" stays /ju/ before vowel ("you actually"), reduces before consonant ("you speak").
+        assert!(speech_phs("you actually").starts_with(&[Y, Oo, Phoneme::W]));
+        assert!(speech_phs("you speak").starts_with(&[Y, Schwa]));
+    }
+
+    #[test]
+    fn applies_cross_word_palatalization_nasal_assimilation_flapping_and_auto_phrasing() {
+        use crate::profile::SpeakerProfile;
+        use crate::prosody::{Allophone, ArticulationPhase, schedule_utterance};
+        use Phoneme::{D, M, Ng, Sh, T, Zh};
+
+        let habits = SpeakerProfile::neutral_male().habits;
+
+        // 1. Coalescent palatalization: "let you" -> T+Sh affricate; "did you" -> D+Zh affricate;
+        //    "miss you" -> Sh; "as you" -> Zh.
+        let let_you = schedule_utterance(&text_to_utterance("let you"), &habits);
+        assert!(
+            let_you
+                .iter()
+                .any(|s| s.phoneme == T && s.allophone == Allophone::AffricateStop)
+                && let_you
+                    .iter()
+                    .any(|s| s.phoneme == Sh && s.allophone == Allophone::AffricateFric),
+            "expected coalescent /tʃ/ affricate in `let you`"
+        );
+        let did_you = schedule_utterance(&text_to_utterance("did you"), &habits);
+        assert!(
+            did_you
+                .iter()
+                .any(|s| s.phoneme == D && s.allophone == Allophone::AffricateStop)
+                && did_you
+                    .iter()
+                    .any(|s| s.phoneme == Zh && s.allophone == Allophone::AffricateFric),
+            "expected coalescent /dʒ/ affricate in `did you`"
+        );
+        assert!(text_to_utterance("miss you").events.iter().any(|e| e.phoneme == Sh));
+        assert!(text_to_utterance("as you").events.iter().any(|e| e.phoneme == Zh));
+
+        // 2. Nasal place assimilation: N -> M before P/B/M; N -> Ng before K/G.
+        let in_place: Vec<Phoneme> = text_to_utterance("in place")
+            .events
+            .into_iter()
+            .map(|e| e.phoneme)
+            .collect();
+        assert!(in_place.windows(2).any(|w| w == [M, Phoneme::P]));
+        let in_case: Vec<Phoneme> = text_to_utterance("in case")
+            .events
+            .into_iter()
+            .map(|e| e.phoneme)
+            .collect();
+        assert!(in_case.windows(2).any(|w| w == [Ng, Phoneme::K]));
+
+        // 3. Cross-word alveolar flapping ("let it", "what a", "get a", "at a", "put it", "not a").
+        for phrase in ["let it", "what a", "get a", "at a", "put it", "not a"] {
+            let sched = schedule_utterance(&text_to_utterance(phrase), &habits);
+            assert!(
+                sched
+                    .iter()
+                    .any(|s| s.phoneme == T && s.allophone == Allophone::Flapped),
+                "expected cross-word flapped /t/ in `{phrase}`"
+            );
+        }
+
+        // 4. End-to-end geminate stop fusion ("black cat") and glottalized /t/ ("button").
+        let bc_sched = schedule_utterance(&text_to_utterance("black cat"), &habits);
+        assert_eq!(
+            bc_sched
+                .iter()
+                .filter(|s| s.phoneme == Phoneme::K && s.phase == ArticulationPhase::Burst)
+                .count(),
+            1,
+            "black cat must fuse K+K into a single release burst"
+        );
+        let btn_sched = schedule_utterance(&text_to_utterance("button"), &habits);
+        assert!(
+            btn_sched
+                .iter()
+                .any(|s| s.phoneme == T && s.allophone == Allophone::Glottalized),
+            "button must schedule glottalized coda /t/"
+        );
+
+        // 5. Syntactic IntermediatePhrase auto-phrasing on long unpunctuated clauses.
+        let long = text_to_utterance(
+            "I walked through the quiet forest because the morning air felt cool.",
+        );
+        assert!(
+            long.events.iter().any(|e| {
+                e.phoneme == Phoneme::Silence
+                    && e.clause_kind == Some(ClauseKind::IntermediatePhrase)
+                    && e.duration_s == Some(0.032)
+            }),
+            "expected automatic syntactic IntermediatePhrase break before `because`"
+        );
+        let short = text_to_utterance("I left because it rained.");
+        assert!(
+            !short
+                .events
+                .iter()
+                .any(|e| e.clause_kind == Some(ClauseKind::IntermediatePhrase)),
+            "short < 5 word stretch must not insert syntactic IntermediatePhrase"
+        );
     }
 }

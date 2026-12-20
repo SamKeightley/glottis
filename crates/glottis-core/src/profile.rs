@@ -128,8 +128,26 @@ pub struct Anatomy {
     pub glottal_rest_area_cm2: f32,
     /// Soft-tissue acoustic damping per waveguide step (0.005–0.04).
     pub wall_damping: f32,
-    /// Twin piriform fossa side-branch depth in centimeters (1.4–2.8 cm).
+    /// Twin piriform fossa mean side-branch depth in centimeters (1.4–2.8 cm).
     pub piriform_length_cm: f32,
+    /// Left-vs-right piriform fossa depth asymmetry in centimeters (`0.0..=0.9`; Dang & Honda 1997
+    /// twin asymmetric troughs around ~4.1 kHz and ~4.8 kHz giving individual speaker fingerprint).
+    pub piriform_asymmetry_cm: f32,
+    /// Epiglottal vallecula / laryngeal ventricle side-branch depth in centimeters (`0.6..=2.4`;
+    /// shapes individual ~3.3–3.9 kHz vocal timbre, Takemoto et al. 2013).
+    pub vallecula_depth_cm: f32,
+    /// Palatal arch / vault height (`-1.0` = low flat palate, `0.0` = neutral, `+1.0` = high
+    /// cathedral arch shifting front-cavity `F2`/`F3` brightness).
+    pub palatal_vault: f32,
+    /// Dentition / incisor-edge sibilant sharpness (`-1.0` = soft/lispy, `0.0` = natural crisp,
+    /// `+1.0` = keen bright `/s, z, ʃ/` centroid & selectivity).
+    pub sibilant_sharpness: f32,
+    /// Anatomical velopharyngeal baseline bias (`-0.5` = tight/denasal, `0.0` = neutral,
+    /// `+0.5` = warm permanent mask nasality).
+    pub nasal_coupling_bias: f32,
+    /// Resting lip protrusion / fullness polarity (`-1.0` = spread/thin, `0.0` = neutral,
+    /// `+1.0` = full/protruded warmth).
+    pub lip_protrusion_bias: f32,
     /// Subglottal trachea and chest resonance coupling strength (0.0–1.0).
     pub chest_resonance: f32,
     /// Subtle warm vocal-booth early reflection and 35 ms tail mix (0.0–0.4).
@@ -194,6 +212,15 @@ pub struct SpeakingHabits {
     pub vibrato_depth: f32,
     /// Rate of progressive vocal-fold mucosal fatigue accumulation under loud phonation (`0.0..=1.0`).
     pub fatigue_rate: f32,
+    /// Laver (1980) phonation tension continuum (`-1.0` = slack/breathy, `0.0` = modal,
+    /// `+1.0` = tense/pressed/pharyngealized).
+    pub phonation_tension: f32,
+    /// Rhythmic contrast and stress-timed metrical foot compression strength (`0.4..=1.8`,
+    /// `1.0` = natural English, higher = vivid expressive contrast).
+    pub prosodic_dynamics: f32,
+    /// Slow `1–3 Hz` neuromuscular motor-unit drift & return-phase micro-perturbation (`0.0..=1.0`)
+    /// breaking synthetic periodic uniformity organically across glottal cycles.
+    pub neuromuscular_drift: f32,
 }
 
 /// Complete parametric identity of a speaker: physical anatomy + motor habits.
@@ -215,13 +242,19 @@ impl SpeakerProfile {
             name: String::from("neutral-male"),
             anatomy: Anatomy {
                 tract_length_cm: 17.5,
-                pharynx_ratio: 0.48,
+                pharynx_ratio: 0.50,
                 nasal_length_cm: 12.2,
                 fold_mass_scale: 1.15,
                 fold_stiffness_scale: 1.0,
                 glottal_rest_area_cm2: 0.015,
                 wall_damping: 0.011,
                 piriform_length_cm: 2.1,
+                piriform_asymmetry_cm: 0.34,
+                vallecula_depth_cm: 1.30,
+                palatal_vault: 0.0,
+                sibilant_sharpness: 0.0,
+                nasal_coupling_bias: 0.0,
+                lip_protrusion_bias: 0.04,
                 chest_resonance: 0.28,
                 room_mix: 0.04,
                 timbre_eq_db: [0.0; 8],
@@ -251,6 +284,9 @@ impl SpeakerProfile {
                 tremor_amount: 0.0,
                 vibrato_depth: 0.0,
                 fatigue_rate: 0.0,
+                phonation_tension: 0.04,
+                prosodic_dynamics: 1.0,
+                neuromuscular_drift: 0.35,
             },
         }
     }
@@ -262,13 +298,19 @@ impl SpeakerProfile {
             name: String::from("neutral-female"),
             anatomy: Anatomy {
                 tract_length_cm: 14.8,
-                pharynx_ratio: 0.43,
+                pharynx_ratio: 0.42,
                 nasal_length_cm: 10.8,
                 fold_mass_scale: 0.72,
                 fold_stiffness_scale: 1.12,
                 glottal_rest_area_cm2: 0.022,
                 wall_damping: 0.011,
                 piriform_length_cm: 1.7,
+                piriform_asymmetry_cm: 0.24,
+                vallecula_depth_cm: 1.05,
+                palatal_vault: 0.14,
+                sibilant_sharpness: 0.08,
+                nasal_coupling_bias: 0.03,
+                lip_protrusion_bias: -0.04,
                 chest_resonance: 0.18,
                 room_mix: 0.04,
                 timbre_eq_db: [0.0; 8],
@@ -298,6 +340,9 @@ impl SpeakerProfile {
                 tremor_amount: 0.0,
                 vibrato_depth: 0.0,
                 fatigue_rate: 0.0,
+                phonation_tension: -0.06,
+                prosodic_dynamics: 1.08,
+                neuromuscular_drift: 0.35,
             },
         }
     }
@@ -309,13 +354,19 @@ impl SpeakerProfile {
             name: String::from("crisp-narrator"),
             anatomy: Anatomy {
                 tract_length_cm: 18.4,
-                pharynx_ratio: 0.50,
+                pharynx_ratio: 0.52,
                 nasal_length_cm: 12.8,
                 fold_mass_scale: 1.35,
                 fold_stiffness_scale: 0.95,
                 glottal_rest_area_cm2: 0.010,
                 wall_damping: 0.012,
                 piriform_length_cm: 2.3,
+                piriform_asymmetry_cm: 0.38,
+                vallecula_depth_cm: 1.40,
+                palatal_vault: 0.10,
+                sibilant_sharpness: 0.10,
+                nasal_coupling_bias: 0.0,
+                lip_protrusion_bias: 0.10,
                 chest_resonance: 0.30,
                 room_mix: 0.04,
                 timbre_eq_db: [0.0; 8],
@@ -345,6 +396,9 @@ impl SpeakerProfile {
                 tremor_amount: 0.0,
                 vibrato_depth: 0.0,
                 fatigue_rate: 0.0,
+                phonation_tension: 0.10,
+                prosodic_dynamics: 1.14,
+                neuromuscular_drift: 0.30,
             },
         }
     }
@@ -357,13 +411,19 @@ impl SpeakerProfile {
             name: String::from("gravelly-veteran"),
             anatomy: Anatomy {
                 tract_length_cm: 18.8,
-                pharynx_ratio: 0.51,
+                pharynx_ratio: 0.53,
                 nasal_length_cm: 13.0,
                 fold_mass_scale: 1.45,
                 fold_stiffness_scale: 0.90,
                 glottal_rest_area_cm2: 0.014,
                 wall_damping: 0.012,
                 piriform_length_cm: 2.35,
+                piriform_asymmetry_cm: 0.44,
+                vallecula_depth_cm: 1.48,
+                palatal_vault: -0.06,
+                sibilant_sharpness: -0.08,
+                nasal_coupling_bias: -0.03,
+                lip_protrusion_bias: 0.10,
                 chest_resonance: 0.48,
                 room_mix: 0.04,
                 timbre_eq_db: [0.0; 8],
@@ -393,6 +453,9 @@ impl SpeakerProfile {
                 tremor_amount: 0.04,
                 vibrato_depth: 0.0,
                 fatigue_rate: 0.05,
+                phonation_tension: 0.22,
+                prosodic_dynamics: 1.20,
+                neuromuscular_drift: 0.46,
             },
         }
     }
@@ -404,13 +467,19 @@ impl SpeakerProfile {
             name: String::from("giant-titan"),
             anatomy: Anatomy {
                 tract_length_cm: 29.0,
-                pharynx_ratio: 0.54,
+                pharynx_ratio: 0.56,
                 nasal_length_cm: 19.5,
                 fold_mass_scale: 2.40,
                 fold_stiffness_scale: 0.72,
                 glottal_rest_area_cm2: 0.020,
                 wall_damping: 0.016,
                 piriform_length_cm: 2.8,
+                piriform_asymmetry_cm: 0.55,
+                vallecula_depth_cm: 2.10,
+                palatal_vault: 0.25,
+                sibilant_sharpness: -0.20,
+                nasal_coupling_bias: 0.04,
+                lip_protrusion_bias: 0.24,
                 chest_resonance: 0.92,
                 room_mix: 0.14,
                 timbre_eq_db: [0.0; 8],
@@ -440,6 +509,9 @@ impl SpeakerProfile {
                 tremor_amount: 0.03,
                 vibrato_depth: 0.0,
                 fatigue_rate: 0.0,
+                phonation_tension: 0.24,
+                prosodic_dynamics: 1.08,
+                neuromuscular_drift: 0.45,
             },
         }
     }
@@ -472,6 +544,12 @@ impl SpeakerProfile {
                 pharynx_ratio: tract_source.anatomy.pharynx_ratio,
                 nasal_length_cm: tract_source.anatomy.nasal_length_cm,
                 piriform_length_cm: tract_source.anatomy.piriform_length_cm,
+                piriform_asymmetry_cm: tract_source.anatomy.piriform_asymmetry_cm,
+                vallecula_depth_cm: tract_source.anatomy.vallecula_depth_cm,
+                palatal_vault: tract_source.anatomy.palatal_vault,
+                sibilant_sharpness: tract_source.anatomy.sibilant_sharpness,
+                nasal_coupling_bias: tract_source.anatomy.nasal_coupling_bias,
+                lip_protrusion_bias: tract_source.anatomy.lip_protrusion_bias,
                 wall_damping: tract_source.anatomy.wall_damping,
                 chest_resonance: tract_source.anatomy.chest_resonance,
                 room_mix: tract_source.anatomy.room_mix,
@@ -501,6 +579,7 @@ impl SpeakerProfile {
                 jitter_amount: glottis_source.habits.jitter_amount,
                 shimmer_amount: glottis_source.habits.shimmer_amount,
                 fatigue_rate: glottis_source.habits.fatigue_rate,
+                phonation_tension: glottis_source.habits.phonation_tension,
                 // Motor & prosodic delivery from `habits_source`
                 f0_range_semitones: habits_source.habits.f0_range_semitones,
                 speaking_rate: habits_source.habits.speaking_rate,
@@ -508,6 +587,8 @@ impl SpeakerProfile {
                 vocal_effort: habits_source.habits.vocal_effort,
                 tremor_amount: habits_source.habits.tremor_amount,
                 vibrato_depth: habits_source.habits.vibrato_depth,
+                prosodic_dynamics: habits_source.habits.prosodic_dynamics,
+                neuromuscular_drift: habits_source.habits.neuromuscular_drift,
             },
         }
     }
@@ -528,6 +609,10 @@ impl SpeakerProfile {
             let youth = (22.0 - age) / 17.0; // 0 at 22y -> 1 at 5y
             out.anatomy.tract_length_cm =
                 (self.anatomy.tract_length_cm * (1.0 - 0.32 * youth)).clamp(10.5, 34.0);
+            out.anatomy.pharynx_ratio =
+                (self.anatomy.pharynx_ratio - 0.12 * youth).clamp(0.35, 0.62);
+            out.anatomy.vallecula_depth_cm =
+                (self.anatomy.vallecula_depth_cm * (1.0 - 0.30 * youth)).clamp(0.6, 2.4);
             out.anatomy.nasal_length_cm =
                 (self.anatomy.nasal_length_cm * (1.0 - 0.30 * youth)).clamp(7.5, 24.0);
             out.anatomy.fold_mass_scale =
@@ -573,6 +658,7 @@ impl SpeakerProfile {
 
     /// Linearly interpolates between two speaker profiles (`t` in `[0.0, 1.0]`).
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn lerp(&self, other: &Self, t: f32) -> Self {
         let t = t.clamp(0.0, 1.0);
         let mix = |a: f32, b: f32| a + (b - a) * t;
@@ -595,6 +681,27 @@ impl SpeakerProfile {
                 piriform_length_cm: mix(
                     self.anatomy.piriform_length_cm,
                     other.anatomy.piriform_length_cm,
+                ),
+                piriform_asymmetry_cm: mix(
+                    self.anatomy.piriform_asymmetry_cm,
+                    other.anatomy.piriform_asymmetry_cm,
+                ),
+                vallecula_depth_cm: mix(
+                    self.anatomy.vallecula_depth_cm,
+                    other.anatomy.vallecula_depth_cm,
+                ),
+                palatal_vault: mix(self.anatomy.palatal_vault, other.anatomy.palatal_vault),
+                sibilant_sharpness: mix(
+                    self.anatomy.sibilant_sharpness,
+                    other.anatomy.sibilant_sharpness,
+                ),
+                nasal_coupling_bias: mix(
+                    self.anatomy.nasal_coupling_bias,
+                    other.anatomy.nasal_coupling_bias,
+                ),
+                lip_protrusion_bias: mix(
+                    self.anatomy.lip_protrusion_bias,
+                    other.anatomy.lip_protrusion_bias,
                 ),
                 chest_resonance: mix(self.anatomy.chest_resonance, other.anatomy.chest_resonance),
                 room_mix: mix(self.anatomy.room_mix, other.anatomy.room_mix),
@@ -648,6 +755,18 @@ impl SpeakerProfile {
                 tremor_amount: mix(self.habits.tremor_amount, other.habits.tremor_amount),
                 vibrato_depth: mix(self.habits.vibrato_depth, other.habits.vibrato_depth),
                 fatigue_rate: mix(self.habits.fatigue_rate, other.habits.fatigue_rate),
+                phonation_tension: mix(
+                    self.habits.phonation_tension,
+                    other.habits.phonation_tension,
+                ),
+                prosodic_dynamics: mix(
+                    self.habits.prosodic_dynamics,
+                    other.habits.prosodic_dynamics,
+                ),
+                neuromuscular_drift: mix(
+                    self.habits.neuromuscular_drift,
+                    other.habits.neuromuscular_drift,
+                ),
             },
         }
     }
@@ -655,6 +774,7 @@ impl SpeakerProfile {
     /// Serializes this profile into a compact (`< 1 KB`), human-readable, zero-dependency
     /// Voice DNA key-value format.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn to_profile_text(&self) -> String {
         format!(
             "name={}\n\
@@ -666,6 +786,12 @@ impl SpeakerProfile {
              glottal_rest_area_cm2={:.5}\n\
              wall_damping={:.5}\n\
              piriform_length_cm={:.4}\n\
+             piriform_asymmetry_cm={:.4}\n\
+             vallecula_depth_cm={:.4}\n\
+             palatal_vault={:.4}\n\
+             sibilant_sharpness={:.4}\n\
+             nasal_coupling_bias={:.4}\n\
+             lip_protrusion_bias={:.4}\n\
              chest_resonance={:.4}\n\
              room_mix={:.4}\n\
              epilarynx_twang={:.4}\n\
@@ -691,6 +817,9 @@ impl SpeakerProfile {
              tremor_amount={:.4}\n\
              vibrato_depth={:.4}\n\
              fatigue_rate={:.4}\n\
+             phonation_tension={:.4}\n\
+             prosodic_dynamics={:.4}\n\
+             neuromuscular_drift={:.4}\n\
              tract_eigenmodes={:.4},{:.4},{:.4},{:.4}\n\
              timbre_eq_db={:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}\n",
             self.name,
@@ -702,6 +831,12 @@ impl SpeakerProfile {
             self.anatomy.glottal_rest_area_cm2,
             self.anatomy.wall_damping,
             self.anatomy.piriform_length_cm,
+            self.anatomy.piriform_asymmetry_cm,
+            self.anatomy.vallecula_depth_cm,
+            self.anatomy.palatal_vault,
+            self.anatomy.sibilant_sharpness,
+            self.anatomy.nasal_coupling_bias,
+            self.anatomy.lip_protrusion_bias,
             self.anatomy.chest_resonance,
             self.anatomy.room_mix,
             self.anatomy.epilarynx_twang,
@@ -727,6 +862,9 @@ impl SpeakerProfile {
             self.habits.tremor_amount,
             self.habits.vibrato_depth,
             self.habits.fatigue_rate,
+            self.habits.phonation_tension,
+            self.habits.prosodic_dynamics,
+            self.habits.neuromuscular_drift,
             self.anatomy.tract_eigenmodes[0],
             self.anatomy.tract_eigenmodes[1],
             self.anatomy.tract_eigenmodes[2],
@@ -775,6 +913,14 @@ impl SpeakerProfile {
                 "glottal_rest_area_cm2" => profile.anatomy.glottal_rest_area_cm2 = parse_f32(val)?,
                 "wall_damping" => profile.anatomy.wall_damping = parse_f32(val)?,
                 "piriform_length_cm" => profile.anatomy.piriform_length_cm = parse_f32(val)?,
+                "piriform_asymmetry_cm" => {
+                    profile.anatomy.piriform_asymmetry_cm = parse_f32(val)?;
+                }
+                "vallecula_depth_cm" => profile.anatomy.vallecula_depth_cm = parse_f32(val)?,
+                "palatal_vault" => profile.anatomy.palatal_vault = parse_f32(val)?,
+                "sibilant_sharpness" => profile.anatomy.sibilant_sharpness = parse_f32(val)?,
+                "nasal_coupling_bias" => profile.anatomy.nasal_coupling_bias = parse_f32(val)?,
+                "lip_protrusion_bias" => profile.anatomy.lip_protrusion_bias = parse_f32(val)?,
                 "chest_resonance" => profile.anatomy.chest_resonance = parse_f32(val)?,
                 "room_mix" => profile.anatomy.room_mix = parse_f32(val)?,
                 "epilarynx_twang" => profile.anatomy.epilarynx_twang = parse_f32(val)?,
@@ -805,6 +951,9 @@ impl SpeakerProfile {
                 "tremor_amount" => profile.habits.tremor_amount = parse_f32(val)?,
                 "vibrato_depth" => profile.habits.vibrato_depth = parse_f32(val)?,
                 "fatigue_rate" => profile.habits.fatigue_rate = parse_f32(val)?,
+                "phonation_tension" => profile.habits.phonation_tension = parse_f32(val)?,
+                "prosodic_dynamics" => profile.habits.prosodic_dynamics = parse_f32(val)?,
+                "neuromuscular_drift" => profile.habits.neuromuscular_drift = parse_f32(val)?,
                 "tract_eigenmodes" => {
                     let parts: Vec<&str> = val.split(',').collect();
                     if parts.len() != 4 {

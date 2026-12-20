@@ -112,6 +112,10 @@ pub struct DirectorState {
     pub exertion: f32,
     /// Optional musical singing target pitch in Hz (`Some(hz)` locks `F0`, engages vibrato & singer's formant twang).
     pub sing_f0_hz: Option<f32>,
+    /// Laver (1980) phonation tension offset (`-1.0` = slack/breathy, `0.0` = neutral, `+1.0` = tense/pressed).
+    pub register_tension: f32,
+    /// Dynamic velopharyngeal nasality offset (`-0.5` = denasal, `0.0` = neutral, `+0.5` = nasal mask).
+    pub nasality: f32,
 }
 
 impl Default for DirectorState {
@@ -137,6 +141,8 @@ impl DirectorState {
             head_angle_deg: 0.0,
             exertion: 0.0,
             sing_f0_hz: None,
+            register_tension: 0.0,
+            nasality: 0.0,
         }
     }
 
@@ -156,6 +162,8 @@ impl DirectorState {
             head_angle_deg: self.head_angle_deg.clamp(-180.0, 180.0),
             exertion: self.exertion.clamp(0.0, 1.0),
             sing_f0_hz: self.sing_f0_hz.map(|hz| hz.clamp(45.0, 1200.0)),
+            register_tension: self.register_tension.clamp(-1.0, 1.0),
+            nasality: self.nasality.clamp(-0.5, 0.5),
         }
     }
 
@@ -175,6 +183,8 @@ impl DirectorState {
             head_angle_deg: m.head_angle_deg,
             exertion: m.exertion,
             sing_f0_hz: m.sing_f0_hz,
+            register_tension: m.register_tension,
+            nasality: m.nasality,
         }
     }
 
@@ -194,6 +204,8 @@ impl DirectorState {
         out.head_angle_deg = self.head_angle_deg;
         out.exertion = self.exertion;
         out.sing_f0_hz = self.sing_f0_hz;
+        out.register_tension = self.register_tension;
+        out.nasality = self.nasality;
         out
     }
 
@@ -222,6 +234,8 @@ impl DirectorState {
             head_angle_deg: mix(self.head_angle_deg, other.head_angle_deg),
             exertion: mix(self.exertion, other.exertion),
             sing_f0_hz,
+            register_tension: mix(self.register_tension, other.register_tension),
+            nasality: mix(self.nasality, other.nasality),
         }
     }
 
@@ -337,6 +351,12 @@ impl DirectorState {
             out.habits.fatigue_rate =
                 (base.habits.fatigue_rate + 0.30 * s.exertion).clamp(0.0, 1.0);
         }
+
+        // 9. Phonation register tension & dynamic velopharyngeal nasality bias.
+        out.habits.phonation_tension =
+            (out.habits.phonation_tension + s.register_tension).clamp(-1.0, 1.0);
+        out.anatomy.nasal_coupling_bias =
+            (out.anatomy.nasal_coupling_bias + s.nasality).clamp(-0.5, 0.5);
 
         out
     }
@@ -633,5 +653,52 @@ mod tests {
         assert!((s_start.effort - 0.5).abs() < 1e-4);
         assert!((s_end.effort - 0.95).abs() < 1e-4);
         assert!((s_end.sing_f0_hz.expect("sing hz") - 330.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn register_tension_and_nasality_propagate_clamp_and_interpolate() {
+        let base = SpeakerProfile::neutral_male();
+
+        // Out-of-bounds values clamp cleanly to physical ranges.
+        let mut extreme = DirectorState::neutral();
+        extreme.register_tension = 2.5;
+        extreme.nasality = -1.2;
+        let clamped = extreme.clamped();
+        assert!((clamped.register_tension - 1.0).abs() < 1e-6);
+        assert!((clamped.nasality - (-0.5)).abs() < 1e-6);
+
+        // `EventDirectorMod` round-trip preserves register_tension and nasality.
+        let mut ev_mod = EventDirectorMod::neutral();
+        ev_mod.register_tension = 0.55;
+        ev_mod.nasality = 0.25;
+        let from_mod = DirectorState::from_event_mod(ev_mod);
+        assert!((from_mod.register_tension - 0.55).abs() < 1e-6);
+        assert!((from_mod.nasality - 0.25).abs() < 1e-6);
+        let back_mod = from_mod.to_event_mod();
+        assert!((back_mod.register_tension - 0.55).abs() < 1e-6);
+        assert!((back_mod.nasality - 0.25).abs() < 1e-6);
+
+        // `apply_to_profile` additively modulates phonation_tension & nasal_coupling_bias with clamping.
+        let applied = from_mod.apply_to_profile(&base);
+        let expected_tension = (base.habits.phonation_tension + 0.55).clamp(-1.0, 1.0);
+        let expected_nasality = (base.anatomy.nasal_coupling_bias + 0.25).clamp(-0.5, 0.5);
+        assert!((applied.habits.phonation_tension - expected_tension).abs() < 1e-6);
+        assert!((applied.anatomy.nasal_coupling_bias - expected_nasality).abs() < 1e-6);
+
+        let applied_clamped = extreme.apply_to_profile(&base);
+        assert!((applied_clamped.habits.phonation_tension - 1.0).abs() < 1e-6);
+        assert!((applied_clamped.anatomy.nasal_coupling_bias - (-0.5)).abs() < 1e-6);
+
+        // Keyframe track interpolation linearly interpolates both parameters.
+        let mut start_s = DirectorState::neutral();
+        start_s.register_tension = -0.4;
+        start_s.nasality = -0.2;
+        let mut end_s = DirectorState::neutral();
+        end_s.register_tension = 0.8;
+        end_s.nasality = 0.4;
+        let track = DirectorTrack::from_keyframes(vec![(0.0, start_s), (1.0, end_s)]);
+        let mid = track.evaluate(0.5);
+        assert!((mid.register_tension - 0.2).abs() < 1e-5);
+        assert!((mid.nasality - 0.1).abs() < 1e-5);
     }
 }

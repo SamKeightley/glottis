@@ -915,7 +915,7 @@ pub const fn consonant_gesture(
 
         // Bilabials: /p, b, m, w/
         Phoneme::P | Phoneme::B => Some(match (allophone, phase) {
-            (Allophone::Unreleased, _) => ConsonantGesture {
+            (Allophone::Unreleased | Allophone::Glottalized, _) => ConsonantGesture {
                 place_norm: 0.988,
                 min_area_cm2: 0.012,
                 width_norm: 0.16,
@@ -1000,7 +1000,7 @@ pub const fn consonant_gesture(
                 strength: 0.65,
                 lip_protrusion: 0.0,
             },
-            (Allophone::Unreleased, _) => ConsonantGesture {
+            (Allophone::Unreleased | Allophone::Glottalized, _) => ConsonantGesture {
                 place_norm: 0.82,
                 min_area_cm2: 0.012,
                 width_norm: 0.10,
@@ -1142,7 +1142,7 @@ pub const fn consonant_gesture(
 
         // Velars: /k, ɡ, ŋ/
         Phoneme::K | Phoneme::G => Some(match (allophone, phase) {
-            (Allophone::Unreleased, _) => ConsonantGesture {
+            (Allophone::Unreleased | Allophone::Glottalized, _) => ConsonantGesture {
                 place_norm: 0.54,
                 min_area_cm2: 0.014,
                 width_norm: 0.13,
