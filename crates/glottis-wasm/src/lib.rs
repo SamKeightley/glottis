@@ -7,6 +7,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::fmt::Write as _;
+
 use glottis_core::wav::{decode_wav, encode_wav_stereo_i16};
 use glottis_core::{
     AccentPreset, ArticulatorySetting, BinauralConfig, BiometricState, DirectorState,
@@ -116,19 +118,51 @@ impl WasmEngine {
         self.streaming.set_profile(self.profile.clone());
     }
 
-    /// Switches the active speaker profile to a built-in preset and morphs the streaming engine
-    /// smoothly toward it.
+    /// Switches the active speaker profile to a built-in core preset or base character and morphs
+    /// the streaming engine smoothly toward it.
     ///
-    /// Supported presets (case-insensitive): `male` (`neutral-male`), `female` (`neutral-female`),
-    /// `narrator` (`crisp-narrator`), `veteran` (`gravelly-veteran`), `giant` (`giant-titan`),
-    /// `syrinx` (`syrinx-chorus`), and `morph` (50/50 blend of male and female).
+    /// Supported names (case-insensitive): all 6 core presets (`male`/`neutral-male`,
+    /// `female`/`neutral-female`, `narrator`/`crisp-narrator`, `veteran`/`gravelly-veteran`,
+    /// `giant`/`giant-titan`/`titan`, `syrinx`/`syrinx-chorus`), `morph` (50/50 male/female
+    /// blend), and all 20 base characters from [`SpeakerProfile::character_catalog`] (e.g.
+    /// `chloe`, `elena`, `marcus`, `walter`).
     ///
     /// # Errors
-    /// Returns an error message if `preset` does not match a known preset name.
+    /// Returns an error message if `preset` does not match a known preset or character name.
     pub fn set_preset(&mut self, preset: &str) -> Result<(), String> {
         let profile = parse_preset(preset)?;
         self.apply_profile(profile);
         Ok(())
+    }
+
+    /// Returns the catalog of 20 base character voices from [`SpeakerProfile::character_catalog`]
+    /// serialized as a compact JSON array for browser UI voice selectors.
+    #[must_use]
+    pub fn list_character_catalog() -> String {
+        let mut json = String::from("[");
+        for (idx, info) in SpeakerProfile::character_catalog().iter().enumerate() {
+            if idx > 0 {
+                json.push(',');
+            }
+            let _ = write!(
+                json,
+                "{{\"id\":\"{}\",\"display_name\":\"{}\",\"gender\":\"{}\",\"age_years\":{},\"archetype\":\"{}\",\"base_f0_hz\":{:.1},\"tract_length_cm\":{:.2},\"pharynx_ratio\":{:.2},\"breathiness\":{:.3},\"wall_damping\":{:.3},\"epilarynx_twang\":{:.2},\"gravel\":{:.3}}}",
+                info.id,
+                info.display_name,
+                info.gender.label(),
+                info.age_years,
+                info.archetype,
+                info.profile.habits.base_f0_hz,
+                info.profile.anatomy.tract_length_cm,
+                info.profile.anatomy.pharynx_ratio,
+                info.profile.habits.breathiness,
+                info.profile.anatomy.wall_damping,
+                info.profile.anatomy.epilarynx_twang,
+                info.profile.habits.gravel,
+            );
+        }
+        json.push(']');
+        json
     }
 
     /// Updates the live `ARKit`-compatible [`FacialRig`] `BlendShape` overlay for zero-latency
@@ -552,21 +586,12 @@ impl Default for WasmEngine {
 }
 
 fn parse_preset(preset: &str) -> Result<SpeakerProfile, String> {
-    let normalized = preset.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "male" | "neutral-male" | "neutral_male" => Ok(SpeakerProfile::neutral_male()),
-        "female" | "neutral-female" | "neutral_female" => Ok(SpeakerProfile::neutral_female()),
-        "narrator" | "crisp-narrator" | "crisp_narrator" => Ok(SpeakerProfile::crisp_narrator()),
-        "veteran" | "gravelly-veteran" | "gravelly_veteran" => {
-            Ok(SpeakerProfile::gravelly_veteran())
-        }
-        "giant" | "giant-titan" | "giant_titan" | "titan" => Ok(SpeakerProfile::giant_titan()),
-        "syrinx" | "syrinx-chorus" | "syrinx_chorus" => Ok(SpeakerProfile::syrinx_chorus()),
-        "morph" => Ok(SpeakerProfile::neutral_male().lerp(&SpeakerProfile::neutral_female(), 0.5)),
-        other => Err(format!(
-            "unknown preset `{other}` (expected: male, female, narrator, veteran, giant, syrinx, morph)"
-        )),
-    }
+    SpeakerProfile::by_name(preset).ok_or_else(|| {
+        format!(
+            "unknown preset `{}` (expected a core preset like male/female/narrator/veteran/giant/syrinx/morph or one of the 20 base characters like chloe/elena/marcus/walter)",
+            preset.trim()
+        )
+    })
 }
 
 #[inline]
@@ -1017,5 +1042,47 @@ mod tests {
         let stereo_tts = engine.synthesize_text_binaural_interleaved("ah");
         assert!(stereo_tts.len() >= 2 && stereo_tts.len().is_multiple_of(2));
         assert_finite_bounded(&stereo_tts, "binaural_tts_interleaved");
+    }
+
+    #[test]
+    fn character_catalog_presets_graft_and_json_export() {
+        let mut engine = WasmEngine::new(44_100);
+
+        for (id, expected_f0) in [("chloe", 238.0_f32), ("walter", 88.0_f32)] {
+            engine.set_preset(id).expect("valid character preset");
+            assert_eq!(engine.profile().name, id);
+            assert!((engine.profile().habits.base_f0_hz - expected_f0).abs() < 1e-4);
+            engine.set_target(Phoneme::Ah, expected_f0, false);
+            let streamed = render_stream(&mut engine, 32);
+            assert_finite_bounded(&streamed, id);
+        }
+
+        engine
+            .set_preset("Elena")
+            .expect("case-insensitive character preset");
+        assert_eq!(engine.profile().name, "elena");
+
+        engine
+            .graft_presets("chloe", "walter", "elena")
+            .expect("graft base characters");
+        let chloe = SpeakerProfile::by_name("chloe").expect("chloe");
+        let walter = SpeakerProfile::by_name("walter").expect("walter");
+        let elena = SpeakerProfile::by_name("elena").expect("elena");
+        assert!(
+            (engine.profile().anatomy.tract_length_cm - chloe.anatomy.tract_length_cm).abs() < 1e-4
+        );
+        assert!((engine.profile().habits.base_f0_hz - walter.habits.base_f0_hz).abs() < 1e-4);
+        assert!((engine.profile().habits.speaking_rate - elena.habits.speaking_rate).abs() < 1e-4);
+
+        let catalog_json = WasmEngine::list_character_catalog();
+        assert!(catalog_json.starts_with('[') && catalog_json.ends_with(']'));
+        for info in SpeakerProfile::character_catalog() {
+            let needle = format!("\"id\":\"{}\"", info.id);
+            assert!(
+                catalog_json.contains(&needle),
+                "catalog JSON missing `{}`",
+                info.id
+            );
+        }
     }
 }

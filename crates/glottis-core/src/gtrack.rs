@@ -1,7 +1,9 @@
 //! High-resolution dense 2 ms (`500 Hz`) acoustic parameter trajectory (`GlottisTrack` / `.gtrack`)
-//! with sub-phonemic Vowel-Inherent Spectral Change (VISC), coronal `/u/` fronting, multi-phoneme
-//! anticipatory lip rounding, consonant-cluster liquid devoicing, unstressed function-word vowel
-//! reduction, word-initial vowel glottalization, and human-editable export/import.
+//! with sub-phonemic Vowel-Inherent Spectral Change (VISC), Lindblom (1963/1990) H&H duration- and
+//! focus-dependent vowel formant dynamics, coronal `/u/` fronting, multi-phoneme anticipatory lip
+//! rounding, consonant-cluster liquid devoicing, Hombert (1979) consonantal `F0` micro-prosody,
+//! smooth subglottal syllable pressure arcs, word-initial vowel glottalization, and human-editable
+//! export/import.
 
 use std::f32::consts::{PI, TAU};
 use std::fmt::Write as _;
@@ -13,7 +15,10 @@ use crate::director::DirectorTrack;
 use crate::formant::{FormantFrame, FormantTrack};
 use crate::lungs::{NonSpeechKind, evaluate_non_speech};
 use crate::profile::SpeakerProfile;
-use crate::prosody::{Allophone, ArticulationPhase, Phoneme, ScheduledPhoneme, VocalEventKind};
+use crate::prosody::{
+    Allophone, ArticulationPhase, Phoneme, ScheduledPhoneme, VocalEventKind,
+    subglottal_pressure_arc_scale,
+};
 use crate::qta::{QtaContour, QtaDimensionFilter};
 
 /// Default frame hop of [`GlottisTrack`] in seconds (`2 ms` = `500 Hz` control resolution).
@@ -403,6 +408,146 @@ fn smooth_formants_qta_zero_phase(
     }
 }
 
+/// Neutral schwa reference `[F1, F2, F3]` (Hz) used as the centralization anchor in
+/// Lindblom's (1963/1990) H&H (Hyper- and Hypo-Articulation) model.
+const LINDBLOM_NEUTRAL_F_HZ: [f32; 3] = [500.0, 1500.0, 2500.0];
+
+/// Applies Lindblom (1963 Eq. 1 / 1990) H&H duration- and stress-dependent vowel formant
+/// dynamics right before zero-phase QTA smoothing:
+/// - **Hypo-articulation (reduction)**: short unstressed vowels (`stress < 0.65`, primarily
+///   `stress < 0.45` and `dur_s < 0.085 s`) gently centralize toward neutral schwa
+///   `[500, 1500, 2500]` via `k_base * exp(-dur_s / 0.055)` (up to `18%`), scaled by
+///   `prosodic_dynamics`.
+/// - **Zero stressed undershoot**: stressed vowels (`stress >= 0.65`) never centralize.
+/// - **Hyper-articulation (expansion)**: nuclear-focused or strongly stressed vowels
+///   (`is_nuclear_accent || stress >= 0.85`) in connected speech expand `F1` and `F2`
+///   by `+3.5%` away from neutral `[500, 1500]` for crisp intelligibility.
+fn apply_lindblom_hh(
+    formant: &mut FormantFrame,
+    active: &ScheduledPhoneme,
+    dur_s: f32,
+    prosodic_dynamics: f32,
+    connected_speech: bool,
+) {
+    let stress = active.stress.clamp(0.0, 1.0);
+    let dyn_w = sanitize(prosodic_dynamics, 0.5, 1.5, 1.0);
+
+    // Lindblom (1990) Hyper-Articulation on nuclear-focused / strongly stressed vowels in
+    // connected speech (isolated single-vowel calibration probes stay at canonical targets).
+    if connected_speech && (active.is_nuclear_accent || stress >= 0.85) {
+        let focus_extra = 0.012 * active.director.focus_boost.clamp(0.0, 1.0);
+        let expand = ((0.035 + focus_extra) * dyn_w).clamp(0.0, 0.06);
+        formant.f[0] = (formant.f[0] + expand * (formant.f[0] - LINDBLOM_NEUTRAL_F_HZ[0]))
+            .clamp(210.0, 920.0);
+        formant.f[1] = (formant.f[1] + expand * (formant.f[1] - LINDBLOM_NEUTRAL_F_HZ[1]))
+            .clamp(620.0, 2650.0);
+        return;
+    }
+
+    // Stressed vowels (`stress >= 0.65`) never undergo centralization undershoot.
+    if stress >= 0.65 {
+        return;
+    }
+
+    // Lindblom (1963 Eq. 1) exponential duration-dependent centralization:
+    // `centralize = k_base * exp(-dur_s / 0.055)` modulated by syllable stress & dynamics.
+    let unstressed_w = ((0.65 - stress) / 0.25).clamp(0.0, 1.0);
+    let dur_gate = if dur_s <= 0.085 {
+        1.0
+    } else if dur_s < 0.115 {
+        (0.115 - dur_s) / 0.030
+    } else {
+        0.0
+    };
+    let k_base = 0.34_f32;
+    let mut centralize =
+        (k_base * (-dur_s / 0.055).exp() * unstressed_w * dur_gate * dyn_w).clamp(0.0, 0.18);
+
+    // Unstressed function words ("the", "to", "of", "in") maintain gentle reduction without
+    // compounding past the 18% Lindblom cap.
+    let is_reduced_fn = active.director.is_function_word && stress < 0.35;
+    if is_reduced_fn {
+        centralize = centralize.max((0.14 * dyn_w).clamp(0.07, 0.18));
+    }
+
+    if centralize > 1e-4 {
+        formant.f[0] = lerp(formant.f[0], LINDBLOM_NEUTRAL_F_HZ[0], centralize).clamp(210.0, 920.0);
+        formant.f[1] =
+            lerp(formant.f[1], LINDBLOM_NEUTRAL_F_HZ[1], centralize).clamp(620.0, 2650.0);
+        formant.f[2] =
+            lerp(formant.f[2], LINDBLOM_NEUTRAL_F_HZ[2], centralize * 0.5).clamp(1380.0, 3400.0);
+    }
+    if is_reduced_fn {
+        formant.b[0] += 8.0;
+        formant.b[1] += 10.0;
+        formant.av *= 0.94;
+    }
+}
+
+/// Applies a gentle symmetric zero-phase 1st-order biomechanical smoothing pass (`τ = 8 ms`)
+/// over contiguous spoken subglottal pressure runs so syllable-nucleus swells and phrase-final
+/// tapers glide seamlessly across phoneme boundaries while leaving silences and breaths intact.
+fn smooth_lung_pressure(frames: &mut [TrackFrame], hop_s: f32) {
+    let n = frames.len();
+    if n < 3 {
+        return;
+    }
+    let alpha = 1.0 - (-hop_s / 0.008).exp();
+    let mut fwd = Vec::new();
+    let mut bwd = Vec::new();
+
+    let mut idx = 0usize;
+    while idx < n {
+        if matches!(
+            frames[idx].formant.phoneme,
+            Phoneme::Silence | Phoneme::Breath
+        ) || frames[idx].lung_pressure_pa <= 0.0
+        {
+            idx += 1;
+            continue;
+        }
+        let run_start = idx;
+        while idx < n
+            && !matches!(
+                frames[idx].formant.phoneme,
+                Phoneme::Silence | Phoneme::Breath
+            )
+            && frames[idx].lung_pressure_pa > 0.0
+        {
+            idx += 1;
+        }
+        let run_end = idx;
+        let len = run_end - run_start;
+        if len < 3 {
+            continue;
+        }
+
+        fwd.resize(len, 0.0);
+        bwd.resize(len, 0.0);
+
+        let mut p_f = frames[run_start].lung_pressure_pa;
+        fwd[0] = p_f;
+        for (j, slot) in fwd.iter_mut().enumerate().skip(1) {
+            p_f += (frames[run_start + j].lung_pressure_pa - p_f) * alpha;
+            *slot = p_f;
+        }
+
+        let mut p_b = frames[run_end - 1].lung_pressure_pa;
+        bwd[len - 1] = p_b;
+        for j in (0..(len - 1)).rev() {
+            p_b += (frames[run_start + j].lung_pressure_pa - p_b) * alpha;
+            bwd[j] = p_b;
+        }
+
+        for (fr, (&f_val, &b_val)) in frames[run_start..run_end]
+            .iter_mut()
+            .zip(fwd.iter().zip(&bwd))
+        {
+            fr.lung_pressure_pa = f32::midpoint(f_val, b_val).clamp(0.0, 2200.0);
+        }
+    }
+}
+
 /// Computes Vowel-Inherent Spectral Change (VISC, Nearey & Assmann 1986) offsets `(df1, df2, df3)`
 /// in Hz across normalized vowel progression `u` in `[0.0, 1.0]`, replacing static "box" vowels
 /// with authentic subtle internal human vowel movement.
@@ -568,7 +713,7 @@ impl GlottisTrack {
             let mut formant = formant_plan.evaluate(ev_idx, t_s, active, non_speech);
 
             // 1. Sub-phonemic Vowel-Inherent Spectral Change (VISC) + coronal /u/ fronting +
-            //    unstressed function-word reduction toward schwa.
+            //    Lindblom (1963/1990) H&H duration/focus vowel dynamics.
             if non_speech.is_none() && active.phoneme.is_vowel() {
                 let (df1, df2, df3) = visc_offsets_hz(active.phoneme, u, active.stress);
                 formant.f[0] = (formant.f[0] + df1).clamp(210.0, 920.0);
@@ -580,15 +725,13 @@ impl GlottisTrack {
                     formant.f[1] = (formant.f[1] + 280.0 * front_env).clamp(720.0, 2200.0);
                 }
 
-                if active.director.is_function_word && active.stress < 0.35 {
-                    let reduce = 0.14_f32;
-                    formant.f[0] = lerp(formant.f[0], 500.0, reduce);
-                    formant.f[1] = lerp(formant.f[1], 1500.0, reduce);
-                    formant.f[2] = lerp(formant.f[2], 2500.0, reduce * 0.5);
-                    formant.b[0] += 8.0;
-                    formant.b[1] += 10.0;
-                    formant.av *= 0.94;
-                }
+                apply_lindblom_hh(
+                    &mut formant,
+                    active,
+                    dur,
+                    profile.habits.prosodic_dynamics,
+                    n_ev > 1,
+                );
 
                 // Crisp Stevens (1998) F1-cutback after voiceless stop VOT into a vowel (12 ms)
                 // without depressing the vowel's open F1 nucleus target.
@@ -665,18 +808,21 @@ impl GlottisTrack {
             } else {
                 qta.f0_hz_at(t_s, profile.habits.base_f0_hz)
             };
+            // Hombert, Ohala & Ewan (1979) consonantal F0 micro-prosody:
+            // - Post-voiceless obstruent lift: +1.15 st decaying over 45 ms.
+            // - Post-voiced obstruent (`B, D, G, V, Dh, Z, Zh`) depression: -0.45 st over 35 ms.
             if non_speech.is_none()
                 && active.director.sing_f0_hz.is_none()
                 && active.phoneme.is_vowel()
                 && ev_idx > 0
-                && since_start < 0.045
             {
                 let prev_ph = scheduled[ev_idx - 1].phoneme;
-                let decay = 1.0 - since_start / 0.045;
-                if prev_ph.is_voiceless() {
+                if prev_ph.is_voiceless() && since_start < 0.045 {
+                    let decay = 1.0 - since_start / 0.045;
                     f0_hz *= 2.0_f32.powf((1.15 * decay) / 12.0);
-                } else if is_voiced_obstruent(prev_ph) {
-                    f0_hz *= 2.0_f32.powf((-0.70 * decay) / 12.0);
+                } else if is_voiced_obstruent(prev_ph) && since_start < 0.035 {
+                    let decay = 1.0 - since_start / 0.035;
+                    f0_hz *= 2.0_f32.powf((-0.45 * decay) / 12.0);
                 }
             }
             f0_hz = f0_hz.clamp(28.0, 1100.0);
@@ -813,9 +959,19 @@ impl GlottisTrack {
                 ns.lung_pressure_pa
             } else if active.phoneme == Phoneme::Silence {
                 0.0
+            } else if active.phoneme == Phoneme::Breath {
+                let env = (PI * u).sin();
+                (base_p * env * env).clamp(0.0, 2200.0)
             } else {
                 let effort_scale = 0.72 + 0.56 * profile.habits.vocal_effort;
-                (base_p * (0.76 + 0.42 * active.stress) * effort_scale).clamp(0.0, 2200.0)
+                let arc_scale = subglottal_pressure_arc_scale(
+                    active,
+                    u,
+                    clause_progress,
+                    profile.habits.prosodic_dynamics,
+                );
+                (base_p * (0.76 + 0.42 * active.stress) * effort_scale * arc_scale)
+                    .clamp(0.0, 2200.0)
             };
 
             let sharp_boundary = matches!(active.phoneme, Phoneme::Silence | Phoneme::Breath)
@@ -845,8 +1001,10 @@ impl GlottisTrack {
 
         // Multi-speed zero-phase 3rd-order QTA biomechanical smoothing pass on continuous voiced
         // formants & bandwidths (snapping cleanly at closures, bursts, fricatives, glottalized
-        // codas, and silences so transients stay razor sharp).
+        // codas, and silences so transients stay razor sharp), plus gentle thoracic smoothing on
+        // spoken subglottal syllable pressure arcs.
         smooth_formants_qta_zero_phase(&mut frames, hop, profile.habits.articulator_stiffness_hz);
+        smooth_lung_pressure(&mut frames, hop);
 
         Self {
             hop_s: hop,
@@ -1559,5 +1717,213 @@ mod tests {
             glot_peak.formant.av
         );
         assert!(glot_peak.sharp_boundary);
+    }
+
+    #[test]
+    fn lindblom_hh_centralizes_rapid_unstressed_vowels_and_hyperarticulates_nuclear_vowels() {
+        use crate::prosody::{ClauseKind, EventDirectorMod};
+
+        let profile = SpeakerProfile::neutral_male();
+        let eval_triplet = |vowel: Phoneme| {
+            let mk = |phoneme: Phoneme,
+                      start_s: f32,
+                      end_s: f32,
+                      stress: f32,
+                      is_nuclear_accent: bool| ScheduledPhoneme {
+                phoneme,
+                phase: ArticulationPhase::Normal,
+                allophone: Allophone::Default,
+                start_s,
+                end_s,
+                stress,
+                is_nuclear_accent,
+                whisper: false,
+                nasal_anticipate: 0.0,
+                gravel_boost: 0.0,
+                clause_start_s: 0.0,
+                clause_end_s: 0.50,
+                clause_kind: ClauseKind::Statement,
+                director: EventDirectorMod::neutral(),
+            };
+            let sched = vec![
+                mk(Phoneme::Silence, 0.00, 0.04, 0.0, false),
+                mk(vowel, 0.04, 0.095, 0.25, false),
+                mk(Phoneme::Silence, 0.095, 0.135, 0.0, false),
+                mk(vowel, 0.135, 0.275, 0.70, false),
+                mk(Phoneme::Silence, 0.275, 0.315, 0.0, false),
+                mk(vowel, 0.315, 0.455, 0.92, true),
+                mk(Phoneme::Silence, 0.455, 0.495, 0.0, false),
+            ];
+            let qta = build_qta_targets_from_scheduled(&sched, &profile.habits);
+            let track = GlottisTrack::compile(&sched, &qta, &profile, None, DEFAULT_TRACK_HOP_S);
+            (
+                track.sample_at(f32::midpoint(0.04, 0.095)).formant,
+                track.sample_at(f32::midpoint(0.135, 0.275)).formant,
+                track.sample_at(f32::midpoint(0.315, 0.455)).formant,
+            )
+        };
+
+        // High front /i/ (`[270, 2290]`): short unstressed centralizes toward [500, 1500],
+        // stressed (`0.70`) stays exact with 0% undershoot, nuclear expands outward.
+        let canon_ee = FormantFrame::canonical_for_phoneme(Phoneme::Ee, false);
+        let (unstr_ee, stress_ee, nuc_ee) = eval_triplet(Phoneme::Ee);
+        assert!(
+            unstr_ee.f[0] > canon_ee.f[0] + 15.0 && unstr_ee.f[1] < canon_ee.f[1] - 50.0,
+            "rapid unstressed /i/ must centralize toward [500, 1500]: unstr=({:.1},{:.1}), canon=({:.1},{:.1})",
+            unstr_ee.f[0],
+            unstr_ee.f[1],
+            canon_ee.f[0],
+            canon_ee.f[1]
+        );
+        assert!(
+            (stress_ee.f[0] - canon_ee.f[0]).abs() < 3.0
+                && (stress_ee.f[1] - canon_ee.f[1]).abs() < 5.0,
+            "stressed /i/ must never undershoot: got=({:.1},{:.1}), canon=({:.1},{:.1})",
+            stress_ee.f[0],
+            stress_ee.f[1],
+            canon_ee.f[0],
+            canon_ee.f[1]
+        );
+        assert!(
+            nuc_ee.f[0] < canon_ee.f[0] - 4.0 && nuc_ee.f[1] > canon_ee.f[1] + 15.0,
+            "nuclear-focused /i/ must expand away from [500, 1500]: nuc=({:.1},{:.1}), canon=({:.1},{:.1})",
+            nuc_ee.f[0],
+            nuc_ee.f[1],
+            canon_ee.f[0],
+            canon_ee.f[1]
+        );
+
+        // Open back /ɑ/ (`[730, 1090]`): rapid unstressed centralizes, nuclear expands outward.
+        let (unstr_ah, stress_ah, nuc_ah) = eval_triplet(Phoneme::Ah);
+        assert!(
+            unstr_ah.f[0] < stress_ah.f[0] - 15.0 && unstr_ah.f[1] > stress_ah.f[1] + 25.0,
+            "rapid unstressed /a/ must centralize toward [500, 1500]: unstr=({:.1},{:.1}), stress=({:.1},{:.1})",
+            unstr_ah.f[0],
+            unstr_ah.f[1],
+            stress_ah.f[0],
+            stress_ah.f[1]
+        );
+        assert!(
+            nuc_ah.f[0] > stress_ah.f[0] + 4.0 && nuc_ah.f[1] < stress_ah.f[1] - 8.0,
+            "nuclear /a/ must expand F1 up and F2 down away from [500, 1500]: nuc=({:.1},{:.1}), stress=({:.1},{:.1})",
+            nuc_ah.f[0],
+            nuc_ah.f[1],
+            stress_ah.f[0],
+            stress_ah.f[1]
+        );
+    }
+
+    #[test]
+    fn hombert_consonantal_f0_microprosody_perturbs_vowel_onset_cleanly() {
+        use crate::prosody::{ClauseKind, EventDirectorMod};
+        use crate::qta::PitchTarget;
+
+        let profile = SpeakerProfile::neutral_male();
+        let flat_qta = QtaContour::from_targets(
+            vec![PitchTarget {
+                start_s: 0.0,
+                end_s: 0.30,
+                slope_st_per_s: 0.0,
+                intercept_st: 0.0,
+                lambda_hz: 24.0,
+            }],
+            0.0,
+        );
+        let make_cv = |cons: Phoneme| {
+            let mk = |phoneme: Phoneme, start_s: f32, end_s: f32, stress: f32| ScheduledPhoneme {
+                phoneme,
+                phase: ArticulationPhase::Normal,
+                allophone: Allophone::Default,
+                start_s,
+                end_s,
+                stress,
+                is_nuclear_accent: false,
+                whisper: false,
+                nasal_anticipate: 0.0,
+                gravel_boost: 0.0,
+                clause_start_s: 0.0,
+                clause_end_s: 0.24,
+                clause_kind: ClauseKind::Statement,
+                director: EventDirectorMod::neutral(),
+            };
+            let sched = vec![mk(cons, 0.0, 0.08, 0.3), mk(Phoneme::Ah, 0.08, 0.24, 0.85)];
+            GlottisTrack::compile(&sched, &flat_qta, &profile, None, DEFAULT_TRACK_HOP_S)
+        };
+
+        let tr_m = make_cv(Phoneme::M);
+        let tr_v = make_cv(Phoneme::V);
+        let tr_f = make_cv(Phoneme::F);
+        let onset_t = 0.082_f32;
+        let settled_t = 0.130_f32;
+        let f0_m_on = tr_m.sample_at(onset_t).f0_hz;
+        let v_dip_st = 12.0 * (tr_v.sample_at(onset_t).f0_hz / f0_m_on).log2();
+        let f_lift_st = 12.0 * (tr_f.sample_at(onset_t).f0_hz / f0_m_on).log2();
+        assert!(
+            (v_dip_st - (-0.42)).abs() < 0.08,
+            "voiced obstruent onset must dip ~-0.45 st at t+2ms, got {v_dip_st:.3} st"
+        );
+        assert!(
+            (f_lift_st - 1.10).abs() < 0.10,
+            "voiceless obstruent onset must lift ~+1.15 st at t+2ms, got {f_lift_st:.3} st"
+        );
+        assert!(
+            (tr_v.sample_at(settled_t).f0_hz - tr_m.sample_at(settled_t).f0_hz).abs() < 0.1,
+            "voiced obstruent depression must decay cleanly after 35 ms"
+        );
+    }
+
+    #[test]
+    fn subglottal_pressure_arcs_modulate_syllable_stress_and_phrase_final_decay() {
+        use crate::prosody::{ClauseKind, EventDirectorMod};
+
+        let profile = SpeakerProfile::neutral_male();
+        let mk_seg = |phoneme: Phoneme, start_s: f32, end_s: f32, stress: f32| ScheduledPhoneme {
+            phoneme,
+            phase: ArticulationPhase::Normal,
+            allophone: Allophone::Default,
+            start_s,
+            end_s,
+            stress,
+            is_nuclear_accent: false,
+            whisper: false,
+            nasal_anticipate: 0.0,
+            gravel_boost: 0.0,
+            clause_start_s: 0.0,
+            clause_end_s: 0.68,
+            clause_kind: ClauseKind::Statement,
+            director: EventDirectorMod::neutral(),
+        };
+        let phrase_sched = vec![
+            mk_seg(Phoneme::M, 0.00, 0.06, 0.30),
+            mk_seg(Phoneme::Ah, 0.06, 0.20, 0.85),
+            mk_seg(Phoneme::N, 0.20, 0.26, 0.30),
+            mk_seg(Phoneme::M, 0.26, 0.32, 0.30),
+            mk_seg(Phoneme::Ih, 0.32, 0.40, 0.25),
+            mk_seg(Phoneme::N, 0.40, 0.46, 0.30),
+            mk_seg(Phoneme::M, 0.46, 0.52, 0.30),
+            mk_seg(Phoneme::Ah, 0.52, 0.66, 0.85),
+            mk_seg(Phoneme::Silence, 0.66, 0.72, 0.0),
+        ];
+        let phrase_qta = build_qta_targets_from_scheduled(&phrase_sched, &profile.habits);
+        let phrase_track =
+            GlottisTrack::compile(&phrase_sched, &phrase_qta, &profile, None, DEFAULT_TRACK_HOP_S);
+
+        let p_early_stressed = phrase_track.sample_at(0.13).lung_pressure_pa;
+        let p_mid_unstressed = phrase_track.sample_at(0.36).lung_pressure_pa;
+        let p_final_stressed = phrase_track.sample_at(0.62).lung_pressure_pa;
+        let p_silence = phrase_track.sample_at(0.70).lung_pressure_pa;
+
+        assert!(
+            p_early_stressed > p_mid_unstressed + 300.0,
+            "stressed syllable swell ({p_early_stressed:.1} Pa) must exceed relaxed unstressed glide ({p_mid_unstressed:.1} Pa)"
+        );
+        assert!(
+            p_final_stressed < p_early_stressed - 150.0 && p_final_stressed > 450.0,
+            "phrase-final subglottal pressure ({p_final_stressed:.1} Pa) must taper smoothly below early stressed level ({p_early_stressed:.1} Pa)"
+        );
+        assert!(
+            p_silence.abs() < 1e-6,
+            "silence frames must remain at 0 Pa, got {p_silence:.2}"
+        );
     }
 }

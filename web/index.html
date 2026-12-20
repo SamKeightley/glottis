@@ -607,6 +607,57 @@
       color: #e6edf7;
     }
 
+    .studio-select optgroup {
+      background: #0d1320;
+      color: #93c5fd;
+      font-weight: 700;
+    }
+
+    .graft-box {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 10px 11px;
+      border-radius: 10px;
+      background: rgba(24, 33, 51, 0.72);
+      border: 1px solid var(--border);
+    }
+
+    .graft-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 7px;
+    }
+
+    .graft-grid .select-field label {
+      font-size: 0.7rem;
+      color: var(--muted);
+    }
+
+    .graft-grid .studio-select {
+      font-size: 0.73rem;
+      padding: 5px 6px;
+    }
+
+    .btn-graft {
+      appearance: none;
+      border: 1px solid rgba(167, 139, 250, 0.45);
+      background: rgba(167, 139, 250, 0.14);
+      color: #ede9fe;
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.14s ease;
+    }
+
+    .btn-graft:hover {
+      border-color: var(--accent-2);
+      background: rgba(167, 139, 250, 0.26);
+      color: #fff;
+    }
+
     .binaural-toggle-row {
       display: flex;
       align-items: center;
@@ -905,6 +956,7 @@
       <aside class="card">
         <div class="card-header">
           <span class="card-title">Speaker Anatomy Presets</span>
+          <span class="hint" id="voiceCatalogHint">6 Core + 20 Base</span>
         </div>
         <div class="preset-row" id="presetRow">
           <button class="preset-btn active" data-preset="male" type="button">Neutral Male</button>
@@ -913,6 +965,67 @@
           <button class="preset-btn" data-preset="veteran" type="button">Gravelly Veteran</button>
           <button class="preset-btn" data-preset="giant" type="button">Giant Titan</button>
           <button class="preset-btn" data-preset="syrinx" type="button">Syrinx Chorus</button>
+        </div>
+
+        <div class="select-field">
+          <label for="selVoicePreset">Voice Selector (Core + Women &amp; Men Ages 18–60)</label>
+          <select class="studio-select" id="selVoicePreset">
+            <optgroup label="Core Presets">
+              <option value="male" selected>Neutral Male (M, 32 — Adult Reference)</option>
+              <option value="female">Neutral Female (F, 29 — Adult Reference)</option>
+              <option value="narrator">Crisp Narrator (M, 42 — Broadcast Narrator)</option>
+              <option value="veteran">Gravelly Veteran (M, 56 — Gravelly Subharmonic)</option>
+              <option value="giant">Giant Titan (29 cm — Mythical Giant)</option>
+              <option value="syrinx">Syrinx Chorus (Dual-Source Fifth)</option>
+              <option value="morph">Male / Female Morph (50/50 Blend)</option>
+            </optgroup>
+            <optgroup label="Women (Ages 18–60)">
+              <option value="chloe">Chloe (F, 18 — Bright Young Soprano)</option>
+              <option value="maya">Maya (F, 18 — Warm Mellow Indie Alto)</option>
+              <option value="zoe">Zoe (F, 21 — Crisp Articulate Presenter)</option>
+              <option value="aria">Aria (F, 21 — Soft Airy Storyteller)</option>
+              <option value="elena">Elena (F, 30 — Poised Broadcast Anchor)</option>
+              <option value="nadia">Nadia (F, 30 — Rich Smoky Contralto)</option>
+              <option value="claire">Claire (F, 40 — Authoritative Executive)</option>
+              <option value="simone">Simone (F, 40 — Expressive Theater Voice)</option>
+              <option value="eleanor">Eleanor (F, 60 — Distinguished Matriarch)</option>
+              <option value="marta">Marta (F, 60 — Wise Husky Mentor)</option>
+            </optgroup>
+            <optgroup label="Men (Ages 18–60)">
+              <option value="liam">Liam (M, 18 — Bright Youthful Tenor)</option>
+              <option value="noah">Noah (M, 18 — Relaxed Young Baritone)</option>
+              <option value="ethan">Ethan (M, 21 — Crisp Energetic Host)</option>
+              <option value="devon">Devon (M, 21 — Smooth Podcast Baritone)</option>
+              <option value="marcus">Marcus (M, 30 — Commanding Leading Man)</option>
+              <option value="julian">Julian (M, 30 — Refined Tenor-Baritone)</option>
+              <option value="david">David (M, 40 — Documentary Narrator)</option>
+              <option value="victor">Victor (M, 40 — Gravelly Detective)</option>
+              <option value="arthur">Arthur (M, 60 — Grandfatherly Professor)</option>
+              <option value="walter">Walter (M, 60 — Weathered Gravelly Sage)</option>
+            </optgroup>
+          </select>
+        </div>
+
+        <div class="graft-box">
+          <div class="card-header">
+            <span class="card-title" style="font-size:0.75rem;">Voice Algebra Graft</span>
+            <span class="hint" id="graftStatus">Tract × Glottis × Habits</span>
+          </div>
+          <div class="graft-grid">
+            <div class="select-field">
+              <label for="selGraftTract">Tract</label>
+              <select class="studio-select" id="selGraftTract"></select>
+            </div>
+            <div class="select-field">
+              <label for="selGraftGlottis">Glottis</label>
+              <select class="studio-select" id="selGraftGlottis"></select>
+            </div>
+            <div class="select-field">
+              <label for="selGraftHabits">Habits</label>
+              <select class="studio-select" id="selGraftHabits"></select>
+            </div>
+          </div>
+          <button class="btn-graft" id="applyGraftBtn" type="button">Apply Voice Algebra Graft</button>
         </div>
 
         <div class="card-header" style="margin-top:2px;">
@@ -1231,6 +1344,281 @@
           age: 29,
           gravel: 0.0,
           syrinxRatio: 1.498
+        },
+        morph: {
+          name: "Male / Female Morph",
+          baseF0: 164,
+          tractLength: 16.15,
+          pharynxRatio: 0.46,
+          breathiness: 0.11,
+          wallDamping: 0.013,
+          stiffnessHz: 11.75,
+          twang: 0.19,
+          age: 31,
+          gravel: 0.02,
+          syrinxRatio: 0.0
+        },
+        // --- Women (Ages 18–60) ---
+        chloe: {
+          name: "Chloe (F, 18)",
+          baseF0: 238,
+          tractLength: 14.1,
+          pharynxRatio: 0.40,
+          breathiness: 0.07,
+          wallDamping: 0.010,
+          stiffnessHz: 13.4,
+          twang: 0.25,
+          age: 18,
+          gravel: 0.01,
+          syrinxRatio: 0.0
+        },
+        maya: {
+          name: "Maya (F, 18)",
+          baseF0: 198,
+          tractLength: 14.6,
+          pharynxRatio: 0.42,
+          breathiness: 0.09,
+          wallDamping: 0.012,
+          stiffnessHz: 11.6,
+          twang: 0.17,
+          age: 18,
+          gravel: 0.01,
+          syrinxRatio: 0.0
+        },
+        zoe: {
+          name: "Zoe (F, 21)",
+          baseF0: 222,
+          tractLength: 14.4,
+          pharynxRatio: 0.41,
+          breathiness: 0.06,
+          wallDamping: 0.010,
+          stiffnessHz: 13.8,
+          twang: 0.28,
+          age: 21,
+          gravel: 0.01,
+          syrinxRatio: 0.0
+        },
+        aria: {
+          name: "Aria (F, 21)",
+          baseF0: 212,
+          tractLength: 14.7,
+          pharynxRatio: 0.43,
+          breathiness: 0.11,
+          wallDamping: 0.012,
+          stiffnessHz: 11.8,
+          twang: 0.16,
+          age: 21,
+          gravel: 0.01,
+          syrinxRatio: 0.0
+        },
+        elena: {
+          name: "Elena (F, 30)",
+          baseF0: 204,
+          tractLength: 14.9,
+          pharynxRatio: 0.43,
+          breathiness: 0.06,
+          wallDamping: 0.011,
+          stiffnessHz: 13.6,
+          twang: 0.30,
+          age: 30,
+          gravel: 0.01,
+          syrinxRatio: 0.0
+        },
+        nadia: {
+          name: "Nadia (F, 30)",
+          baseF0: 176,
+          tractLength: 15.4,
+          pharynxRatio: 0.45,
+          breathiness: 0.08,
+          wallDamping: 0.012,
+          stiffnessHz: 12.0,
+          twang: 0.22,
+          age: 30,
+          gravel: 0.08,
+          syrinxRatio: 0.0
+        },
+        claire: {
+          name: "Claire (F, 40)",
+          baseF0: 192,
+          tractLength: 15.1,
+          pharynxRatio: 0.44,
+          breathiness: 0.05,
+          wallDamping: 0.011,
+          stiffnessHz: 14.0,
+          twang: 0.27,
+          age: 40,
+          gravel: 0.02,
+          syrinxRatio: 0.0
+        },
+        simone: {
+          name: "Simone (F, 40)",
+          baseF0: 184,
+          tractLength: 15.3,
+          pharynxRatio: 0.45,
+          breathiness: 0.07,
+          wallDamping: 0.011,
+          stiffnessHz: 13.2,
+          twang: 0.26,
+          age: 40,
+          gravel: 0.02,
+          syrinxRatio: 0.0
+        },
+        eleanor: {
+          name: "Eleanor (F, 60)",
+          baseF0: 172,
+          tractLength: 15.5,
+          pharynxRatio: 0.46,
+          breathiness: 0.09,
+          wallDamping: 0.012,
+          stiffnessHz: 11.4,
+          twang: 0.21,
+          age: 60,
+          gravel: 0.05,
+          syrinxRatio: 0.0
+        },
+        marta: {
+          name: "Marta (F, 60)",
+          baseF0: 162,
+          tractLength: 15.7,
+          pharynxRatio: 0.47,
+          breathiness: 0.08,
+          wallDamping: 0.013,
+          stiffnessHz: 10.9,
+          twang: 0.23,
+          age: 60,
+          gravel: 0.13,
+          syrinxRatio: 0.0
+        },
+        // --- Men (Ages 18–60) ---
+        liam: {
+          name: "Liam (M, 18)",
+          baseF0: 142,
+          tractLength: 16.4,
+          pharynxRatio: 0.47,
+          breathiness: 0.06,
+          wallDamping: 0.010,
+          stiffnessHz: 12.8,
+          twang: 0.26,
+          age: 18,
+          gravel: 0.01,
+          syrinxRatio: 0.0
+        },
+        noah: {
+          name: "Noah (M, 18)",
+          baseF0: 126,
+          tractLength: 16.9,
+          pharynxRatio: 0.49,
+          breathiness: 0.07,
+          wallDamping: 0.011,
+          stiffnessHz: 11.2,
+          twang: 0.19,
+          age: 18,
+          gravel: 0.02,
+          syrinxRatio: 0.0
+        },
+        ethan: {
+          name: "Ethan (M, 21)",
+          baseF0: 132,
+          tractLength: 16.8,
+          pharynxRatio: 0.48,
+          breathiness: 0.05,
+          wallDamping: 0.010,
+          stiffnessHz: 13.5,
+          twang: 0.30,
+          age: 21,
+          gravel: 0.01,
+          syrinxRatio: 0.0
+        },
+        devon: {
+          name: "Devon (M, 21)",
+          baseF0: 112,
+          tractLength: 17.4,
+          pharynxRatio: 0.51,
+          breathiness: 0.08,
+          wallDamping: 0.012,
+          stiffnessHz: 11.5,
+          twang: 0.18,
+          age: 21,
+          gravel: 0.02,
+          syrinxRatio: 0.0
+        },
+        marcus: {
+          name: "Marcus (M, 30)",
+          baseF0: 114,
+          tractLength: 17.6,
+          pharynxRatio: 0.51,
+          breathiness: 0.05,
+          wallDamping: 0.011,
+          stiffnessHz: 13.0,
+          twang: 0.28,
+          age: 30,
+          gravel: 0.03,
+          syrinxRatio: 0.0
+        },
+        julian: {
+          name: "Julian (M, 30)",
+          baseF0: 128,
+          tractLength: 17.1,
+          pharynxRatio: 0.49,
+          breathiness: 0.05,
+          wallDamping: 0.010,
+          stiffnessHz: 13.9,
+          twang: 0.25,
+          age: 30,
+          gravel: 0.01,
+          syrinxRatio: 0.0
+        },
+        david: {
+          name: "David (M, 40)",
+          baseF0: 104,
+          tractLength: 18.0,
+          pharynxRatio: 0.52,
+          breathiness: 0.05,
+          wallDamping: 0.011,
+          stiffnessHz: 13.2,
+          twang: 0.26,
+          age: 40,
+          gravel: 0.04,
+          syrinxRatio: 0.0
+        },
+        victor: {
+          name: "Victor (M, 40)",
+          baseF0: 96,
+          tractLength: 18.3,
+          pharynxRatio: 0.53,
+          breathiness: 0.06,
+          wallDamping: 0.012,
+          stiffnessHz: 12.2,
+          twang: 0.29,
+          age: 40,
+          gravel: 0.16,
+          syrinxRatio: 0.0
+        },
+        arthur: {
+          name: "Arthur (M, 60)",
+          baseF0: 110,
+          tractLength: 18.2,
+          pharynxRatio: 0.53,
+          breathiness: 0.09,
+          wallDamping: 0.013,
+          stiffnessHz: 11.0,
+          twang: 0.20,
+          age: 60,
+          gravel: 0.06,
+          syrinxRatio: 0.0
+        },
+        walter: {
+          name: "Walter (M, 60)",
+          baseF0: 88,
+          tractLength: 18.8,
+          pharynxRatio: 0.55,
+          breathiness: 0.07,
+          wallDamping: 0.013,
+          stiffnessHz: 10.4,
+          twang: 0.25,
+          age: 60,
+          gravel: 0.20,
+          syrinxRatio: 0.0
         }
       };
 
@@ -1291,7 +1679,8 @@
         twang: 0.20,
         headAngle: 0.0,
         micDist: 0.30,
-        age: 30,
+        age: 32,
+        baseAge: 32,
         gravel: 0.02,
         syrinxRatio: 0.0,
         gasKey: "air",
@@ -1308,7 +1697,8 @@
         azimuth: 0.0,
         elevation: 0.0,
         binauralEnabled: false,
-        activePhoneme: "ah"
+        activePhoneme: "ah",
+        presetKey: "male"
       };
 
       const springs = {
@@ -1547,7 +1937,7 @@
         shelf.cachedSr = sr;
       }
 
-      function computeAgeOffsets(ageYears) {
+      function computeRawAgeOffsets(ageYears) {
         const age = Math.max(5.0, Math.min(95.0, ageYears));
         if (age < 22.0) {
           const youth = (22.0 - age) / 17.0;
@@ -1569,6 +1959,18 @@
           };
         }
         return { tractScale: 1.0, f0Scale: 1.0, breathAdd: 0.0, gravelAdd: 0.0, tremor: 0.0 };
+      }
+
+      function computeAgeOffsets(ageYears, baseAgeYears = 30.0) {
+        const cur = computeRawAgeOffsets(ageYears);
+        const base = computeRawAgeOffsets(baseAgeYears);
+        return {
+          tractScale: cur.tractScale / base.tractScale,
+          f0Scale: cur.f0Scale / base.f0Scale,
+          breathAdd: Math.max(0.0, cur.breathAdd - base.breathAdd),
+          gravelAdd: Math.max(0.0, cur.gravelAdd - base.gravelAdd),
+          tremor: Math.max(0.0, cur.tremor - base.tremor)
+        };
       }
 
       function nextWhite() {
@@ -1942,7 +2344,7 @@
         // Apply physiological aging + ARKit facial rig + accent larynx length + Lombard far-field reflex
         const accentObj = ACCENTS[targets.accentKey] || ACCENTS.neutral;
         const wallMat = WALL_MATERIALS[targets.materialKey] || WALL_MATERIALS.mucosa;
-        const ageOff = computeAgeOffsets(curAge);
+        const ageOff = computeAgeOffsets(curAge, targets.baseAge);
         const rigLenFactor = Math.max(0.86, Math.min(1.16, 1.0 - 0.055 * curSmile + 0.042 * curLipPucker - 0.035 * accentObj.larynxBias));
         const effTractLenCm = Math.max(9.5, Math.min(34.0, curLen * ageOff.tractScale * rigLenFactor));
         waveguide.effectiveTractLenCm = effTractLenCm;
@@ -2651,11 +3053,29 @@
       const micPitchReadout = document.getElementById("micPitchReadout");
       const micMeterFill = document.getElementById("micMeterFill");
 
+      const selVoicePreset = document.getElementById("selVoicePreset");
+      const selGraftTract = document.getElementById("selGraftTract");
+      const selGraftGlottis = document.getElementById("selGraftGlottis");
+      const selGraftHabits = document.getElementById("selGraftHabits");
+      const applyGraftBtn = document.getElementById("applyGraftBtn");
+      const graftStatus = document.getElementById("graftStatus");
       const selMaterial = document.getElementById("selMaterial");
       const selAccent = document.getElementById("selAccent");
       const chkBinaural = document.getElementById("chkBinaural");
       const binauralToggleRow = document.getElementById("binauralToggleRow");
       const binauralBadge = document.getElementById("binauralBadge");
+
+      // Mirror the categorized Core / Women / Men <optgroup> catalog into Voice Algebra graft selectors
+      for (const [sel, defVal] of [
+        [selGraftTract, "female"],
+        [selGraftGlottis, "veteran"],
+        [selGraftHabits, "narrator"]
+      ]) {
+        sel.innerHTML = selVoicePreset.innerHTML;
+        sel.value = defVal;
+      }
+
+      let wasmProfileCustom = false;
 
       function updateBinauralBadge() {
         const engineTag = wasmEngine ? "WASM" : "JS DSP";
@@ -2683,15 +3103,20 @@
       function syncWasmState() {
         if (!wasmEngine) return;
         try {
-          if (typeof wasmEngine.set_profile_params === "function") {
-            wasmEngine.set_profile_params(
-              targets.tractLength,
-              targets.f0,
-              1.0,
-              targets.breathiness,
-              targets.stiffnessHz,
-              1.0
-            );
+          if (wasmProfileCustom) {
+            if (typeof wasmEngine.set_profile_params === "function") {
+              wasmEngine.set_profile_params(
+                targets.tractLength,
+                targets.f0,
+                1.0,
+                targets.breathiness,
+                targets.stiffnessHz,
+                1.0
+              );
+            }
+            if (typeof wasmEngine.set_age === "function") {
+              wasmEngine.set_age(targets.age);
+            }
           }
           if (typeof wasmEngine.set_gas_medium === "function") {
             wasmEngine.set_gas_medium(targets.gasKey);
@@ -2738,9 +3163,6 @@
               0.0
             );
           }
-          if (typeof wasmEngine.set_age === "function") {
-            wasmEngine.set_age(targets.age);
-          }
           if (typeof wasmEngine.set_target_phoneme === "function") {
             wasmEngine.set_target_phoneme(targets.activePhoneme || "ah", targets.f0, false);
           }
@@ -2751,6 +3173,9 @@
         attachWasmEngine(engine) {
           wasmEngine = engine || null;
           window.glottisWasmEngine = wasmEngine;
+          if (wasmEngine && !wasmProfileCustom && targets.presetKey && typeof wasmEngine.set_preset === "function") {
+            try { wasmEngine.set_preset(targets.presetKey); } catch (_) {}
+          }
           syncWasmState();
           updateBinauralBadge();
           updateWebAudioBinauralNodes(targets.azimuth, targets.elevation);
@@ -3064,6 +3489,9 @@
             targets.syrinxRatio = 0.0;
             targets.twang = 0.20;
             targets.age = 30;
+            targets.baseAge = 30;
+            targets.presetKey = null;
+            wasmProfileCustom = true;
             syncSlidersFromTargets();
             document.querySelectorAll(".preset-btn").forEach((b) => b.classList.remove("active"));
 
@@ -3462,6 +3890,9 @@
           const v = parseFloat(ctrl.el.value);
           targets[key] = v;
           ctrl.val.textContent = ctrl.fmt(v);
+          if (key === "f0" || key === "tractLength" || key === "breathiness" || key === "wallDamping" || key === "age") {
+            wasmProfileCustom = true;
+          }
           if (key === "tonguePos" || key === "tongueDiam" || key === "lipOpen" || key === "velum") {
             clearActiveVowel();
           }
@@ -3529,11 +3960,9 @@
         btn.classList.add("active");
       });
 
-      // Speaker presets
-      document.getElementById("presetRow").addEventListener("click", (e) => {
-        const btn = e.target.closest(".preset-btn");
-        if (!btn) return;
-        const p = PRESETS[btn.dataset.preset];
+      // Speaker presets (6 core quick-buttons + full 27-voice categorized dropdown)
+      function applyVoicePreset(presetKey) {
+        const p = PRESETS[presetKey];
         if (!p) return;
         targets.f0 = p.baseF0;
         targets.tractLength = p.tractLength;
@@ -3543,15 +3972,64 @@
         targets.stiffnessHz = p.stiffnessHz;
         targets.twang = p.twang;
         targets.age = p.age;
+        targets.baseAge = p.age;
         targets.gravel = p.gravel;
         targets.syrinxRatio = p.syrinxRatio;
+        targets.presetKey = presetKey;
+        wasmProfileCustom = false;
         if (wasmEngine && typeof wasmEngine.set_preset === "function") {
-          try { wasmEngine.set_preset(btn.dataset.preset); } catch (_) {}
+          try { wasmEngine.set_preset(presetKey); } catch (_) {}
         }
+        selVoicePreset.value = presetKey;
+        graftStatus.textContent = "Tract × Glottis × Habits";
+        syncSlidersFromTargets();
+        cloneBadge.className = "clone-badge";
+        document.querySelectorAll(".preset-btn").forEach((b) => {
+          b.classList.toggle("active", b.dataset.preset === presetKey);
+        });
+      }
+
+      document.getElementById("presetRow").addEventListener("click", (e) => {
+        const btn = e.target.closest(".preset-btn");
+        if (!btn) return;
+        applyVoicePreset(btn.dataset.preset);
+      });
+
+      selVoicePreset.addEventListener("change", () => {
+        applyVoicePreset(selVoicePreset.value);
+      });
+
+      // Voice Algebra Graft (combines tract geometry, glottal source, and motor habits)
+      applyGraftBtn.addEventListener("click", () => {
+        const tractKey = selGraftTract.value;
+        const glottisKey = selGraftGlottis.value;
+        const habitsKey = selGraftHabits.value;
+        const pTract = PRESETS[tractKey];
+        const pGlottis = PRESETS[glottisKey];
+        const pHabits = PRESETS[habitsKey];
+        if (!pTract || !pGlottis || !pHabits) return;
+
+        targets.tractLength = pTract.tractLength;
+        targets.pharynxRatio = pTract.pharynxRatio;
+        targets.wallDamping = pTract.wallDamping;
+        targets.twang = pTract.twang;
+        targets.f0 = pGlottis.baseF0;
+        targets.breathiness = pGlottis.breathiness;
+        targets.gravel = pGlottis.gravel;
+        targets.age = pGlottis.age;
+        targets.baseAge = pGlottis.age;
+        targets.syrinxRatio = pGlottis.syrinxRatio;
+        targets.stiffnessHz = pHabits.stiffnessHz;
+        targets.presetKey = null;
+        wasmProfileCustom = false;
+
+        if (wasmEngine && typeof wasmEngine.graft_presets === "function") {
+          try { wasmEngine.graft_presets(tractKey, glottisKey, habitsKey); } catch (_) {}
+        }
+        graftStatus.textContent = `${tractKey} + ${glottisKey} + ${habitsKey}`;
         syncSlidersFromTargets();
         cloneBadge.className = "clone-badge";
         document.querySelectorAll(".preset-btn").forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active");
       });
 
       // Atmosphere / Gas Medium selector
@@ -3576,7 +4054,7 @@
         targets.twang = 0.20;
         targets.headAngle = 0.0;
         targets.micDist = 0.30;
-        targets.age = 30;
+        targets.age = targets.baseAge;
         syncSlidersFromTargets();
       });
 
@@ -3737,7 +4215,7 @@
           springs.elevation.step(targets.elevation, 14.0, dt);
 
           const accentObj = ACCENTS[targets.accentKey] || ACCENTS.neutral;
-          const ageOff = computeAgeOffsets(springs.age.pos);
+          const ageOff = computeAgeOffsets(springs.age.pos, targets.baseAge);
           const rigLenFactor = Math.max(0.86, Math.min(1.16, 1.0 - 0.055 * springs.smile.pos + 0.042 * springs.lipPucker.pos - 0.035 * accentObj.larynxBias));
           const effTractLenCm = Math.max(9.5, Math.min(34.0, springs.tractLength.pos * ageOff.tractScale * rigLenFactor));
           waveguide.effectiveTractLenCm = effTractLenCm;

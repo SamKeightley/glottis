@@ -1,5 +1,7 @@
 //! Exact 3rd-order Quantitative Target Approximation (QTA) pitch and articulatory dynamics
-//! following Prom-on, Xu & Thipakorn (JASA 2009) and Xu, Birkholz & Xu (2022).
+//! following Prom-on, Xu & Thipakorn (JASA 2009) and Xu, Birkholz & Xu (2022), layered with
+//! Fujisaki (1984/2004) analytical phrase commands and Whalen & Levitt (1995) intrinsic vowel
+//! pitch (`IF0`).
 //!
 //! Each syllable interval `[t_0, t_1]` approaches a linear communicative pitch target
 //! `y(τ) = m τ + b_0` (in semitones relative to speaker baseline `F0`) via the exact
@@ -8,7 +10,9 @@
 //! `(d/dτ + λ)³ [x(τ) - (m τ + b_0)] = 0`
 //!
 //! carrying exact `(x, dx/dt, d²x/dt²)` across every syllable boundary so the resulting
-//! `F0` contour is strictly `C²`-continuous with zero pitch kinks or discontinuities.
+//! `F0` contour is strictly `C²`-continuous across interior boundaries, while each clause or
+//! `IntermediatePhrase` launches a smooth zero-discontinuity Fujisaki phrase command
+//! `G_p(τ) = α² τ exp(-α τ)` (`G_p(0) = 0`, `G_p'(0⁺) > 0`).
 
 use crate::profile::SpeakingHabits;
 use crate::prosody::{
@@ -26,6 +30,75 @@ const DEFAULT_LAMBDA_HZ: f64 = 20.0;
 const MIN_F0_HZ: f32 = 24.0;
 /// Maximum clamped fundamental frequency in Hz returned by [`QtaContour::f0_hz_at`].
 const MAX_F0_HZ: f32 = 1_100.0;
+/// Default Fujisaki (1984/2004) phrase-control damping rate `α` in s⁻¹
+/// (phrase arch peaks at `τ = 1 / α ≈ 0.385 s` after clause onset).
+pub const DEFAULT_FUJISAKI_ALPHA_HZ: f32 = 2.6;
+
+/// Analytical Fujisaki (1984/2004) phrase command contributing a smooth critically damped
+/// 2nd-order log-`F0` phrase arch `Δst(τ) = A_p · α² · τ · exp(-α · τ)` for `τ = t - start_s >= 0`.
+///
+/// Because `G_p(0) = 0` and `G_p'(0⁺) = α² > 0`, layering phrase commands onto [`QtaContour`]
+/// introduces zero pitch discontinuity while producing an authentic human phrase-onset swell
+/// peaking near `1 / α` followed by natural breath-group declination.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FujisakiPhraseCommand {
+    /// Phrase-command onset time `T_0` in seconds (start of a clause or `IntermediatePhrase`).
+    pub start_s: f32,
+    /// Phrase-command magnitude `A_p` in semitone-seconds (`peak_st = A_p · α / e`).
+    pub magnitude: f32,
+    /// Natural angular damping rate `α` in s⁻¹ (typically `2.0..=3.5`, default `2.6`).
+    pub alpha_hz: f32,
+}
+
+impl FujisakiPhraseCommand {
+    /// Constructs a [`FujisakiPhraseCommand`] parameterized directly by its peak semitone
+    /// excursion `peak_st` at `τ = 1 / alpha_hz` (`A_p = peak_st · e / α`).
+    #[must_use]
+    pub fn from_peak_st(start_s: f32, peak_st: f32, alpha_hz: f32) -> Self {
+        let alpha = if alpha_hz.is_finite() {
+            alpha_hz.clamp(0.8, 8.0)
+        } else {
+            DEFAULT_FUJISAKI_ALPHA_HZ
+        };
+        let peak = if peak_st.is_finite() {
+            peak_st.clamp(-12.0, 12.0)
+        } else {
+            0.0
+        };
+        Self {
+            start_s: if start_s.is_finite() { start_s } else { 0.0 },
+            magnitude: peak * std::f32::consts::E / alpha,
+            alpha_hz: alpha,
+        }
+    }
+
+    /// Evaluates the Fujisaki phrase response `A_p · α² · τ · exp(-α · τ)` in semitones at
+    /// `time_s` (`0.0` for `time_s <= start_s`).
+    #[must_use]
+    pub fn eval_st(self, time_s: f32) -> f32 {
+        let t = sanitize_f64(time_s, 0.0);
+        self.eval_f64(t).0 as f32
+    }
+
+    /// Evaluates exact `(x, dx, ddx)` in `(st, st/s, st/s²)` at high precision.
+    #[inline]
+    fn eval_f64(self, time_s: f64) -> (f64, f64, f64) {
+        let start = sanitize_f64(self.start_s, 0.0);
+        let tau = time_s - start;
+        if tau <= 0.0 {
+            return (0.0, 0.0, 0.0);
+        }
+        let alpha =
+            sanitize_f64(self.alpha_hz, f64::from(DEFAULT_FUJISAKI_ALPHA_HZ)).clamp(0.8, 8.0);
+        let mag = sanitize_f64(self.magnitude, 0.0).clamp(-36.0, 36.0);
+        let a2 = alpha * alpha;
+        let decay = (-alpha * tau).exp();
+        let pos = mag * a2 * tau * decay;
+        let vel = mag * a2 * (1.0 - alpha * tau) * decay;
+        let acc = mag * a2 * alpha * (alpha * tau - 2.0) * decay;
+        (pos, vel, acc)
+    }
+}
 
 /// Communicative linear pitch target for a single syllable interval in the 3rd-order QTA model.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -153,11 +226,13 @@ fn sanitize_f64(value: f32, fallback: f64) -> f64 {
 }
 
 /// Precomputed exact `C²`-continuous 3rd-order QTA pitch contour over a sequence of
-/// syllable [`PitchTarget`] intervals.
+/// syllable [`PitchTarget`] intervals, optionally layered with analytical
+/// [`FujisakiPhraseCommand`] phrase arches.
 #[derive(Debug, Clone)]
 pub struct QtaContour {
     targets: Vec<PitchTarget>,
     segments: Vec<QtaSegment>,
+    phrase_commands: Vec<FujisakiPhraseCommand>,
     initial_st: f64,
 }
 
@@ -167,6 +242,18 @@ impl QtaContour {
     /// continuous across all syllable boundaries.
     #[must_use]
     pub fn from_targets(targets: Vec<PitchTarget>, initial_st: f32) -> Self {
+        Self::from_targets_with_phrase_commands(targets, initial_st, Vec::new())
+    }
+
+    /// Builds a [`QtaContour`] from syllable [`PitchTarget`] intervals layered with analytical
+    /// Fujisaki (1984/2004) [`FujisakiPhraseCommand`] arches triggered at clause and
+    /// `IntermediatePhrase` onsets.
+    #[must_use]
+    pub fn from_targets_with_phrase_commands(
+        targets: Vec<PitchTarget>,
+        initial_st: f32,
+        phrase_commands: Vec<FujisakiPhraseCommand>,
+    ) -> Self {
         let init = sanitize_f64(initial_st, 0.0).clamp(-48.0, 48.0);
         let mut segments = Vec::with_capacity(targets.len());
         let mut clean_targets = Vec::with_capacity(targets.len());
@@ -185,9 +272,25 @@ impl QtaContour {
             clean_targets.push(target);
         }
 
+        let clean_phrases = phrase_commands
+            .into_iter()
+            .filter(|c| {
+                c.start_s.is_finite()
+                    && c.magnitude.is_finite()
+                    && c.alpha_hz.is_finite()
+                    && c.magnitude.abs() > 1e-6
+            })
+            .map(|c| FujisakiPhraseCommand {
+                start_s: c.start_s,
+                magnitude: c.magnitude.clamp(-36.0, 36.0),
+                alpha_hz: c.alpha_hz.clamp(0.8, 8.0),
+            })
+            .collect();
+
         Self {
             targets: clean_targets,
             segments,
+            phrase_commands: clean_phrases,
             initial_st: init,
         }
     }
@@ -196,6 +299,21 @@ impl QtaContour {
     #[must_use]
     pub fn targets(&self) -> &[PitchTarget] {
         &self.targets
+    }
+
+    /// Returns the active Fujisaki (1984/2004) [`FujisakiPhraseCommand`] entries layered onto
+    /// this contour.
+    #[must_use]
+    pub fn phrase_commands(&self) -> &[FujisakiPhraseCommand] {
+        &self.phrase_commands
+    }
+
+    /// Evaluates only the layered Fujisaki (1984/2004) phrase-command contribution in semitones
+    /// at `time_s`.
+    #[must_use]
+    pub fn phrase_semitones_at(&self, time_s: f32) -> f32 {
+        let t = sanitize_f64(time_s, 0.0);
+        self.eval_phrase_f64(t).0 as f32
     }
 
     /// Returns the number of active syllable segments in this contour.
@@ -247,28 +365,47 @@ impl QtaContour {
         (dx as f32, ddx as f32)
     }
 
+    #[inline]
+    fn eval_phrase_f64(&self, time_s: f64) -> (f64, f64, f64) {
+        let mut pos = 0.0_f64;
+        let mut vel = 0.0_f64;
+        let mut acc = 0.0_f64;
+        for &cmd in &self.phrase_commands {
+            let (p, v, a) = cmd.eval_f64(time_s);
+            pos += p;
+            vel += v;
+            acc += a;
+        }
+        (pos, vel, acc)
+    }
+
     /// Internal `O(log N)` high-precision evaluation of `(x, dx, ddx)` at `time_s`.
     fn eval_f64(&self, time_s: f32) -> (f64, f64, f64) {
         let Some(first) = self.segments.first() else {
-            return (self.initial_st, 0.0, 0.0);
+            let t = sanitize_f64(time_s, 0.0);
+            let (p_pos, p_vel, p_acc) = self.eval_phrase_f64(t);
+            return (self.initial_st + p_pos, p_vel, p_acc);
         };
         let t = sanitize_f64(time_s, first.start_s);
-        if t <= first.start_s {
-            return (self.initial_st, 0.0, 0.0);
-        }
-        let last = self.segments[self.segments.len() - 1];
-        if t >= last.end_s {
-            let (x_end, _, _) = last.eval_local(last.dur_s);
-            return (x_end, 0.0, 0.0);
-        }
-
-        let idx = self
-            .segments
-            .partition_point(|seg| seg.end_s <= t)
-            .min(self.segments.len() - 1);
-        let seg = &self.segments[idx];
-        let tau = (t - seg.start_s).clamp(0.0, seg.dur_s);
-        seg.eval_local(tau)
+        let (q_pos, q_vel, q_acc) = if t <= first.start_s {
+            (self.initial_st, 0.0, 0.0)
+        } else {
+            let last = self.segments[self.segments.len() - 1];
+            if t >= last.end_s {
+                let (x_end, _, _) = last.eval_local(last.dur_s);
+                (x_end, 0.0, 0.0)
+            } else {
+                let idx = self
+                    .segments
+                    .partition_point(|seg| seg.end_s <= t)
+                    .min(self.segments.len() - 1);
+                let seg = &self.segments[idx];
+                let tau = (t - seg.start_s).clamp(0.0, seg.dur_s);
+                seg.eval_local(tau)
+            }
+        };
+        let (p_pos, p_vel, p_acc) = self.eval_phrase_f64(t);
+        (q_pos + p_pos, q_vel + p_vel, q_acc + p_acc)
     }
 }
 
@@ -366,11 +503,12 @@ struct SyllableSpan {
     voiced_obstruent_onset: bool,
 }
 
-/// Whalen & Levitt (1995) intrinsic vowel `F0` perturbation in semitones relative to neutral.
+/// Whalen & Levitt (1995) intrinsic vowel `F0` perturbation (`IF0`) in semitones relative to
+/// neutral, arising from physical tongue-hyoid pull on the thyroid cartilage.
 const fn intrinsic_vowel_f0_st(phoneme: Phoneme) -> f32 {
     match phoneme {
         Phoneme::Ee | Phoneme::Oo => 0.80,
-        Phoneme::Ih | Phoneme::Uu => 0.40,
+        Phoneme::Ih | Phoneme::Uu => 0.55,
         Phoneme::Ah | Phoneme::Ae | Phoneme::Aw => -0.35,
         _ => 0.0,
     }
@@ -715,6 +853,22 @@ fn push_syllable_target_with_onset_dip(
     }
 }
 
+/// Computes `(range_scale, if0_scale)` from speaker habits, returning `(0.0, 0.0)` when
+/// `f0_range_semitones` is zero/disabled so flat-pitch delivery stays strictly neutral.
+#[inline]
+fn clause_prosody_scales(habits: &SpeakingHabits) -> (f32, f32) {
+    if !habits.f0_range_semitones.is_finite() || habits.f0_range_semitones <= 1e-4 {
+        return (0.0, 0.0);
+    }
+    let range_scale = (habits.f0_range_semitones / 7.0).clamp(0.45, 2.2);
+    let if0_scale = if habits.prosodic_dynamics.is_finite() {
+        habits.prosodic_dynamics.clamp(0.5, 1.5)
+    } else {
+        1.0
+    };
+    (range_scale, if0_scale)
+}
+
 /// Computes linguistically grounded Xu (2009) & `ToBI` [`PitchTarget`] entries for one clause's
 /// syllables, including downstep terracing (`H* -> !H*`), contrastive `L+H*` `[focus]` rises,
 /// post-focus compression (PFC), and clean pitch resets across `IntermediatePhrase` boundaries.
@@ -730,7 +884,7 @@ fn assign_clause_targets(
     }
 
     let base_f0 = habits.base_f0_hz.clamp(MIN_F0_HZ, MAX_F0_HZ);
-    let range_scale = (habits.f0_range_semitones / 7.0).clamp(0.45, 2.2);
+    let (range_scale, if0_scale) = clause_prosody_scales(habits);
     let focus_idx = find_focus_syllable(syllables, clause_kind);
     let clause_focus_boost = focus_idx.map_or(0.0, |f| syllables[f].focus_boost);
     let mut accent_index = 0usize;
@@ -780,6 +934,7 @@ fn assign_clause_targets(
         };
         let (mut slope, mut raw_intercept, mut lambda) =
             spoken_syllable_target(clause_kind, role, range_scale);
+        let if0_st = syl.intrinsic_f0_st * if0_scale;
 
         // Narrow contrastive `[focus]` (`L+H*` steep rise + strong prominence).
         let contrastive_active = syl.focus_boost > 0.05 && (is_focus || syl.stress >= 0.55);
@@ -789,7 +944,7 @@ fn assign_clause_targets(
                 let peak_end = syl.start_s + dur * 0.58;
                 let peak_intercept = (raw_intercept.max(0.0)
                     + 3.2 * syl.focus_boost * range_scale
-                    + syl.intrinsic_f0_st
+                    + if0_st
                     + syl.f0_shift_st)
                     .clamp(-36.0, 36.0);
                 out.push(PitchTarget {
@@ -799,8 +954,7 @@ fn assign_clause_targets(
                     intercept_st: peak_intercept,
                     lambda_hz: 36.0,
                 });
-                let tail_intercept =
-                    (raw_intercept + syl.intrinsic_f0_st + syl.f0_shift_st).clamp(-36.0, 36.0);
+                let tail_intercept = (raw_intercept + if0_st + syl.f0_shift_st).clamp(-36.0, 36.0);
                 out.push(PitchTarget {
                     start_s: peak_end,
                     end_s: syl.end_s,
@@ -817,7 +971,7 @@ fn assign_clause_targets(
             lambda = lambda.max(36.0);
         }
 
-        let intercept = (raw_intercept + syl.intrinsic_f0_st + syl.f0_shift_st).clamp(-36.0, 36.0);
+        let intercept = (raw_intercept + if0_st + syl.f0_shift_st).clamp(-36.0, 36.0);
         push_syllable_target_with_onset_dip(syl, slope, intercept, lambda, out);
     }
 }
@@ -862,8 +1016,45 @@ fn target_midpoint_st(target: &PitchTarget) -> f32 {
     (target.intercept_st - target.slope_st_per_s * dur * 0.5).clamp(-12.0, 12.0)
 }
 
-/// Builds a complete `C²`-continuous 3rd-order [`QtaContour`] directly from an already
-/// scheduled phoneme timeline (from [`schedule_utterance`]).
+/// Appends a fresh Fujisaki (1984/2004) phrase command at the onset of a spoken clause or
+/// `IntermediatePhrase`, leaving sung or flat-range (`f0_range_semitones <= 0`) clauses neutral.
+fn push_clause_phrase_command(
+    syllables: &[SyllableSpan],
+    clause_kind: ClauseKind,
+    fujisaki_scale: f32,
+    phrase_commands: &mut Vec<FujisakiPhraseCommand>,
+) {
+    if fujisaki_scale <= 1e-4
+        || syllables.is_empty()
+        || syllables.iter().any(|s| s.sing_f0_hz.is_some())
+    {
+        return;
+    }
+
+    let base_peak_st = match clause_kind {
+        ClauseKind::Statement => 1.60,
+        ClauseKind::Exclamation => 2.10,
+        ClauseKind::WhQuestion => 1.85,
+        ClauseKind::Continuation => 1.45,
+        ClauseKind::IntermediatePhrase => 1.35,
+        ClauseKind::YesNoQuestion => 1.20,
+    };
+    let desired_peak = (base_peak_st * fujisaki_scale).clamp(0.4, 3.2);
+    let onset_s = syllables[0].start_s;
+    let peak_t = onset_s + 1.0 / DEFAULT_FUJISAKI_ALPHA_HZ;
+    let existing_at_peak: f32 = phrase_commands.iter().map(|c| c.eval_st(peak_t)).sum();
+    let eff_peak =
+        (desired_peak - 0.75 * existing_at_peak).clamp(0.60 * desired_peak, desired_peak);
+    phrase_commands.push(FujisakiPhraseCommand::from_peak_st(
+        onset_s,
+        eff_peak,
+        DEFAULT_FUJISAKI_ALPHA_HZ,
+    ));
+}
+
+/// Builds a complete `C²`-continuous 3rd-order [`QtaContour`] layered with analytical Fujisaki
+/// (1984/2004) phrase commands directly from an already scheduled phoneme timeline (from
+/// [`schedule_utterance`]).
 #[must_use]
 pub fn build_qta_targets_from_scheduled(
     scheduled: &[ScheduledPhoneme],
@@ -873,8 +1064,23 @@ pub fn build_qta_targets_from_scheduled(
         return QtaContour::from_targets(Vec::new(), 0.0);
     }
 
+    let f0_range_active =
+        habits.f0_range_semitones.is_finite() && habits.f0_range_semitones > 1e-4;
+    let fujisaki_scale = if f0_range_active {
+        let range_w = (habits.f0_range_semitones / 7.0).clamp(0.45, 1.8);
+        let dyn_w = if habits.prosodic_dynamics.is_finite() {
+            habits.prosodic_dynamics.clamp(0.5, 1.5)
+        } else {
+            1.0
+        };
+        range_w * dyn_w
+    } else {
+        0.0
+    };
+
     // Partition `scheduled` into alternating speech-clause runs and pause/breath/non-speech spans.
     let mut raw_targets: Vec<PitchTarget> = Vec::with_capacity(scheduled.len());
+    let mut phrase_commands: Vec<FujisakiPhraseCommand> = Vec::new();
     let mut idx = 0usize;
     while idx < scheduled.len() {
         if !is_speech_segment(&scheduled[idx]) {
@@ -914,6 +1120,7 @@ pub fn build_qta_targets_from_scheduled(
         }
         let syllables = syllabify_clause(&scheduled[run_start..idx]);
         assign_clause_targets(&syllables, clause_kind, habits, &mut raw_targets);
+        push_clause_phrase_command(&syllables, clause_kind, fujisaki_scale, &mut phrase_commands);
     }
 
     let first_speech_st = raw_targets
@@ -940,7 +1147,7 @@ pub fn build_qta_targets_from_scheduled(
         }
     }
 
-    QtaContour::from_targets(raw_targets, first_speech_st)
+    QtaContour::from_targets_with_phrase_commands(raw_targets, first_speech_st, phrase_commands)
 }
 
 /// Schedules an [`Utterance`] and constructs its linguistically grounded, `C²`-continuous
@@ -1404,5 +1611,148 @@ mod tests {
             assert!((ev - bv).abs() < 1e-7);
             assert!((ea - ba).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn fujisaki_phrase_command_forms_smooth_arch_and_resets_across_clauses() {
+        // 1. Exact analytical impulse response G_p(τ) = α² τ exp(-α τ): zero at onset, smooth
+        //    rise with G_p'(0⁺) > 0, peak at τ = 1/α, and exponential decay.
+        let alpha = DEFAULT_FUJISAKI_ALPHA_HZ;
+        let cmd = FujisakiPhraseCommand::from_peak_st(0.25, 1.8, alpha);
+        assert!(cmd.eval_st(0.0).abs() < 1e-6);
+        assert!(cmd.eval_st(0.25).abs() < 1e-6);
+        assert!(cmd.eval_st(0.25 + 1e-4) > 0.0 && cmd.eval_st(0.25 + 1e-4) < 0.01);
+
+        let peak_t = 0.25 + 1.0 / alpha;
+        let peak_val = cmd.eval_st(peak_t);
+        let pre_peak = cmd.eval_st(peak_t - 0.16);
+        let post_peak = cmd.eval_st(peak_t + 0.35);
+        let far_tail = cmd.eval_st(0.25 + 3.0);
+        assert!(
+            (peak_val - 1.8).abs() < 1e-4,
+            "Fujisaki arch must peak at 1.80 st at t=1/alpha, got {peak_val:.4}"
+        );
+        assert!(
+            peak_val > pre_peak + 0.15 && peak_val > post_peak + 0.20,
+            "Fujisaki arch must rise into 1/alpha and decay afterward: pre={pre_peak:.3}, peak={peak_val:.3}, post={post_peak:.3}"
+        );
+        assert!(
+            far_tail > 0.0 && far_tail < 0.08,
+            "Fujisaki tail must decay smoothly toward zero, got {far_tail:.4}"
+        );
+
+        // 2. Multi-clause sentence triggers fresh phrase commands across clause / IP breaks
+        //    with zero pitch discontinuity across the reset onset.
+        let habits = SpeakerProfile::neutral_male().habits;
+        let utt = text_to_utterance(
+            "I walked through the quiet forest, and the morning air felt clear today.",
+        );
+        let contour = build_qta_targets(&utt, &habits);
+        let cmds = contour.phrase_commands();
+        assert!(
+            cmds.len() >= 2,
+            "expected at least 2 Fujisaki phrase commands across multi-clause sentence, got {}",
+            cmds.len()
+        );
+        let c0 = cmds[0];
+        let c1 = cmds[1];
+        assert!(c1.start_s > c0.start_s + 0.5);
+
+        let p0_start = contour.phrase_semitones_at(c0.start_s);
+        let p0_peak = contour.phrase_semitones_at(c0.start_s + 1.0 / c0.alpha_hz);
+        let p1_start = contour.phrase_semitones_at(c1.start_s);
+        let p1_peak = contour.phrase_semitones_at(c1.start_s + 1.0 / c1.alpha_hz);
+        assert!(
+            p0_start.abs() < 1e-5 && p0_peak > 1.1 && p0_peak < 2.4,
+            "clause 1 Fujisaki arch should rise smoothly from 0 to ~1.2..2.2 st: start={p0_start:.3}, peak={p0_peak:.3}"
+        );
+        assert!(
+            p1_start < p0_peak - 0.3 && p1_peak > p1_start + 0.6,
+            "clause 2 Fujisaki arch should reset and rise again cleanly: c1_start={p1_start:.3}, c1_peak={p1_peak:.3}, c0_peak={p0_peak:.3}"
+        );
+
+        let jump = (contour.semitones_at(c1.start_s + 1e-4)
+            - contour.semitones_at(c1.start_s - 1e-4))
+        .abs();
+        assert!(
+            jump < 0.05,
+            "Fujisaki clause reset must introduce zero pitch discontinuity: jump={jump:.4}"
+        );
+    }
+
+    #[test]
+    fn whalen_levitt_if0_orders_high_over_low_scales_with_dynamics_and_disables_when_flat_or_sung() {
+        let base_habits = SpeakerProfile::neutral_male().habits;
+        let make_carrier = |vowel: Phoneme, sing_hz: Option<f32>| {
+            let mut v_ev = PhonemeEvent::with_duration(vowel, 0.85, 0.16);
+            if let Some(hz) = sing_hz {
+                v_ev = v_ev.with_sing_f0(hz);
+            }
+            Utterance {
+                events: vec![
+                    PhonemeEvent::with_duration(Phoneme::M, 0.3, 0.08),
+                    v_ev,
+                    PhonemeEvent::with_duration(Phoneme::N, 0.3, 0.08),
+                ],
+                is_question: false,
+            }
+        };
+
+        let sample_t = 0.22_f32;
+        let eval_f0 = |vowel: Phoneme, habits: &SpeakingHabits, sing_hz: Option<f32>| {
+            let utt = make_carrier(vowel, sing_hz);
+            let contour = build_qta_targets(&utt, habits);
+            contour.f0_hz_at(sample_t, habits.base_f0_hz)
+        };
+
+        // 1. High vowels (/i, ɪ, u, ʊ/) sit measurably higher than low open vowels (/ɑ, æ, ɔ/).
+        let high_min = [Phoneme::Ee, Phoneme::Ih, Phoneme::Oo, Phoneme::Uu]
+            .into_iter()
+            .map(|v| eval_f0(v, &base_habits, None))
+            .fold(f32::INFINITY, f32::min);
+        let low_max = [Phoneme::Ah, Phoneme::Ae, Phoneme::Aw]
+            .into_iter()
+            .map(|v| eval_f0(v, &base_habits, None))
+            .fold(f32::NEG_INFINITY, f32::max);
+        let gap_st = 12.0 * (high_min / low_max).log2();
+        assert!(
+            gap_st > 0.75,
+            "high vowels must sit measurably higher than low vowels via IF0: gap={gap_st:.2} st"
+        );
+
+        // 2. Prosodic dynamics scales IF0 cleanly.
+        let mut calm = base_habits;
+        calm.prosodic_dynamics = 0.6;
+        let mut vivid = base_habits;
+        vivid.prosodic_dynamics = 1.4;
+        let calm_gap = 12.0 * (eval_f0(Phoneme::Oo, &calm, None) / eval_f0(Phoneme::Ae, &calm, None)).log2();
+        let vivid_gap = 12.0 * (eval_f0(Phoneme::Oo, &vivid, None) / eval_f0(Phoneme::Ae, &vivid, None)).log2();
+        assert!(
+            vivid_gap > calm_gap + 0.6,
+            "IF0 gap must scale smoothly with prosodic_dynamics: calm={calm_gap:.2}, vivid={vivid_gap:.2}"
+        );
+
+        // 3. Flat f0_range_semitones == 0.0 and singing keep IF0 and Fujisaki neutral.
+        let mut flat = base_habits;
+        flat.f0_range_semitones = 0.0;
+        let flat_ee = build_qta_targets(&make_carrier(Phoneme::Ee, None), &flat);
+        let flat_ah = build_qta_targets(&make_carrier(Phoneme::Ah, None), &flat);
+        assert_eq!(flat_ee.phrase_commands(), []);
+        assert!(
+            (flat_ee.f0_hz_at(sample_t, flat.base_f0_hz)
+                - flat_ah.f0_hz_at(sample_t, flat.base_f0_hz))
+            .abs()
+                < 1e-3,
+            "IF0 must stay neutral when f0_range_semitones == 0.0"
+        );
+
+        let sung_ee = build_qta_targets(&make_carrier(Phoneme::Ee, Some(220.0)), &base_habits);
+        let sung_ah = build_qta_targets(&make_carrier(Phoneme::Ah, Some(220.0)), &base_habits);
+        assert_eq!(sung_ee.phrase_commands(), []);
+        assert!(
+            (sung_ee.f0_hz_at(sample_t, base_habits.base_f0_hz) - 220.0).abs() < 1.0
+                && (sung_ah.f0_hz_at(sample_t, base_habits.base_f0_hz) - 220.0).abs() < 1.0,
+            "singing must remain strictly neutral with zero IF0 or phrase-arch detuning"
+        );
     }
 }

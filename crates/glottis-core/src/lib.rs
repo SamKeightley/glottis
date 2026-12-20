@@ -71,7 +71,10 @@ pub use lungs::{LungModel, LungOutput, NonSpeechFrame, NonSpeechKind, evaluate_n
 pub use performance::{
     MuscleFrame, MuscleScore, capture_muscle_score, reperform_muscle_score,
 };
-pub use profile::{Anatomy, GasMedium, SpeakerProfile, SpeakingHabits, WallMaterial};
+pub use profile::{
+    Anatomy, CharacterGender, CharacterInfo, GasMedium, SpeakerProfile, SpeakingHabits,
+    WallMaterial,
+};
 pub use prosody::{
     Allophone, ArticulationPhase, ClauseKind, EventDirectorMod, Phoneme, PhonemeEvent,
     ScheduledPhoneme, Utterance, VocalEventKind, accent_code_from_name,

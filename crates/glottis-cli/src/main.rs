@@ -16,8 +16,8 @@ use glottis_core::wav::{
     write_wav_stereo_i24,
 };
 use glottis_core::{
-    AccentPreset, ArticulatorySetting, BinauralConfig, BiometricState, DirectorState,
-    DirectorTrack, EmotionPreset, GasMedium, GlottalVoiceQuality, GlottalWavetable,
+    AccentPreset, ArticulatorySetting, BinauralConfig, BiometricState, CharacterGender,
+    DirectorState, DirectorTrack, EmotionPreset, GasMedium, GlottalVoiceQuality, GlottalWavetable,
     GlottalWavetableBank, GlottisKind, GlottisTrack, Phoneme, PhonemeEvent, SpatialConfig,
     SpeakerProfile, StreamingConverter, StreamingSynthesizer, SynthConfig, Synthesizer, TractModel,
     Utterance, WallMaterial, clone_voice_from_samples, compare_to_reference_audio, convert_voice,
@@ -57,6 +57,7 @@ struct DirectRegionSpec {
 #[derive(Debug, Clone)]
 enum RunMode {
     Synthesize,
+    ListProfiles,
     Convert(String),
     PipeConvert,
     StreamMorph(String),
@@ -138,8 +139,10 @@ fn print_usage() {
     eprintln!("  --optimize-steps <N>        Iterative synthesis-by-analysis refinement steps (default: 0)");
     eprintln!("  --gpu-fit                   Refine cloned anatomy via batched GPU evolutionary fitting");
     eprintln!("  --load-profile <file>       Load a saved .glottis speaker profile");
-    eprintln!("  --graft <t>,<g>,<h>         Voice Algebra: combine <tract>,<glottis>,<habits> presets");
-    eprintln!("  --profile <name>            Preset: male, female, narrator, veteran, giant, syrinx, morph (default: male)");
+    eprintln!("  --graft <t>,<g>,<h>         Voice Algebra: combine <tract>,<glottis>,<habits> presets or characters");
+    eprintln!("  --profile <name>            Core preset (male, female, narrator, veteran, giant, syrinx, morph)");
+    eprintln!("                              or 20 base characters (e.g. chloe, elena, marcus, walter; default: male)");
+    eprintln!("  --list-profiles             List all 6 core presets and 20 base character voices and exit");
     eprintln!("  --save-profile <file>       Save the resolved/cloned speaker profile to disk");
     eprintln!();
     eprintln!("PHYSICS, BIOMETRICS, ACCENTS & 3D SPATIAL CONTROLS:");
@@ -336,6 +339,7 @@ where
             "--load-profile" => cli.load_profile = Some(next_val("--load-profile")?),
             "--save-profile" => cli.save_profile = Some(next_val("--save-profile")?),
             "--profile" => cli.profile_name = next_val("--profile")?,
+            "--list-profiles" => cli.mode = RunMode::ListProfiles,
             "--graft" => cli.graft_spec = Some(next_val("--graft")?),
             "--gas" => {
                 let raw = next_val("--gas")?;
@@ -563,24 +567,110 @@ where
 
 fn parse_named_preset(name: &str, allow_morph: bool) -> Result<SpeakerProfile, String> {
     let normalized = name.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "male" | "neutral-male" | "neutral_male" => Ok(SpeakerProfile::neutral_male()),
-        "female" | "neutral-female" | "neutral_female" => Ok(SpeakerProfile::neutral_female()),
-        "narrator" | "crisp-narrator" | "crisp_narrator" => Ok(SpeakerProfile::crisp_narrator()),
-        "veteran" | "gravelly-veteran" | "gravelly_veteran" => {
-            Ok(SpeakerProfile::gravelly_veteran())
+    if !allow_morph && normalized == "morph" {
+        return Err(String::from(
+            "error: unknown morph target `morph` (expected a core preset or one of the 20 base characters; run `--list-profiles`)",
+        ));
+    }
+    SpeakerProfile::by_name(&normalized).ok_or_else(|| {
+        if allow_morph {
+            format!(
+                "error: unknown profile `{normalized}` (expected a core preset, `morph`, or one of the 20 base characters; run `--list-profiles`)"
+            )
+        } else {
+            format!(
+                "error: unknown morph target `{normalized}` (expected a core preset or one of the 20 base characters; run `--list-profiles`)"
+            )
         }
-        "giant" | "giant-titan" | "giant_titan" | "titan" => Ok(SpeakerProfile::giant_titan()),
-        "syrinx" | "syrinx-chorus" | "syrinx_chorus" => Ok(SpeakerProfile::syrinx_chorus()),
-        "morph" if allow_morph => {
-            Ok(SpeakerProfile::neutral_male().lerp(&SpeakerProfile::neutral_female(), 0.5))
+    })
+}
+
+fn run_list_profiles() {
+    let rule = "-".repeat(82);
+    println!("=== glottis Speaker Profiles ===");
+    println!();
+    println!("Core Presets (6 + `morph` 50/50 male/female blend):");
+    println!(
+        "  {:<12} {:<8} {:>4} {:>9} {:>8}  Description",
+        "ID", "Gender", "Age", "Base F0", "Tract"
+    );
+    println!("  {rule}");
+    let core: [(&str, &str, SpeakerProfile, &str); 6] = [
+        (
+            "male",
+            "Male",
+            SpeakerProfile::neutral_male(),
+            "Adult male reference voice",
+        ),
+        (
+            "female",
+            "Female",
+            SpeakerProfile::neutral_female(),
+            "Adult female reference voice",
+        ),
+        (
+            "narrator",
+            "Male",
+            SpeakerProfile::crisp_narrator(),
+            "Crisp deep broadcast narrator",
+        ),
+        (
+            "veteran",
+            "Male",
+            SpeakerProfile::gravelly_veteran(),
+            "Deep gravelly veteran with subharmonics",
+        ),
+        (
+            "giant",
+            "Mythic",
+            SpeakerProfile::giant_titan(),
+            "29 cm mythical giant / titan tract",
+        ),
+        (
+            "syrinx",
+            "Dual",
+            SpeakerProfile::syrinx_chorus(),
+            "Dual-source avian syrinx fifth chorus",
+        ),
+    ];
+    for (id, kind, prof, desc) in &core {
+        println!(
+            "  {id:<12} {kind:<8} {:>4.0} {:>6.0} Hz {:>5.1} cm  {desc}",
+            prof.anatomy.age_years,
+            prof.habits.base_f0_hz,
+            prof.anatomy.tract_length_cm,
+        );
+    }
+
+    let catalog = SpeakerProfile::character_catalog();
+    for (heading, gender) in [
+        (
+            "Base Characters — Women (10, Ages 18-60):",
+            CharacterGender::Female,
+        ),
+        (
+            "Base Characters — Men (10, Ages 18-60):",
+            CharacterGender::Male,
+        ),
+    ] {
+        println!();
+        println!("{heading}");
+        println!(
+            "  {:<12} {:<8} {:>4} {:>9} {:>8}  Archetype",
+            "ID", "Gender", "Age", "Base F0", "Tract"
+        );
+        println!("  {rule}");
+        for info in catalog.iter().filter(|c| c.gender == gender) {
+            println!(
+                "  {:<12} {:<8} {:>4} {:>6.0} Hz {:>5.1} cm  {}",
+                info.id,
+                info.gender,
+                info.age_years,
+                info.profile.habits.base_f0_hz,
+                info.profile.anatomy.tract_length_cm,
+                info.archetype,
+            );
         }
-        other if allow_morph => Err(format!(
-            "error: unknown profile `{other}` (expected: male, female, narrator, veteran, giant, syrinx, morph)"
-        )),
-        other => Err(format!(
-            "error: unknown morph target `{other}` (expected: male, female, narrator, veteran, giant, syrinx)"
-        )),
     }
 }
 
@@ -1584,6 +1674,10 @@ fn main() -> ExitCode {
         print_usage();
         return ExitCode::SUCCESS;
     }
+    if matches!(cli.mode, RunMode::ListProfiles) {
+        run_list_profiles();
+        return ExitCode::SUCCESS;
+    }
     if matches!(cli.mode, RunMode::Intelligibility) {
         run_intelligibility();
         return ExitCode::SUCCESS;
@@ -1649,7 +1743,9 @@ fn main() -> ExitCode {
             run_benchmark(&profile, config);
             return ExitCode::SUCCESS;
         }
-        RunMode::Intelligibility | RunMode::CaptureScore { .. } => unreachable!("handled above"),
+        RunMode::ListProfiles | RunMode::Intelligibility | RunMode::CaptureScore { .. } => {
+            unreachable!("handled above")
+        }
         RunMode::PipeConvert => {
             if let Err(err) = run_pipe_convert(profile, config) {
                 eprintln!("error in --pipe-convert: {err}");
@@ -2168,6 +2264,42 @@ mod tests {
         assert!((lo_p.anatomy.nasal_coupling_bias - (-0.5)).abs() < 1e-6);
         assert!((lo_p.habits.prosodic_dynamics - 0.4).abs() < 1e-6);
         assert!((lo_p.habits.neuromuscular_drift - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_list_profiles_and_character_catalog_names() {
+        let list_cli = parse_args_from(["--list-profiles"]).expect("parse --list-profiles");
+        assert!(matches!(list_cli.mode, RunMode::ListProfiles));
+
+        let chloe_cli = parse_args_from(["--profile", "chloe"]).expect("parse --profile chloe");
+        let (chloe, _) = resolve_profile(&chloe_cli).expect("resolve chloe");
+        assert_eq!(chloe.name, "chloe");
+        assert!((chloe.habits.base_f0_hz - 238.0).abs() < 1e-4);
+        assert!((chloe.anatomy.tract_length_cm - 14.1).abs() < 1e-4);
+
+        let walter_cli = parse_args_from(["--profile", "WALTER"]).expect("parse --profile WALTER");
+        let (walter, _) = resolve_profile(&walter_cli).expect("resolve walter");
+        assert_eq!(walter.name, "walter");
+        assert!((walter.habits.base_f0_hz - 88.0).abs() < 1e-4);
+        assert!((walter.anatomy.tract_length_cm - 18.8).abs() < 1e-4);
+
+        let graft_cli = parse_args_from(["--graft", "chloe,walter,elena"])
+            .expect("parse --graft with base characters");
+        let (grafted, _) = resolve_profile(&graft_cli).expect("resolve character graft");
+        assert!((grafted.anatomy.tract_length_cm - chloe.anatomy.tract_length_cm).abs() < 1e-4);
+        assert!((grafted.habits.base_f0_hz - walter.habits.base_f0_hz).abs() < 1e-4);
+
+        let morph_cli = parse_args_from(["--stream-morph", "aria"]).expect("parse stream-morph");
+        assert!(matches!(morph_cli.mode, RunMode::StreamMorph(ref t) if t == "aria"));
+        assert!(parse_named_preset("aria", false).is_ok());
+        assert!(parse_named_preset("morph", true).is_ok());
+        assert!(parse_named_preset("morph", false).is_err());
+        assert!(parse_named_preset("not-a-voice", true).is_err());
+
+        for info in SpeakerProfile::character_catalog() {
+            let parsed = parse_named_preset(info.id, false).expect("character valid for morph");
+            assert_eq!(parsed, info.profile);
+        }
     }
 
     #[cfg(feature = "gpu")]
