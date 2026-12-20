@@ -51,10 +51,21 @@ const WOODWORTH_HEAD_RADIUS_M: f32 = 0.0875;
 /// Speed of sound in room air (m/s) for Woodworth ITD propagation.
 const ROOM_AIR_SPEED_M_S: f32 = 343.0;
 /// Fixed power-of-two ring buffer length for studio microphone early reflections
-/// (8192 samples ≈ 185 ms at 44.1 kHz, 42.6 ms at 192 kHz, covering all 6–37 ms taps).
+/// (8192 samples ≈ 185 ms at 44.1 kHz, 42.6 ms at 192 kHz, covering all 3–37 ms taps).
 const MIC_ER_BUF_LEN: usize = 8_192;
 /// Bitmask for wrap-around indexing into [`MIC_ER_BUF_LEN`].
 const MIC_ER_BUF_MASK: usize = MIC_ER_BUF_LEN - 1;
+/// Fixed power-of-two ring buffer length for studio early-reflection Schroeder allpass diffusers
+/// (1024 samples ≈ 23.2 ms at 44.1 kHz, 5.3 ms at 192 kHz, covering `1.3 ms` & `2.9 ms` delays).
+const MIC_AP_BUF_LEN: usize = 1_024;
+/// Bitmask for wrap-around indexing into [`MIC_AP_BUF_LEN`].
+const MIC_AP_BUF_MASK: usize = MIC_AP_BUF_LEN - 1;
+/// Maximum number of early-reflection taps supported by [`MicProfileFilter`].
+const MIC_ER_MAX_TAPS: usize = 6;
+/// First Schroeder allpass diffuser feedback/feedforward gain (`~1.3 ms` stage).
+const MIC_AP1_GAIN: f64 = 0.42;
+/// Second Schroeder allpass diffuser feedback/feedforward gain (`~2.9 ms` stage).
+const MIC_AP2_GAIN: f64 = 0.36;
 
 /// Physical microphone geometry and close-range oral micro-acoustic settings.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1255,19 +1266,22 @@ impl Biquad {
 /// - [`MicProfile::FlatReference`]: strictly bit-exact unity passthrough (`return input;`) with
 ///   zero filtering, zero phase shift, and zero gain change.
 /// - [`MicProfile::StudioCondenser`]: large-diaphragm (`U87`/`C414`) studio voiceover voicing
-///   (2-pole `92 Hz` rumble HPF, `+1.2 dB` `165 Hz` chest warmth shelf, `+2.2 dB` `1.55 kHz`
-///   vocal-body fill, `-1.4 dB` `2.55 kHz` anti-ring polish, `+2.0 dB` `4.0 kHz` studio air
-///   high-shelf, silky `13.5 kHz` top LPF, and warm `4.8%` damped 4-tap `4.3–16.7 ms` booth ER).
-/// - [`MicProfile::BroadcastDynamic`]: dynamic broadcast (`SM7B`/`RE20`) voicing (2-pole `70 Hz`
-///   sub-rumble HPF, `+1.5 dB` `165 Hz` proximity warmth shelf, `+2.0 dB` `1.55 kHz` vocal-body
-///   fill, `-1.2 dB` `2.55 kHz` anti-ring polish, `+2.4 dB` `4.1 kHz` broadcast air high-shelf,
-///   smooth `12.8 kHz` top polish, and ultra-tight `3.2%` damped 3-tap `3.7–10.7 ms` booth ER).
-/// - [`MicProfile::CloseIntimate`]: close-mic narrative/audiobook voicing (2-pole `68 Hz` HPF,
-///   `+3.0 dB` near-field chest shelf below `145 Hz`, velvety `-1.8 dB` `5.8 kHz` de-ess dip,
-///   soft `10.0 kHz` top polish, and zero room tail).
+///   (2-pole `85 Hz` rumble HPF, `+1.2 dB` `165 Hz` chest warmth shelf, `+2.4 dB` `1.58 kHz`
+///   vocal-body fill, `-2.0 dB` `2.55 kHz` anti-ring polish, `+2.3 dB` `4.0 kHz` studio air
+///   high-shelf, silky `13.5 kHz` top LPF, and a `5.2%` 2-stage Schroeder-diffused 6-tap damped
+///   `3.6 kHz` vocal-booth micro-field).
+/// - [`MicProfile::BroadcastDynamic`]: dynamic broadcast (`SM7B`/`RE20`) voicing (2-pole `52 Hz`
+///   sub-rumble HPF, `+2.0 dB` `165 Hz` proximity warmth shelf, `+2.2 dB` `1.58 kHz` vocal-body
+///   fill, `-1.8 dB` `2.55 kHz` anti-ring polish, `+2.6 dB` `4.05 kHz` broadcast air high-shelf,
+///   smooth `12.8 kHz` top polish, and a tight `3.0%` 2-stage Schroeder-diffused 4-tap damped
+///   `3.6 kHz` vocal-booth micro-field).
+/// - [`MicProfile::CloseIntimate`]: close-mic narrative/audiobook voicing (zero HPF, `+3.0 dB`
+///   near-field chest shelf below `145 Hz`, velvety `-1.8 dB` `5.8 kHz` de-ess dip, soft
+///   `10.0 kHz` top polish, and zero room tail).
 /// - [`MicProfile::StageRoom`]: warm auditorium / PA voicing (2-pole `95 Hz` HPF, `-1.0 dB`
 ///   `85 Hz` rumble shelf, `+1.8 dB` `2.6 kHz` projection presence, smooth `12.5 kHz` top polish,
-///   and a `9%` wet 4-tap prime-spaced `11–37 ms` damped room early-reflection network).
+///   and a `9%` wet 2-stage Schroeder-diffused 4-tap prime-spaced `11–37 ms` damped room
+///   early-reflection network).
 #[derive(Debug, Clone)]
 pub struct MicProfileFilter {
     hpf: Biquad,
@@ -1278,12 +1292,18 @@ pub struct MicProfileFilter {
     polish_lpf: Biquad,
     er_buf: Vec<f32>,
     er_write: usize,
+    er_ap1_buf: Vec<f32>,
+    er_ap1_write: usize,
+    er_ap1_delay: usize,
+    er_ap2_buf: Vec<f32>,
+    er_ap2_write: usize,
+    er_ap2_delay: usize,
     er_lpf_state: f64,
     er_damp_alpha: f64,
     er_wet: f64,
     er_tap_count: usize,
-    er_tap_delays: [usize; 4],
-    er_tap_gains: [f64; 4],
+    er_tap_delays: [usize; MIC_ER_MAX_TAPS],
+    er_tap_gains: [f64; MIC_ER_MAX_TAPS],
     cached_profile: Option<MicProfile>,
     cached_sr: f32,
 }
@@ -1307,18 +1327,25 @@ impl MicProfileFilter {
             polish_lpf: Biquad::identity(),
             er_buf: vec![0.0_f32; MIC_ER_BUF_LEN],
             er_write: 0,
+            er_ap1_buf: vec![0.0_f32; MIC_AP_BUF_LEN],
+            er_ap1_write: 0,
+            er_ap1_delay: 1,
+            er_ap2_buf: vec![0.0_f32; MIC_AP_BUF_LEN],
+            er_ap2_write: 0,
+            er_ap2_delay: 1,
             er_lpf_state: 0.0,
             er_damp_alpha: 1.0,
             er_wet: 0.0,
             er_tap_count: 0,
-            er_tap_delays: [0; 4],
-            er_tap_gains: [0.0; 4],
+            er_tap_delays: [0; MIC_ER_MAX_TAPS],
+            er_tap_gains: [0.0; MIC_ER_MAX_TAPS],
             cached_profile: None,
             cached_sr: 0.0,
         }
     }
 
-    /// Resets all biquad filter states, early-reflection delay memory, and cached coefficients.
+    /// Resets all biquad filter states, early-reflection and Schroeder diffuser delay memory, and
+    /// cached coefficients.
     pub fn reset(&mut self) {
         self.hpf.reset();
         self.low_shelf.reset();
@@ -1328,6 +1355,10 @@ impl MicProfileFilter {
         self.polish_lpf.reset();
         self.er_buf.fill(0.0);
         self.er_write = 0;
+        self.er_ap1_buf.fill(0.0);
+        self.er_ap1_write = 0;
+        self.er_ap2_buf.fill(0.0);
+        self.er_ap2_write = 0;
         self.er_lpf_state = 0.0;
         self.cached_profile = None;
         self.cached_sr = 0.0;
@@ -1345,6 +1376,10 @@ impl MicProfileFilter {
         let delay_samples = |sec: f64| -> usize {
             ((sec * sr).round() as usize).clamp(1, max_delay)
         };
+        let max_ap_delay = MIC_AP_BUF_LEN - 2;
+        let ap_delay_samples = |sec: f64| -> usize {
+            ((sec * sr).round() as usize).clamp(1, max_ap_delay)
+        };
         let one_pole_alpha = |fc_hz: f64| -> f64 {
             let rc = 1.0 / (std::f64::consts::TAU * fc_hz.clamp(200.0, sr * 0.45));
             let dt = 1.0 / sr;
@@ -1359,8 +1394,10 @@ impl MicProfileFilter {
         self.polish_lpf.set_identity();
         self.er_wet = 0.0;
         self.er_tap_count = 0;
-        self.er_tap_delays = [0; 4];
-        self.er_tap_gains = [0.0; 4];
+        self.er_tap_delays = [0; MIC_ER_MAX_TAPS];
+        self.er_tap_gains = [0.0; MIC_ER_MAX_TAPS];
+        self.er_ap1_delay = ap_delay_samples(0.0013);
+        self.er_ap2_delay = ap_delay_samples(0.0029);
         self.er_damp_alpha = 1.0;
 
         match profile {
@@ -1368,38 +1405,32 @@ impl MicProfileFilter {
             MicProfile::StudioCondenser => {
                 self.hpf.set_hpf(85.0, sr);
                 self.low_shelf.set_low_shelf(165.0, q_butterworth, 1.2, sr);
-                self.mid_eq.set_peaking(1_550.0, 0.80, 2.2, sr);
+                self.mid_eq.set_peaking(1_580.0, 0.78, 2.4, sr);
                 self.anti_reed_eq.set_peaking(2_550.0, 1.35, -2.0, sr);
-                self.presence_eq.set_high_shelf(4_000.0, 0.72, 2.0, sr);
+                self.presence_eq.set_high_shelf(4_000.0, 0.72, 2.3, sr);
                 self.polish_lpf.set_lpf(13_500.0, sr);
-                self.er_wet = 0.048;
-                self.er_tap_count = 4;
-                self.er_tap_delays = [
-                    delay_samples(0.0043),
-                    delay_samples(0.0079),
-                    delay_samples(0.0121),
-                    delay_samples(0.0167),
-                ];
-                self.er_tap_gains = [0.42, 0.30, -0.22, -0.14];
-                self.er_damp_alpha = one_pole_alpha(4_000.0);
+                self.er_wet = 0.052;
+                self.er_tap_count = 6;
+                let taps = [0.0035, 0.0047, 0.0063, 0.0083, 0.0101, 0.0115];
+                self.er_tap_delays = taps.map(delay_samples);
+                self.er_tap_gains = [0.34, -0.29, 0.23, -0.18, 0.13, -0.08];
+                self.er_damp_alpha = one_pole_alpha(3_600.0);
             }
             MicProfile::BroadcastDynamic => {
                 self.hpf.set_hpf(52.0, sr);
-                self.low_shelf.set_low_shelf(165.0, q_butterworth, 1.85, sr);
-                self.mid_eq.set_peaking(1_550.0, 0.80, 2.0, sr);
+                self.low_shelf.set_low_shelf(165.0, q_butterworth, 2.15, sr);
+                self.mid_eq.set_peaking(1_580.0, 0.78, 2.2, sr);
                 self.anti_reed_eq.set_peaking(2_550.0, 1.35, -1.8, sr);
-                self.presence_eq.set_high_shelf(4_100.0, 0.72, 2.4, sr);
+                self.presence_eq.set_high_shelf(4_050.0, 0.72, 2.6, sr);
                 self.polish_lpf.set_lpf(12_800.0, sr);
-                self.er_wet = 0.028;
-                self.er_tap_count = 3;
-                self.er_tap_delays = [
-                    delay_samples(0.0037),
-                    delay_samples(0.0068),
-                    delay_samples(0.0107),
-                    0,
-                ];
-                self.er_tap_gains = [-0.48, 0.34, -0.22, 0.0];
-                self.er_damp_alpha = one_pole_alpha(3_400.0);
+                self.er_wet = 0.030;
+                self.er_tap_count = 4;
+                let taps = [0.0031, 0.0047, 0.0069, 0.0095];
+                for (dst, sec) in self.er_tap_delays.iter_mut().zip(taps) {
+                    *dst = delay_samples(sec);
+                }
+                self.er_tap_gains = [-0.40, 0.31, -0.23, 0.15, 0.0, 0.0];
+                self.er_damp_alpha = one_pole_alpha(3_600.0);
             }
             MicProfile::CloseIntimate => {
                 self.low_shelf.set_low_shelf(145.0, q_butterworth, 3.0, sr);
@@ -1413,13 +1444,11 @@ impl MicProfileFilter {
                 self.polish_lpf.set_lpf(12_500.0, sr);
                 self.er_wet = 0.09;
                 self.er_tap_count = 4;
-                self.er_tap_delays = [
-                    delay_samples(0.0113),
-                    delay_samples(0.0179),
-                    delay_samples(0.0263),
-                    delay_samples(0.0367),
-                ];
-                self.er_tap_gains = [0.42, -0.31, 0.22, -0.15];
+                let taps = [0.0113, 0.0179, 0.0263, 0.0367];
+                for (dst, sec) in self.er_tap_delays.iter_mut().zip(taps) {
+                    *dst = delay_samples(sec);
+                }
+                self.er_tap_gains = [0.42, -0.31, 0.22, -0.15, 0.0, 0.0];
                 self.er_damp_alpha = one_pole_alpha(3_800.0);
             }
         }
@@ -1462,7 +1491,32 @@ impl MicProfileFilter {
                 let idx = self.er_write.wrapping_sub(delay) & MIC_ER_BUF_MASK;
                 sum += f64::from(self.er_buf[idx]) * gain;
             }
-            self.er_lpf_state += (sum - self.er_lpf_state) * self.er_damp_alpha;
+
+            // Two-stage unity-magnitude Schroeder allpass diffuser (~1.3 ms g=0.42,
+            // ~2.9 ms g=0.36) transforming discrete taps into a smooth diffused vocal-booth field.
+            let ap1_idx = self.er_ap1_write.wrapping_sub(self.er_ap1_delay) & MIC_AP_BUF_MASK;
+            let ap1_del = f64::from(self.er_ap1_buf[ap1_idx]);
+            let ap1_v = (sum + MIC_AP1_GAIN * ap1_del).clamp(-4.0, 4.0);
+            self.er_ap1_buf[self.er_ap1_write] = if ap1_v.abs() < 1e-24 {
+                0.0
+            } else {
+                ap1_v as f32
+            };
+            self.er_ap1_write = (self.er_ap1_write + 1) & MIC_AP_BUF_MASK;
+            let ap1_out = ap1_del - MIC_AP1_GAIN * ap1_v;
+
+            let ap2_idx = self.er_ap2_write.wrapping_sub(self.er_ap2_delay) & MIC_AP_BUF_MASK;
+            let ap2_del = f64::from(self.er_ap2_buf[ap2_idx]);
+            let ap2_v = (ap1_out + MIC_AP2_GAIN * ap2_del).clamp(-4.0, 4.0);
+            self.er_ap2_buf[self.er_ap2_write] = if ap2_v.abs() < 1e-24 {
+                0.0
+            } else {
+                ap2_v as f32
+            };
+            self.er_ap2_write = (self.er_ap2_write + 1) & MIC_AP_BUF_MASK;
+            let diffused = ap2_del - MIC_AP2_GAIN * ap2_v;
+
+            self.er_lpf_state += (diffused - self.er_lpf_state) * self.er_damp_alpha;
             if self.er_lpf_state.abs() < 1e-24 {
                 self.er_lpf_state = 0.0;
             }
@@ -2097,5 +2151,86 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mic_profile_schroeder_diffused_booth_field_is_smooth_and_strictly_ordered() {
+        let sr = NOMINAL_SAMPLE_RATE_HZ;
+        let run_ir = |profile: MicProfile, len: usize| -> (MicProfileFilter, Vec<f32>) {
+            let mut filter = MicProfileFilter::new();
+            let mut ir = Vec::with_capacity(len);
+            // Zero-DC dipole excitation `[+1, -1]` suppresses sub-100 Hz HPF ringing so the
+            // 6..45 ms energy window isolates true diffused early-reflection tail energy.
+            for n in 0..len {
+                let imp = match n {
+                    0 => 1.0_f32,
+                    1 => -1.0_f32,
+                    _ => 0.0_f32,
+                };
+                let y = filter.process(imp, profile, sr);
+                assert!(y.is_finite() && y.abs() < 2.5);
+                ir.push(y);
+            }
+            (filter, ir)
+        };
+
+        let n_total = (sr * 0.050).round() as usize;
+        let (close_f, close_ir) = run_ir(MicProfile::CloseIntimate, n_total);
+        let (bcast_f, bcast_ir) = run_ir(MicProfile::BroadcastDynamic, n_total);
+        let (mut studio_f, studio_ir) = run_ir(MicProfile::StudioCondenser, n_total);
+        let (stage_f, stage_ir) = run_ir(MicProfile::StageRoom, n_total);
+
+        // 1. Strict wet ER configuration ordering: CloseIntimate (0) < BroadcastDynamic < StudioCondenser < StageRoom.
+        assert_eq!(close_f.er_wet.to_bits(), 0.0_f64.to_bits());
+        assert_eq!(close_f.er_tap_count, 0);
+        assert!(
+            bcast_f.er_wet > 0.0
+                && bcast_f.er_wet < studio_f.er_wet
+                && studio_f.er_wet < stage_f.er_wet,
+            "expected strict ER wet ordering: bcast={}, studio={}, stage={}",
+            bcast_f.er_wet,
+            studio_f.er_wet,
+            stage_f.er_wet
+        );
+
+        let energy_window = |ir: &[f32], start_s: f32, end_s: f32| -> f64 {
+            let a = (sr * start_s).round() as usize;
+            let b = ((sr * end_s).round() as usize).min(ir.len());
+            ir[a..b]
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum()
+        };
+        let e_close = energy_window(&close_ir, 0.008, 0.045);
+        let e_bcast = energy_window(&bcast_ir, 0.008, 0.045);
+        let e_studio = energy_window(&studio_ir, 0.008, 0.045);
+        let e_stage = energy_window(&stage_ir, 0.008, 0.045);
+        assert!(
+            e_close < 1e-6 && e_close * 100.0 < e_bcast && e_bcast < e_studio && e_studio < e_stage,
+            "expected strict ER tail energy ordering (CloseIntimate < BroadcastDynamic < StudioCondenser < StageRoom): close={e_close:.3e}, bcast={e_bcast:.3e}, studio={e_studio:.3e}, stage={e_stage:.3e}"
+        );
+
+        // 2. Two-stage Schroeder diffusion fills 1 ms bins continuously across 5..19 ms with no dry comb gaps.
+        let mut bin_energies = [0.0_f64; 14];
+        for (idx, slot) in bin_energies.iter_mut().enumerate() {
+            let t0 = 0.005 + (idx as f32) * 0.001;
+            *slot = energy_window(&studio_ir, t0, t0 + 0.001);
+        }
+        let max_bin = bin_energies.iter().copied().fold(0.0_f64, f64::max);
+        let active_bins = bin_energies
+            .iter()
+            .filter(|&&e| e > max_bin * 1e-4)
+            .count();
+        assert!(
+            max_bin > 1e-6 && active_bins >= 12,
+            "Schroeder-diffused StudioCondenser ER tail must smoothly fill >= 12/14 1 ms bins across 5..19 ms: active={active_bins}, max_bin={max_bin:.3e}"
+        );
+
+        // 3. Reset clears both Schroeder allpass delay lines cleanly.
+        studio_f.reset();
+        assert!(studio_f.er_ap1_buf.iter().all(|s| s.to_bits() == 0.0_f32.to_bits()));
+        assert!(studio_f.er_ap2_buf.iter().all(|s| s.to_bits() == 0.0_f32.to_bits()));
+        let zero_out = studio_f.process(0.0, MicProfile::StudioCondenser, sr);
+        assert_eq!(zero_out.to_bits(), 0.0_f32.to_bits());
     }
 }

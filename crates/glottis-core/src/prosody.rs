@@ -2538,8 +2538,15 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             }
 
             // Standard released 3-phase plosive (before vowels, approximants, or phrase boundary).
+            let next_is_clause_boundary = next_ev.is_none_or(|n| {
+                matches!(n.phoneme, Phoneme::Silence | Phoneme::Breath)
+                    || n.clause_kind.is_some()
+                    || n.director.vocal_kind != VocalEventKind::Speech
+            });
+            let is_clause_final_voiceless = voiceless && next_is_clause_boundary;
             let stop_coda_break = upcoming_coda_phrase_break(&utterance.events, idx);
-            let stop_coda_unstressed = stop_coda_break != PhraseBreakKind::None
+            let stop_coda_unstressed = (stop_coda_break != PhraseBreakKind::None
+                || is_clause_final_voiceless)
                 && preceding_syllable_vowel_stress(&utterance.events, idx) < 0.35;
             let coda_boundary_scale = match stop_coda_break {
                 PhraseBreakKind::Terminal => {
@@ -2566,8 +2573,9 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             // Lisker & Abramson (1964) authentic English VOT allophony:
             // stressed word-initial voiceless stops (not after `/s/`) separate cleanly by place
             // of articulation (`P`: 12 ms burst + 32–38 ms asp, `T`: 14 ms + 40–48 ms,
-            // `K`: 16 ms + 46–56 ms), unaspirated (12 ms) after `/s/`, brisk (18 ms) before
-            // unstressed medial vowels, and +15% trailing air on clause-final stops ("speak.").
+            // `K`: 16 ms + 46–56 ms); clause-final voiceless stops before `Silence`/`Breath`/end
+            // emit a gentle burst + soft 28–42 ms studio release puff; onset `/s+stop/` stays
+            // unaspirated (12 ms) and unstressed medial stops stay brisk (18 ms).
             let stressed_initial_nuc = if voiceless && !preceded_by_s {
                 onset_voiceless_stop_syllable_stress(&utterance.events, idx)
                     .filter(|&nuc_s| nuc_s >= 0.45)
@@ -2582,27 +2590,35 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                     Phoneme::K => (0.016, 0.046 + 0.010 * s_w),
                     _ => (0.011, 0.042),
                 }
-            } else {
-                let burst = if is_medial_unstressed { 0.008 } else { 0.011 };
-                let final_stop_air_mult = if voiceless
-                    && !preceded_by_s
-                    && !is_medial_unstressed
-                    && !stop_coda_unstressed
-                    && matches!(
-                        stop_coda_break,
-                        PhraseBreakKind::Terminal | PhraseBreakKind::Continuation
-                    ) {
-                    1.15
+            } else if is_clause_final_voiceless {
+                let (place_burst, place_asp) = match ev.phoneme {
+                    Phoneme::P => (0.011_f32, 0.032_f32),
+                    Phoneme::T => (0.012_f32, 0.036_f32),
+                    _ => (0.013_f32, 0.040_f32),
+                };
+                let boundary_scale = match stop_coda_break {
+                    PhraseBreakKind::Continuation | PhraseBreakKind::Intermediate => 0.92,
+                    PhraseBreakKind::Terminal | PhraseBreakKind::None => 1.0,
+                };
+                let stress_scale = if stop_coda_unstressed { 0.86 } else { 1.0 };
+                let dyn_w = if habits.prosodic_dynamics.is_finite() {
+                    habits.prosodic_dynamics.clamp(0.5, 1.5)
                 } else {
                     1.0
                 };
+                let style_scale = (0.92 + 0.08 * dyn_w).clamp(0.92, 1.06);
+                let asp = (place_asp * boundary_scale * stress_scale * style_scale)
+                    .clamp(0.028, 0.042);
+                (place_burst, asp)
+            } else {
+                let burst = if is_medial_unstressed { 0.008 } else { 0.011 };
                 let asp = if voiceless {
                     if preceded_by_s {
                         0.012
                     } else if is_medial_unstressed {
                         0.018
                     } else {
-                        0.042 * final_stop_air_mult
+                        0.042
                     }
                 } else {
                     0.008
@@ -4820,5 +4836,96 @@ mod tests {
             ing_rime_dur < 0.195 && gm_dur < 0.78,
             "unstressed '-ing' tail in 'Good morning.' should finish briskly: rime={ing_rime_dur:.3}s, total={gm_dur:.3}s"
         );
+    }
+
+    #[test]
+    fn clause_final_voiceless_stops_emit_release_puffs_while_mid_phrase_stops_stay_unreleased() {
+        use crate::text::text_to_utterance;
+
+        let habits = SpeakerProfile::neutral_male().habits;
+
+        // 1. Clause-final `/p, t, k/` before Silence (`Continuation` / `Statement`) and bare end
+        //    schedule full Closure + Burst + Aspiration (28..=42 ms puff), never Unreleased.
+        for (stop, trailing) in [
+            (Phoneme::P, Some(ClauseKind::Continuation)),
+            (Phoneme::T, Some(ClauseKind::Continuation)),
+            (Phoneme::K, Some(ClauseKind::Statement)),
+            (Phoneme::K, None),
+        ] {
+            let mut events = vec![
+                PhonemeEvent::new(Phoneme::M, 0.25),
+                PhonemeEvent::new(Phoneme::Ah, 0.85),
+                PhonemeEvent::new(stop, 0.25),
+            ];
+            if let Some(kind) = trailing {
+                events.push(
+                    PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.20).with_clause_kind(kind),
+                );
+            }
+            let sched = schedule_utterance(
+                &Utterance {
+                    events,
+                    is_question: false,
+                },
+                &habits,
+            );
+            let spans: Vec<_> = sched.iter().filter(|s| s.phoneme == stop).collect();
+            assert_eq!(spans.len(), 3, "clause-final {stop:?} must schedule 3 phases");
+            assert_eq!(spans[0].phase, ArticulationPhase::Closure);
+            assert_eq!(spans[1].phase, ArticulationPhase::Burst);
+            assert_eq!(spans[2].phase, ArticulationPhase::Aspiration);
+            assert_eq!(spans[1].allophone, Allophone::Default);
+            assert_eq!(spans[2].allophone, Allophone::Default);
+            let asp_dur = spans[2].end_s - spans[2].start_s;
+            assert!(
+                (0.028..=0.043).contains(&asp_dur),
+                "clause-final {stop:?} aspiration puff should sit in 28..42 ms, got {asp_dur:.4} s"
+            );
+        }
+
+        // 2. Clause-final `/p, t, k/` before `Breath` and in coda `-st` ("fast.") also release.
+        let before_breath = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::S, 0.25),
+                PhonemeEvent::new(Phoneme::Ah, 0.85),
+                PhonemeEvent::new(Phoneme::S, 0.25),
+                PhonemeEvent::new(Phoneme::T, 0.25),
+                PhonemeEvent::new(Phoneme::Breath, 0.0),
+            ],
+            is_question: false,
+        };
+        let br_sched = schedule_utterance(&before_breath, &habits);
+        let br_t: Vec<_> = br_sched.iter().filter(|s| s.phoneme == Phoneme::T).collect();
+        assert_eq!(br_t.len(), 3, "clause-final -st before Breath must release");
+        let br_t_asp = br_t[2].end_s - br_t[2].start_s;
+        assert!(
+            (0.028..=0.043).contains(&br_t_asp),
+            "clause-final -st aspiration should not be clipped to 12 ms, got {br_t_asp:.4} s"
+        );
+
+        // 3. Connected speech: "that spark" & "you never hold back." keep mid-phrase stops
+        //    (`T` before `S`, `D` before `B`) smoothly unreleased while releasing clause-final `K`.
+        let spark_sched = schedule_utterance(&text_to_utterance("that spark"), &habits);
+        let that_t: Vec<_> = spark_sched.iter().filter(|s| s.phoneme == Phoneme::T).collect();
+        assert_eq!(that_t.len(), 2, "mid-phrase /t/ in `that spark` stays unreleased");
+        assert!(that_t.iter().all(|s| s.allophone == Allophone::Unreleased));
+
+        let hold_back_sched =
+            schedule_utterance(&text_to_utterance("you never hold back."), &habits);
+        let hold_d: Vec<_> = hold_back_sched
+            .iter()
+            .filter(|s| s.phoneme == Phoneme::D)
+            .collect();
+        assert!(
+            !hold_d.is_empty() && hold_d.iter().all(|s| s.allophone == Allophone::Unreleased),
+            "mid-phrase /d/ in `hold back.` must stay coarticulated/unreleased"
+        );
+        let back_k: Vec<_> = hold_back_sched
+            .iter()
+            .filter(|s| s.phoneme == Phoneme::K)
+            .collect();
+        assert_eq!(back_k.len(), 3, "phrase-final /k/ in `hold back.` must emit release puff");
+        assert_eq!(back_k[1].phase, ArticulationPhase::Burst);
+        assert_eq!(back_k[2].phase, ArticulationPhase::Aspiration);
     }
 }

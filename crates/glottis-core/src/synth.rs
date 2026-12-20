@@ -432,8 +432,12 @@ impl Synthesizer {
 
         let mut rng = Rng::new(self.config.seed);
         let mut glottis = GlottisSource::new(self.config.glottis);
-        if let (GlottisSource::Lf(lf), Some(bank)) = (&mut glottis, wavetable_bank) {
-            lf.set_wavetable_bank(*bank);
+        if let GlottisSource::Lf(lf) = &mut glottis {
+            if let Some(bank) = wavetable_bank {
+                lf.set_wavetable_bank(*bank);
+            } else if let Some(default_bank) = GlottalWavetableBank::for_profile(&self.profile) {
+                lf.set_wavetable_bank(default_bank);
+            }
         }
         let mut lungs = LungModel::new();
         let mut formant_engine = FormantTract::new();
@@ -683,8 +687,12 @@ impl Synthesizer {
         let mut rng = Rng::new(self.config.seed);
         let mut articulators = ArticulatorBank::new(ArticulatorTarget::neutral());
         let mut glottis = GlottisSource::new(self.config.glottis);
-        if let (GlottisSource::Lf(lf), Some(bank)) = (&mut glottis, wavetable_bank) {
-            lf.set_wavetable_bank(*bank);
+        if let GlottisSource::Lf(lf) = &mut glottis {
+            if let Some(bank) = wavetable_bank {
+                lf.set_wavetable_bank(*bank);
+            } else if let Some(default_bank) = GlottalWavetableBank::for_profile(&self.profile) {
+                lf.set_wavetable_bank(default_bank);
+            }
         }
         let mut lungs = LungModel::new();
         let mut oral_chamber = OralPressureChamber::new();
@@ -1462,8 +1470,8 @@ impl Synthesizer {
                         lung_pressure_pa: glottal_lung_pa,
                         voicing: current_state.voicing,
                         phrase_end_factor,
-                        supraglottal_pressure_pa: (last_supraglottal_bwd * 380.0)
-                            .clamp(-450.0, 450.0),
+                        supraglottal_pressure_pa: (last_supraglottal_bwd * 340.0)
+                            .clamp(-420.0, 420.0),
                     },
                     &sample_profile.anatomy,
                     &sample_profile.habits,
@@ -2403,5 +2411,46 @@ mod tests {
             max_step < 0.72,
             "TwoMass + Formant tract produced unexpected loud impulse jump: {max_step:.4}"
         );
+    }
+
+    #[test]
+    fn default_and_explicit_wavetable_banks_render_cleanly_across_pipelines() {
+        let utt = Utterance::demo_phrase();
+        let config = SynthConfig::default();
+        let synth = Synthesizer::new(SpeakerProfile::neutral_female(), config);
+
+        // Default `synthesize` & `synthesize_from_track` both engage `GlottalWavetableBank::for_profile`.
+        let default_audio = synth.synthesize(&utt);
+        let track = synth.compile_track(&utt, None);
+        let track_audio = synth.synthesize_from_track(
+            &track,
+            SpatialConfig::default(),
+            BiometricState::healthy(),
+            ArticulatorySetting::neutral(),
+            0.0,
+            None,
+        );
+
+        // Explicit wavetable bank overrides the profile default cleanly.
+        let explicit_zero_bank = GlottalWavetableBank::default();
+        let explicit_audio = synth.synthesize_with_wavetable_bank(&utt, Some(explicit_zero_bank));
+
+        for (label, sig) in [
+            ("default", &default_audio),
+            ("track", &track_audio),
+            ("explicit_bank", &explicit_audio),
+        ] {
+            assert!(
+                sig.len() > 20_000,
+                "{label} audio unexpectedly short: {}",
+                sig.len()
+            );
+            assert!(
+                sig.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+                "{label} audio produced non-finite or unbounded samples"
+            );
+            let rms = (sig.iter().map(|s| s * s).sum::<f32>() / (sig.len() as f32)).sqrt();
+            assert!(rms > 0.05, "{label} audio unexpectedly quiet: rms={rms:.4}");
+        }
     }
 }

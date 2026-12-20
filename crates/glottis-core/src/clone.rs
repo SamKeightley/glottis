@@ -14,11 +14,35 @@ use crate::synth::{SynthConfig, Synthesizer};
 
 /// Speed of sound in warm humid vocal-tract air (cm/s).
 const SOUND_SPEED_CM_S: f32 = 35_000.0;
-/// Internal analysis sample rate (Hz) for clean LPC formant separation (Nyquist = 5.5 kHz).
-pub(crate) const LPC_TARGET_SR: f32 = 11_025.0;
+/// Internal analysis sample rate (Hz) for clean `QCP-WLP` formant separation through `F4`/`F5`
+/// (Nyquist = `8.0 kHz`), resolving child, female, and male vocal tracts cleanly.
+pub(crate) const LPC_TARGET_SR: f32 = 16_000.0;
+/// Maximum supported LPC filter order for Levinson–Durbin, `QCP-WLP`, and Durand–Kerner root finding.
+const MAX_LPC_ORDER: usize = 20;
+/// Target glottal closure instant (GCI) bin (`φ = 77/128 ≈ 0.6016`) in harvested 128-bin
+/// glottal flow-derivative wavetables.
+const GCI_TARGET_BIN: usize = 77;
 /// Zero-mean canonical international LTAS baseline (Byrne et al. 1994) at `TIMBRE_BANDS_HZ`
 /// (`250, 500, 800, 1250, 2000, 3150, 4500, 6300 Hz`) used for differential timbre EQ fitting.
 const CANONICAL_SPEECH_LTAS_DB: [f32; 8] = [6.0, 9.5, 6.5, 2.5, -1.0, -4.5, -8.5, -10.5];
+
+/// Selects a physically calibrated LPC order for `sample_rate_hz` and `f0_hz`.
+///
+/// At `16 kHz` (Nyquist `8 kHz`), female/child voices (`f0_hz >= 165 Hz`) have wider formant
+/// spacing (`order = 16` avoids peak splitting), while adult male voices (`f0_hz < 165 Hz`) span
+/// ~8 formants plus radiation/source poles below Nyquist (`order = 18`).
+#[inline]
+fn lpc_order_for_f0(f0_hz: f32, sample_rate_hz: f32) -> usize {
+    if sample_rate_hz > 13_500.0 {
+        if f0_hz >= 165.0 { 16 } else { 18 }
+    } else if sample_rate_hz < 10_000.0 {
+        10
+    } else if f0_hz > 190.0 {
+        12
+    } else {
+        14
+    }
+}
 
 /// Diagnostic summary returned alongside a cloned [`SpeakerProfile`].
 #[derive(Debug, Clone)]
@@ -104,27 +128,22 @@ fn clone_voice_internal(
     // Estimate syllable rate from smoothed RMS envelope peaks.
     let speaking_rate = estimate_speaking_rate(&frame_rms_all, vad_threshold, (hop_len as f32) / sr);
 
-    // Downsample copy to ~11.025 kHz for clean YIN pitch tracking and 12th-order LPC formants.
+    // Downsample copy to 16 kHz (Nyquist = 8 kHz) for clean YIN pitch tracking and adaptive
+    // 16th/18th-order QCP-WLP formant extraction resolving F1..F4 across child, female, and male tracts.
     let (lpc_audio, lpc_sr) = downsample_linear(samples, sr, LPC_TARGET_SR);
     let lpc_frame_len = ((lpc_sr * 0.040).round() as usize).clamp(256, 1024);
     let lpc_hop_len = ((lpc_sr * 0.010).round() as usize).max(32);
 
+    // Pass 1: YIN pitch tracking across active speech frames to determine habitual `median_f0`.
+    let mut voiced_candidates: Vec<(usize, f32)> = Vec::new();
     let mut f0_values = Vec::new();
     let mut rms_voiced = Vec::new();
     let mut harmonicities = Vec::new();
-    let mut f1_vals = Vec::new();
-    let mut f2_vals = Vec::new();
-    let mut f3_vals = Vec::new();
-    let mut centroid_flux_vals = Vec::new();
-    let mut prev_centroid: Option<f32> = None;
 
     for (frame_idx, &rms) in frame_rms_all.iter().enumerate() {
         if rms < vad_threshold {
-            prev_centroid = None;
             continue;
         }
-
-        // YIN pitch tracking & LPC formant extraction on the downsampled (~11 kHz) frame.
         let lpc_start = frame_idx * lpc_hop_len;
         if lpc_start + lpc_frame_len <= lpc_audio.len() {
             let lpc_frame = &lpc_audio[lpc_start..lpc_start + lpc_frame_len];
@@ -132,26 +151,48 @@ fn clone_voice_internal(
                 f0_values.push(f0);
                 rms_voiced.push(rms);
                 harmonicities.push((1.0 - aperiodicity).clamp(0.0, 1.0));
-                let lpc_order = if f0 > 190.0 { 12 } else { 14 };
-                let min_f1 = (f0 * 1.15).clamp(220.0, 320.0);
-                if let Some([f1, f2, f3]) =
-                    estimate_formants_lpc_with_order(lpc_frame, lpc_sr, lpc_order, min_f1)
-                {
-                    f1_vals.push(f1);
-                    f2_vals.push(f2);
-                    f3_vals.push(f3);
-                    let centroid = (f1 + f2 + f3) / 3.0;
-                    if let Some(prev) = prev_centroid {
-                        centroid_flux_vals.push((centroid - prev).abs());
-                    }
-                    prev_centroid = Some(centroid);
-                }
+                voiced_candidates.push((frame_idx, f0));
             }
         }
     }
 
     let voiced_frames = f0_values.len();
     let median_f0 = median(&mut f0_values.clone()).unwrap_or(fallback.habits.base_f0_hz);
+
+    // Pass 2: 16 kHz QCP-WLP formant extraction with speaker-adapted LPC order (`16` for
+    // female/child `F0 >= 165 Hz`, `18` for adult male `F0 < 165 Hz`), capturing F1..F4 cleanly.
+    let lpc_order = lpc_order_for_f0(median_f0, lpc_sr);
+    let mut f1_vals = Vec::new();
+    let mut f2_vals = Vec::new();
+    let mut f3_vals = Vec::new();
+    let mut f4_vals = Vec::new();
+    let mut centroid_flux_vals = Vec::new();
+    let mut prev_centroid: Option<(usize, f32)> = None;
+
+    for &(frame_idx, f0) in &voiced_candidates {
+        let lpc_start = frame_idx * lpc_hop_len;
+        let lpc_frame = &lpc_audio[lpc_start..lpc_start + lpc_frame_len];
+        let min_f1 = (f0 * 1.15).clamp(220.0, 340.0);
+        if let Some(([f1, f2, f3], f4_opt)) =
+            estimate_formants_qcp_with_f4(lpc_frame, lpc_sr, Some(f0), lpc_order, min_f1)
+        {
+            f1_vals.push(f1);
+            f2_vals.push(f2);
+            f3_vals.push(f3);
+            if let Some(f4) = f4_opt {
+                f4_vals.push(f4);
+            }
+            let centroid = (f1 + f2 + f3) / 3.0;
+            if let Some((prev_idx, prev_c)) = prev_centroid
+                && frame_idx == prev_idx + 1
+            {
+                centroid_flux_vals.push((centroid - prev_c).abs());
+            }
+            prev_centroid = Some((frame_idx, centroid));
+        } else {
+            prev_centroid = None;
+        }
+    }
 
     // Pitch range (10th to 90th percentile in semitones).
     let f0_range_semitones = if f0_values.len() >= 5 {
@@ -183,19 +224,32 @@ fn clone_voice_internal(
     let breathiness = ((1.0 - mean_harm) * 0.45).clamp(0.03, 0.36);
     let glottal_rest_area_cm2 = (0.008 + breathiness * 0.11).clamp(0.006, 0.055);
 
-    // Formants -> vocal tract length (F3 is the strongest anatomical length cue; real MRI
-    // epilarynx narrowing elevates F3 ~8% above a uniform tube's 5c/4L, so L ≈ 5.45c / 4F3).
+    // Formants -> vocal tract length via exact quarter-wave uniform-tube acoustics:
+    // F3 = 5c / (4L) => L_f3 = 43_750 / F3, F4 = 7c / (4L) => L_f4 = 61_250 / F4.
     let med_f1 = median(&mut f1_vals).unwrap_or(520.0);
     let med_f2 = median(&mut f2_vals).unwrap_or(1550.0);
     let med_f3 = median(&mut f3_vals).unwrap_or(2550.0);
+    let med_f4 = (f4_vals.len() >= 4)
+        .then(|| median(&mut f4_vals))
+        .flatten();
 
-    let tract_from_f3 = (5.45 * SOUND_SPEED_CM_S) / (4.0 * med_f3.max(1800.0));
-    // Blend mildly with pitch-correlated anatomical prior for robustness on noisy clips.
-    let pitch_prior_tract = (17.5 * (120.0 / median_f0.clamp(75.0, 280.0)).powf(0.24)).clamp(13.5, 19.2);
+    // Smooth continuous physiological F0 prior:
+    // ~100 Hz -> 18.0 cm, ~118 Hz -> 17.5 cm, ~197 Hz -> 15.3 cm, ~260 Hz -> 14.2 cm.
+    let f0_prior_cm =
+        (17.7 - 2.6 * ((median_f0 - 110.0) / 95.0).clamp(-0.35, 1.35)).clamp(13.2, 19.2);
     let tract_length_cm = if f3_vals.len() >= 4 {
-        (0.65 * tract_from_f3 + 0.35 * pitch_prior_tract).clamp(13.2, 19.5)
+        let tract_from_f3 = (5.0 * SOUND_SPEED_CM_S) / (4.0 * med_f3.clamp(1850.0, 3800.0));
+        let raw_acoustic = if let Some(f4) = med_f4 {
+            let tract_from_f4 = (7.0 * SOUND_SPEED_CM_S) / (4.0 * f4.clamp(2850.0, 4750.0));
+            0.55 * tract_from_f3 + 0.45 * tract_from_f4
+        } else {
+            tract_from_f3
+        };
+        let l_acoustic =
+            raw_acoustic.clamp((f0_prior_cm - 2.2).max(13.0), (f0_prior_cm + 2.0).min(19.2));
+        (0.65 * l_acoustic + 0.35 * f0_prior_cm).clamp(13.2, 19.2)
     } else {
-        pitch_prior_tract
+        f0_prior_cm
     };
 
     let nasal_length_cm = (tract_length_cm * 0.70).clamp(9.8, 13.8);
@@ -217,10 +271,22 @@ fn clone_voice_internal(
     let wall_damping = (0.010 + breathiness * 0.035).clamp(0.008, 0.032);
     let fry_tendency = if median_f0 < 140.0 { 0.14 } else { 0.08 };
 
-    // Estimate 8-band LTAS spectral tilt -> Fant's Rd voice quality & differential timbre EQ
-    // relative to canonical speech LTAS (avoids double-applying natural speech spectral tilt).
+    // Harvest direct QCP-WLP glottal flow derivatives & stochastic turbulence envelopes first so
+    // the measured glottal return-phase width (`ret_width`) informs `glottal_rd` estimation.
+    let (glottal_wavetable, effort_wavetables) = if extract_wavetables && voiced_frames >= 3 {
+        let table = extract_glottal_wavetable(&lpc_audio, lpc_sr, median_f0);
+        let main_table = (table.blend > 0.0).then_some(table);
+        let effort_tables = extract_effort_glottal_wavetables(&lpc_audio, lpc_sr, median_f0);
+        (main_table, effort_tables)
+    } else {
+        (None, [None, None, None])
+    };
+
+    // Estimate 8-band LTAS spectral tilt -> Fant's Rd voice quality (fusing HF spectral tilt with
+    // harvested QCP return-phase width) & differential timbre EQ relative to canonical speech LTAS.
     let ltas_db = crate::timbre::measure_ltas_db(samples, sr);
-    let glottal_rd = crate::timbre::estimate_glottal_rd_from_tilt(ltas_db, mean_harm);
+    let glottal_rd =
+        estimate_glottal_rd(ltas_db, mean_harm, median_f0, glottal_wavetable.as_ref());
     let mut timbre_eq_db = [0.0_f32; 8];
     for idx in 0..8 {
         let diff = ltas_db[idx] - CANONICAL_SPEECH_LTAS_DB[idx];
@@ -261,15 +327,6 @@ fn clone_voice_internal(
     let voicing_onset_softness = (0.26 + breathiness * 1.40).clamp(0.0, 1.0);
     let phrase_final_creak_onset = (0.84_f32 - fry_tendency * 0.55_f32).clamp(0.55, 0.95);
 
-    let (glottal_wavetable, effort_wavetables) = if extract_wavetables && voiced_frames >= 3 {
-        let table = extract_glottal_wavetable(&lpc_audio, lpc_sr, median_f0);
-        let main_table = (table.blend > 0.0).then_some(table);
-        let effort_tables = extract_effort_glottal_wavetables(&lpc_audio, lpc_sr, median_f0);
-        (main_table, effort_tables)
-    } else {
-        (None, [None, None, None])
-    };
-
     let profile = SpeakerProfile {
         name,
         anatomy: Anatomy {
@@ -291,6 +348,7 @@ fn clone_voice_internal(
             subglottal_coupling,
             maxillary_sinus_hz,
             mucosal_ripple,
+            mic_profile: crate::profile::MicProfile::StudioCondenser,
             ..fallback.anatomy
         },
         habits: SpeakingHabits {
@@ -409,7 +467,7 @@ pub fn optimize_cloned_profile(
             6 => {
                 candidate.habits.glottal_rd = (candidate.habits.glottal_rd
                     + rng.next_bipolar() * 0.22 * scale)
-                    .clamp(0.65, 2.1);
+                    .clamp(0.55, 2.1);
             }
             7 => {
                 candidate.habits.gravel = (candidate.habits.gravel
@@ -479,7 +537,7 @@ pub fn optimize_cloned_profile(
                     .clamp(0.03, 0.36);
                 candidate.habits.glottal_rd = (candidate.habits.glottal_rd
                     + rng.next_bipolar() * 0.14 * scale)
-                    .clamp(0.65, 2.1);
+                    .clamp(0.55, 2.1);
             }
         }
 
@@ -504,13 +562,15 @@ pub fn optimize_cloned_profile(
         let ref_ltas = crate::timbre::measure_ltas_db(reference_samples, sr as f32);
         let synth_ltas = crate::timbre::measure_ltas_db(&synth_probe, sr as f32);
         for idx in 0..8 {
-            let delta = ((ref_ltas[idx] - synth_ltas[idx]) * 0.40).clamp(-4.2, 4.2);
-            // Cap lowest bass band (`250 Hz`) and upper sibilant bands (`4.5 / 6.3 kHz`) since
-            // the vowel-only probe lacks `/s, sh/` frication and would otherwise over-boost sibilance.
+            let delta = ((ref_ltas[idx] - synth_ltas[idx]) * 0.55).clamp(-4.5, 4.5);
+            // Cap lowest bass band (`250 Hz`) and top sibilant band (`6.3 kHz`) since the
+            // vowel-only probe lacks `/s, sh/` frication and would otherwise over-boost sibilance.
             flat_probe_profile.anatomy.timbre_eq_db[idx] = if idx == 0 {
                 delta.min(1.5)
-            } else if idx >= 6 {
-                delta.clamp(-3.5, 0.8)
+            } else if idx == 6 {
+                delta.clamp(-3.5, 2.0)
+            } else if idx >= 7 {
+                delta.clamp(-3.5, 1.0)
             } else {
                 delta
             };
@@ -675,10 +735,15 @@ pub fn estimate_subharmonic_ratio(samples: &[f32], sample_rate_hz: f32, median_f
     median(&mut ratios).unwrap_or(0.0).clamp(0.0, 1.0)
 }
 
-/// Extracts a normalized 128-sample single-cycle glottal pulse wavetable (`blend = 0.18`) from
-/// the strongest voiced frames via 12th-order LPC inverse filtering and pitch-synchronous averaging.
+/// Extracts a normalized 128-sample single-cycle glottal wavetable (`blend = 0.55`,
+/// `has_derivative = true`) from the strongest voiced frames via `16 kHz` `QCP-WLP` inverse
+/// filtering and pitch-synchronous averaging anchored at `GCI = bin 77` (`φ ≈ 0.60`).
 ///
-/// Returns a disabled default wavetable (`blend = 0.0`) when insufficient voiced speech is present.
+/// Populates the direct zero-DC flow derivative (`derivative[128]`, `min == -1.0`), the
+/// cycle-to-cycle Drugman DSM stochastic turbulence envelope (`stochastic_env[128]`, exact unit
+/// mean), and the cyclically integrated `[0.0, 1.0]` volume-velocity pulse (`samples[128]`).
+/// Returns [`GlottalWavetable::default()`] (`blend = 0.0`, `has_derivative = false`) when
+/// insufficient voiced speech is present.
 #[must_use]
 pub fn extract_glottal_wavetable(
     samples: &[f32],
@@ -721,8 +786,7 @@ pub fn extract_glottal_wavetable(
 
     let min_f0 = (median_f0_hz * 0.72).max(45.0);
     let max_f0 = (median_f0_hz * 1.28).min(480.0);
-    let mut accum = [0.0_f64; 128];
-    let mut cycle_count = 0usize;
+    let mut cycles: Vec<[f64; 128]> = Vec::with_capacity(24);
     let mut used_frames = 0usize;
 
     for &(start, _) in candidates.iter().take(24) {
@@ -736,14 +800,13 @@ pub fn extract_glottal_wavetable(
         if aperiodicity > 0.25 {
             continue;
         }
-        let added = accumulate_frame_glottal_cycles(frame, sr, local_f0, &mut accum);
+        let added = collect_frame_derivative_cycles(frame, sr, local_f0, &mut cycles);
         if added > 0 {
-            cycle_count += added;
             used_frames += 1;
         }
     }
 
-    finalize_glottal_wavetable(&mut accum, cycle_count).unwrap_or_default()
+    finalize_glottal_wavetable(&cycles).unwrap_or_default()
 }
 
 /// Extracts effort-indexed pitch-synchronous glottal wavetables `[soft, modal, pressed]` by
@@ -828,7 +891,8 @@ pub fn extract_effort_glottal_wavetables(
     [soft, modal, pressed]
 }
 
-/// Builds a normalized [`GlottalWavetable`] from a pre-screened slice of `(start, rms, local_f0)` frames.
+/// Builds a normalized [`GlottalWavetable`] (with direct flow derivative and stochastic
+/// turbulence envelope) from a pre-screened slice of `(start, rms, local_f0)` frames.
 fn extract_wavetable_from_voiced_slice(
     audio: &[f32],
     sr: f32,
@@ -838,8 +902,7 @@ fn extract_wavetable_from_voiced_slice(
     if voiced.is_empty() {
         return None;
     }
-    let mut accum = [0.0_f64; 128];
-    let mut cycle_count = 0usize;
+    let mut cycles: Vec<[f64; 128]> = Vec::with_capacity(18);
     let mut used_frames = 0usize;
 
     // Sample evenly across the tercile so long recordings stay fast and representative.
@@ -849,14 +912,13 @@ fn extract_wavetable_from_voiced_slice(
             break;
         }
         let frame = &audio[start..start + frame_len];
-        let added = accumulate_frame_glottal_cycles(frame, sr, local_f0, &mut accum);
+        let added = collect_frame_derivative_cycles(frame, sr, local_f0, &mut cycles);
         if added > 0 {
-            cycle_count += added;
             used_frames += 1;
         }
     }
 
-    finalize_glottal_wavetable(&mut accum, cycle_count)
+    finalize_glottal_wavetable(&cycles)
 }
 
 /// Constructs the Attenuated Main Excitation (AME) weighting function `w(n)` for
@@ -1252,18 +1314,17 @@ fn closed_phase_ripple_score(flow: &[f64], weights: &[f32], start_idx: usize) ->
     (0.5 * d1_sum * inv_c + 0.5 * d2_sum * inv_c) / var
 }
 
-/// Runs 12th-order QCP-WLP inverse filtering (with graceful autocorrelation LPC fallback) and
-/// 18 Hz leaky integration on a voiced frame, returning `(residual, integrated_flow)` with
+/// Runs adaptive-order `QCP-WLP` inverse filtering (with graceful autocorrelation LPC fallback)
+/// and 18 Hz leaky integration on a voiced frame, returning `(residual, integrated_flow)` with
 /// negative-going GCI polarity.
 fn inverse_filter_glottal_frame(
     frame: &[f32],
     sr: f32,
     local_f0: f32,
+    lpc_order: usize,
 ) -> Option<(Vec<f64>, Vec<f64>)> {
-    const LPC_ORDER: usize = 12;
-
     let frame_len = frame.len();
-    if frame_len <= LPC_ORDER + 4 {
+    if lpc_order == 0 || lpc_order > MAX_LPC_ORDER || frame_len <= lpc_order + 4 {
         return None;
     }
 
@@ -1282,22 +1343,22 @@ fn inverse_filter_glottal_frame(
         let win = 0.54 - 0.46 * (TAU * (i as f64) / n_minus_1).cos();
         windowed[i] = pre * win;
     }
-    let a_std = compute_lpc_coeffs(&windowed, LPC_ORDER)?;
+    let a_std = compute_lpc_coeffs(&windowed, lpc_order)?;
     let (std_residual, std_flow) =
-        run_inverse_filter_and_integrate(&centered, &a_std[..=LPC_ORDER], sr);
+        run_inverse_filter_and_integrate(&centered, &a_std[..=lpc_order], sr);
 
     // Attempt QCP-WLP vocal-tract estimation using AME weights centered on local GCIs.
     if local_f0.is_finite() && local_f0 > 40.0 {
         let period = sr / local_f0;
-        let gcis = detect_frame_gci_positions(&std_residual, LPC_ORDER, period);
+        let gcis = detect_frame_gci_positions(&std_residual, lpc_order, period);
         if !gcis.is_empty() {
             let weights = build_ame_weights(frame_len, &gcis, period, 0.40, 0.08, 0.001);
-            if let Some(a_qcp_f32) = compute_qcp_lpc_coeffs(&pre_f32, &weights, LPC_ORDER) {
+            if let Some(a_qcp_f32) = compute_qcp_lpc_coeffs(&pre_f32, &weights, lpc_order) {
                 let a_qcp: Vec<f64> = a_qcp_f32.iter().map(|&v| f64::from(v)).collect();
                 let (qcp_residual, qcp_flow) =
                     run_inverse_filter_and_integrate(&centered, &a_qcp, sr);
-                let std_ripple = closed_phase_ripple_score(&std_flow, &weights, LPC_ORDER);
-                let qcp_ripple = closed_phase_ripple_score(&qcp_flow, &weights, LPC_ORDER);
+                let std_ripple = closed_phase_ripple_score(&std_flow, &weights, lpc_order);
+                let qcp_ripple = closed_phase_ripple_score(&qcp_flow, &weights, lpc_order);
                 if qcp_ripple.is_finite() && qcp_ripple <= std_ripple {
                     return Some((qcp_residual, qcp_flow));
                 }
@@ -1308,86 +1369,151 @@ fn inverse_filter_glottal_frame(
     Some((std_residual, std_flow))
 }
 
-/// Inverse-filters a single voiced frame via 12th-order LPC, integrates the residual, and
-/// accumulates up to 2 GCI-anchored pitch-synchronous cycles into `accum`.
-fn accumulate_frame_glottal_cycles(
+/// Resamples a single GCI-anchored flow-derivative cycle around `gci_sub` onto 128 phase bins,
+/// removing DC offset and normalizing the negative closure peak to `-1.0`.
+fn resample_aligned_derivative_cycle(
+    residual: &[f64],
+    lpc_order: usize,
+    gci_sub: f64,
+    period: f64,
+) -> Option<[f64; 128]> {
+    const GCI_PHASE: f64 = (GCI_TARGET_BIN as f64) / 128.0;
+
+    let cyc_start = gci_sub - GCI_PHASE * period;
+    let cyc_end = cyc_start + period * (127.0 / 128.0);
+    if cyc_start < (lpc_order as f64) || cyc_end >= ((residual.len() - 2) as f64) {
+        return None;
+    }
+
+    let mut d_cycle = [0.0_f64; 128];
+    for (k, slot) in d_cycle.iter_mut().enumerate() {
+        let t = cyc_start + ((k as f64) / 128.0) * period;
+        let i0 = t.floor() as usize;
+        let frac = t - (i0 as f64);
+        *slot = residual[i0] + (residual[i0 + 1] - residual[i0]) * frac;
+    }
+
+    let dc = d_cycle.iter().sum::<f64>() / 128.0;
+    let mut min_v = 0.0_f64;
+    for v in &mut d_cycle {
+        *v -= dc;
+        min_v = min_v.min(*v);
+    }
+    if !min_v.is_finite() || min_v >= -1e-6 {
+        return None;
+    }
+    let inv_neg_min = 1.0 / (-min_v);
+    for v in &mut d_cycle {
+        *v = (*v * inv_neg_min).clamp(-1.0, 1.5);
+    }
+    let dc2 = d_cycle.iter().sum::<f64>() / 128.0;
+    for v in &mut d_cycle {
+        *v -= dc2;
+    }
+
+    // Reject outlier cycles whose primary closure valley drifted away from `GCI_TARGET_BIN`.
+    (d_cycle[GCI_TARGET_BIN] <= -0.35).then_some(d_cycle)
+}
+
+/// Inverse-filters a single voiced frame via adaptive-order `QCP-WLP` and collects up to 3
+/// GCI-aligned normalized flow-derivative cycles into `cycles` with each negative closure peak
+/// centered at `GCI_TARGET_BIN` (`bin 77` of `128`, `φ ≈ 0.60`).
+fn collect_frame_derivative_cycles(
     frame: &[f32],
     sr: f32,
     local_f0: f32,
-    accum: &mut [f64; 128],
+    cycles: &mut Vec<[f64; 128]>,
 ) -> usize {
-    const LPC_ORDER: usize = 12;
+    const GCI_PHASE: f64 = (GCI_TARGET_BIN as f64) / 128.0;
 
+    let lpc_order = lpc_order_for_f0(local_f0, sr);
     let frame_len = frame.len();
     let period = f64::from(sr / local_f0);
-    if frame_len <= LPC_ORDER + 4
+    if frame_len <= lpc_order + 4
+        || !period.is_finite()
         || period < 12.0
-        || period * 1.4 >= (frame_len - LPC_ORDER) as f64
+        || period * 1.35 >= (frame_len - lpc_order) as f64
     {
         return 0;
     }
 
-    let Some((residual, flow)) = inverse_filter_glottal_frame(frame, sr, local_f0) else {
+    let Some((residual, _flow)) = inverse_filter_glottal_frame(frame, sr, local_f0, lpc_order)
+    else {
         return 0;
     };
 
-    // Locate strongest GCI inside the safe interior and place it at phase 0.58.
-    let pre_len = (0.58 * period).ceil() as usize;
-    let post_len = (0.42 * period).ceil() as usize;
-    let search_lo = LPC_ORDER + pre_len + 2;
+    let pre_len = (GCI_PHASE * period).ceil() as usize;
+    let post_len = ((1.0 - GCI_PHASE) * period).ceil() as usize;
+    let search_lo = lpc_order + pre_len + 2;
     let search_hi = frame_len.saturating_sub(post_len + 2);
     if search_lo >= search_hi {
         return 0;
     }
-    let mut gci = search_lo;
-    let mut gci_val = residual[search_lo];
+
+    let mut anchor = search_lo;
+    let mut anchor_val = residual[search_lo];
     for (idx, &val) in residual
         .iter()
         .enumerate()
         .take(search_hi)
         .skip(search_lo + 1)
     {
-        if val < gci_val {
-            gci_val = val;
-            gci = idx;
+        if val < anchor_val {
+            anchor_val = val;
+            anchor = idx;
         }
     }
+    if !anchor_val.is_finite() || anchor_val >= -1e-7 {
+        return 0;
+    }
 
-    // Extract up to 2 cycles anchored on the GCI and pitch-synchronously resample to 128 bins.
+    let refine_rad = ((0.16 * period).round() as usize).max(2);
     let mut added_in_frame = 0usize;
     for &offset_cycles in &[0.0_f64, 1.0, -1.0] {
-        if added_in_frame >= 2 {
+        if added_in_frame >= 3 {
             break;
         }
-        let cyc_start = (gci as f64) + offset_cycles * period - 0.58 * period;
-        let cyc_end = cyc_start + period;
-        if cyc_start < (LPC_ORDER as f64) || cyc_end >= ((frame_len - 2) as f64) {
+        let approx = (anchor as f64) + offset_cycles * period;
+        if approx < (search_lo as f64) - (refine_rad as f64) {
+            continue;
+        }
+        let approx_u = approx.round().max(0.0) as usize;
+        let lo = approx_u.saturating_sub(refine_rad).max(search_lo);
+        let hi = approx_u.saturating_add(refine_rad).min(search_hi - 1);
+        if lo > hi {
             continue;
         }
 
-        let mut cycle = [0.0_f64; 128];
-        for (k, slot) in cycle.iter_mut().enumerate() {
-            let t = cyc_start + ((k as f64) / 128.0) * period;
-            let i0 = t.floor() as usize;
-            let frac = t - (i0 as f64);
-            *slot = flow[i0] + (flow[i0 + 1] - flow[i0]) * frac;
+        let mut best_i = lo;
+        let mut best_v = residual[lo];
+        for (idx, &val) in residual.iter().enumerate().take(hi + 1).skip(lo + 1) {
+            if val < best_v {
+                best_v = val;
+                best_i = idx;
+            }
+        }
+        if !best_v.is_finite() || best_v >= -1e-7 {
+            continue;
         }
 
-        // Remove linear drift across the cycle so endpoints match at the closed phase.
-        let y0 = cycle[0];
-        let y1 = cycle[127];
-        let mut c_min = f64::INFINITY;
-        let mut c_max = f64::NEG_INFINITY;
-        for (k, slot) in cycle.iter_mut().enumerate() {
-            *slot -= y0 + (y1 - y0) * ((k as f64) / 127.0);
-            c_min = c_min.min(*slot);
-            c_max = c_max.max(*slot);
-        }
-        let range = c_max - c_min;
-        if range > 1e-6 {
-            for (dst, &val) in accum.iter_mut().zip(&cycle) {
-                *dst += (val - c_min) / range;
+        let gci_sub = if best_i > lpc_order && best_i + 1 < frame_len {
+            let r0 = residual[best_i - 1];
+            let r1 = residual[best_i];
+            let r2 = residual[best_i + 1];
+            let denom = r0 - 2.0 * r1 + r2;
+            if denom > 1e-12 {
+                (best_i as f64) + ((r0 - r2) / (2.0 * denom)).clamp(-0.5, 0.5)
+            } else {
+                best_i as f64
             }
+        } else {
+            best_i as f64
+        };
+
+        if let Some(d_cycle) =
+            resample_aligned_derivative_cycle(&residual, lpc_order, gci_sub, period)
+        {
+            cycles.push(d_cycle);
             added_in_frame += 1;
         }
     }
@@ -1395,44 +1521,301 @@ fn accumulate_frame_glottal_cycles(
     added_in_frame
 }
 
-/// Normalizes an accumulated 128-bin glottal cycle buffer into `[0.0, 1.0]` with click-free edges.
-fn finalize_glottal_wavetable(
-    accum: &mut [f64; 128],
-    cycle_count: usize,
-) -> Option<GlottalWavetable> {
-    if cycle_count == 0 {
+/// Builds a clean unit-mean physiological post-GCI stochastic turbulence envelope (`[0.45, 1.95]`)
+/// with gentle emphasis immediately following GCI (`φ = 0.60 -> 0.70`), used when fewer than
+/// 4 voiced cycles were harvested.
+fn default_post_gci_stochastic_env() -> [f32; 128] {
+    let mut env = [0.0_f64; 128];
+    let mut sum = 0.0_f64;
+    for (k, slot) in env.iter_mut().enumerate() {
+        let phi = (k as f64) / 128.0;
+        let mut d = (phi - 0.70).abs();
+        if d > 0.5 {
+            d = 1.0 - d;
+        }
+        let bump = if d < 0.18 {
+            f64::midpoint(1.0, (PI * d / 0.18).cos())
+        } else {
+            0.0
+        };
+        let val = 0.85 + 0.55 * bump;
+        *slot = val;
+        sum += val;
+    }
+    let inv_mean = 128.0 / sum;
+    let mut out = [1.0_f32; 128];
+    for (dst, &v) in out.iter_mut().zip(&env) {
+        *dst = (v * inv_mean).clamp(0.45, 1.95) as f32;
+    }
+    out
+}
+
+/// Computes the smoothed, exact-unit-mean cycle-to-cycle stochastic turbulence envelope
+/// (`stochastic_env[128]`, clamped to `[0.45, 1.95]`) from aligned normalized derivative cycles
+/// (Drugman DSM). Falls back to [`default_post_gci_stochastic_env`] when fewer than 4 cycles
+/// were harvested or cycle-to-cycle variance is negligible.
+fn compute_stochastic_envelope(cycles: &[[f64; 128]], raw_mean: &[f64; 128]) -> [f32; 128] {
+    if cycles.len() < 4 {
+        return default_post_gci_stochastic_env();
+    }
+
+    let inv_n = 1.0 / (cycles.len() as f64);
+    let mut env = [0.0_f64; 128];
+    for (k, slot) in env.iter_mut().enumerate() {
+        let m = raw_mean[k];
+        let mut sq_sum = 0.0_f64;
+        for cyc in cycles {
+            let diff = cyc[k] - m;
+            sq_sum += diff * diff;
+        }
+        *slot = (sq_sum * inv_n).sqrt();
+    }
+
+    let raw_env_mean = env.iter().sum::<f64>() / 128.0;
+    if !raw_env_mean.is_finite() || raw_env_mean <= 1e-5 {
+        return default_post_gci_stochastic_env();
+    }
+
+    // Two passes of cyclic 5-tap binomial smoothing `[1, 4, 6, 4, 1] / 16`.
+    for _ in 0..2 {
+        let mut next = [0.0_f64; 128];
+        for (k, slot) in next.iter_mut().enumerate() {
+            *slot = 0.0625 * env[(k + 126) & 127]
+                + 0.25 * env[(k + 127) & 127]
+                + 0.375 * env[k]
+                + 0.25 * env[(k + 1) & 127]
+                + 0.0625 * env[(k + 2) & 127];
+        }
+        env = next;
+    }
+
+    // Normalize to exact unit mean (`mean == 1.0`) while clamping strictly to `[0.45, 1.95]`.
+    let smooth_mean = env.iter().sum::<f64>() / 128.0;
+    if !smooth_mean.is_finite() || smooth_mean <= 1e-9 {
+        return default_post_gci_stochastic_env();
+    }
+    for v in &mut env {
+        *v /= smooth_mean;
+    }
+    for _ in 0..8 {
+        for v in &mut env {
+            *v = v.clamp(0.45, 1.95);
+        }
+        let cur_mean = env.iter().sum::<f64>() / 128.0;
+        let delta = 1.0 - cur_mean;
+        if delta.abs() < 1e-7 {
+            break;
+        }
+        let free_count = env
+            .iter()
+            .filter(|&&v| (delta > 0.0 && v < 1.95 - 1e-6) || (delta < 0.0 && v > 0.45 + 1e-6))
+            .count();
+        if free_count == 0 {
+            break;
+        }
+        let step = (delta * 128.0) / (free_count as f64);
+        for v in &mut env {
+            if (delta > 0.0 && *v < 1.95 - 1e-6) || (delta < 0.0 && *v > 0.45 + 1e-6) {
+                *v = (*v + step).clamp(0.45, 1.95);
+            }
+        }
+    }
+
+    let mut out = [1.0_f32; 128];
+    for (dst, &v) in out.iter_mut().zip(&env) {
+        *dst = v.clamp(0.45, 1.95) as f32;
+    }
+    out
+}
+
+/// Integrates a zero-DC 128-bin flow-derivative template cyclically, removes residual linear
+/// drift, and normalizes the glottal volume-velocity pulse cleanly into `[0.0, 1.0]`.
+fn integrate_derivative_to_samples(derivative: &[f32; 128]) -> Option<[f32; 128]> {
+    let mut flow = [0.0_f64; 128];
+    let mut acc = 0.0_f64;
+    for (dst, &d) in flow.iter_mut().zip(derivative.iter()) {
+        acc += f64::from(d);
+        *dst = acc;
+    }
+    let y0 = flow[0];
+    let y1 = flow[127];
+    let mut f_min = f64::INFINITY;
+    let mut f_max = f64::NEG_INFINITY;
+    for (k, slot) in flow.iter_mut().enumerate() {
+        *slot -= y0 + (y1 - y0) * ((k as f64) / 127.0);
+        f_min = f_min.min(*slot);
+        f_max = f_max.max(*slot);
+    }
+    let range = f_max - f_min;
+    if !range.is_finite() || range <= 1e-6 {
         return None;
     }
 
-    let inv_count = 1.0 / (cycle_count as f64);
-    let mut t_min = f64::INFINITY;
-    let mut t_max = f64::NEG_INFINITY;
-    for slot in accum.iter_mut() {
-        *slot *= inv_count;
-        t_min = t_min.min(*slot);
-        t_max = t_max.max(*slot);
-    }
-    let range = t_max - t_min;
-    if range <= 1e-6 {
-        return None;
-    }
-
-    let mut out = [0.0_f32; 128];
-    for (dst, &val) in out.iter_mut().zip(accum.iter()) {
-        *dst = ((val - t_min) / range).clamp(0.0, 1.0) as f32;
+    let mut samples = [0.0_f32; 128];
+    for (dst, &v) in samples.iter_mut().zip(&flow) {
+        *dst = ((v - f_min) / range).clamp(0.0, 1.0) as f32;
     }
 
     // Gentle 4-sample edge smoothing toward zero so phase wraparound is click-free.
     for k in 0..4 {
-        let w = 0.5 * (1.0 - (PI * ((k + 1) as f64) / 5.0).cos()) as f32;
-        out[k] *= w;
-        out[127 - k] *= w;
+        let w = f64::midpoint(1.0, -(PI * ((k + 1) as f64) / 5.0).cos()) as f32;
+        samples[k] *= w;
+        samples[127 - k] *= w;
+    }
+    Some(samples)
+}
+
+/// Finalizes aligned normalized `QCP-WLP` flow-derivative cycles into a complete
+/// [`GlottalWavetable`] with zero-DC `derivative[128]` (`min == -1.0`), exact-unit-mean
+/// `stochastic_env[128]`, cyclically integrated `[0.0, 1.0]` `samples[128]`,
+/// `has_derivative = true`, and `blend = 0.55`.
+fn finalize_glottal_wavetable(cycles: &[[f64; 128]]) -> Option<GlottalWavetable> {
+    if cycles.is_empty() {
+        return None;
     }
 
+    let inv_count = 1.0 / (cycles.len() as f64);
+    let mut raw_mean = [0.0_f64; 128];
+    for cyc in cycles {
+        for (dst, &v) in raw_mean.iter_mut().zip(cyc.iter()) {
+            *dst += v * inv_count;
+        }
+    }
+
+    let stochastic_env = compute_stochastic_envelope(cycles, &raw_mean);
+
+    // 1. Remove exact DC from mean flow-derivative template.
+    let dc0 = raw_mean.iter().sum::<f64>() / 128.0;
+    for v in &mut raw_mean {
+        *v -= dc0;
+    }
+
+    // 2. Mild 1-pass cyclic 3-point binomial smoothing `[0.15, 0.70, 0.15]`.
+    let mut smoothed = [0.0_f64; 128];
+    for (k, slot) in smoothed.iter_mut().enumerate() {
+        *slot = 0.15 * raw_mean[(k + 127) & 127]
+            + 0.70 * raw_mean[k]
+            + 0.15 * raw_mean[(k + 1) & 127];
+    }
+
+    // 3. Re-zero DC and normalize so `min(derivative) == -1.0` (clamped `-1.0..=1.25`).
+    for _ in 0..2 {
+        let dc = smoothed.iter().sum::<f64>() / 128.0;
+        let mut min_d = 0.0_f64;
+        for v in &mut smoothed {
+            *v -= dc;
+            min_d = min_d.min(*v);
+        }
+        if !min_d.is_finite() || min_d >= -1e-6 {
+            return None;
+        }
+        let inv_neg_min = 1.0 / (-min_d);
+        let mut clamped_upper = false;
+        for v in &mut smoothed {
+            let scaled = *v * inv_neg_min;
+            if scaled > 1.25 {
+                *v = 1.25;
+                clamped_upper = true;
+            } else {
+                *v = scaled.max(-1.0);
+            }
+        }
+        if !clamped_upper {
+            break;
+        }
+    }
+
+    let mut derivative = [0.0_f32; 128];
+    for (dst, &v) in derivative.iter_mut().zip(&smoothed) {
+        *dst = v.clamp(-1.0, 1.25) as f32;
+    }
+    let f32_dc = (derivative.iter().map(|&v| f64::from(v)).sum::<f64>() / 128.0) as f32;
+    for v in &mut derivative {
+        *v -= f32_dc;
+    }
+    let f32_min = derivative.iter().copied().fold(0.0_f32, f32::min);
+    if !f32_min.is_finite() || f32_min >= -1e-6 {
+        return None;
+    }
+    let inv_f32_min = 1.0 / (-f32_min);
+    for v in &mut derivative {
+        *v = (*v * inv_f32_min).clamp(-1.0, 1.25);
+    }
+
+    let samples = integrate_derivative_to_samples(&derivative)?;
+
     Some(GlottalWavetable {
-        samples: out,
-        blend: 0.18,
+        samples,
+        derivative,
+        stochastic_env,
+        has_derivative: true,
+        blend: 0.55,
     })
+}
+
+/// Measures the normalized post-GCI glottal return-phase width (`ret_width`) of a harvested
+/// flow-derivative template: the contiguous post-closure phase fraction starting at the GCI
+/// negative peak where `derivative[k] < -0.20` (Fant's `Ta / T0` return-phase proxy).
+fn measure_derivative_return_width(derivative: &[f32; 128]) -> f32 {
+    let mut gci_bin = 0usize;
+    let mut min_val = derivative[0];
+    for (idx, &v) in derivative.iter().enumerate().skip(1) {
+        if v < min_val {
+            min_val = v;
+            gci_bin = idx;
+        }
+    }
+    if !min_val.is_finite() || min_val >= -0.20 {
+        return 0.08;
+    }
+
+    let mut width_bins = 1usize;
+    for step in 1..=32 {
+        let idx = (gci_bin + step) & 127;
+        if derivative[idx] < -0.20 {
+            width_bins += 1;
+        } else {
+            break;
+        }
+    }
+    (width_bins as f32) / 128.0
+}
+
+/// Estimates Fant's LF glottal waveshape parameter `Rd` in `[0.55, 2.10]` by fusing:
+/// 1. `F1`-anchored high-frequency LTAS spectral tilt (`500/800 Hz` vs `3.15/4.5/6.3 kHz`) with
+///    `F0`-aware formant-band compensation and harmonicity, and
+/// 2. Harvested `QCP-WLP` glottal return-phase width (`ret_width`) when available.
+fn estimate_glottal_rd(
+    ltas_db: [f32; 8],
+    mean_harm: f32,
+    median_f0_hz: f32,
+    wavetable: Option<&GlottalWavetable>,
+) -> f32 {
+    let harm = mean_harm.clamp(0.0, 1.0);
+    // Anchor on 500/800 Hz (F1 energy across both male and female voices, avoiding the sub-F0
+    // 250 Hz gap on female speech) against high-frequency return-phase rolloff (3.15–6.3 kHz).
+    let low_mid = f32::midpoint(ltas_db[1], ltas_db[2]);
+    let high_band = (ltas_db[5] + ltas_db[6] + ltas_db[7]) / 3.0;
+    // Higher-pitched female/child tracts place F3/F4 directly inside 3.15–4.5 kHz, lifting raw
+    // high-band energy by ~2.4 dB relative to male voices of identical glottal Rd.
+    let f0_norm = ((median_f0_hz - 135.0) / 80.0).clamp(0.0, 1.0);
+    let hf_tilt_db = (low_mid - high_band) + 2.4 * f0_norm;
+
+    let rd_tilt = (0.94
+        + (hf_tilt_db - 15.8) * 0.038
+        + (0.82 - harm) * 0.85
+        + 0.06 * f0_norm)
+        .clamp(0.55, 2.10);
+
+    if let Some(wt) = wavetable
+        && wt.has_derivative
+    {
+        let ret_width = measure_derivative_return_width(&wt.derivative);
+        let rd_ret = (0.42 + 6.5 * ret_width).clamp(0.55, 2.10);
+        (0.55 * rd_tilt + 0.45 * rd_ret).clamp(0.55, 2.10)
+    } else {
+        rd_tilt
+    }
 }
 
 /// Fits speaker-specific 4-mode log-area vocal-tract eigenmodes `[palate_arch, pharynx_expansion,
@@ -1565,13 +1948,14 @@ fn goertzel_power(windowed: &[f64], sr: f64, freq_hz: f64) -> f64 {
     (prev1 * prev1 + prev2 * prev2 - coeff * prev1 * prev2).max(0.0)
 }
 
-/// Computes autocorrelation LPC coefficients `A(z) = 1 + sum_{k=1..=order} a[k] z^{-k}` (`order <= 16`).
-fn compute_lpc_coeffs(windowed: &[f64], order: usize) -> Option<[f64; 17]> {
+/// Computes autocorrelation LPC coefficients `A(z) = 1 + sum_{k=1..=order} a[k] z^{-k}`
+/// (`order <= MAX_LPC_ORDER`).
+fn compute_lpc_coeffs(windowed: &[f64], order: usize) -> Option<[f64; MAX_LPC_ORDER + 1]> {
     let n = windowed.len();
-    if order == 0 || order > 16 || n <= order {
+    if order == 0 || order > MAX_LPC_ORDER || n <= order {
         return None;
     }
-    let mut r = [0.0_f64; 17];
+    let mut r = [0.0_f64; MAX_LPC_ORDER + 1];
     for lag in 0..=order {
         let mut sum = 0.0_f64;
         for i in 0..(n - lag) {
@@ -1583,8 +1967,8 @@ fn compute_lpc_coeffs(windowed: &[f64], order: usize) -> Option<[f64; 17]> {
         return None;
     }
 
-    let mut a = [0.0_f64; 17];
-    let mut a_prev = [0.0_f64; 17];
+    let mut a = [0.0_f64; MAX_LPC_ORDER + 1];
+    let mut a_prev = [0.0_f64; MAX_LPC_ORDER + 1];
     let mut err = r[0];
     a[0] = 1.0;
 
@@ -1731,11 +2115,13 @@ pub(crate) fn estimate_pitch_yin(frame: &[f32], sr: f32, min_f0: f32, max_f0: f3
     Some((sr / refined_tau, cmnd[tau]))
 }
 
-/// Estimates `[F1, F2, F3]` in Hz via 14th-order autocorrelation LPC (Levinson–Durbin)
-/// followed by polynomial root extraction (Durand–Kerner) so closely spaced formants
-/// (such as `F1`/`F2` in `/a/` and `/u/`) are resolved cleanly without merging.
+/// Estimates `[F1, F2, F3]` in Hz via sample-rate-adapted autocorrelation LPC (Levinson–Durbin,
+/// `order = 18` at `16 kHz` or `14` at `<= 13.5 kHz`) followed by Durand–Kerner root extraction
+/// so closely spaced formants (such as `F1`/`F2` in `/a/` and `/u/`) resolve cleanly.
+#[cfg(test)]
 pub(crate) fn estimate_formants_lpc(frame: &[f32], sr: f32) -> Option<[f32; 3]> {
-    estimate_formants_lpc_with_order(frame, sr, 14, 220.0)
+    let order = if sr > 13_500.0 { 18 } else { 14 };
+    estimate_formants_lpc_with_order_f4(frame, sr, order, 220.0).map(|(f123, _)| f123)
 }
 
 /// Estimates `[F1, F2, F3]` in Hz using Quasi-Closed-Phase Weighted Linear Prediction
@@ -1748,8 +2134,24 @@ pub(crate) fn estimate_formants_qcp(
     order: usize,
     min_f1_hz: f32,
 ) -> Option<[f32; 3]> {
-    const MAX_ORDER: usize = 16;
-    let order = order.clamp(6, MAX_ORDER);
+    let eff_order = if sr > 13_500.0 && order <= 14 {
+        lpc_order_for_f0(f0_hz.unwrap_or(120.0), sr)
+    } else {
+        order
+    };
+    estimate_formants_qcp_with_f4(frame, sr, f0_hz, eff_order, min_f1_hz).map(|(f123, _)| f123)
+}
+
+/// Estimates `([F1, F2, F3], Option<F4>)` in Hz using `QCP-WLP` (supporting orders up to
+/// [`MAX_LPC_ORDER`]) with graceful autocorrelation LPC fallback.
+fn estimate_formants_qcp_with_f4(
+    frame: &[f32],
+    sr: f32,
+    f0_hz: Option<f32>,
+    order: usize,
+    min_f1_hz: f32,
+) -> Option<([f32; 3], Option<f32>)> {
+    let order = order.clamp(6, MAX_LPC_ORDER);
     let n = frame.len();
     if n <= order + 4 {
         return None;
@@ -1800,10 +2202,10 @@ pub(crate) fn estimate_formants_qcp(
                 if let Some(a_qcp) = compute_qcp_lpc_coeffs(&pre_flat, &weights, order) {
                     let coeffs_f64: Vec<f64> =
                         a_qcp[1..=order].iter().map(|&c| f64::from(c)).collect();
-                    let mut roots = [(0.0_f64, 0.0_f64); MAX_ORDER];
+                    let mut roots = [(0.0_f64, 0.0_f64); MAX_LPC_ORDER];
                     find_monic_roots(&coeffs_f64, &mut roots[..order]);
                     if let Some(formants) =
-                        select_formants_from_roots(&roots[..order], sr, min_f1_hz)
+                        select_formants4_from_roots(&roots[..order], sr, min_f1_hz)
                     {
                         return Some(formants);
                     }
@@ -1812,32 +2214,26 @@ pub(crate) fn estimate_formants_qcp(
         }
     }
 
-    if order == 14 && (min_f1_hz - 220.0).abs() < 1e-3 {
-        estimate_formants_lpc(frame, sr)
-    } else {
-        estimate_formants_lpc_with_order(frame, sr, order, min_f1_hz)
-    }
+    estimate_formants_lpc_with_order_f4(frame, sr, order, min_f1_hz)
 }
 
-/// Estimates `[F1, F2, F3]` in Hz via `order`-th-order autocorrelation LPC (`order <= 16`),
-/// rejecting poles below `min_f1_hz` (such as fundamental `F0` locking on high-pitched voices)
-/// and enforcing physical `[F1, F2, F3]` band separation.
-fn estimate_formants_lpc_with_order(
+/// Estimates `([F1, F2, F3], Option<F4>)` in Hz via `order`-th-order autocorrelation LPC
+/// (`order <= MAX_LPC_ORDER`), rejecting poles below `min_f1_hz` (such as fundamental `F0`
+/// locking on high-pitched voices) and enforcing physical `[F1, F2, F3, F4]` band separation.
+fn estimate_formants_lpc_with_order_f4(
     frame: &[f32],
     sr: f32,
     order: usize,
     min_f1_hz: f32,
-) -> Option<[f32; 3]> {
-    const MAX_ORDER: usize = 16;
-    let order = order.clamp(6, MAX_ORDER);
+) -> Option<([f32; 3], Option<f32>)> {
+    let order = order.clamp(6, MAX_LPC_ORDER);
     let n = frame.len();
     if n <= order + 4 {
         return None;
     }
 
-    // Remove DC offset, apply low-frequency tilt flattening (canceling the residual -6 dB/oct
-    // below ~1.1 kHz from the 2x-oversampled leaky lip-radiation filter) plus standard pre-emphasis
-    // and Hamming window so LPC resolves F1 cleanly without F0 dominance.
+    // Remove DC offset, apply low-frequency tilt flattening (canceling residual -6 dB/oct
+    // below ~1.1 kHz from lip radiation) plus standard pre-emphasis and Hamming window.
     let mean = frame.iter().map(|&s| f64::from(s)).sum::<f64>() / (n as f64);
     let mut windowed = vec![0.0_f64; n];
     let n_minus_1 = (n - 1) as f64;
@@ -1865,55 +2261,45 @@ fn estimate_formants_lpc_with_order(
         windowed[i] = pre * win;
     }
 
-    // Autocorrelation lags r[0..=order].
-    let mut r = [0.0_f64; MAX_ORDER + 1];
-    for lag in 0..=order {
-        let mut sum = 0.0_f64;
-        for i in 0..(n - lag) {
-            sum += windowed[i] * windowed[i + lag];
-        }
-        r[lag] = sum;
-    }
-    if r[0] < 1e-12 {
-        return None;
-    }
-
-    // Levinson–Durbin recursion for LPC polynomial A(z) = 1 + sum_{k=1..p} a[k] z^{-k}.
-    let mut a = [0.0_f64; MAX_ORDER + 1];
-    let mut a_prev = [0.0_f64; MAX_ORDER + 1];
-    let mut err = r[0];
-
-    for m in 1..=order {
-        let mut acc = r[m];
-        for j in 1..m {
-            acc += a_prev[j] * r[m - j];
-        }
-        let k = -acc / err.max(1e-15);
-        if k.abs() >= 0.9995 {
-            return None;
-        }
-        a[m] = k;
-        for j in 1..m {
-            a[j] = a_prev[j] + k * a_prev[m - j];
-        }
-        err *= 1.0 - k * k;
-        if err <= 1e-15 {
-            return None;
-        }
-        a_prev = a;
-    }
+    let a = compute_lpc_coeffs(&windowed, order)?;
 
     // Find roots of the monic polynomial z^p + a[1] z^{p-1} + ... + a[p] using Durand–Kerner.
-    let mut roots = [(0.0_f64, 0.0_f64); MAX_ORDER];
+    let mut roots = [(0.0_f64, 0.0_f64); MAX_LPC_ORDER];
     find_monic_roots(&a[1..=order], &mut roots[..order]);
 
-    select_formants_from_roots(&roots[..order], sr, min_f1_hz)
+    select_formants4_from_roots(&roots[..order], sr, min_f1_hz)
 }
 
-/// Extracts `[F1, F2, F3]` in Hz from complex LPC roots, merging split poles and enforcing
-/// physical vocal-tract formant band separation.
-fn select_formants_from_roots(roots: &[(f64, f64)], sr: f32, min_f1_hz: f32) -> Option<[f32; 3]> {
+/// Picks `[F1, F2, F3]` from a sorted `(freq_hz, bandwidth_hz)` pole slice respecting physical
+/// vocal-tract formant bands (including female/child `F3` up to `3800 Hz`).
+fn pick_f123_from_poles(poles: &[(f32, f32)], min_f1_hz: f32) -> Option<[f32; 3]> {
+    let f1 = poles
+        .iter()
+        .find(|&&(f, _)| (min_f1_hz..=1150.0).contains(&f))
+        .map(|&(f, _)| f)?;
+    let f2_min = (f1 + 220.0).max(650.0);
+    let f2 = poles
+        .iter()
+        .find(|&&(f, _)| (f2_min..=3150.0).contains(&f))
+        .map(|&(f, _)| f)?;
+    let f3_min = (f2 + 280.0).max(1850.0);
+    let f3 = poles
+        .iter()
+        .find(|&&(f, _)| (f3_min..=3800.0).contains(&f))
+        .map(|&(f, _)| f)?;
+    Some([f1, f2, f3])
+}
+
+/// Extracts `([F1, F2, F3], Option<F4>)` in Hz from complex LPC roots, merging split poles,
+/// preferring crisp vocal-tract resonances (`bw < 550 Hz`) over broad tilt poles, and tracking
+/// female/child `F3` up to `3800 Hz` and `F4` up to `4750 Hz`.
+fn select_formants4_from_roots(
+    roots: &[(f64, f64)],
+    sr: f32,
+    min_f1_hz: f32,
+) -> Option<([f32; 3], Option<f32>)> {
     let sr_f64 = f64::from(sr);
+    let max_freq = (0.48 * sr).min(5_200.0);
     let mut raw_poles: Vec<(f32, f32)> = Vec::with_capacity(roots.len() / 2);
     for &(zr, zi) in roots {
         if zi <= 1e-5 {
@@ -1925,7 +2311,7 @@ fn select_formants_from_roots(roots: &[(f64, f64)], sr: f32, min_f1_hz: f32) -> 
         }
         let freq = (zi.atan2(zr) * sr_f64 / TAU) as f32;
         let bandwidth = (-mag.ln() * sr_f64 / PI) as f32;
-        if (min_f1_hz..=4400.0).contains(&freq) && bandwidth < 1050.0 {
+        if (min_f1_hz..=max_freq).contains(&freq) && bandwidth < 1050.0 {
             raw_poles.push((freq, bandwidth));
         }
     }
@@ -1946,35 +2332,39 @@ fn select_formants_from_roots(roots: &[(f64, f64)], sr: f32, min_f1_hz: f32) -> 
         poles.push((freq, bw));
     }
 
-    // Select `[F1, F2, F3]` respecting physical vocal-tract formant bands so a low subglottal
-    // or harmonic pole cannot shift `F2` into the `F3` slot.
-    let f1 = poles
+    // Prefer genuine sharp formant poles (`bw < 550 Hz`) so broad spectral-tilt poles cannot
+    // steal `F2` or `F3`, falling back to `< 1050 Hz` only on heavily damped frames.
+    let sharp_poles: Vec<(f32, f32)> = poles
         .iter()
-        .find(|&&(f, _)| (min_f1_hz..=1150.0).contains(&f))
-        .map(|&(f, _)| f)?;
-    let f2_min = (f1 + 220.0).max(650.0);
-    let f2 = poles
-        .iter()
-        .find(|&&(f, _)| (f2_min..=2950.0).contains(&f))
-        .map(|&(f, _)| f)?;
-    let f3_min = (f2 + 280.0).max(1850.0);
-    let f3 = poles
-        .iter()
-        .find(|&&(f, _)| (f3_min..=4400.0).contains(&f))
-        .map(|&(f, _)| f)?;
+        .copied()
+        .filter(|&(_, bw)| bw < 550.0)
+        .collect();
+    let [f1, f2, f3] = pick_f123_from_poles(&sharp_poles, min_f1_hz)
+        .or_else(|| pick_f123_from_poles(&poles, min_f1_hz))?;
 
-    Some([f1, f2, f3])
+    let f4_min = (f3 + 320.0).max(2850.0);
+    let f4 = poles
+        .iter()
+        .find(|&&(f, bw)| {
+            bw < 700.0
+                && (f4_min..=4750.0).contains(&f)
+                && f >= f3 * 1.15
+                && f <= f3 * 1.75
+        })
+        .map(|&(f, _)| f);
+
+    Some(([f1, f2, f3], f4))
 }
 
 /// Finds all complex roots of the monic polynomial `z^p + a[1] z^{p-1} + ... + a[p]`
-/// via Durand–Kerner iteration.
+/// via Gauss–Seidel Durand–Kerner iteration (supports up to `p = MAX_LPC_ORDER`).
 fn find_monic_roots(coeffs: &[f64], roots: &mut [(f64, f64)]) {
     let p = coeffs.len();
     for (k, slot) in roots.iter_mut().enumerate() {
         let angle = TAU * (k as f64) / (p as f64) + 0.123_456;
         *slot = (0.85 * angle.cos(), 0.85 * angle.sin());
     }
-    for _ in 0..48 {
+    for _ in 0..64 {
         let mut max_delta = 0.0_f64;
         for i in 0..p {
             let (zr, zi) = roots[i];
@@ -1996,6 +2386,9 @@ fn find_monic_roots(coeffs: &[f64], roots: &mut [(f64, f64)]) {
             }
             let qr = (pr * dr + pi * di) / denom;
             let qi = (pi * dr - pr * di) / denom;
+            if !qr.is_finite() || !qi.is_finite() {
+                continue;
+            }
             roots[i] = (zr - qr, zi - qi);
             max_delta = max_delta.max(qr.hypot(qi));
         }
@@ -2151,9 +2544,10 @@ mod tests {
         let utt = vowel_probe_utterance();
         let audio = Synthesizer::new(SpeakerProfile::crisp_narrator(), config).synthesize(&utt);
         let table = extract_glottal_wavetable(&audio, config.sample_rate as f32, 96.0);
+        assert!(table.has_derivative, "expected harvested direct derivative");
         assert!(
-            (table.blend - 0.18).abs() < 1e-6,
-            "expected blend 0.18, got {}",
+            (table.blend - 0.55).abs() < 1e-6,
+            "expected blend 0.55, got {}",
             table.blend
         );
         let min_v = table.samples.iter().copied().fold(f32::INFINITY, f32::min);
@@ -2161,9 +2555,43 @@ mod tests {
         assert!(min_v >= 0.0 && max_v <= 1.0);
         assert!(max_v - min_v > 0.5, "expected non-flat wavetable pulse");
 
+        let d_mean = table.derivative.iter().copied().sum::<f32>() / 128.0;
+        let d_min = table
+            .derivative
+            .iter()
+            .copied()
+            .fold(f32::INFINITY, f32::min);
+        let d_max = table
+            .derivative
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            d_mean.abs() < 1e-4,
+            "expected zero-DC derivative, got mean={d_mean}"
+        );
+        assert!(
+            (d_min + 1.0).abs() < 1e-4 && d_max <= 1.25 + 1e-5,
+            "expected derivative min == -1.0 and max <= 1.25, got [{d_min}, {d_max}]"
+        );
+
+        let s_mean = table.stochastic_env.iter().copied().sum::<f32>() / 128.0;
+        assert!(
+            table
+                .stochastic_env
+                .iter()
+                .all(|&v| v.is_finite() && (0.45..=1.95).contains(&v)),
+            "stochastic_env must stay finite in [0.45, 1.95]"
+        );
+        assert!(
+            (s_mean - 1.0).abs() < 1e-3,
+            "expected unit-mean stochastic_env, got mean={s_mean}"
+        );
+
         let silent = vec![0.0_f32; 4_000];
         let empty = extract_glottal_wavetable(&silent, 16_000.0, 120.0);
         assert!(empty.blend.abs() < 1e-6);
+        assert!(!empty.has_derivative);
     }
 
     #[test]
@@ -2237,7 +2665,12 @@ mod tests {
             let table = slot
                 .as_ref()
                 .unwrap_or_else(|| panic!("expected effort wavetable for tercile {tier_idx}"));
-            assert!(table.blend > 0.0 && table.blend <= 1.0);
+            assert!(table.has_derivative, "expected derivative in tier {tier_idx}");
+            assert!(
+                (table.blend - 0.55).abs() < 1e-6,
+                "expected blend 0.55 in tier {tier_idx}, got {}",
+                table.blend
+            );
             let min_v = table.samples.iter().copied().fold(f32::INFINITY, f32::min);
             let max_v = table
                 .samples
@@ -2248,6 +2681,25 @@ mod tests {
             assert!(
                 max_v - min_v > 0.4,
                 "expected non-flat pulse in effort tier {tier_idx}"
+            );
+            let d_mean = table.derivative.iter().copied().sum::<f32>() / 128.0;
+            let d_min = table
+                .derivative
+                .iter()
+                .copied()
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                d_mean.abs() < 1e-4 && (d_min + 1.0).abs() < 1e-4,
+                "tier {tier_idx} derivative must be zero-DC with min == -1.0: mean={d_mean}, min={d_min}"
+            );
+            let s_mean = table.stochastic_env.iter().copied().sum::<f32>() / 128.0;
+            assert!(
+                table
+                    .stochastic_env
+                    .iter()
+                    .all(|&v| v.is_finite() && (0.45..=1.95).contains(&v))
+                    && (s_mean - 1.0).abs() < 1e-3,
+                "tier {tier_idx} stochastic_env must be finite unit-mean in [0.45, 1.95]: mean={s_mean}"
             );
         }
     }
@@ -2428,5 +2880,124 @@ mod tests {
         let mut with_nan = seg_f32;
         with_nan[10] = f32::NAN;
         assert!(compute_qcp_lpc_coeffs(&with_nan, &weights, 4).is_none());
+    }
+
+    #[test]
+    fn cloning_16khz_qcp_recovers_female_tract_length_within_tolerance() {
+        assert!((LPC_TARGET_SR - 16_000.0).abs() < 1e-3);
+
+        let config = SynthConfig::default();
+        let utt = Utterance::demo_phrase();
+
+        let mut female_src = SpeakerProfile::neutral_female();
+        female_src.habits.base_f0_hz = 200.0;
+        female_src.anatomy.tract_length_cm = 14.8;
+        female_src.habits.glottal_rd = 0.98;
+        female_src.habits.breathiness = 0.08;
+
+        let female_audio = Synthesizer::new(female_src, config).synthesize(&utt);
+        let female_report =
+            clone_voice_from_samples(&female_audio, config.sample_rate, "cloned-female-200hz");
+
+        let est_len = female_report.profile.anatomy.tract_length_cm;
+        assert!(
+            (13.6..=16.0).contains(&est_len),
+            "16 kHz QCP cloning must recover female tract_length_cm within 14.8 ± 1.2 cm (got {est_len:.2} cm, f0={:.1} Hz, formants={:?})",
+            female_report.median_f0_hz,
+            female_report.formants_hz
+        );
+        assert!(
+            (0.75..=1.40).contains(&female_report.profile.habits.glottal_rd),
+            "conversational female glottal_rd must not collapse to hard-pressed 0.70 (got {:.2})",
+            female_report.profile.habits.glottal_rd
+        );
+
+        let mut male_src = SpeakerProfile::neutral_male();
+        male_src.habits.base_f0_hz = 100.0;
+        male_src.anatomy.tract_length_cm = 17.8;
+        let male_audio = Synthesizer::new(male_src, config).synthesize(&utt);
+        let male_report =
+            clone_voice_from_samples(&male_audio, config.sample_rate, "cloned-male-100hz");
+        let male_len = male_report.profile.anatomy.tract_length_cm;
+        assert!(
+            (16.6..=19.0).contains(&male_len),
+            "16 kHz QCP cloning must recover male tract_length_cm within 17.8 ± 1.2 cm (got {male_len:.2} cm, formants={:?})",
+            male_report.formants_hz
+        );
+        assert!(
+            male_len > est_len + 1.5,
+            "expected clear anatomical separation between male ({male_len:.2} cm) and female ({est_len:.2} cm)"
+        );
+    }
+
+    #[test]
+    fn direct_qcp_harvesting_populates_aligned_derivative_and_stochastic_env() {
+        let config = SynthConfig::default();
+        let utt = Utterance::demo_phrase();
+        let audio = Synthesizer::new(SpeakerProfile::neutral_female(), config).synthesize(&utt);
+        let report = clone_voice_from_samples(&audio, config.sample_rate, "qcp-wt-female");
+
+        let wt = report
+            .glottal_wavetable
+            .expect("expected harvested main glottal wavetable");
+        assert!(wt.has_derivative);
+        assert!((wt.blend - 0.55).abs() < 1e-6);
+
+        let d_mean = wt.derivative.iter().copied().sum::<f32>() / 128.0;
+        let (gci_bin, d_min) = wt
+            .derivative
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1.total_cmp(b.1))
+            .map_or((0, 0.0), |(i, &v)| (i, v));
+        assert!(
+            d_mean.abs() < 1e-4,
+            "expected exact zero-DC derivative, got mean={d_mean}"
+        );
+        assert!(
+            (d_min + 1.0).abs() < 1e-4,
+            "expected derivative min == -1.0, got {d_min}"
+        );
+        assert!(
+            (72..=82).contains(&gci_bin),
+            "expected GCI minimum aligned near bin {GCI_TARGET_BIN}, got bin {gci_bin}"
+        );
+        assert!(
+            wt.derivative
+                .iter()
+                .all(|&v| v.is_finite() && (-1.0001..=1.2501).contains(&v))
+        );
+
+        let s_mean = wt.stochastic_env.iter().copied().sum::<f32>() / 128.0;
+        assert!(
+            wt.stochastic_env
+                .iter()
+                .all(|&v| v.is_finite() && (0.45..=1.95).contains(&v)),
+            "expected finite stochastic_env in [0.45, 1.95]"
+        );
+        assert!(
+            (s_mean - 1.0).abs() < 1e-3,
+            "expected unit-mean stochastic_env, got {s_mean}"
+        );
+
+        // Verify glottal_rd estimator distinguishes pressed, conversational female, and breathy voices.
+        let pressed_ltas = [2.0, 5.0, 4.0, 1.5, 0.0, -2.0, -4.5, -6.0];
+        let female_ltas = [2.5, 8.5, 6.5, 2.5, -0.5, -4.5, -7.0, -8.0];
+        let breathy_ltas = [10.0, 12.0, 8.0, 2.0, -4.0, -8.5, -9.5, -10.0];
+        let rd_pressed = estimate_glottal_rd(pressed_ltas, 0.90, 110.0, None);
+        let rd_female = estimate_glottal_rd(female_ltas, 0.82, 197.0, None);
+        let rd_breathy = estimate_glottal_rd(breathy_ltas, 0.45, 200.0, None);
+        assert!(
+            (0.55..=0.75).contains(&rd_pressed),
+            "expected pressed Rd in 0.55..=0.75, got {rd_pressed:.2}"
+        );
+        assert!(
+            (0.88..=1.18).contains(&rd_female),
+            "expected conversational female Rd in 0.88..=1.18, got {rd_female:.2}"
+        );
+        assert!(
+            (1.35..=2.10).contains(&rd_breathy),
+            "expected breathy Rd in 1.35..=2.10, got {rd_breathy:.2}"
+        );
     }
 }

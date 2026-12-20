@@ -429,8 +429,8 @@ impl Default for SpeakingHabits {
             f0_range_semitones: 6.8,
             speaking_rate: 1.0,
             articulator_stiffness_hz: 32.0,
-            jitter_amount: 0.004,
-            shimmer_amount: 0.011,
+            jitter_amount: 0.0060,
+            shimmer_amount: 0.019,
             breathiness: 0.05,
             fry_tendency: 0.10,
             glottal_rd: 0.69,
@@ -442,7 +442,7 @@ impl Default for SpeakingHabits {
             fatigue_rate: 0.0,
             phonation_tension: 0.04,
             prosodic_dynamics: 1.0,
-            neuromuscular_drift: 0.22,
+            neuromuscular_drift: 0.32,
             voicing_onset_softness: 0.35,
             phrase_final_creak_onset: 0.78,
             abduction_anticipation: 0.55,
@@ -591,8 +591,8 @@ impl SpeakerProfile {
                 f0_range_semitones: 8.2,
                 speaking_rate: 1.02,
                 articulator_stiffness_hz: 34.0,
-                jitter_amount: 0.004,
-                shimmer_amount: 0.011,
+                jitter_amount: 0.0062,
+                shimmer_amount: 0.0195,
                 breathiness: 0.08,
                 fry_tendency: 0.05,
                 glottal_rd: 0.78,
@@ -604,7 +604,7 @@ impl SpeakerProfile {
                 fatigue_rate: 0.0,
                 phonation_tension: -0.06,
                 prosodic_dynamics: 1.08,
-                neuromuscular_drift: 0.22,
+                neuromuscular_drift: 0.33,
                 voicing_onset_softness: 0.38,
                 phrase_final_creak_onset: 0.80,
                 abduction_anticipation: 0.55,
@@ -665,8 +665,8 @@ impl SpeakerProfile {
                 f0_range_semitones: 7.5,
                 speaking_rate: 0.98,
                 articulator_stiffness_hz: 35.0,
-                jitter_amount: 0.003,
-                shimmer_amount: 0.009,
+                jitter_amount: 0.0058,
+                shimmer_amount: 0.018,
                 breathiness: 0.04,
                 fry_tendency: 0.12,
                 glottal_rd: 0.64,
@@ -678,7 +678,7 @@ impl SpeakerProfile {
                 fatigue_rate: 0.0,
                 phonation_tension: 0.10,
                 prosodic_dynamics: 1.14,
-                neuromuscular_drift: 0.20,
+                neuromuscular_drift: 0.30,
                 voicing_onset_softness: 0.30,
                 phrase_final_creak_onset: 0.78,
                 abduction_anticipation: 0.52,
@@ -740,8 +740,8 @@ impl SpeakerProfile {
                 f0_range_semitones: 6.8,
                 speaking_rate: 0.94,
                 articulator_stiffness_hz: 31.0,
-                jitter_amount: 0.004,
-                shimmer_amount: 0.013,
+                jitter_amount: 0.0074,
+                shimmer_amount: 0.023,
                 breathiness: 0.06,
                 fry_tendency: 0.16,
                 glottal_rd: 0.70,
@@ -753,7 +753,7 @@ impl SpeakerProfile {
                 fatigue_rate: 0.05,
                 phonation_tension: 0.20,
                 prosodic_dynamics: 1.20,
-                neuromuscular_drift: 0.28,
+                neuromuscular_drift: 0.39,
                 voicing_onset_softness: 0.32,
                 phrase_final_creak_onset: 0.72,
                 abduction_anticipation: 0.50,
@@ -815,7 +815,7 @@ impl SpeakerProfile {
                 speaking_rate: 0.78,
                 articulator_stiffness_hz: 19.0,
                 jitter_amount: 0.009,
-                shimmer_amount: 0.020,
+                shimmer_amount: 0.026,
                 breathiness: 0.11,
                 fry_tendency: 0.32,
                 glottal_rd: 0.76,
@@ -1753,8 +1753,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         f0_range_semitones: 8.4,
         speaking_rate: 1.01,
         articulator_stiffness_hz: 34.5,
-        jitter_amount: 0.0036,
-        shimmer_amount: 0.010,
+        jitter_amount: 0.0054,
+        shimmer_amount: 0.0168,
         breathiness: 0.068,
         fry_tendency: 0.03,
         glottal_rd: 0.96,
@@ -1765,7 +1765,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         fatigue_rate: 0.0,
         phonation_tension: -0.02,
         prosodic_dynamics: 1.12,
-        neuromuscular_drift: 0.21,
+        neuromuscular_drift: 0.29,
         voicing_onset_softness: 0.32,
         phrase_final_creak_onset: 0.90,
         abduction_anticipation: 0.52,
@@ -1814,8 +1814,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         f0_range_semitones: 7.9,
         speaking_rate: 0.96,
         articulator_stiffness_hz: 31.2,
-        jitter_amount: 0.0040,
-        shimmer_amount: 0.011,
+        jitter_amount: 0.0059,
+        shimmer_amount: 0.0184,
         breathiness: 0.088,
         fry_tendency: 0.09,
         glottal_rd: 1.14,
@@ -1826,7 +1826,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         fatigue_rate: 0.0,
         phonation_tension: -0.04,
         prosodic_dynamics: 1.02,
-        neuromuscular_drift: 0.25,
+        neuromuscular_drift: 0.33,
         voicing_onset_softness: 0.56,
         phrase_final_creak_onset: 0.67,
         abduction_anticipation: 0.66,
@@ -1875,8 +1875,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         f0_range_semitones: 8.2,
         speaking_rate: 1.00,
         articulator_stiffness_hz: 35.4,
-        jitter_amount: 0.0033,
-        shimmer_amount: 0.0095,
+        jitter_amount: 0.0052,
+        shimmer_amount: 0.0160,
         breathiness: 0.058,
         fry_tendency: 0.04,
         glottal_rd: 0.94,
@@ -1887,7 +1887,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         fatigue_rate: 0.0,
         phonation_tension: 0.03,
         prosodic_dynamics: 1.12,
-        neuromuscular_drift: 0.20,
+        neuromuscular_drift: 0.28,
         voicing_onset_softness: 0.22,
         phrase_final_creak_onset: 0.87,
         abduction_anticipation: 0.45,
@@ -1936,8 +1936,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         f0_range_semitones: 8.0,
         speaking_rate: 0.94,
         articulator_stiffness_hz: 31.8,
-        jitter_amount: 0.0042,
-        shimmer_amount: 0.0115,
+        jitter_amount: 0.0061,
+        shimmer_amount: 0.0188,
         breathiness: 0.105,
         fry_tendency: 0.05,
         glottal_rd: 1.18,
@@ -1948,7 +1948,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         fatigue_rate: 0.0,
         phonation_tension: -0.11,
         prosodic_dynamics: 1.08,
-        neuromuscular_drift: 0.24,
+        neuromuscular_drift: 0.34,
         voicing_onset_softness: 0.68,
         phrase_final_creak_onset: 0.81,
         abduction_anticipation: 0.72,
@@ -1997,8 +1997,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         f0_range_semitones: 7.6,
         speaking_rate: 0.97,
         articulator_stiffness_hz: 35.0,
-        jitter_amount: 0.0038,
-        shimmer_amount: 0.0115,
+        jitter_amount: 0.0062,
+        shimmer_amount: 0.0195,
         breathiness: 0.082,
         fry_tendency: 0.06,
         glottal_rd: 1.03,
@@ -2009,7 +2009,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         fatigue_rate: 0.0,
         phonation_tension: 0.02,
         prosodic_dynamics: 1.11,
-        neuromuscular_drift: 0.21,
+        neuromuscular_drift: 0.33,
         voicing_onset_softness: 0.34,
         phrase_final_creak_onset: 0.85,
         abduction_anticipation: 0.48,
@@ -2058,8 +2058,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         f0_range_semitones: 7.0,
         speaking_rate: 0.94,
         articulator_stiffness_hz: 32.0,
-        jitter_amount: 0.0044,
-        shimmer_amount: 0.012,
+        jitter_amount: 0.0070,
+        shimmer_amount: 0.0220,
         breathiness: 0.084,
         fry_tendency: 0.12,
         glottal_rd: 1.08,
@@ -2070,7 +2070,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         fatigue_rate: 0.01,
         phonation_tension: 0.02,
         prosodic_dynamics: 1.06,
-        neuromuscular_drift: 0.26,
+        neuromuscular_drift: 0.37,
         voicing_onset_softness: 0.46,
         phrase_final_creak_onset: 0.68,
         abduction_anticipation: 0.61,
@@ -2119,8 +2119,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         f0_range_semitones: 7.4,
         speaking_rate: 0.98,
         articulator_stiffness_hz: 35.6,
-        jitter_amount: 0.0038,
-        shimmer_amount: 0.0112,
+        jitter_amount: 0.0060,
+        shimmer_amount: 0.0188,
         breathiness: 0.068,
         fry_tendency: 0.07,
         glottal_rd: 1.01,
@@ -2131,7 +2131,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         fatigue_rate: 0.0,
         phonation_tension: 0.06,
         prosodic_dynamics: 1.08,
-        neuromuscular_drift: 0.22,
+        neuromuscular_drift: 0.32,
         voicing_onset_softness: 0.25,
         phrase_final_creak_onset: 0.80,
         abduction_anticipation: 0.42,
@@ -2180,8 +2180,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         f0_range_semitones: 8.2,
         speaking_rate: 0.96,
         articulator_stiffness_hz: 34.2,
-        jitter_amount: 0.0039,
-        shimmer_amount: 0.0108,
+        jitter_amount: 0.0065,
+        shimmer_amount: 0.0205,
         breathiness: 0.078,
         fry_tendency: 0.06,
         glottal_rd: 1.02,
@@ -2192,7 +2192,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         fatigue_rate: 0.0,
         phonation_tension: -0.02,
         prosodic_dynamics: 1.14,
-        neuromuscular_drift: 0.24,
+        neuromuscular_drift: 0.35,
         voicing_onset_softness: 0.38,
         phrase_final_creak_onset: 0.83,
         abduction_anticipation: 0.57,
@@ -2241,8 +2241,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         f0_range_semitones: 6.8,
         speaking_rate: 0.90,
         articulator_stiffness_hz: 31.0,
-        jitter_amount: 0.0048,
-        shimmer_amount: 0.013,
+        jitter_amount: 0.0078,
+        shimmer_amount: 0.0245,
         breathiness: 0.092,
         fry_tendency: 0.09,
         glottal_rd: 1.10,
@@ -2253,7 +2253,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         fatigue_rate: 0.02,
         phonation_tension: -0.04,
         prosodic_dynamics: 1.06,
-        neuromuscular_drift: 0.30,
+        neuromuscular_drift: 0.42,
         voicing_onset_softness: 0.52,
         phrase_final_creak_onset: 0.74,
         abduction_anticipation: 0.63,
@@ -2302,8 +2302,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         f0_range_semitones: 6.5,
         speaking_rate: 0.90,
         articulator_stiffness_hz: 30.2,
-        jitter_amount: 0.0052,
-        shimmer_amount: 0.014,
+        jitter_amount: 0.0086,
+        shimmer_amount: 0.0272,
         breathiness: 0.085,
         fry_tendency: 0.13,
         glottal_rd: 1.06,
@@ -2314,7 +2314,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         fatigue_rate: 0.03,
         phonation_tension: 0.05,
         prosodic_dynamics: 1.04,
-        neuromuscular_drift: 0.32,
+        neuromuscular_drift: 0.45,
         voicing_onset_softness: 0.44,
         phrase_final_creak_onset: 0.70,
         abduction_anticipation: 0.59,
@@ -2364,8 +2364,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         f0_range_semitones: 8.0,
         speaking_rate: 0.99,
         articulator_stiffness_hz: 33.6,
-        jitter_amount: 0.0038,
-        shimmer_amount: 0.0105,
+        jitter_amount: 0.0055,
+        shimmer_amount: 0.0170,
         breathiness: 0.06,
         fry_tendency: 0.12,
         glottal_rd: 0.82,
@@ -2376,7 +2376,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         fatigue_rate: 0.0,
         phonation_tension: 0.01,
         prosodic_dynamics: 1.12,
-        neuromuscular_drift: 0.22,
+        neuromuscular_drift: 0.30,
         voicing_onset_softness: 0.30,
         phrase_final_creak_onset: 0.86,
         abduction_anticipation: 0.50,
@@ -2425,8 +2425,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         f0_range_semitones: 7.2,
         speaking_rate: 0.94,
         articulator_stiffness_hz: 30.8,
-        jitter_amount: 0.0040,
-        shimmer_amount: 0.0112,
+        jitter_amount: 0.0058,
+        shimmer_amount: 0.0182,
         breathiness: 0.07,
         fry_tendency: 0.20,
         glottal_rd: 0.92,
@@ -2437,7 +2437,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         fatigue_rate: 0.0,
         phonation_tension: -0.05,
         prosodic_dynamics: 0.98,
-        neuromuscular_drift: 0.25,
+        neuromuscular_drift: 0.33,
         voicing_onset_softness: 0.48,
         phrase_final_creak_onset: 0.71,
         abduction_anticipation: 0.64,
@@ -2486,8 +2486,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         f0_range_semitones: 7.9,
         speaking_rate: 0.98,
         articulator_stiffness_hz: 34.8,
-        jitter_amount: 0.0034,
-        shimmer_amount: 0.0096,
+        jitter_amount: 0.0053,
+        shimmer_amount: 0.0162,
         breathiness: 0.048,
         fry_tendency: 0.13,
         glottal_rd: 0.80,
@@ -2498,7 +2498,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         fatigue_rate: 0.0,
         phonation_tension: 0.07,
         prosodic_dynamics: 1.15,
-        neuromuscular_drift: 0.20,
+        neuromuscular_drift: 0.28,
         voicing_onset_softness: 0.20,
         phrase_final_creak_onset: 0.88,
         abduction_anticipation: 0.43,
@@ -2547,8 +2547,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         f0_range_semitones: 6.9,
         speaking_rate: 0.92,
         articulator_stiffness_hz: 31.4,
-        jitter_amount: 0.0041,
-        shimmer_amount: 0.0115,
+        jitter_amount: 0.0060,
+        shimmer_amount: 0.0186,
         breathiness: 0.075,
         fry_tendency: 0.24,
         glottal_rd: 0.96,
@@ -2559,7 +2559,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         fatigue_rate: 0.0,
         phonation_tension: -0.08,
         prosodic_dynamics: 1.04,
-        neuromuscular_drift: 0.25,
+        neuromuscular_drift: 0.34,
         voicing_onset_softness: 0.54,
         phrase_final_creak_onset: 0.65,
         abduction_anticipation: 0.68,
@@ -2608,8 +2608,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         f0_range_semitones: 7.5,
         speaking_rate: 0.95,
         articulator_stiffness_hz: 34.0,
-        jitter_amount: 0.0035,
-        shimmer_amount: 0.010,
+        jitter_amount: 0.0060,
+        shimmer_amount: 0.0188,
         breathiness: 0.045,
         fry_tendency: 0.17,
         glottal_rd: 0.84,
@@ -2620,7 +2620,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         fatigue_rate: 0.0,
         phonation_tension: 0.08,
         prosodic_dynamics: 1.10,
-        neuromuscular_drift: 0.22,
+        neuromuscular_drift: 0.32,
         voicing_onset_softness: 0.24,
         phrase_final_creak_onset: 0.77,
         abduction_anticipation: 0.46,
@@ -2669,8 +2669,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         f0_range_semitones: 7.8,
         speaking_rate: 0.97,
         articulator_stiffness_hz: 35.5,
-        jitter_amount: 0.0033,
-        shimmer_amount: 0.0094,
+        jitter_amount: 0.0058,
+        shimmer_amount: 0.0180,
         breathiness: 0.052,
         fry_tendency: 0.14,
         glottal_rd: 0.86,
@@ -2681,7 +2681,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         fatigue_rate: 0.0,
         phonation_tension: 0.04,
         prosodic_dynamics: 1.12,
-        neuromuscular_drift: 0.21,
+        neuromuscular_drift: 0.30,
         voicing_onset_softness: 0.26,
         phrase_final_creak_onset: 0.84,
         abduction_anticipation: 0.49,
@@ -2730,8 +2730,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         f0_range_semitones: 7.9,
         speaking_rate: 0.93,
         articulator_stiffness_hz: 34.4,
-        jitter_amount: 0.0045,
-        shimmer_amount: 0.0135,
+        jitter_amount: 0.0068,
+        shimmer_amount: 0.0218,
         breathiness: 0.072,
         fry_tendency: 0.26,
         glottal_rd: 0.90,
@@ -2742,7 +2742,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         fatigue_rate: 0.0,
         phonation_tension: 0.04,
         prosodic_dynamics: 1.12,
-        neuromuscular_drift: 0.24,
+        neuromuscular_drift: 0.36,
         voicing_onset_softness: 0.40,
         phrase_final_creak_onset: 0.665,
         abduction_anticipation: 0.54,
@@ -2791,8 +2791,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         f0_range_semitones: 6.3,
         speaking_rate: 0.92,
         articulator_stiffness_hz: 32.8,
-        jitter_amount: 0.0044,
-        shimmer_amount: 0.0125,
+        jitter_amount: 0.0071,
+        shimmer_amount: 0.0226,
         breathiness: 0.055,
         fry_tendency: 0.24,
         glottal_rd: 0.84,
@@ -2803,7 +2803,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         fatigue_rate: 0.02,
         phonation_tension: 0.16,
         prosodic_dynamics: 1.09,
-        neuromuscular_drift: 0.27,
+        neuromuscular_drift: 0.38,
         voicing_onset_softness: 0.18,
         phrase_final_creak_onset: 0.69,
         abduction_anticipation: 0.40,
@@ -2852,8 +2852,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         f0_range_semitones: 7.4,
         speaking_rate: 0.89,
         articulator_stiffness_hz: 30.6,
-        jitter_amount: 0.0050,
-        shimmer_amount: 0.0135,
+        jitter_amount: 0.0080,
+        shimmer_amount: 0.0252,
         breathiness: 0.085,
         fry_tendency: 0.21,
         glottal_rd: 0.98,
@@ -2864,7 +2864,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         fatigue_rate: 0.02,
         phonation_tension: -0.06,
         prosodic_dynamics: 1.06,
-        neuromuscular_drift: 0.31,
+        neuromuscular_drift: 0.43,
         voicing_onset_softness: 0.50,
         phrase_final_creak_onset: 0.73,
         abduction_anticipation: 0.65,
@@ -2913,8 +2913,8 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         f0_range_semitones: 6.4,
         speaking_rate: 0.87,
         articulator_stiffness_hz: 29.4,
-        jitter_amount: 0.0054,
-        shimmer_amount: 0.0145,
+        jitter_amount: 0.0089,
+        shimmer_amount: 0.0282,
         breathiness: 0.07,
         fry_tendency: 0.28,
         glottal_rd: 0.90,
@@ -2925,7 +2925,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         fatigue_rate: 0.04,
         phonation_tension: 0.14,
         prosodic_dynamics: 1.05,
-        neuromuscular_drift: 0.34,
+        neuromuscular_drift: 0.47,
         voicing_onset_softness: 0.36,
         phrase_final_creak_onset: 0.64,
         abduction_anticipation: 0.56,
@@ -3134,7 +3134,7 @@ mod tests {
             assert!((0.0..=0.10).contains(&h.tremor_amount));
             assert!((-0.30..=0.30).contains(&h.phonation_tension));
             assert!((0.80..=1.40).contains(&h.prosodic_dynamics));
-            assert!((0.20..=0.34).contains(&h.neuromuscular_drift));
+            assert!((0.28..=0.48).contains(&h.neuromuscular_drift));
 
             match info.gender {
                 CharacterGender::Female => {
@@ -3583,5 +3583,78 @@ mod tests {
             Some(SpeakerProfile::neutral_male().lerp(&SpeakerProfile::neutral_female(), 0.5))
         );
         assert_eq!(SpeakerProfile::by_name("nonexistent-voice"), None);
+    }
+
+    #[test]
+    fn character_catalog_biological_jitter_shimmer_and_drift_scale_with_age() {
+        let catalog = SpeakerProfile::character_catalog();
+        assert_eq!(catalog.len(), 20);
+
+        let mut sums = [[0.0_f32; 3]; 3]; // [age_group][jitter, shimmer, drift]
+        let mut counts = [0_usize; 3];
+
+        for info in &catalog {
+            let h = &info.profile.habits;
+            assert!(
+                h.jitter_amount < 0.012,
+                "modal character `{}` jitter {} must stay strictly under 0.012",
+                info.id,
+                h.jitter_amount
+            );
+            let (grp, jit_rng, shim_rng, drift_rng) = match info.age_years {
+                18 | 21 => (0, 0.0052..=0.0062, 0.016..=0.019, 0.28..=0.34),
+                30 | 40 => (1, 0.0058..=0.0072, 0.018..=0.023, 0.30..=0.38),
+                60 => (2, 0.0070..=0.0092, 0.022..=0.029, 0.38..=0.48),
+                age => panic!("unexpected catalog age {age} on `{}`", info.id),
+            };
+            assert!(
+                jit_rng.contains(&h.jitter_amount),
+                "character `{}` jitter {} outside {jit_rng:?}",
+                info.id,
+                h.jitter_amount
+            );
+            assert!(
+                shim_rng.contains(&h.shimmer_amount),
+                "character `{}` shimmer {} outside {shim_rng:?}",
+                info.id,
+                h.shimmer_amount
+            );
+            assert!(
+                drift_rng.contains(&h.neuromuscular_drift),
+                "character `{}` drift {} outside {drift_rng:?}",
+                info.id,
+                h.neuromuscular_drift
+            );
+            sums[grp][0] += h.jitter_amount;
+            sums[grp][1] += h.shimmer_amount;
+            sums[grp][2] += h.neuromuscular_drift;
+            counts[grp] += 1;
+        }
+
+        assert_eq!(counts, [8, 8, 4]);
+        for metric in 0..3 {
+            let y = sums[0][metric] / (counts[0] as f32);
+            let m = sums[1][metric] / (counts[1] as f32);
+            let s = sums[2][metric] / (counts[2] as f32);
+            assert!(
+                y < m && m < s,
+                "metric {metric} means must increase with age: {y:.5} < {m:.5} < {s:.5}"
+            );
+        }
+
+        for preset in [
+            SpeakerProfile::neutral_male(),
+            SpeakerProfile::neutral_female(),
+            SpeakerProfile::crisp_narrator(),
+        ] {
+            let h = &preset.habits;
+            assert!((0.0058..=0.0072).contains(&h.jitter_amount));
+            assert!((0.018..=0.023).contains(&h.shimmer_amount));
+            assert!((0.30..=0.38).contains(&h.neuromuscular_drift));
+        }
+        let vet = SpeakerProfile::gravelly_veteran();
+        assert!((0.0070..=0.0092).contains(&vet.habits.jitter_amount));
+        assert!((0.022..=0.029).contains(&vet.habits.shimmer_amount));
+        assert!((0.38..=0.48).contains(&vet.habits.neuromuscular_drift));
     }
 }
