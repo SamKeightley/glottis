@@ -18,7 +18,7 @@ use crate::formant::{FormantFrame, FormantTrack};
 use crate::lungs::{NonSpeechKind, evaluate_non_speech};
 use crate::profile::SpeakerProfile;
 use crate::prosody::{
-    Allophone, ArticulationPhase, Phoneme, ScheduledPhoneme, VocalEventKind,
+    Allophone, ArticulationPhase, DiscourseMelody, Phoneme, ScheduledPhoneme, VocalEventKind,
     subglottal_pressure_arc_scale,
 };
 use crate::qta::{QtaContour, QtaDimensionFilter};
@@ -691,12 +691,27 @@ fn apply_lindblom_hh(
 ) {
     let stress = active.stress.clamp(0.0, 1.0);
     let dyn_w = sanitize(prosodic_dynamics, 0.5, 1.5, 1.0);
+    let prominence = sanitize(active.director.prominence, 0.0, 1.5, 0.75);
+    let is_parenthetical = active.director.discourse_melody == DiscourseMelody::Parenthetical;
+    let is_contrast = active.director.discourse_melody == DiscourseMelody::ContrastTarget;
 
-    // Lindblom (1990) Hyper-Articulation on nuclear-focused / strongly stressed vowels in
-    // connected speech (isolated single-vowel calibration probes stay at canonical targets).
-    if connected_speech && (active.is_nuclear_accent || stress >= 0.85) {
+    // Lindblom (1990) Hyper-Articulation on nuclear-focused, strongly stressed, or high-prominence
+    // contrastive vowels in connected speech (isolated single-vowel calibration probes stay at
+    // canonical targets).
+    if connected_speech
+        && !is_parenthetical
+        && (active.is_nuclear_accent || stress >= 0.85 || is_contrast || prominence > 0.95)
+    {
         let focus_extra = 0.012 * active.director.focus_boost.clamp(0.0, 1.0);
-        let expand = ((0.035 + focus_extra) * dyn_w).clamp(0.0, 0.06);
+        let prom_extra = (prominence - 0.75).max(0.0) * 0.032;
+        let contrast_extra = if is_contrast { 0.014 } else { 0.0 };
+        let base_expand = if active.is_nuclear_accent || stress >= 0.85 {
+            0.035
+        } else {
+            0.015
+        };
+        let expand =
+            ((base_expand + focus_extra + prom_extra + contrast_extra) * dyn_w).clamp(0.0, 0.085);
         formant.f[0] = (formant.f[0] + expand * (formant.f[0] - LINDBLOM_NEUTRAL_F_HZ[0]))
             .clamp(210.0, 920.0);
         formant.f[1] = (formant.f[1] + expand * (formant.f[1] - LINDBLOM_NEUTRAL_F_HZ[1]))
@@ -704,30 +719,44 @@ fn apply_lindblom_hh(
         return;
     }
 
-    // Stressed vowels (`stress >= 0.65`) never undergo centralization undershoot.
-    if stress >= 0.65 {
+    // Stressed neutral/content vowels (`stress >= 0.65`) never undergo centralization undershoot
+    // unless explicitly subordinated as a parenthetical aside or low-prominence given syllable.
+    if !is_parenthetical && prominence >= 0.45 && stress >= 0.65 {
         return;
     }
 
     // Lindblom (1963 Eq. 1) exponential duration-dependent centralization:
     // `centralize = k_base * exp(-dur_s / 0.055)` modulated by syllable stress & dynamics.
-    let unstressed_w = ((0.65 - stress) / 0.25).clamp(0.0, 1.0);
-    let dur_gate = if dur_s <= 0.085 {
-        1.0
-    } else if dur_s < 0.115 {
-        (0.115 - dur_s) / 0.030
+    let mut centralize = if stress < 0.65 {
+        let unstressed_w = ((0.65 - stress) / 0.25).clamp(0.0, 1.0);
+        let dur_gate = if dur_s <= 0.085 {
+            1.0
+        } else if dur_s < 0.115 {
+            (0.115 - dur_s) / 0.030
+        } else {
+            0.0
+        };
+        let k_base = 0.34_f32;
+        (k_base * (-dur_s / 0.055).exp() * unstressed_w * dur_gate * dyn_w).clamp(0.0, 0.18)
     } else {
         0.0
     };
-    let k_base = 0.34_f32;
-    let mut centralize =
-        (k_base * (-dur_s / 0.055).exp() * unstressed_w * dur_gate * dyn_w).clamp(0.0, 0.18);
 
     // Unstressed function words ("the", "to", "of", "in") maintain gentle reduction without
     // compounding past the 18% Lindblom cap.
     let is_reduced_fn = active.director.is_function_word && stress < 0.35;
     if is_reduced_fn {
         centralize = centralize.max((0.14 * dyn_w).clamp(0.07, 0.18));
+    }
+    // Parenthetical asides and low-prominence given/function syllables gently centralize.
+    if connected_speech && (is_parenthetical || prominence < 0.45) {
+        let low_prom_w = ((0.45 - prominence) / 0.35).clamp(0.0, 1.0);
+        let aside_c = if is_parenthetical {
+            0.11 + 0.05 * low_prom_w
+        } else {
+            0.08 * low_prom_w
+        };
+        centralize = centralize.max((aside_c * dyn_w).clamp(0.0, 0.18));
     }
 
     if centralize > 1e-4 {
@@ -1104,6 +1133,31 @@ impl GlottisTrack {
                     n_ev > 1,
                 );
 
+                // Syllable-wide rime coarticulation: pre-/r/ rhotic F3 anticipation across the
+                // second half of the vowel and pre-dark-/l/ F2 velarization across the final 55%
+                // (never alters isolated single-vowel calibration probes).
+                if ev_idx + 1 < n_ev {
+                    let next = &scheduled[ev_idx + 1];
+                    let same_rime_clause = next.director.vocal_kind == VocalEventKind::Speech
+                        && !next.director.word_initial
+                        && (next.clause_start_s - active.clause_start_s).abs() < 1e-4;
+                    if same_rime_clause {
+                        if next.phoneme == Phoneme::R && u > 0.40 && formant.f[2] > 1_680.0 {
+                            let blend = 0.42 * smooth_cos((u - 0.40) / 0.60);
+                            formant.f[2] =
+                                lerp(formant.f[2], 1_680.0, blend).clamp(1_380.0, 3_400.0);
+                        } else if next.phoneme == Phoneme::L
+                            && next.allophone == Allophone::DarkL
+                            && u > 0.45
+                            && formant.f[1] > 960.0
+                        {
+                            let blend = 0.34 * smooth_cos((u - 0.45) / 0.55);
+                            formant.f[1] =
+                                lerp(formant.f[1], 960.0, blend).clamp(620.0, 2_650.0);
+                        }
+                    }
+                }
+
                 // Crisp Stevens (1998) F1-cutback after voiceless stop VOT into a vowel (12 ms)
                 // without depressing the vowel's open F1 nucleus target.
                 if ev_idx > 0
@@ -1384,6 +1438,48 @@ impl GlottisTrack {
                 };
             }
 
+            // Unified physiological prominence, discourse-melody, effort, and phonation-tension
+            // coupling (strictly neutral when `prominence == 0.75`, `effort == 0.50`,
+            // `register_tension == 0.0`, and `discourse_melody == DiscourseMelody::Normal`).
+            let prominence = sanitize(active.director.prominence, 0.0, 1.5, 0.75);
+            let dir_effort = sanitize(active.director.effort, 0.0, 1.0, 0.50);
+            let dir_tension = sanitize(active.director.register_tension, -1.0, 1.0, 0.0);
+            let melody = active.director.discourse_melody;
+
+            let (prom_tilt_db, prom_oq_delta, prom_twang_delta, prom_larynx_delta) =
+                if non_speech.is_none() && is_sonorant_or_vowel(active.phoneme) {
+                    if melody == DiscourseMelody::Parenthetical {
+                        let lo_w = ((0.75 - prominence).max(0.0) / 0.60).clamp(0.0, 1.0);
+                        (1.6 + 1.2 * lo_w, 0.025 * (0.75 + 0.25 * lo_w), -0.05, -0.04)
+                    } else if melody == DiscourseMelody::ContrastTarget {
+                        let hi_w = ((prominence - 0.75).max(0.0) / 0.60).clamp(0.0, 1.0);
+                        (
+                            -(1.2 + 1.0 * hi_w),
+                            -0.025 * (0.70 + 0.30 * hi_w),
+                            0.06 * (0.5 + 0.5 * hi_w),
+                            0.0,
+                        )
+                    } else if prominence > 0.95 {
+                        let hi_w = ((prominence - 0.95) / 0.50).clamp(0.0, 1.0);
+                        (-(1.2 + 1.0 * hi_w), -0.025 * (0.60 + 0.40 * hi_w), 0.05 * hi_w, 0.0)
+                    } else if prominence < 0.45 {
+                        let lo_w = ((0.45 - prominence) / 0.35).clamp(0.0, 1.0);
+                        (1.6 + 1.2 * lo_w, 0.025 * (0.60 + 0.40 * lo_w), -0.04 * lo_w, 0.0)
+                    } else {
+                        (0.0, 0.0, 0.0, 0.0)
+                    }
+                } else {
+                    (0.0, 0.0, 0.0, 0.0)
+                };
+
+            let (tension_tilt_db, tension_oq_delta) = if dir_tension > 0.005 {
+                (-2.5 * dir_tension, -0.06 * dir_tension)
+            } else if dir_tension < -0.005 {
+                (-3.5 * dir_tension, -0.08 * dir_tension)
+            } else {
+                (0.0, 0.0)
+            };
+
             // Default subtle natural spectral tilt: stressed modal vowels stay crisp (`0 dB`
             // extra beyond Fant LF `Ra`), while unstressed, phrase-final, intra-syllable edges,
             // and extra-breathy syllables soften gracefully; overridden by `[tl:...]` or `--tilt`.
@@ -1391,15 +1487,21 @@ impl GlottisTrack {
                 + phrase_end_factor * 2.8
                 + (profile.habits.breathiness - 0.08).max(0.0) * 14.0
                 + onset_adduct_tilt
-                + offset_abduct_tilt)
+                + offset_abduct_tilt
+                + prom_tilt_db
+                + tension_tilt_db)
                 .clamp(0.0, 14.0);
             let tilt_db = active
                 .director
                 .tilt_db
                 .map_or(auto_tilt_db, |v| sanitize(v, 0.0, 28.0, auto_tilt_db));
             let lofqvist_oq_delta = onset_oq_delta.max(abduct_oq_delta);
-            let auto_oq = if lofqvist_oq_delta > 0.002 {
-                (base_oq + lofqvist_oq_delta).clamp(0.25, 0.88)
+            let net_oq_delta = lofqvist_oq_delta + prom_oq_delta + tension_oq_delta;
+            let auto_oq = if lofqvist_oq_delta > 0.002
+                || prom_oq_delta.abs() > 0.002
+                || tension_oq_delta.abs() > 0.002
+            {
+                (base_oq + net_oq_delta).clamp(0.25, 0.88)
             } else {
                 0.0
             };
@@ -1412,8 +1514,12 @@ impl GlottisTrack {
                 .sq
                 .map_or(0.0, |v| sanitize(v, 1.0, 5.0, 2.2));
 
-            let mut larynx_offset = active.director.larynx_height;
-            let mut twang_offset = active.director.twang;
+            let mut larynx_offset =
+                (sanitize(active.director.larynx_height, -1.0, 1.0, 0.0) + prom_larynx_delta)
+                    .clamp(-1.0, 1.0);
+            let mut twang_offset =
+                (sanitize(active.director.twang, -0.5, 1.0, 0.0) + prom_twang_delta)
+                    .clamp(-0.5, 1.0);
             if let Some(track) = director {
                 let d_state = track.evaluate(t_s);
                 larynx_offset = (larynx_offset + d_state.larynx_height_offset).clamp(-1.0, 1.0);
@@ -1430,13 +1536,18 @@ impl GlottisTrack {
                 (base_p * (0.15 + 1.45 * breath_lvl) * env * env).clamp(0.0, 2200.0)
             } else {
                 let effort_scale = 0.72 + 0.56 * profile.habits.vocal_effort;
+                let dir_effort_scale = (1.0 + 0.32 * (dir_effort - 0.50)).clamp(0.75, 1.25);
                 let arc_scale = subglottal_pressure_arc_scale(
                     active,
                     u,
                     clause_progress,
                     profile.habits.prosodic_dynamics,
                 );
-                (base_p * (0.76 + 0.42 * active.stress) * effort_scale * arc_scale)
+                (base_p
+                    * (0.76 + 0.42 * active.stress)
+                    * effort_scale
+                    * dir_effort_scale
+                    * arc_scale)
                     .clamp(0.0, 2200.0)
             };
 
@@ -2666,5 +2777,169 @@ mod tests {
         for fr in &track.frames {
             assert!(fr.f0_hz.is_finite() && fr.formant.f[0].is_finite() && fr.tilt_db.is_finite());
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn prominence_coupling_and_rime_rhotic_dark_l_coarticulation_work_cleanly() {
+        use crate::prosody::{ClauseKind, EventDirectorMod, PhonemeEvent, Utterance};
+
+        let profile = SpeakerProfile::neutral_male();
+
+        // (a) Unified prominence + affective coupling: high-prominence ContrastTarget gets
+        //     brighter spectral tilt, firmer OQ, expanded Lindblom F2, and higher lung pressure
+        //     than a Parenthetical aside.
+        let mk_seg = |phoneme: Phoneme,
+                      start_s: f32,
+                      end_s: f32,
+                      stress: f32,
+                      director: EventDirectorMod| ScheduledPhoneme {
+            phoneme,
+            phase: ArticulationPhase::Normal,
+            allophone: Allophone::Default,
+            start_s,
+            end_s,
+            stress,
+            is_nuclear_accent: false,
+            whisper: false,
+            nasal_anticipate: 0.0,
+            gravel_boost: 0.0,
+            clause_start_s: 0.0,
+            clause_end_s: 1.00,
+            clause_kind: ClauseKind::Statement,
+            director,
+        };
+
+        let mut contrast_dir = EventDirectorMod::neutral();
+        contrast_dir.discourse_melody = DiscourseMelody::ContrastTarget;
+        contrast_dir.prominence = 1.30;
+        contrast_dir.effort = 0.72;
+
+        let mut aside_dir = EventDirectorMod::neutral();
+        aside_dir.discourse_melody = DiscourseMelody::Parenthetical;
+        aside_dir.prominence = 0.30;
+        aside_dir.effort = 0.32;
+
+        let sched_prom = vec![
+            mk_seg(Phoneme::Silence, 0.00, 0.04, 0.0, EventDirectorMod::neutral()),
+            mk_seg(Phoneme::Ee, 0.04, 0.18, 0.65, contrast_dir),
+            mk_seg(Phoneme::Silence, 0.18, 0.22, 0.0, EventDirectorMod::neutral()),
+            mk_seg(Phoneme::Ee, 0.22, 0.36, 0.65, EventDirectorMod::neutral()),
+            mk_seg(Phoneme::Silence, 0.36, 0.40, 0.0, EventDirectorMod::neutral()),
+            mk_seg(Phoneme::Ee, 0.40, 0.54, 0.65, aside_dir),
+            mk_seg(Phoneme::Silence, 0.54, 0.60, 0.0, EventDirectorMod::neutral()),
+        ];
+        let qta_prom = build_qta_targets_from_scheduled(&sched_prom, &profile.habits);
+        let track_prom =
+            GlottisTrack::compile(&sched_prom, &qta_prom, &profile, None, DEFAULT_TRACK_HOP_S);
+
+        let contrast_fr = track_prom.sample_at(f32::midpoint(0.04, 0.18));
+        let neutral_fr = track_prom.sample_at(f32::midpoint(0.22, 0.36));
+        let aside_fr = track_prom.sample_at(f32::midpoint(0.40, 0.54));
+
+        assert!(
+            contrast_fr.tilt_db < neutral_fr.tilt_db - 0.4
+                && aside_fr.tilt_db > neutral_fr.tilt_db + 1.4,
+            "tilt_db must brighten on ContrastTarget ({:.2}) and soften on Parenthetical ({:.2}) vs neutral ({:.2})",
+            contrast_fr.tilt_db,
+            aside_fr.tilt_db,
+            neutral_fr.tilt_db
+        );
+        assert!(
+            contrast_fr.oq > 0.0 && aside_fr.oq > 0.0 && contrast_fr.oq < aside_fr.oq - 0.025,
+            "OQ must firm on ContrastTarget ({:.3}) and open on Parenthetical ({:.3})",
+            contrast_fr.oq,
+            aside_fr.oq
+        );
+        assert!(
+            contrast_fr.lung_pressure_pa > aside_fr.lung_pressure_pa + 180.0,
+            "lung pressure must rise on ContrastTarget ({:.1} Pa) over Parenthetical ({:.1} Pa)",
+            contrast_fr.lung_pressure_pa,
+            aside_fr.lung_pressure_pa
+        );
+        assert!(
+            contrast_fr.formant.f[1] > aside_fr.formant.f[1] + 60.0,
+            "Lindblom H&H must expand /i/ F2 on ContrastTarget ({:.0}) over Parenthetical ({:.0})",
+            contrast_fr.formant.f[1],
+            aside_fr.formant.f[1]
+        );
+
+        // (b) Pre-/r/ rhotic anticipation lowers F3 progressively across the second half of /a/.
+        let compile_rime = |vowel: Phoneme, coda: Phoneme| {
+            let utt = Utterance {
+                events: vec![
+                    PhonemeEvent::with_duration(Phoneme::M, 0.35, 0.06),
+                    PhonemeEvent::with_duration(vowel, 0.85, 0.16),
+                    PhonemeEvent::with_duration(coda, 0.40, 0.09),
+                ],
+                is_question: false,
+            };
+            let sched = schedule_utterance(&utt, &profile.habits);
+            let qta = build_qta_targets_from_scheduled(&sched, &profile.habits);
+            let track = GlottisTrack::compile(&sched, &qta, &profile, None, DEFAULT_TRACK_HOP_S);
+            (sched, track)
+        };
+
+        let (rhotic_sched, rhotic_track) = compile_rime(Phoneme::Ah, Phoneme::R);
+        let (plain_ah_sched, plain_ah_track) = compile_rime(Phoneme::Ah, Phoneme::N);
+        let rhotic_vowel = &rhotic_sched[1];
+        let plain_ah_vowel = &plain_ah_sched[1];
+        let rhotic_dur = rhotic_vowel.end_s - rhotic_vowel.start_s;
+        let rhotic_f3_early = rhotic_track
+            .sample_at(rhotic_vowel.start_s + rhotic_dur * 0.25)
+            .formant
+            .f[2];
+        let rhotic_f3_mid = rhotic_track
+            .sample_at(rhotic_vowel.start_s + rhotic_dur * 0.68)
+            .formant
+            .f[2];
+        let rhotic_f3_late = rhotic_track
+            .sample_at(rhotic_vowel.start_s + rhotic_dur * 0.92)
+            .formant
+            .f[2];
+        let plain_ah_f3 = plain_ah_track
+            .sample_at(plain_ah_vowel.start_s + rhotic_dur * 0.92)
+            .formant
+            .f[2];
+        assert!(
+            rhotic_f3_early > rhotic_f3_mid + 50.0 && rhotic_f3_mid > rhotic_f3_late + 100.0,
+            "pre-/r/ vowel F3 must fall progressively across second half: early={rhotic_f3_early:.0}, mid={rhotic_f3_mid:.0}, late={rhotic_f3_late:.0}"
+        );
+        assert!(
+            rhotic_f3_late < plain_ah_f3 - 250.0,
+            "pre-/r/ vowel F3 ({rhotic_f3_late:.0}) must sit well below non-rhotic /n/ control ({plain_ah_f3:.0})"
+        );
+
+        // (c) Pre-dark-/l/ velarization lowers F2 progressively across the final 55% of /i/.
+        let (dark_l_sched, dark_l_track) = compile_rime(Phoneme::Ee, Phoneme::L);
+        let (nasal_ee_sched, nasal_ee_track) = compile_rime(Phoneme::Ee, Phoneme::N);
+        assert_eq!(dark_l_sched[2].allophone, Allophone::DarkL);
+        let dark_l_vowel = &dark_l_sched[1];
+        let nasal_ee_vowel = &nasal_ee_sched[1];
+        let dark_l_dur = dark_l_vowel.end_s - dark_l_vowel.start_s;
+        let dark_l_f2_early = dark_l_track
+            .sample_at(dark_l_vowel.start_s + dark_l_dur * 0.25)
+            .formant
+            .f[1];
+        let dark_l_f2_mid = dark_l_track
+            .sample_at(dark_l_vowel.start_s + dark_l_dur * 0.70)
+            .formant
+            .f[1];
+        let dark_l_f2_late = dark_l_track
+            .sample_at(dark_l_vowel.start_s + dark_l_dur * 0.92)
+            .formant
+            .f[1];
+        let nasal_ee_f2 = nasal_ee_track
+            .sample_at(nasal_ee_vowel.start_s + dark_l_dur * 0.92)
+            .formant
+            .f[1];
+        assert!(
+            dark_l_f2_early > dark_l_f2_mid + 80.0 && dark_l_f2_mid > dark_l_f2_late + 150.0,
+            "pre-dark-/l/ vowel F2 must fall progressively across final 55%: early={dark_l_f2_early:.0}, mid={dark_l_f2_mid:.0}, late={dark_l_f2_late:.0}"
+        );
+        assert!(
+            dark_l_f2_late < nasal_ee_f2 - 200.0,
+            "pre-dark-/l/ vowel F2 ({dark_l_f2_late:.0}) must sit well below /n/ control ({nasal_ee_f2:.0})"
+        );
     }
 }

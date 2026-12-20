@@ -4,6 +4,7 @@
 //! - [`profile`]: Speaker anatomy and motor-habit profiles.
 //! - [`clone`]: Pure-Rust DSP acoustic analyzer and anatomical voice cloner from reference audio.
 //! - [`convert`]: Physical speech-to-speech (voice-to-voice) conversion onto a target [`SpeakerProfile`].
+//! - [`nlp`]: Zero-LLM symbolic English POS tagger, discourse pragmatics, and affective acting engine.
 //! - [`text`]: Zero-dependency English text-to-phoneme (G2P) and discourse-aware prosody engine.
 //! - [`prosody`]: Phoneme timeline, Klatt-style duration scaling, Fujisaki-inspired pitch contour, and breath planning.
 //! - [`articulator`]: Critically damped spring-mass articulator dynamics and vocal-tract area-function synthesis.
@@ -28,6 +29,7 @@ pub mod glottis;
 pub mod gtrack;
 pub mod lf_glottis;
 pub mod lungs;
+pub mod nlp;
 pub mod performance;
 pub mod profile;
 pub mod prosody;
@@ -68,6 +70,9 @@ pub use glottis::{GlottalCycleState, GlottalVoiceQuality};
 pub use gtrack::{DEFAULT_TRACK_HOP_S, GlottisTrack, TrackFrame, phoneme_from_code, phoneme_to_code};
 pub use lf_glottis::{GlottalWavetable, GlottalWavetableBank, LfGlottis};
 pub use lungs::{LungModel, LungOutput, NonSpeechFrame, NonSpeechKind, evaluate_non_speech};
+pub use nlp::{
+    AffectiveTone, DiscourseAnalysis, DiscourseRole, PosTag, TokenAnalysis, analyze_discourse,
+};
 pub use performance::{
     MuscleFrame, MuscleScore, capture_muscle_score, reperform_muscle_score,
 };
@@ -76,8 +81,8 @@ pub use profile::{
     SpeakingHabits, WallMaterial,
 };
 pub use prosody::{
-    Allophone, ArticulationPhase, ClauseKind, EventDirectorMod, Phoneme, PhonemeEvent,
-    ScheduledPhoneme, Utterance, VocalEventKind, accent_code_from_name,
+    Allophone, ArticulationPhase, ClauseKind, DiphthongKind, DiscourseMelody, EventDirectorMod,
+    Phoneme, PhonemeEvent, ScheduledPhoneme, Utterance, VocalEventKind, accent_code_from_name,
 };
 pub use qta::{
     PitchTarget, QtaContour, QtaDimensionFilter, QtaState, build_qta_targets,

@@ -2,10 +2,11 @@
 
 use std::collections::HashSet;
 
+use crate::nlp::{DiscourseAnalysis, DiscourseRole, TokenAnalysis, analyze_discourse};
 use crate::profile::{GasMedium, WallMaterial};
 use crate::prosody::{
-    ClauseKind, EventDirectorMod, Phoneme, PhonemeEvent, Utterance, VocalEventKind,
-    accent_code_from_name,
+    ClauseKind, DiphthongKind, DiscourseMelody, EventDirectorMod, Phoneme, PhonemeEvent,
+    Utterance, VocalEventKind, accent_code_from_name,
 };
 
 /// High-frequency function words that are naturally compressed and de-accented in running speech.
@@ -91,6 +92,29 @@ enum SavedAutoValue {
     Scalar(f32),
 }
 
+const EXPLICIT_EFFORT: u16 = 1 << 0;
+const EXPLICIT_LARYNX: u16 = 1 << 1;
+const EXPLICIT_TWANG: u16 = 1 << 2;
+const EXPLICIT_TENSION: u16 = 1 << 3;
+const EXPLICIT_RATE: u16 = 1 << 4;
+const VOICE_EXPLICIT_MASK: u16 = EXPLICIT_TENSION | EXPLICIT_LARYNX | EXPLICIT_TWANG;
+const EMOTION_EXPLICIT_MASK: u16 = EXPLICIT_EFFORT | EXPLICIT_LARYNX | EXPLICIT_TWANG;
+
+const fn auto_explicit_flag(kind: AutoKind) -> u16 {
+    match kind {
+        AutoKind::Larynx => EXPLICIT_LARYNX,
+        AutoKind::Twang => EXPLICIT_TWANG,
+        AutoKind::Rate => EXPLICIT_RATE,
+        AutoKind::Tension => EXPLICIT_TENSION,
+        AutoKind::Oq
+        | AutoKind::Sq
+        | AutoKind::TiltDb
+        | AutoKind::F0Hz
+        | AutoKind::PitchShiftSt
+        | AutoKind::Nasality => 0,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SavedVoiceState {
     register_tension: f32,
@@ -100,10 +124,11 @@ struct SavedVoiceState {
     larynx_height: f32,
     false_fold_engagement: f32,
     f0_shift_st: f32,
+    explicit_mask: u16,
 }
 
 impl SavedVoiceState {
-    const fn capture(director: &EventDirectorMod) -> Self {
+    const fn capture(director: &EventDirectorMod, explicit_mask: u16) -> Self {
         Self {
             register_tension: director.register_tension,
             oq: director.oq,
@@ -112,10 +137,11 @@ impl SavedVoiceState {
             larynx_height: director.larynx_height,
             false_fold_engagement: director.false_fold_engagement,
             f0_shift_st: director.f0_shift_st,
+            explicit_mask: explicit_mask & VOICE_EXPLICIT_MASK,
         }
     }
 
-    const fn restore(self, director: &mut EventDirectorMod) {
+    const fn restore(self, director: &mut EventDirectorMod, explicit_mask: &mut u16) {
         director.register_tension = self.register_tension;
         director.oq = self.oq;
         director.tilt_db = self.tilt_db;
@@ -123,9 +149,10 @@ impl SavedVoiceState {
         director.larynx_height = self.larynx_height;
         director.false_fold_engagement = self.false_fold_engagement;
         director.f0_shift_st = self.f0_shift_st;
+        *explicit_mask = (*explicit_mask & !VOICE_EXPLICIT_MASK) | self.explicit_mask;
     }
 
-    const fn reset_neutral(director: &mut EventDirectorMod) {
+    const fn reset_neutral(director: &mut EventDirectorMod, explicit_mask: &mut u16) {
         director.register_tension = 0.0;
         director.oq = None;
         director.tilt_db = None;
@@ -133,6 +160,7 @@ impl SavedVoiceState {
         director.larynx_height = 0.0;
         director.false_fold_engagement = 0.0;
         director.f0_shift_st = 0.0;
+        *explicit_mask &= !VOICE_EXPLICIT_MASK;
     }
 }
 
@@ -142,6 +170,7 @@ struct AutomationSpan {
     kind: AutoKind,
     knots: Vec<f32>,
     saved_prev: SavedAutoValue,
+    saved_explicit: bool,
 }
 
 struct TagParserState {
@@ -151,6 +180,7 @@ struct TagParserState {
     director: EventDirectorMod,
     open_spans: Vec<AutomationSpan>,
     saved_voice: Option<SavedVoiceState>,
+    explicit_mask: u16,
 }
 
 fn parse_finite_f32(val: &str) -> Option<f32> {
@@ -255,18 +285,19 @@ fn apply_voice_quality_preset(
     match name {
         "modal" | "neutral" | "normal" | "default" => {
             if let Some(saved) = state.saved_voice.take() {
-                saved.restore(&mut state.director);
+                saved.restore(&mut state.director, &mut state.explicit_mask);
             } else {
-                SavedVoiceState::reset_neutral(&mut state.director);
+                SavedVoiceState::reset_neutral(&mut state.director, &mut state.explicit_mask);
             }
             true
         }
         "breathy" | "pressed" | "tense" | "slack" | "creaky" | "fry" | "vocal-fry"
         | "vocal_fry" | "pharyngeal" | "pharyngealized" | "falsetto" => {
             if let Some(saved) = state.saved_voice {
-                saved.restore(&mut state.director);
+                saved.restore(&mut state.director, &mut state.explicit_mask);
             } else {
-                state.saved_voice = Some(SavedVoiceState::capture(&state.director));
+                state.saved_voice =
+                    Some(SavedVoiceState::capture(&state.director, state.explicit_mask));
             }
             match name {
                 "breathy" => {
@@ -302,6 +333,7 @@ fn apply_voice_quality_preset(
                 }
                 _ => {}
             }
+            state.explicit_mask |= VOICE_EXPLICIT_MASK;
             true
         }
         _ => false,
@@ -343,6 +375,12 @@ fn close_open_span(kind: AutoKind, state: &mut TagParserState, events: &mut [Pho
     let span = state.open_spans.remove(pos);
     apply_automation_span(&span, events.len(), events);
     restore_auto_value(&mut state.director, kind, span.saved_prev);
+    let flag = auto_explicit_flag(kind);
+    if span.saved_explicit {
+        state.explicit_mask |= flag;
+    } else {
+        state.explicit_mask &= !flag;
+    }
     true
 }
 
@@ -353,16 +391,21 @@ fn handle_auto_open(
     events: &mut [PhonemeEvent],
 ) {
     let _ = close_open_span(kind, state, events);
+    let flag = auto_explicit_flag(kind);
     if knots.len() == 1 {
         apply_auto_scalar(&mut state.director, kind, knots[0]);
+        state.explicit_mask |= flag;
     } else {
         let saved_prev = get_auto_value(&state.director, kind);
+        let saved_explicit = (state.explicit_mask & flag) != 0;
         apply_auto_scalar(&mut state.director, kind, knots[0]);
+        state.explicit_mask |= flag;
         state.open_spans.push(AutomationSpan {
             start_event_idx: events.len(),
             kind,
             knots,
             saved_prev,
+            saved_explicit,
         });
     }
 }
@@ -370,6 +413,7 @@ fn handle_auto_open(
 fn handle_auto_close(kind: AutoKind, state: &mut TagParserState, events: &mut [PhonemeEvent]) {
     if !close_open_span(kind, state, events) {
         reset_auto_neutral(&mut state.director, kind);
+        state.explicit_mask &= !auto_explicit_flag(kind);
     }
 }
 
@@ -496,9 +540,9 @@ fn apply_inline_tag(tag: &str, state: &mut TagParserState, events: &mut Vec<Phon
         "[/voice]" => {
             let _ = close_open_span(AutoKind::Tension, state, events);
             if let Some(saved) = state.saved_voice.take() {
-                saved.restore(&mut state.director);
+                saved.restore(&mut state.director, &mut state.explicit_mask);
             } else {
-                SavedVoiceState::reset_neutral(&mut state.director);
+                SavedVoiceState::reset_neutral(&mut state.director, &mut state.explicit_mask);
             }
             return true;
         }
@@ -567,6 +611,7 @@ fn apply_inline_tag(tag: &str, state: &mut TagParserState, events: &mut Vec<Phon
             let _ = close_open_span(AutoKind::Larynx, state, events);
             state.director.apply_emotion(EventDirectorMod::neutral());
             state.emotion_whisper = false;
+            state.explicit_mask &= !EMOTION_EXPLICIT_MASK;
             return true;
         }
         "[gasp]" => {
@@ -631,6 +676,11 @@ fn apply_inline_tag(tag: &str, state: &mut TagParserState, events: &mut Vec<Phon
                     val,
                     "whisper" | "intimate-whisper" | "intimate_whisper" | "intimate"
                 );
+                if matches!(val, "neutral" | "normal" | "default" | "none") {
+                    state.explicit_mask &= !EMOTION_EXPLICIT_MASK;
+                } else {
+                    state.explicit_mask |= EMOTION_EXPLICIT_MASK;
+                }
                 return true;
             }
         }
@@ -685,6 +735,7 @@ fn apply_inline_tag(tag: &str, state: &mut TagParserState, events: &mut Vec<Phon
         "effort" => {
             if let Some(v) = parse_finite_f32(val) {
                 state.director.effort = v.clamp(0.0, 1.0);
+                state.explicit_mask |= EXPLICIT_EFFORT;
                 return true;
             }
         }
@@ -875,6 +926,7 @@ fn is_recognized_inline_tag(tag_lower: &str) -> bool {
         director: EventDirectorMod::neutral(),
         open_spans: Vec::new(),
         saved_voice: None,
+        explicit_mask: 0,
     };
     let mut probe_events = Vec::new();
     apply_inline_tag(tag_lower, &mut probe_state, &mut probe_events)
@@ -907,6 +959,8 @@ enum ParsedToken<'a> {
     Word {
         raw: &'a str,
         clean: String,
+        nlp_key: String,
+        is_num_continuation: bool,
         trailing_punct: Option<char>,
     },
     PunctOnly(char),
@@ -1188,19 +1242,21 @@ fn parse_token_stream<'a>(tokens: &[&'a str]) -> Vec<ParsedToken<'a>> {
         }
 
         let (core, trailing_punct) = strip_token_affixes(raw_token);
-        let mut expanded: Vec<(&'a str, String)> = Vec::new();
+        let mut expanded: Vec<(&'a str, String, String, bool)> = Vec::new();
         for piece in core.split(['-', '\u{2013}', '\u{2014}']) {
             if piece.is_empty() {
                 continue;
             }
             if let Some(num_words) = expand_numeric_token(piece) {
-                for word in num_words {
-                    expanded.push((word, word.to_string()));
+                let nlp_key = piece.to_ascii_lowercase();
+                for (num_idx, word) in num_words.into_iter().enumerate() {
+                    expanded.push((word, word.to_string(), nlp_key.clone(), num_idx > 0));
                 }
             } else {
                 let clean = clean_word_piece(piece);
                 if !clean.is_empty() {
-                    expanded.push((piece, clean));
+                    let nlp_key = clean.clone();
+                    expanded.push((piece, clean, nlp_key, false));
                 }
             }
         }
@@ -1211,10 +1267,14 @@ fn parse_token_stream<'a>(tokens: &[&'a str]) -> Vec<ParsedToken<'a>> {
             }
         } else {
             let last_idx = expanded.len() - 1;
-            for (i, (piece_raw, piece_clean)) in expanded.into_iter().enumerate() {
+            for (i, (piece_raw, piece_clean, nlp_key, is_num_continuation)) in
+                expanded.into_iter().enumerate()
+            {
                 out.push(ParsedToken::Word {
                     raw: piece_raw,
                     clean: piece_clean,
+                    nlp_key,
+                    is_num_continuation,
                     trailing_punct: if i == last_idx { trailing_punct } else { None },
                 });
             }
@@ -1354,6 +1414,479 @@ fn resolve_function_word_form(
     }
 }
 
+const fn diphthong_kind_for_pair(first: Phoneme, second: Phoneme) -> Option<DiphthongKind> {
+    match (first, second) {
+        (Phoneme::Ah, Phoneme::Ee) => Some(DiphthongKind::Ai),
+        (Phoneme::Eh, Phoneme::Ee) => Some(DiphthongKind::Ei),
+        (Phoneme::Oh, Phoneme::Uu) => Some(DiphthongKind::Ou),
+        (Phoneme::Ah, Phoneme::Oo) => Some(DiphthongKind::Au),
+        (Phoneme::Aw, Phoneme::Ee) => Some(DiphthongKind::Oi),
+        _ => None,
+    }
+}
+
+const fn map_discourse_melody(role: DiscourseRole) -> DiscourseMelody {
+    match role {
+        DiscourseRole::ListItem => DiscourseMelody::ListItem,
+        DiscourseRole::ListFinal => DiscourseMelody::ListFinal,
+        DiscourseRole::Parenthetical => DiscourseMelody::Parenthetical,
+        DiscourseRole::TagQuestion => DiscourseMelody::TagQuestion,
+        DiscourseRole::Vocative => DiscourseMelody::Vocative,
+        DiscourseRole::ContrastTarget => DiscourseMelody::ContrastTarget,
+        DiscourseRole::Normal
+        | DiscourseRole::ContentFocus
+        | DiscourseRole::ContrastPivot
+        | DiscourseRole::CompoundHead
+        | DiscourseRole::CompoundTail
+        | DiscourseRole::PhrasalVerbHead
+        | DiscourseRole::PhrasalParticle
+        | DiscourseRole::GivenDeaccented => DiscourseMelody::Normal,
+    }
+}
+
+/// Returns the starting vowel index of each syllable nucleus in `phonemes`, treating native
+/// English diphthong pairs as a single syllable so heteronym stress shifts target exact
+/// syllables even on words like *"`PROtest`"* vs. *"`proTEST`"*.
+fn syllable_vowel_indices(phonemes: &[Phoneme]) -> Vec<usize> {
+    let mut indices = Vec::new();
+    let mut vowel_idx = 0usize;
+    let mut i = 0usize;
+    while i < phonemes.len() {
+        if phonemes[i].is_vowel() {
+            indices.push(vowel_idx);
+            if i + 1 < phonemes.len()
+                && diphthong_kind_for_pair(phonemes[i], phonemes[i + 1]).is_some()
+            {
+                vowel_idx += 2;
+                i += 2;
+                continue;
+            }
+            vowel_idx += 1;
+        }
+        i += 1;
+    }
+    indices
+}
+
+/// Aligns a spoken word token to its sequential [`TokenAnalysis`] using a bounded forward
+/// lookahead cursor so numeric expansions (`"18"` -> `"eighteen"`, `"1995"` -> `"nineteen ninety
+/// five"`) and hyphenated pieces stay strictly synchronized without drift.
+fn align_nlp_token<'a>(
+    discourse: &'a DiscourseAnalysis,
+    nlp_cursor: &mut usize,
+    nlp_key: &str,
+    is_num_continuation: bool,
+    last_num_tok: &mut Option<&'a TokenAnalysis>,
+) -> Option<&'a TokenAnalysis> {
+    if is_num_continuation {
+        return *last_num_tok;
+    }
+    let tokens = &discourse.tokens;
+    let search_end = (*nlp_cursor + 4).min(tokens.len());
+    for (offset, tok) in tokens[*nlp_cursor..search_end].iter().enumerate() {
+        if tok.word == nlp_key {
+            *nlp_cursor += offset + 1;
+            *last_num_tok = Some(tok);
+            return Some(tok);
+        }
+    }
+    *last_num_tok = None;
+    None
+}
+
+/// Checks whether the current clause contains an explicit user `[focus]` or `[stress]` tag so
+/// automatic NLP nuclear-focus elevation yields cleanly to explicit user focus placement.
+fn clause_contains_explicit_focus(
+    parsed: &[ParsedToken<'_>],
+    start_idx: usize,
+    focus_already_active: bool,
+) -> bool {
+    if focus_already_active {
+        return true;
+    }
+    for tok in &parsed[start_idx..] {
+        match tok {
+            ParsedToken::Tag {
+                tag_lower,
+                is_barrier,
+                trailing_punct,
+            } => {
+                if tag_lower == "[stress]"
+                    || tag_lower == "[focus]"
+                    || tag_lower.starts_with("[focus:")
+                {
+                    return true;
+                }
+                if *is_barrier || trailing_punct.is_some() {
+                    break;
+                }
+            }
+            ParsedToken::Word { trailing_punct, .. } => {
+                if trailing_punct.is_some() {
+                    break;
+                }
+            }
+            ParsedToken::PunctOnly(_) => break,
+        }
+    }
+    false
+}
+
+/// Computes cohesive word-level lexical stress combining explicit emphasis, function-word status,
+/// repetition deaccenting, and symbolic NLP discourse roles & prominence.
+fn compute_word_stress(
+    is_emphatic: bool,
+    is_function: bool,
+    is_repeated: bool,
+    nlp_tok: Option<&TokenAnalysis>,
+) -> f32 {
+    if is_emphatic {
+        return 1.0;
+    }
+    if let Some(tok) = nlp_tok {
+        if tok.role == DiscourseRole::PhrasalParticle {
+            return (0.76 + (tok.prominence - 0.85).clamp(0.0, 0.50) * 0.36).clamp(0.76, 0.94);
+        }
+        if is_function {
+            return if tok.role == DiscourseRole::ContrastPivot {
+                0.28
+            } else {
+                0.15
+            };
+        }
+        return match tok.role {
+            DiscourseRole::ContrastTarget => {
+                (0.90 + (tok.prominence - 1.20).clamp(0.0, 0.30) * 0.23).clamp(0.90, 0.97)
+            }
+            DiscourseRole::ContentFocus | DiscourseRole::ListFinal
+                if tok.is_nuclear_focus && tok.prominence >= 1.12 =>
+            {
+                (0.88 + (tok.prominence - 1.12).clamp(0.0, 0.38) * 0.21).clamp(0.88, 0.96)
+            }
+            DiscourseRole::CompoundHead => {
+                (0.88 + (tok.prominence - 0.95).clamp(0.0, 0.45) * 0.16).clamp(0.88, 0.95)
+            }
+            DiscourseRole::CompoundTail => {
+                (0.64 + (tok.prominence - 0.60).clamp(-0.18, 0.20) * 0.45).clamp(0.56, 0.72)
+            }
+            DiscourseRole::PhrasalVerbHead => 0.72,
+            DiscourseRole::Parenthetical => {
+                (0.54 + (tok.prominence - 0.45).clamp(-0.15, 0.30) * 0.40).clamp(0.48, 0.66)
+            }
+            DiscourseRole::GivenDeaccented => 0.45,
+            DiscourseRole::ListItem => 0.86,
+            DiscourseRole::Normal
+            | DiscourseRole::ContentFocus
+            | DiscourseRole::ListFinal
+            | DiscourseRole::ContrastPivot
+            | DiscourseRole::TagQuestion
+            | DiscourseRole::Vocative
+            | DiscourseRole::PhrasalParticle => {
+                if is_repeated { 0.45 } else { 0.85 }
+            }
+        };
+    }
+    if is_function {
+        0.15
+    } else if is_repeated {
+        0.45
+    } else {
+        0.85
+    }
+}
+
+/// Projects symbolic NLP discourse, prominence, and affective acting annotations onto a word's
+/// [`EventDirectorMod`] non-destructively so explicit inline tags remain dominant and `tilt_db`
+/// stays automatic (`None`) unless explicitly locked.
+fn apply_nlp_to_director(
+    director: &mut EventDirectorMod,
+    tok: &TokenAnalysis,
+    explicit_mask: u16,
+    is_emphatic: bool,
+    clause_has_explicit_focus: bool,
+) {
+    director.discourse_melody = map_discourse_melody(tok.role);
+    let base_prom = tok.prominence.clamp(0.0, 1.5);
+    director.prominence = if is_emphatic {
+        base_prom.max(1.25)
+    } else {
+        base_prom
+    };
+
+    if !clause_has_explicit_focus && tok.is_nuclear_focus {
+        let auto_focus = match tok.role {
+            DiscourseRole::ContrastTarget => {
+                Some((0.55 + (tok.prominence - 1.0).clamp(0.0, 0.50) * 0.60).clamp(0.55, 0.85))
+            }
+            DiscourseRole::ListFinal => {
+                Some((0.32 + (tok.prominence - 1.0).clamp(0.0, 0.45) * 0.40).clamp(0.30, 0.50))
+            }
+            DiscourseRole::ContentFocus if tok.prominence >= 1.12 => {
+                Some((0.30 + (tok.prominence - 1.12).clamp(0.0, 0.35) * 0.55).clamp(0.30, 0.50))
+            }
+            _ => None,
+        };
+        if let Some(boost) = auto_focus {
+            director.focus_boost = director.focus_boost.max(boost);
+        }
+    }
+
+    if (explicit_mask & EXPLICIT_EFFORT) == 0 {
+        director.effort = (director.effort + tok.effort_delta).clamp(0.15, 0.92);
+    }
+    if (explicit_mask & EXPLICIT_LARYNX) == 0 {
+        director.larynx_height = (director.larynx_height + tok.larynx_delta).clamp(-0.65, 0.65);
+    }
+    if (explicit_mask & EXPLICIT_TWANG) == 0 {
+        director.twang = (director.twang + tok.twang_delta).clamp(-0.35, 0.55);
+    }
+    if (explicit_mask & EXPLICIT_RATE) == 0 {
+        director.rate_scale = (director.rate_scale * tok.rate_mult).clamp(0.65, 1.45);
+    }
+    if (explicit_mask & EXPLICIT_TENSION) == 0 && tok.tilt_delta_db.abs() > 0.55 {
+        let tension_delta = (-tok.tilt_delta_db * 0.08).clamp(-0.28, 0.28);
+        director.register_tension = (director.register_tension + tension_delta).clamp(-0.65, 0.65);
+    }
+}
+
+/// Converts one word's phonemes into [`PhonemeEvent`]s with 3-tier lexical stress and native
+/// continuous diphthong coalescing (`Ai`, `Ei`, `Ou`, `Au`, `Oi`), guarded against cross-syllable
+/// vowel hiatus.
+fn build_word_events(
+    phonemes: &[Phoneme],
+    primary_vowel_idx: usize,
+    secondary_vowel_idx: Option<usize>,
+    word_stress: f32,
+    speech_director: EventDirectorMod,
+    is_unforced_function: bool,
+    effective_whisper: bool,
+) -> Vec<PhonemeEvent> {
+    let vowel_stress = |v_idx: usize, ph: Phoneme| -> f32 {
+        if v_idx == primary_vowel_idx {
+            word_stress
+        } else if secondary_vowel_idx == Some(v_idx) {
+            word_stress * 0.62
+        } else if ph == Phoneme::Schwa {
+            word_stress * 0.30
+        } else {
+            word_stress * 0.35
+        }
+    };
+
+    let mut word_events = Vec::with_capacity(phonemes.len());
+    let mut vowel_idx = 0usize;
+    let mut idx = 0usize;
+    while idx < phonemes.len() {
+        let ph = phonemes[idx];
+        let mut ph_director = speech_director;
+        ph_director.word_initial = idx == 0;
+        ph_director.is_function_word = is_unforced_function;
+        ph_director.diphthong = DiphthongKind::None;
+        ph_director.is_syllabic = false;
+
+        if ph.is_vowel() {
+            let lead_stress = vowel_stress(vowel_idx, ph);
+            let lead_is_primary = vowel_idx == primary_vowel_idx;
+            let lead_is_secondary = secondary_vowel_idx == Some(vowel_idx);
+
+            if let Some(&next_ph) = phonemes.get(idx + 1)
+                && let Some(diph_kind) = diphthong_kind_for_pair(ph, next_ph)
+            {
+                let next_v_idx = vowel_idx + 1;
+                let next_is_primary = next_v_idx == primary_vowel_idx;
+                let next_is_secondary = secondary_vowel_idx == Some(next_v_idx);
+                let is_hiatus = (next_is_primary && !lead_is_primary)
+                    || (next_is_secondary && !lead_is_primary && !lead_is_secondary);
+                if !is_hiatus {
+                    let glide_stress = vowel_stress(next_v_idx, next_ph);
+                    ph_director.diphthong = diph_kind;
+                    let mut ev = PhonemeEvent::new(ph, lead_stress.max(glide_stress))
+                        .with_director(ph_director);
+                    ev.whisper = effective_whisper;
+                    word_events.push(ev);
+                    vowel_idx += 2;
+                    idx += 2;
+                    continue;
+                }
+            }
+
+            let mut ev = PhonemeEvent::new(ph, lead_stress).with_director(ph_director);
+            ev.whisper = effective_whisper;
+            word_events.push(ev);
+            vowel_idx += 1;
+            idx += 1;
+        } else {
+            let mut ev = PhonemeEvent::new(ph, word_stress * 0.30).with_director(ph_director);
+            ev.whisper = effective_whisper;
+            word_events.push(ev);
+            idx += 1;
+        }
+    }
+    word_events
+}
+
+fn is_medial_syncope_word(clean: &str) -> bool {
+    matches!(
+        clean,
+        "every"
+            | "different"
+            | "differences"
+            | "family"
+            | "families"
+            | "camera"
+            | "cameras"
+            | "memory"
+            | "memories"
+            | "natural"
+            | "naturally"
+            | "general"
+            | "generally"
+            | "several"
+            | "evening"
+            | "evenings"
+            | "favorite"
+            | "favorites"
+            | "history"
+            | "histories"
+            | "listening"
+            | "actually"
+    )
+}
+
+/// Applies natural connected-speech medial schwa / weak-rhotic syncope in high-frequency words
+/// (*"different"*, *"family"*, *"camera"*, *"memory"*, *"natural"*, *"general"*, *"several"*,
+/// *"favorite"*, *"history"*, *"listening"*, *"actually"*) when not emphatically articulated or
+/// deliberately slowed down.
+fn apply_medial_schwa_syncope(
+    clean: &str,
+    word_events: &mut Vec<PhonemeEvent>,
+    is_emphatic: bool,
+    rate_scale: f32,
+) {
+    if is_emphatic || rate_scale < 0.82 || word_events.len() < 4 || !is_medial_syncope_word(clean) {
+        return;
+    }
+
+    // 1. Reduce unstressed medial `/ɚ/` before a following vowel into consonantal `/ɹ/`
+    //    ("natural", "general", "several", "different", "camera", "memory", "favorite", "history").
+    let mut seen_vowel = false;
+    for i in 0..word_events.len().saturating_sub(1) {
+        if word_events[i].phoneme == Phoneme::Er
+            && seen_vowel
+            && i >= 2
+            && word_events[i].stress < 0.45
+            && !word_events[i].director.diphthong.is_diphthong()
+            && word_events[i + 1].phoneme.is_vowel()
+        {
+            word_events[i].phoneme = Phoneme::R;
+            word_events[i].stress = word_events[i].stress.min(0.26);
+            return;
+        }
+        if word_events[i].phoneme.is_vowel() {
+            seen_vowel = true;
+        }
+    }
+
+    // 2. Elide unstressed medial schwa before a sonorant + vowel ("family", "listening", "actually").
+    let mut seen_earlier_vowel = false;
+    for i in 0..word_events.len().saturating_sub(2) {
+        if word_events[i].phoneme == Phoneme::Schwa
+            && seen_earlier_vowel
+            && i >= 2
+            && word_events[i].stress < 0.45
+            && matches!(word_events[i + 1].phoneme, Phoneme::L | Phoneme::N | Phoneme::R)
+            && word_events[i + 2].phoneme.is_vowel()
+        {
+            word_events.remove(i);
+            return;
+        }
+        if word_events[i].phoneme.is_vowel() {
+            seen_earlier_vowel = true;
+        }
+    }
+}
+
+const fn is_syllabic_obstruent(phoneme: Phoneme) -> bool {
+    matches!(
+        phoneme,
+        Phoneme::P
+            | Phoneme::B
+            | Phoneme::T
+            | Phoneme::D
+            | Phoneme::K
+            | Phoneme::G
+            | Phoneme::F
+            | Phoneme::V
+            | Phoneme::Th
+            | Phoneme::Dh
+            | Phoneme::S
+            | Phoneme::Z
+            | Phoneme::Sh
+            | Phoneme::Zh
+    )
+}
+
+/// Reduces post-obstruent word-final `[Schwa?, L | N]` (optionally followed by voiced
+/// inflectional `-s`/`-ed` `Z | D`) in polysyllabic words into syllabic sonorant nuclei
+/// (`director.is_syllabic = true`) so `prosody.rs` realizes `Allophone::Syllabic`.
+fn apply_syllabic_consonant_reduction(word_events: &mut Vec<PhonemeEvent>) {
+    let len = word_events.len();
+    if len < 3 {
+        return;
+    }
+
+    let sonorant_idx = if matches!(word_events[len - 1].phoneme, Phoneme::Z | Phoneme::D)
+        && len >= 4
+        && matches!(word_events[len - 2].phoneme, Phoneme::L | Phoneme::N)
+    {
+        len - 2
+    } else if matches!(word_events[len - 1].phoneme, Phoneme::L | Phoneme::N) {
+        len - 1
+    } else {
+        return;
+    };
+
+    if sonorant_idx >= 2
+        && word_events[sonorant_idx - 1].phoneme == Phoneme::Schwa
+        && word_events[sonorant_idx - 1].stress < 0.45
+        && is_syllabic_obstruent(word_events[sonorant_idx - 2].phoneme)
+    {
+        let obstruent_idx = sonorant_idx - 2;
+        if !word_events[..obstruent_idx]
+            .iter()
+            .any(|ev| ev.phoneme.is_vowel())
+        {
+            return;
+        }
+
+        word_events[sonorant_idx].director.is_syllabic = true;
+
+        // Preserve American English intervocalic alveolar flapping (`/ɾ/`) before syllabic `/l̩/`
+        // ("little", "subtle", "settles") via a brief 24 ms schwa bridge; elide the schwa cleanly
+        // in all other contexts ("button", "gentle", "people", "simple", "listen", "written", ...).
+        let keep_flap_bridge = word_events[sonorant_idx].phoneme == Phoneme::L
+            && matches!(word_events[obstruent_idx].phoneme, Phoneme::T | Phoneme::D)
+            && obstruent_idx > 0
+            && word_events[obstruent_idx - 1].phoneme.is_vowel();
+        if keep_flap_bridge {
+            word_events[sonorant_idx - 1].duration_s = Some(0.024);
+        } else {
+            word_events.remove(sonorant_idx - 1);
+        }
+        return;
+    }
+
+    if sonorant_idx >= 1 && is_syllabic_obstruent(word_events[sonorant_idx - 1].phoneme) {
+        let obstruent_idx = sonorant_idx - 1;
+        if word_events[..obstruent_idx]
+            .iter()
+            .any(|ev| ev.phoneme.is_vowel())
+        {
+            word_events[sonorant_idx].director.is_syllabic = true;
+        }
+    }
+}
+
 /// Converts arbitrary English text into a timed, prosodically stressed [`Utterance`].
 ///
 /// Supports inline SSML-lite Director, Voice-Quality, Focus, Biometric, Material, Non-Speech &
@@ -1386,6 +1919,10 @@ pub fn text_to_utterance(text: &str) -> Utterance {
         };
     }
 
+    let discourse = analyze_discourse(trimmed);
+    let mut nlp_cursor = 0usize;
+    let mut last_num_tok: Option<&TokenAnalysis> = None;
+
     let is_question = trimmed.ends_with('?');
     let mut events = Vec::new();
     let mut seen_content_words: HashSet<String> = HashSet::new();
@@ -1396,6 +1933,7 @@ pub fn text_to_utterance(text: &str) -> Utterance {
         director: EventDirectorMod::neutral(),
         open_spans: Vec::new(),
         saved_voice: None,
+        explicit_mask: 0,
     };
     let mut emitted_word = false;
     let mut clause_has_wh = false;
@@ -1414,6 +1952,7 @@ pub fn text_to_utterance(text: &str) -> Utterance {
 
     let raw_tokens = split_tokens_with_tags(trimmed);
     let parsed = parse_token_stream(&raw_tokens);
+    let mut clause_has_explicit_focus = clause_contains_explicit_focus(&parsed, 0, false);
 
     for (idx, token) in parsed.iter().enumerate() {
         let trailing_punct = match token {
@@ -1426,6 +1965,11 @@ pub fn text_to_utterance(text: &str) -> Utterance {
                 if *is_barrier {
                     words_since_boundary = 0;
                     pending_coalesce_y = None;
+                    clause_has_explicit_focus = clause_contains_explicit_focus(
+                        &parsed,
+                        idx + 1,
+                        tag_state.director.focus_boost > 0.05 || tag_state.force_stress_next,
+                    );
                 }
                 *trailing_punct
             }
@@ -1433,8 +1977,18 @@ pub fn text_to_utterance(text: &str) -> Utterance {
             ParsedToken::Word {
                 raw,
                 clean,
+                nlp_key,
+                is_num_continuation,
                 trailing_punct,
             } => {
+                let nlp_tok = align_nlp_token(
+                    &discourse,
+                    &mut nlp_cursor,
+                    nlp_key,
+                    *is_num_continuation,
+                    &mut last_num_tok,
+                );
+
                 // Syntactic IntermediatePhrase auto-phrasing inside long unpunctuated stretches
                 // (>= 5 words since last clause boundary) before conjunctions/relativizers when
                 // at least 2 words follow in the clause.
@@ -1447,6 +2001,21 @@ pub fn text_to_utterance(text: &str) -> Utterance {
                             .with_clause_kind(ClauseKind::IntermediatePhrase),
                     );
                     words_since_boundary = 0;
+                    pending_coalesce_y = None;
+                }
+
+                // Subtle rhetorical pre-pause from symbolic discourse pragmatics (e.g. mid-clause
+                // "but / yet / however" pivots and parenthetical asides).
+                if emitted_word
+                    && !*is_num_continuation
+                    && let Some(tok) = nlp_tok
+                    && tok.pre_pause_ms >= 20.0
+                    && events
+                        .last()
+                        .is_none_or(|ev| !matches!(ev.phoneme, Phoneme::Silence | Phoneme::Breath))
+                {
+                    let pause_s = (tok.pre_pause_ms / 1000.0).clamp(0.025, 0.085);
+                    events.push(PhonemeEvent::with_duration(Phoneme::Silence, 0.0, pause_s));
                     pending_coalesce_y = None;
                 }
 
@@ -1487,22 +2056,21 @@ pub fn text_to_utterance(text: &str) -> Utterance {
                 let is_all_caps =
                     alpha_chars.clone().count() > 1 && alpha_chars.all(|c| c.is_ascii_uppercase());
                 let is_emphatic = forced_stress || focus_active || is_all_caps;
-                let is_unforced_function = is_function && !is_emphatic;
+                if is_emphatic {
+                    clause_has_explicit_focus = true;
+                }
+                let is_phrasal_particle =
+                    nlp_tok.is_some_and(|tok| tok.role == DiscourseRole::PhrasalParticle);
+                let is_unforced_function = is_function && !is_emphatic && !is_phrasal_particle;
                 let is_clause_final = trailing_punct.is_some() || adj_next_clean.is_none();
                 tag_state.force_stress_next = false;
 
-                let word_stress = if is_emphatic {
-                    1.0
-                } else if is_function {
-                    0.15
-                } else if is_repeated {
-                    0.45
-                } else {
-                    0.85
-                };
+                let word_stress =
+                    compute_word_stress(is_emphatic, is_function, is_repeated, nlp_tok);
 
-                let (mut phonemes, primary_vowel_idx, secondary_vowel_idx) = if is_function {
-                    let strong = is_emphatic || is_clause_final;
+                let (mut phonemes, mut primary_vowel_idx, mut secondary_vowel_idx) = if is_function
+                {
+                    let strong = is_emphatic || is_clause_final || is_phrasal_particle;
                     if let Some((lex, pri, sec)) = resolve_function_word_form(
                         clean,
                         strong,
@@ -1516,6 +2084,22 @@ pub fn text_to_utterance(text: &str) -> Utterance {
                 } else {
                     word_to_phonemes_with_stress(clean)
                 };
+
+                // Heteronym noun/verb stress shift from symbolic POS disambiguation
+                // ("REcord" vs "reCORD", "PREsent" vs "preSENT", "CONtrast" vs "conTRAST").
+                if let Some(stress_first) = nlp_tok.and_then(|tok| tok.heteronym_stress_first) {
+                    let syl_vowels = syllable_vowel_indices(&phonemes);
+                    if syl_vowels.len() >= 2 {
+                        primary_vowel_idx = if stress_first {
+                            syl_vowels[0]
+                        } else {
+                            syl_vowels[1]
+                        };
+                        if secondary_vowel_idx == Some(primary_vowel_idx) {
+                            secondary_vowel_idx = None;
+                        }
+                    }
+                }
 
                 // Apply pending coalescent palatalization (`T+Y->T+Sh`, `D+Y->D+Zh`, `S+Y->Sh`, `Z+Y->Zh`).
                 if let Some(replacement) = pending_coalesce_y.take()
@@ -1564,13 +2148,46 @@ pub fn text_to_utterance(text: &str) -> Utterance {
                 let effective_whisper = tag_state.whisper_mode || tag_state.emotion_whisper;
                 let mut speech_director = tag_state.director;
                 speech_director.vocal_kind = VocalEventKind::Speech;
+                speech_director.diphthong = DiphthongKind::None;
+                speech_director.is_syllabic = false;
+                speech_director.discourse_melody = DiscourseMelody::Normal;
+                speech_director.prominence = 0.75;
+                if let Some(tok) = nlp_tok {
+                    apply_nlp_to_director(
+                        &mut speech_director,
+                        tok,
+                        tag_state.explicit_mask,
+                        is_emphatic,
+                        clause_has_explicit_focus,
+                    );
+                } else if is_emphatic {
+                    speech_director.prominence = 1.25;
+                }
+
+                let mut word_events = build_word_events(
+                    &phonemes,
+                    primary_vowel_idx,
+                    secondary_vowel_idx,
+                    word_stress,
+                    speech_director,
+                    is_unforced_function,
+                    effective_whisper,
+                );
+                apply_medial_schwa_syncope(
+                    clean,
+                    &mut word_events,
+                    is_emphatic,
+                    speech_director.rate_scale,
+                );
+                apply_syllabic_consonant_reduction(&mut word_events);
 
                 // Connected-speech vowel-to-vowel transitions (V#V): linking `/w/` after rounded
-                // vowels ("hello again", "you actually", "to ask"), linking `/j/` after front
-                // high/mid vowels ("the only", "be able"), and brief 20 ms hiatus after open/central
-                // vowels ("extra effort"). Consonant-to-vowel boundaries resyllabify with zero gap.
+                // vowels & `/oʊ, aʊ/` diphthongs ("hello again", "now and", "to ask"), linking
+                // `/j/` after front high/mid vowels & `/aɪ, eɪ, ɔɪ/` diphthongs ("the only",
+                // "be able", "my own"), and brief 20 ms hiatus after open/central vowels
+                // ("extra effort"). Consonant-to-vowel boundaries resyllabify with zero gap.
                 if emitted_word
-                    && phonemes.first().copied().is_some_and(Phoneme::is_vowel)
+                    && word_events.first().is_some_and(|ev| ev.phoneme.is_vowel())
                     && let Some(prev_ev) = events.last().copied()
                     && prev_ev.director.vocal_kind == VocalEventKind::Speech
                     && prev_ev.phoneme.is_vowel()
@@ -1578,51 +2195,32 @@ pub fn text_to_utterance(text: &str) -> Utterance {
                     let mut glide_dir = speech_director;
                     glide_dir.word_initial = false;
                     glide_dir.is_function_word = false;
-                    match prev_ev.phoneme {
-                        Phoneme::Oo | Phoneme::Uu | Phoneme::Oh | Phoneme::Aw => {
-                            let mut glide =
-                                PhonemeEvent::with_duration(Phoneme::W, 0.20, 0.032)
-                                    .with_director(glide_dir);
-                            glide.whisper = effective_whisper;
-                            events.push(glide);
+                    glide_dir.diphthong = DiphthongKind::None;
+                    glide_dir.is_syllabic = false;
+                    let glide_ph = match prev_ev.director.diphthong {
+                        DiphthongKind::Ou | DiphthongKind::Au => Some(Phoneme::W),
+                        DiphthongKind::Ai | DiphthongKind::Ei | DiphthongKind::Oi => {
+                            Some(Phoneme::Y)
                         }
-                        Phoneme::Ee | Phoneme::Ih | Phoneme::Eh => {
-                            let mut glide =
-                                PhonemeEvent::with_duration(Phoneme::Y, 0.20, 0.032)
-                                    .with_director(glide_dir);
-                            glide.whisper = effective_whisper;
-                            events.push(glide);
-                        }
-                        _ => {
-                            events.push(PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.020));
-                        }
+                        DiphthongKind::None => match prev_ev.phoneme {
+                            Phoneme::Oo | Phoneme::Uu | Phoneme::Oh | Phoneme::Aw => {
+                                Some(Phoneme::W)
+                            }
+                            Phoneme::Ee | Phoneme::Ih | Phoneme::Eh => Some(Phoneme::Y),
+                            _ => None,
+                        },
+                    };
+                    if let Some(ph) = glide_ph {
+                        let mut glide = PhonemeEvent::with_duration(ph, 0.20, 0.032)
+                            .with_director(glide_dir);
+                        glide.whisper = effective_whisper;
+                        events.push(glide);
+                    } else {
+                        events.push(PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.020));
                     }
                 }
 
-                let mut vowel_idx = 0usize;
-                for (ph_idx, ph) in phonemes.into_iter().enumerate() {
-                    let ph_stress = if ph.is_vowel() {
-                        let stress = if vowel_idx == primary_vowel_idx {
-                            word_stress
-                        } else if secondary_vowel_idx == Some(vowel_idx) {
-                            word_stress * 0.62
-                        } else if ph == Phoneme::Schwa {
-                            word_stress * 0.30
-                        } else {
-                            word_stress * 0.35
-                        };
-                        vowel_idx += 1;
-                        stress
-                    } else {
-                        word_stress * 0.30
-                    };
-                    let mut ph_director = speech_director;
-                    ph_director.word_initial = ph_idx == 0;
-                    ph_director.is_function_word = is_unforced_function;
-                    let mut ev = PhonemeEvent::new(ph, ph_stress).with_director(ph_director);
-                    ev.whisper = effective_whisper;
-                    events.push(ev);
-                }
+                events.extend(word_events);
                 emitted_word = true;
                 words_since_boundary += 1;
                 *trailing_punct
@@ -1673,6 +2271,11 @@ pub fn text_to_utterance(text: &str) -> Utterance {
             clause_has_wh = false;
             words_since_boundary = 0;
             pending_coalesce_y = None;
+            clause_has_explicit_focus = clause_contains_explicit_focus(
+                &parsed,
+                idx + 1,
+                tag_state.director.focus_boost > 0.05 || tag_state.force_stress_next,
+            );
         }
     }
 
@@ -10141,12 +10744,13 @@ mod tests {
     #[test]
     fn applies_primary_lexical_stress_and_vowel_reduction() {
         let utt = text_to_utterance("hello");
-        // Skip leading Breath (0); "hello" = H(1), Eh(2), L(3), Oh(4), Uu(5).
+        // Skip leading Breath (0); "hello" = H(1), Eh(2), L(3), Oh(4, DiphthongKind::Ou).
         assert_eq!(utt.events[2].phoneme, Phoneme::Eh);
         assert_eq!(utt.events[4].phoneme, Phoneme::Oh);
+        assert_eq!(utt.events[4].director.diphthong, DiphthongKind::Ou);
         assert!((utt.events[4].stress - 0.85).abs() < 1e-5);
         assert!((utt.events[2].stress - 0.85 * 0.35).abs() < 1e-5);
-        assert!((utt.events[5].stress - 0.85 * 0.35).abs() < 1e-5);
+        assert_eq!(utt.events[5].phoneme, Phoneme::Silence);
     }
 
     #[test]
@@ -10686,6 +11290,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn parses_and_interpolates_inline_automation_curves_without_leaking_tags() {
         let speech_of = |utt: &Utterance| -> Vec<PhonemeEvent> {
             utt.events
@@ -10734,7 +11339,7 @@ mod tests {
             "tilt curve must increase strictly monotonically: {tl_vals:?}"
         );
 
-        // 3. `[f0:110->160->100]...[/f0]` rises to 160 Hz at midpoint then descends to 100 Hz.
+        // 3. `[f0:110->160->100]...[/f0]` rises to midpoint peak then descends to 100 Hz.
         let f0_utt = text_to_utterance("[f0:110->160->100] hello world [/f0]");
         let f0_speech = speech_of(&f0_utt);
         let f0_phs: Vec<Phoneme> = f0_speech.iter().map(|e| e.phoneme).collect();
@@ -10743,24 +11348,34 @@ mod tests {
             .iter()
             .map(|e| e.director.sing_f0_hz.expect("sing_f0_hz populated"))
             .collect();
-        let mid = f0_vals.len() / 2;
+        let peak_idx = f0_vals
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map_or(0, |(i, _)| i);
+        let expected_peak = eval_knots(
+            &[110.0, 160.0, 100.0],
+            (peak_idx as f32) / ((f0_vals.len() - 1) as f32),
+        );
         assert!((f0_vals[0] - 110.0).abs() < 1e-3);
-        assert!((f0_vals[mid] - 160.0).abs() < 1e-3);
+        assert!((f0_vals[peak_idx] - expected_peak).abs() < 1e-3);
+        assert!(f0_vals[peak_idx] > 150.0);
         assert!((*f0_vals.last().expect("last") - 100.0).abs() < 1e-3);
-        assert!(f0_vals[..=mid].windows(2).all(|w| w[1] > w[0]));
-        assert!(f0_vals[mid..].windows(2).all(|w| w[1] < w[0]));
+        assert!(f0_vals[..=peak_idx].windows(2).all(|w| w[1] > w[0]));
+        assert!(f0_vals[peak_idx..].windows(2).all(|w| w[1] < w[0]));
 
-        // 4. `[rate:0.75]...[/rate]` sets rate_scale=0.75 inside span and restores 1.0 outside.
+        // 4. `[rate:0.75]...[/rate]` sets rate_scale=0.75 inside span and restores baseline outside.
         let rate_utt = text_to_utterance("[rate:0.75] hello [/rate] world");
         let rate_speech = speech_of(&rate_utt);
         let rate_phs: Vec<Phoneme> = rate_speech.iter().map(|e| e.phoneme).collect();
         assert_eq!(rate_phs, plain_phs, "rate tags must not leak as spoken words");
-        let hello_len = word_to_phonemes("hello").len();
+        let hello_len = speech_of(&text_to_utterance("hello")).len();
         for ev in &rate_speech[..hello_len] {
             assert!((ev.director.rate_scale - 0.75).abs() < 1e-5);
         }
-        for ev in &rate_speech[hello_len..] {
-            assert!((ev.director.rate_scale - 1.0).abs() < 1e-5);
+        for (ev, plain_ev) in rate_speech[hello_len..].iter().zip(&plain[hello_len..]) {
+            assert!((ev.director.rate_scale - plain_ev.director.rate_scale).abs() < 1e-5);
+            assert!(ev.director.rate_scale > 0.85);
         }
 
         // 5. Additional multi-knot curves: sq, pitch, larynx, twang, and unclosed span flush.
@@ -10774,11 +11389,17 @@ mod tests {
         );
         let first = combo_speech[0].director;
         let last = combo_speech[combo_speech.len() - 1].director;
-        let mid_dir = combo_speech[combo_speech.len() / 2].director;
+        let mid_idx = combo_speech.len() / 2;
+        let mid_dir = combo_speech[mid_idx].director;
+        let expected_mid_pitch = eval_knots(
+            &[-2.0, 4.0, -2.0],
+            (mid_idx as f32) / ((combo_speech.len() - 1) as f32),
+        );
         assert!((first.sq.expect("sq0") - 1.5).abs() < 1e-4);
         assert!((last.sq.expect("sq1") - 3.5).abs() < 1e-4);
         assert!((first.f0_shift_st - (-2.0)).abs() < 1e-4);
-        assert!((mid_dir.f0_shift_st - 4.0).abs() < 1e-4);
+        assert!((mid_dir.f0_shift_st - expected_mid_pitch).abs() < 1e-4);
+        assert!(mid_dir.f0_shift_st > 3.0);
         assert!((last.f0_shift_st - (-2.0)).abs() < 1e-4);
         assert!((first.larynx_height - (-0.5)).abs() < 1e-4);
         assert!((last.larynx_height - 0.4).abs() < 1e-4);
@@ -10802,7 +11423,7 @@ mod tests {
             .iter()
             .map(|e| e.phoneme)
             .collect();
-        let hello_len = word_to_phonemes("hello").len();
+        let hello_len = speech_of(&text_to_utterance("hello")).len();
 
         let static_utt =
             text_to_utterance("[oq:0.55] [tilt:12] [f0:130] hello [/oq] [/tilt] [/f0] world");
@@ -10925,9 +11546,10 @@ mod tests {
         assert!((d_pressed.register_tension - 0.65).abs() < 1e-5);
         assert!((d_pressed.twang - 0.20).abs() < 1e-5);
         assert_eq!(d_pressed.tilt_db, None);
-        let d_creaky = find_v(Phoneme::Oo);
+        let d_creaky = find_v(Phoneme::Ah);
         assert!((d_creaky.register_tension - 0.35).abs() < 1e-5);
         assert!((d_creaky.false_fold_engagement - 0.35).abs() < 1e-5);
+        assert_eq!(d_creaky.diphthong, DiphthongKind::Au);
         let d_phar = find_v(Phoneme::Ih);
         assert!((d_phar.register_tension - 0.55).abs() < 1e-5);
         assert!((d_phar.larynx_height - (-0.30)).abs() < 1e-5);
@@ -11515,5 +12137,300 @@ mod tests {
         let (_, harm_pri, harm_sec) = word_to_phonemes_with_stress("harmonize");
         assert_eq!(harm_pri, 0, "antepenultimate stress before `-ize` in `harmonize`");
         assert_eq!(harm_sec, Some(2));
+    }
+
+    #[test]
+    fn coalesces_native_diphthongs_and_guards_vowel_hiatus() {
+        use Phoneme::{Ah, Aw, D, Ee, Eh, G, K, L, N, Oh, P, R, S, Schwa, T, V, W, Y};
+
+        let speech_of = |text: &str| -> Vec<PhonemeEvent> {
+            text_to_utterance(text)
+                .events
+                .into_iter()
+                .filter(|e| {
+                    e.director.vocal_kind == VocalEventKind::Speech
+                        && !matches!(e.phoneme, Phoneme::Silence | Phoneme::Breath)
+                })
+                .collect()
+        };
+        let ph_diph = |text: &str| -> Vec<(Phoneme, DiphthongKind)> {
+            speech_of(text)
+                .into_iter()
+                .map(|e| (e.phoneme, e.director.diphthong))
+                .collect()
+        };
+
+        // 1. All 5 English diphthongs coalesce into single native diphthong events.
+        let diphthongs: Vec<(Phoneme, DiphthongKind)> = ph_diph("I'd pay to go now with voice")
+            .into_iter()
+            .filter(|(_, d)| d.is_diphthong())
+            .collect();
+        assert_eq!(
+            diphthongs,
+            vec![
+                (Ah, DiphthongKind::Ai),
+                (Eh, DiphthongKind::Ei),
+                (Oh, DiphthongKind::Ou),
+                (Ah, DiphthongKind::Au),
+                (Aw, DiphthongKind::Oi),
+            ]
+        );
+        assert_eq!(ph_diph("I'd"), vec![(Ah, DiphthongKind::Ai), (D, DiphthongKind::None)]);
+        assert_eq!(ph_diph("pay"), vec![(P, DiphthongKind::None), (Eh, DiphthongKind::Ei)]);
+        assert_eq!(ph_diph("go"), vec![(G, DiphthongKind::None), (Oh, DiphthongKind::Ou)]);
+        assert_eq!(ph_diph("now"), vec![(N, DiphthongKind::None), (Ah, DiphthongKind::Au)]);
+        assert_eq!(
+            ph_diph("voice"),
+            vec![(V, DiphthongKind::None), (Aw, DiphthongKind::Oi), (S, DiphthongKind::None)]
+        );
+
+        // 2. Hiatus-safe words: "chloe" -> [K, L, Oh(Ou), Ee(None)], "create", "chaos", "real".
+        assert_eq!(
+            ph_diph("chloe"),
+            vec![
+                (K, DiphthongKind::None),
+                (L, DiphthongKind::None),
+                (Oh, DiphthongKind::Ou),
+                (Ee, DiphthongKind::None),
+            ]
+        );
+        assert_eq!(
+            ph_diph("create"),
+            vec![
+                (K, DiphthongKind::None),
+                (R, DiphthongKind::None),
+                (Ee, DiphthongKind::None),
+                (Eh, DiphthongKind::Ei),
+                (T, DiphthongKind::None),
+            ]
+        );
+        assert_eq!(
+            ph_diph("chaos"),
+            vec![
+                (K, DiphthongKind::None),
+                (Eh, DiphthongKind::Ei),
+                (Ah, DiphthongKind::None),
+                (S, DiphthongKind::None),
+            ]
+        );
+        assert_eq!(
+            ph_diph("real"),
+            vec![
+                (R, DiphthongKind::None),
+                (Ee, DiphthongKind::None),
+                (Schwa, DiphthongKind::None),
+                (L, DiphthongKind::None),
+            ]
+        );
+
+        // 3. Explicit hiatus guard: second vowel carrying primary stress must NOT coalesce.
+        let hiatus = build_word_events(
+            &[N, Ah, Ee, V],
+            1,
+            None,
+            0.85,
+            EventDirectorMod::neutral(),
+            false,
+            false,
+        );
+        assert_eq!(hiatus.len(), 4);
+        assert_eq!(hiatus[1].director.diphthong, DiphthongKind::None);
+        assert!((hiatus[2].stress - 0.85).abs() < 1e-5);
+
+        // 4. V#V linking glides follow diphthong offglide polarity ("my own" -> /j/, "now and" -> /w/).
+        assert!(
+            text_to_utterance("my own")
+                .events
+                .iter()
+                .any(|e| e.phoneme == Y && e.duration_s == Some(0.032))
+        );
+        assert!(
+            text_to_utterance("now and")
+                .events
+                .iter()
+                .any(|e| e.phoneme == W && e.duration_s == Some(0.032))
+        );
+    }
+
+    #[test]
+    fn wires_symbolic_nlp_heteronyms_melodies_and_rhetorical_pauses() {
+        let split_words = |utt: &Utterance| -> Vec<Vec<PhonemeEvent>> {
+            let mut words: Vec<Vec<PhonemeEvent>> = Vec::new();
+            for &ev in &utt.events {
+                if ev.director.vocal_kind != VocalEventKind::Speech
+                    || matches!(ev.phoneme, Phoneme::Silence | Phoneme::Breath)
+                {
+                    continue;
+                }
+                if ev.director.word_initial || words.is_empty() {
+                    words.push(vec![ev]);
+                } else if let Some(last) = words.last_mut() {
+                    last.push(ev);
+                }
+            }
+            words
+        };
+        let vowel_stresses = |word: &[PhonemeEvent]| -> Vec<f32> {
+            word.iter().filter(|e| e.phoneme.is_vowel()).map(|e| e.stress).collect()
+        };
+
+        // 1. Noun/verb heteronym stress shift ("reCORD the REcord", "proTEST the PROtest").
+        let rec_words = split_words(&text_to_utterance("We should record the record."));
+        let verb_rec = vowel_stresses(&rec_words[2]);
+        let noun_rec = vowel_stresses(&rec_words[4]);
+        assert!(verb_rec[1] > verb_rec[0] * 2.0, "verb `record`: {verb_rec:?}");
+        assert!(noun_rec[0] > noun_rec[1] * 2.0, "noun `record`: {noun_rec:?}");
+
+        let prot_words = split_words(&text_to_utterance("They will protest the protest."));
+        let verb_prot = vowel_stresses(&prot_words[2]);
+        let noun_prot = vowel_stresses(&prot_words[4]);
+        assert!(verb_prot[1] > verb_prot[0] * 2.0, "verb `protest`: {verb_prot:?}");
+        assert!(noun_prot[0] > noun_prot[1] * 2.0, "noun `protest`: {noun_prot:?}");
+
+        // 2. Parenthetical aside ("I'm Elena, thirty." & numeric alignment "I'm Elena, 30.").
+        for line in ["I'm Elena, thirty.", "I'm Elena, 30."] {
+            let words = split_words(&text_to_utterance(line));
+            let age = words.last().expect("age word");
+            assert_eq!(age[0].director.discourse_melody, DiscourseMelody::Parenthetical);
+            assert!(age[0].director.rate_scale > 1.03);
+            assert!(age[0].director.register_tension < -0.05);
+            assert_eq!(age[0].director.tilt_db, None);
+        }
+
+        // 3. List intonation ("It sounds natural, warm, and easy.").
+        let list_words = split_words(&text_to_utterance("It sounds natural, warm, and easy."));
+        assert_eq!(list_words[2][0].director.discourse_melody, DiscourseMelody::ListItem);
+        assert_eq!(list_words[3][0].director.discourse_melody, DiscourseMelody::ListItem);
+        assert_eq!(list_words[5][0].director.discourse_melody, DiscourseMelody::ListFinal);
+        assert!((0.30..=0.50).contains(&list_words[5][0].director.focus_boost));
+
+        // 4. Contrast pivot & target + mid-clause rhetorical pre-pause.
+        let dram_words = split_words(&text_to_utterance(
+            "I'd pay. But where's the guarantee you actually let my men go?",
+        ));
+        let guarantee = &dram_words[5][0].director;
+        assert_eq!(guarantee.discourse_melody, DiscourseMelody::ContrastTarget);
+        assert!((0.55..=0.85).contains(&guarantee.focus_boost));
+        assert!(guarantee.prominence >= 1.25);
+
+        let mid_contrast = text_to_utterance("She tried hard but winter arrived early.");
+        assert!(mid_contrast.events.iter().any(|e| {
+            e.phoneme == Phoneme::Silence
+                && e.clause_kind.is_none()
+                && e.duration_s.is_some_and(|d| (0.025..=0.085).contains(&d))
+        }));
+        let mid_words = split_words(&mid_contrast);
+        assert_eq!(mid_words[4][0].director.discourse_melody, DiscourseMelody::ContrastTarget);
+
+        // 5. Tag questions ("zero neural networks, right?") & Vocatives ("Hello dear, ...").
+        let tag_words =
+            split_words(&text_to_utterance("Pure physics, zero neural networks, right?"));
+        assert_eq!(
+            tag_words.last().expect("right")[0].director.discourse_melody,
+            DiscourseMelody::TagQuestion
+        );
+        assert!(tag_words[3][0].director.prominence > tag_words[4][0].director.prominence + 0.15);
+
+        let voc_words = split_words(&text_to_utterance("Hello dear, good morning."));
+        assert_eq!(voc_words[0][0].director.discourse_melody, DiscourseMelody::Vocative);
+    }
+
+    #[test]
+    fn projects_nlp_affective_acting_without_overriding_auto_tilt() {
+        let mean_director = |text: &str, f: fn(EventDirectorMod) -> f32| -> f32 {
+            let utt = text_to_utterance(text);
+            let mut sum = 0.0_f32;
+            let mut cnt = 0usize;
+            for ev in &utt.events {
+                if ev.director.vocal_kind == VocalEventKind::Speech && ev.phoneme.is_vowel() {
+                    assert_eq!(ev.director.tilt_db, None);
+                    sum += f(ev.director);
+                    cnt += 1;
+                }
+            }
+            sum / (cnt.max(1) as f32)
+        };
+        let calm = "In the quiet dark, listen softly.";
+        let wild = "Wild, bright, urgent, shout!";
+        let calm_effort = mean_director(calm, |d| d.effort);
+        let wild_effort = mean_director(wild, |d| d.effort);
+        let calm_tension = mean_director(calm, |d| d.register_tension);
+        let wild_tension = mean_director(wild, |d| d.register_tension);
+        assert!(
+            wild_effort > calm_effort + 0.10,
+            "intense speech effort ({wild_effort:.3}) should exceed calm ({calm_effort:.3})"
+        );
+        assert!(
+            wild_tension > calm_tension + 0.12,
+            "intense speech tension ({wild_tension:.3}) should exceed calm ({calm_tension:.3})"
+        );
+    }
+
+    #[test]
+    fn applies_syllabic_consonants_and_medial_schwa_syncope() {
+        use crate::profile::SpeakerProfile;
+        use crate::prosody::{Allophone, schedule_utterance};
+
+        let habits = SpeakerProfile::neutral_male().habits;
+
+        // 1. Word-final post-obstruent syllabic /l̩/ and /n̩/ mark `is_syllabic = true`
+        //    and schedule `Allophone::Syllabic`.
+        for word in [
+            "little",
+            "button",
+            "gentle",
+            "people",
+            "simple",
+            "subtle",
+            "listen",
+            "written",
+            "broken",
+            "open",
+            "mountain",
+            "garden",
+            "settles",
+        ] {
+            let utt = text_to_utterance(word);
+            assert!(
+                utt.events
+                    .iter()
+                    .any(|e| matches!(e.phoneme, Phoneme::L | Phoneme::N) && e.director.is_syllabic),
+                "expected `is_syllabic = true` coda sonorant in `{word}`"
+            );
+            let sched = schedule_utterance(&utt, &habits);
+            assert!(
+                sched.iter().any(|s| s.allophone == Allophone::Syllabic),
+                "expected `Allophone::Syllabic` scheduling in `{word}`"
+            );
+        }
+
+        // "button" elides Schwa -> T(Glottalized) + N(Syllabic);
+        // "little" preserves flapped T + Syllabic L.
+        let btn_utt = text_to_utterance("button");
+        assert!(!btn_utt.events.iter().any(|e| e.phoneme == Phoneme::Schwa));
+        let btn_sched = schedule_utterance(&btn_utt, &habits);
+        assert!(btn_sched.iter().any(|s| s.phoneme == Phoneme::T && s.allophone == Allophone::Glottalized));
+        assert!(btn_sched.iter().any(|s| s.phoneme == Phoneme::N && s.allophone == Allophone::Syllabic));
+
+        let lit_sched = schedule_utterance(&text_to_utterance("little"), &habits);
+        assert!(lit_sched.iter().any(|s| s.phoneme == Phoneme::T && s.allophone == Allophone::Flapped));
+        assert!(lit_sched.iter().any(|s| s.phoneme == Phoneme::L && s.allophone == Allophone::Syllabic));
+
+        // 2. Medial schwa syncope compresses weak medial syllables in conversational speech,
+        //    while careful/emphasized speech preserves full articulation.
+        let vowel_count = |text: &str| -> usize {
+            text_to_utterance(text)
+                .events
+                .iter()
+                .filter(|e| e.phoneme.is_vowel())
+                .count()
+        };
+        assert_eq!(vowel_count("natural"), 2, "conversational `natural` syncopates to 2 syllables");
+        assert_eq!(vowel_count("[stress] natural"), 3, "stressed `natural` preserves all 3 vowels");
+        assert_eq!(vowel_count("different"), 2, "conversational `different` syncopates to 2 syllables");
+        assert_eq!(vowel_count("[rate:0.75] different"), 3, "slow `different` preserves full articulation");
+        assert_eq!(vowel_count("family"), 2);
+        assert_eq!(vowel_count("listening"), 2);
+        assert_eq!(vowel_count("actually"), 3);
     }
 }

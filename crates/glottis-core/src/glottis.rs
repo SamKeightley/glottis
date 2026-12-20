@@ -28,6 +28,21 @@ const DERIV_DC_BLOCK_HZ: f32 = 25.0;
 /// Smooth 1-pole envelope cutoff (Hz) shaping `open_phase_norm` for click-free intra-cycle
 /// formant-tract bandwidth modulation.
 const OPEN_PHASE_SMOOTH_HZ: f32 = 1_800.0;
+/// Default Drugman DSM / Stylianou HNM maximum voiced frequency `F_m` in Hz for modal speech.
+pub(crate) const DEFAULT_MAX_VOICED_FREQ_HZ: f32 = 3_150.0;
+/// Lower physical bound on Drugman DSM / Stylianou HNM maximum voiced frequency `F_m` (Hz).
+const MIN_MAX_VOICED_FREQ_HZ: f32 = 1_800.0;
+/// Upper physical bound on Drugman DSM / Stylianou HNM maximum voiced frequency `F_m` (Hz).
+const MAX_MAX_VOICED_FREQ_HZ: f32 = 4_600.0;
+/// Gentle 2-pole Butterworth ultrasonic roll-off cutoff (Hz) on stochastic glottal jet noise.
+const DSM_ULTRASONIC_LPF_HZ: f64 = 9_200.0;
+/// One-pole spectral-tilt corner (Hz) shaping stochastic jet noise to match the `-6 dB/oct`
+/// upper-band slope of the glottal flow derivative across `F_m..9.2 kHz`.
+const DSM_JET_TILT_HZ: f64 = 2_200.0;
+/// Base center frequencies (Hz) of the 4 cascaded unity-magnitude glottal closure allpass stages.
+const DSM_ALLPASS_BASE_HZ: [f64; 4] = [850.0, 1_550.0, 2_400.0, 3_350.0];
+/// Base quality factors of the 4 cascaded unity-magnitude glottal closure allpass stages.
+const DSM_ALLPASS_BASE_Q: [f64; 4] = [0.58, 0.64, 0.68, 0.72];
 
 /// Normalized damped-resonator supraglottal acoustic reactance `X(F0/F1)` (Titze 2008 Fig. 2).
 ///
@@ -277,6 +292,405 @@ pub struct GlottalCycleState {
     /// Pitch-synchronous turbulence modulation envelope in `[0.25, 1.25]` peaking during
     /// maximum glottal airflow (`φ ≈ t_p`).
     pub aspiration_mod: f32,
+    /// GCI-synchronized Hilbert-enveloped turbulent glottal jet component above `F_m`
+    /// (power-matched to upper glottal harmonics, zero DC).
+    pub stochastic_glottal: f32,
+    /// Instantaneous Drugman DSM / Stylianou HNM maximum voiced frequency `F_m` in Hz
+    /// (`1_800.0..=4_600.0`).
+    pub max_voiced_freq_hz: f32,
+}
+
+/// Double-precision Direct Form II Transposed biquad filter for zero-allocation, click-free
+/// DSM crossover and unity-magnitude glottal closure phase dispersion.
+#[derive(Debug, Clone, Copy)]
+struct Biquad64 {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+impl Biquad64 {
+    /// Creates a unity pass-through biquad with zeroed delay states.
+    #[must_use]
+    const fn identity() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    /// Configures this biquad as a 2-pole Butterworth low-pass filter (`Q = 1/sqrt(2)`).
+    fn set_butterworth_lowpass(&mut self, cutoff_hz: f64, sample_rate_hz: f64) {
+        let omega = std::f64::consts::TAU * (cutoff_hz / sample_rate_hz).clamp(1e-4, 0.44);
+        let (sin_w, cos_w) = omega.sin_cos();
+        let alpha = sin_w * std::f64::consts::FRAC_1_SQRT_2;
+        let inv_a0 = 1.0 / (1.0 + alpha);
+        let one_minus_cos = 1.0 - cos_w;
+        self.b0 = 0.5 * one_minus_cos * inv_a0;
+        self.b1 = one_minus_cos * inv_a0;
+        self.b2 = self.b0;
+        self.a1 = -2.0 * cos_w * inv_a0;
+        self.a2 = (1.0 - alpha) * inv_a0;
+    }
+
+    /// Configures this biquad as a 2-pole Butterworth high-pass filter (`Q = 1/sqrt(2)`).
+    fn set_butterworth_highpass(&mut self, cutoff_hz: f64, sample_rate_hz: f64) {
+        let omega = std::f64::consts::TAU * (cutoff_hz / sample_rate_hz).clamp(1e-4, 0.44);
+        let (sin_w, cos_w) = omega.sin_cos();
+        let alpha = sin_w * std::f64::consts::FRAC_1_SQRT_2;
+        let inv_a0 = 1.0 / (1.0 + alpha);
+        let one_plus_cos = 1.0 + cos_w;
+        self.b0 = 0.5 * one_plus_cos * inv_a0;
+        self.b1 = -one_plus_cos * inv_a0;
+        self.b2 = self.b0;
+        self.a1 = -2.0 * cos_w * inv_a0;
+        self.a2 = (1.0 - alpha) * inv_a0;
+    }
+
+    /// Configures this biquad as a 2nd-order allpass phase-dispersion section with exact unity
+    /// magnitude `|H(omega)| == 1.0` at every frequency and `+1.0` DC polarity.
+    fn set_allpass(&mut self, center_hz: f64, quality: f64, sample_rate_hz: f64) {
+        let omega = std::f64::consts::TAU * (center_hz / sample_rate_hz).clamp(1e-4, 0.42);
+        let (sin_w, cos_w) = omega.sin_cos();
+        let alpha = sin_w / (2.0 * quality.clamp(0.25, 4.0));
+        let inv_a0 = 1.0 / (1.0 + alpha);
+        let pole_r2 = (1.0 - alpha) * inv_a0;
+        let pole_cos = -2.0 * cos_w * inv_a0;
+        self.b0 = pole_r2;
+        self.b1 = pole_cos;
+        self.b2 = 1.0;
+        self.a1 = pole_cos;
+        self.a2 = pole_r2;
+    }
+
+    /// Filters one sample through Direct Form II Transposed state equations.
+    #[inline]
+    fn process(&mut self, input: f64) -> f64 {
+        let out = self.b0 * input + self.z1;
+        self.z1 = self.b1 * input - self.a1 * out + self.z2;
+        self.z2 = self.b2 * input - self.a2 * out;
+        out
+    }
+}
+
+/// Instantaneous speaker and phonation parameters steering [`DsmExcitationStage`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DsmParams {
+    /// Effective Fant `Rd` waveshape parameter (`0.3..=2.7`).
+    pub rd: f32,
+    /// Effective voiced breathiness / glottal chink turbulence level (`0.0..=1.0`).
+    pub breathiness: f32,
+    /// Vocal effort (`0.0` = intimate whisper-soft, `0.5` = modal, `1.0` = shouting).
+    pub vocal_effort: f32,
+    /// Laver phonation tension (`-1.0` = slack, `0.0` = modal, `+1.0` = pressed).
+    pub phonation_tension: f32,
+    /// Epilarynx twang / singer's-formant constriction (`0.0..=1.0`).
+    pub epilarynx_twang: f32,
+    /// Physiological speaker age in years (presbyphonic bowing activates above 55 y).
+    pub age_years: f32,
+    /// Superior–inferior mucosal-wave ripple amplitude personalizing allpass dispersion.
+    pub mucosal_ripple: f32,
+    /// Rothenberg / Alku `NAQ` glottal skew bias personalizing allpass dispersion.
+    pub glottal_skew_bias: f32,
+    /// Breathy voicing-startup transient envelope in `[0.0, 1.0]` lowering `F_m` on onset.
+    pub startup_breathy_env: f32,
+    /// Instantaneous voicing level in `[0.0, 1.0]` fading stochastic jet to `0.0` in silence.
+    pub voicing: f32,
+    /// Smooth intra-cycle glottal velocity / closing gate in `[0.0, 1.0]` for Hilbert envelope.
+    pub closure_gate: f32,
+}
+
+/// Computes the instantaneous Drugman DSM / Stylianou HNM maximum voiced frequency `F_m`
+/// in Hz (`1_800.0..=4_600.0`) from voice quality, effort, tension, age, and voicing startup.
+#[must_use]
+pub(crate) fn compute_max_voiced_freq_hz(params: DsmParams) -> f32 {
+    let rd = if params.rd.is_finite() {
+        params.rd.clamp(0.3, 2.7)
+    } else {
+        0.85
+    };
+    let breathiness = if params.breathiness.is_finite() {
+        params.breathiness.clamp(0.0, 1.0)
+    } else {
+        0.05
+    };
+    let effort = if params.vocal_effort.is_finite() {
+        params.vocal_effort.clamp(0.0, 1.0)
+    } else {
+        0.50
+    };
+    let tension = if params.phonation_tension.is_finite() {
+        params.phonation_tension.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let twang = if params.epilarynx_twang.is_finite() {
+        params.epilarynx_twang.clamp(0.0, 1.0)
+    } else {
+        0.24
+    };
+    let age = if params.age_years.is_finite() {
+        params.age_years.clamp(5.0, 110.0)
+    } else {
+        32.0
+    };
+    let startup = if params.startup_breathy_env.is_finite() {
+        params.startup_breathy_env.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let rd_delta = if rd > 0.90 {
+        -520.0 * ((rd - 0.90) / 1.10).clamp(0.0, 1.5)
+    } else if rd < 0.72 {
+        300.0 * ((0.72 - rd) / 0.42).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let breath_delta = if breathiness > 0.05 {
+        -1_800.0 * (breathiness - 0.05).clamp(0.0, 0.55)
+    } else {
+        40.0 * ((0.05 - breathiness) / 0.05).clamp(0.0, 1.0)
+    };
+    let effort_delta = if effort < 0.45 {
+        -650.0 * ((0.45 - effort) / 0.45).clamp(0.0, 1.0)
+    } else if effort > 0.55 {
+        340.0 * ((effort - 0.55) / 0.45).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let tension_delta = if tension < 0.0 {
+        tension * 500.0
+    } else {
+        tension * 240.0
+    };
+    let twang_delta = 240.0 * ((twang - 0.24) / 0.76).clamp(0.0, 1.0);
+    let elder_bow = ((age - 55.0) / 40.0).clamp(0.0, 1.0);
+    let age_delta = -420.0 * elder_bow;
+    let startup_delta = -650.0 * startup;
+
+    (DEFAULT_MAX_VOICED_FREQ_HZ
+        + rd_delta
+        + breath_delta
+        + effort_delta
+        + tension_delta
+        + twang_delta
+        + age_delta
+        + startup_delta)
+        .clamp(MIN_MAX_VOICED_FREQ_HZ, MAX_MAX_VOICED_FREQ_HZ)
+}
+
+/// Drugman & Dutoit (2012) Deterministic plus Stochastic Model (DSM) and Stylianou (2001)
+/// Harmonic plus Noise Model (HNM) excitation stage shared by [`TwoMassGlottis`] and `LfGlottis`.
+///
+/// Splits the voiced glottal flow derivative across a dynamic maximum voiced frequency `F_m`
+/// via a power-complementary 2-pole Butterworth crossover (`|H_lp|^2 + |H_hp|^2 == 1`), applies
+/// 4 unity-magnitude allpass glottal-closure phase-dispersion stages to the `< F_m` harmonic
+/// band, and replaces `> F_m` upper harmonics with power-matched, GCI-synchronized
+/// Hilbert-enveloped turbulent glottal jet noise rolled off above `9.2 kHz`.
+#[derive(Debug, Clone)]
+pub(crate) struct DsmExcitationStage {
+    /// Exponentially smoothed maximum voiced frequency `F_m` in Hz (`~15 ms` time constant).
+    smoothed_fm_hz: f32,
+    /// Cached `F_m` (Hz) currently programmed into the complementary Butterworth crossover.
+    cached_fm_hz: f32,
+    /// Cached sample rate (Hz) currently programmed into all `f64` biquads.
+    cached_sr_hz: f64,
+    /// Cached speaker allpass center-frequency scale factor.
+    cached_ap_freq_scale: f32,
+    /// Cached speaker allpass quality-factor offset.
+    cached_ap_q_offset: f32,
+    /// First 2-pole Butterworth low-pass at `F_m` (4th-order Linkwitz–Riley `-24 dB/oct` stage 1).
+    det_lpf: Biquad64,
+    /// Second 2-pole Butterworth low-pass at `F_m` (4th-order Linkwitz–Riley `-24 dB/oct` stage 2).
+    det_lpf2: Biquad64,
+    /// 2-pole Butterworth high-pass at `F_m` tracking exact `> F_m` deterministic RMS power.
+    det_hpf: Biquad64,
+    /// Four unity-magnitude 2nd-order allpass sections dispersing glottal closure phase.
+    phase_ap: [Biquad64; 4],
+    /// One-pole `-6 dB/oct` tilt filter matching stochastic jet slope to the glottal derivative.
+    noise_tilt_lpf: f64,
+    /// First 2-pole Butterworth high-pass at `F_m` shaping stochastic glottal jet noise.
+    noise_hpf: Biquad64,
+    /// Second 2-pole Butterworth high-pass at `F_m` preventing low-band noise bleed below `F_m`.
+    noise_hpf2: Biquad64,
+    /// 2-pole Butterworth low-pass at `9.2 kHz` preventing ultrasonic hiss above `9.5 kHz`.
+    noise_ul_lpf: Biquad64,
+    /// Leaky mean-square envelope (`~12 ms`) of high-passed deterministic glottal derivative.
+    det_hi_ms: f64,
+    /// Leaky mean-square envelope (`~35 ms`) of shaped stochastic jet noise for power matching.
+    noise_hi_ms: f64,
+}
+
+impl DsmExcitationStage {
+    /// Creates a new zero-allocation DSM/HNM excitation stage initialized for modal speech.
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self {
+            smoothed_fm_hz: DEFAULT_MAX_VOICED_FREQ_HZ,
+            cached_fm_hz: 0.0,
+            cached_sr_hz: 0.0,
+            cached_ap_freq_scale: 0.0,
+            cached_ap_q_offset: 0.0,
+            det_lpf: Biquad64::identity(),
+            det_lpf2: Biquad64::identity(),
+            det_hpf: Biquad64::identity(),
+            phase_ap: [Biquad64::identity(); 4],
+            noise_tilt_lpf: 0.0,
+            noise_hpf: Biquad64::identity(),
+            noise_hpf2: Biquad64::identity(),
+            noise_ul_lpf: Biquad64::identity(),
+            det_hi_ms: 0.0,
+            noise_hi_ms: 0.012,
+        }
+    }
+
+    /// Recomputes `f64` biquad coefficients lazily whenever sample rate, `F_m`, or speaker
+    /// allpass personalization shifts meaningfully.
+    fn update_filters(&mut self, sr_hz: f64, rip: f32, skew: f32) {
+        let sr_changed = (sr_hz - self.cached_sr_hz).abs() > 1.0;
+        if sr_changed || (self.smoothed_fm_hz - self.cached_fm_hz).abs() > 2.0 {
+            let fm_cutoff_hz = f64::from(self.smoothed_fm_hz).min(sr_hz * 0.42);
+            self.det_lpf.set_butterworth_lowpass(fm_cutoff_hz, sr_hz);
+            self.det_lpf2.set_butterworth_lowpass(fm_cutoff_hz, sr_hz);
+            self.det_hpf.set_butterworth_highpass(fm_cutoff_hz, sr_hz);
+            self.noise_hpf.set_butterworth_highpass(fm_cutoff_hz, sr_hz);
+            self.noise_hpf2.set_butterworth_highpass(fm_cutoff_hz, sr_hz);
+            self.cached_fm_hz = self.smoothed_fm_hz;
+        }
+        if sr_changed {
+            let ultrasonic_cutoff_hz = DSM_ULTRASONIC_LPF_HZ.min(sr_hz * 0.44);
+            self.noise_ul_lpf
+                .set_butterworth_lowpass(ultrasonic_cutoff_hz, sr_hz);
+        }
+
+        let ap_freq_scale = (1.0 + 0.14 * skew + 0.04 * (rip - 0.18)).clamp(0.88, 1.12);
+        let ap_q_offset = (0.08 * (rip - 0.18) - 0.10 * skew).clamp(-0.08, 0.08);
+        if sr_changed
+            || (ap_freq_scale - self.cached_ap_freq_scale).abs() > 1e-3
+            || (ap_q_offset - self.cached_ap_q_offset).abs() > 1e-3
+        {
+            for (stage, (&base_hz, &base_q)) in self
+                .phase_ap
+                .iter_mut()
+                .zip(DSM_ALLPASS_BASE_HZ.iter().zip(&DSM_ALLPASS_BASE_Q))
+            {
+                let stage_hz = (base_hz * f64::from(ap_freq_scale)).min(sr_hz * 0.42);
+                let quality = (base_q + f64::from(ap_q_offset)).clamp(0.62, 0.88);
+                stage.set_allpass(stage_hz, quality, sr_hz);
+            }
+            self.cached_ap_freq_scale = ap_freq_scale;
+            self.cached_ap_q_offset = ap_q_offset;
+        }
+        if sr_changed {
+            self.cached_sr_hz = sr_hz;
+        }
+    }
+
+    /// Processes one sample of deterministic voiced glottal flow derivative `det_raw`, returning
+    /// `(voiced_dsm, stochastic_glottal, max_voiced_freq_hz)`.
+    pub(crate) fn process(
+        &mut self,
+        det_raw: f32,
+        params: DsmParams,
+        rng: &mut Rng,
+        dt: f32,
+    ) -> (f32, f32, f32) {
+        if !dt.is_finite() || dt <= 1e-7 {
+            let safe = if det_raw.is_finite() { det_raw } else { 0.0 };
+            return (safe, 0.0, self.smoothed_fm_hz);
+        }
+        let dt64 = f64::from(dt);
+        let sr_hz = (1.0 / dt64).clamp(8_000.0, 192_000.0);
+
+        let target_fm = compute_max_voiced_freq_hz(params);
+        if self.cached_sr_hz <= 0.0 {
+            self.smoothed_fm_hz = target_fm;
+        } else {
+            let fm_alpha = (dt / (0.015 + dt)).clamp(0.0, 1.0);
+            self.smoothed_fm_hz = (self.smoothed_fm_hz
+                + (target_fm - self.smoothed_fm_hz) * fm_alpha)
+                .clamp(MIN_MAX_VOICED_FREQ_HZ, MAX_MAX_VOICED_FREQ_HZ);
+        }
+
+        let rip = if params.mucosal_ripple.is_finite() {
+            params.mucosal_ripple.clamp(0.0, 1.0)
+        } else {
+            0.18
+        };
+        let skew = if params.glottal_skew_bias.is_finite() {
+            params.glottal_skew_bias.clamp(-0.25, 0.25)
+        } else {
+            0.0
+        };
+        self.update_filters(sr_hz, rip, skew);
+
+        // 4th-order Linkwitz–Riley (-24 dB/oct) F_m crossover on deterministic voiced derivative
+        // so upper periodic harmonics (> F_m) collapse cleanly into stochastic glottal jet air.
+        let det_in = if det_raw.is_finite() {
+            f64::from(det_raw)
+        } else {
+            0.0
+        };
+        let det_low = self.det_lpf2.process(self.det_lpf.process(det_in));
+        let det_high = self.det_hpf.process(det_in);
+
+        // 4-stage exact unity-magnitude allpass glottal-closure phase dispersion (< F_m).
+        let mut det_dispersed = det_low;
+        for stage in &mut self.phase_ap {
+            det_dispersed = stage.process(det_dispersed);
+        }
+
+        // Instantaneous ~12 ms leaky RMS envelope of > F_m deterministic harmonics.
+        let det_rms_alpha = (dt64 / (0.012 + dt64)).clamp(0.0, 1.0);
+        self.det_hi_ms += (det_high * det_high - self.det_hi_ms) * det_rms_alpha;
+
+        // Sample-rate-invariant turbulent glottal jet noise (> F_m, <= 9.2 kHz), tilted at
+        // -6 dB/oct so its upper-band LTAS matches the glottal flow derivative band-for-band.
+        let sr_noise_scale = (sr_hz / 44_100.0).sqrt().clamp(0.5, 2.5);
+        let raw_white = f64::from(rng.next_bipolar()) * sr_noise_scale;
+        let tilt_rc = 1.0 / (std::f64::consts::TAU * DSM_JET_TILT_HZ);
+        let tilt_alpha = (dt64 / (tilt_rc + dt64)).clamp(0.0, 1.0);
+        self.noise_tilt_lpf += (raw_white - self.noise_tilt_lpf) * tilt_alpha;
+        let noise_hp = self
+            .noise_hpf2
+            .process(self.noise_hpf.process(self.noise_tilt_lpf));
+        let noise_shaped = self.noise_ul_lpf.process(noise_hp);
+
+        let noise_rms_alpha = (dt64 / (0.035 + dt64)).clamp(0.0, 1.0);
+        self.noise_hi_ms += (noise_shaped * noise_shaped - self.noise_hi_ms) * noise_rms_alpha;
+
+        // Power-match > F_m stochastic jet to det_high RMS, modulated by a smooth bounded GCI
+        // Hilbert envelope (0.68..1.32, floor >= 0.65 so zero buzzy AM sidebands appear).
+        let det_hi_rms = self.det_hi_ms.max(0.0).sqrt();
+        let noise_hi_rms = self.noise_hi_ms.max(1e-8).sqrt();
+        let power_gain = (det_hi_rms / noise_hi_rms).clamp(0.0, 25.0);
+
+        let voice_fade = if params.voicing.is_finite() {
+            ((params.voicing.clamp(0.0, 1.0) - 0.005).max(0.0) / 0.025).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let gate = if params.closure_gate.is_finite() {
+            params.closure_gate.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let hilbert_env = 0.68 + 0.64 * f64::from(gate);
+        let stochastic_hi = noise_shaped * power_gain * hilbert_env * f64::from(voice_fade);
+
+        let voiced_dsm = (det_dispersed + stochastic_hi) as f32;
+        (voiced_dsm, stochastic_hi as f32, self.smoothed_fm_hz)
+    }
 }
 
 /// Coupled asymmetric Story–Titze (1995) 3-mass body–cover vocal-fold oscillator (left and
@@ -335,6 +749,8 @@ pub struct TwoMassGlottis {
     smooth_open_phase: f32,
     /// Fine-grained Klatt & Klatt (1990) glottal voice-quality controls.
     voice_quality: GlottalVoiceQuality,
+    /// Drugman DSM / Stylianou HNM band-wise stochastic excitation & phase-dispersion stage.
+    dsm: DsmExcitationStage,
     /// One-pole Klatt spectral-tilt low-pass filter state.
     tilt_lpf: f32,
     /// Most recent pitch-synchronous intra-cycle glottal state.
@@ -410,12 +826,15 @@ impl TwoMassGlottis {
                 tilt_db: 0.0,
                 glottalization: 0.0,
             },
+            dsm: DsmExcitationStage::new(),
             tilt_lpf: 0.0,
             last_cycle: GlottalCycleState {
                 flow_derivative: 0.0,
                 open_phase_norm: 0.0,
                 glottal_area_norm: 0.0,
                 aspiration_mod: 0.0,
+                stochastic_glottal: 0.0,
+                max_voiced_freq_hz: DEFAULT_MAX_VOICED_FREQ_HZ,
             },
         }
     }
@@ -983,26 +1402,6 @@ impl TwoMassGlottis {
         };
         self.deriv_aa_lpf += (raw_du - self.deriv_aa_lpf) * deriv_lpf_alpha;
 
-        let mixed_deriv = aerodynamic_soft_bound(
-            self.deriv_aa_lpf * voicing_clamped + voiced_aspiration * 0.72 + vent_rasp * 1.15,
-        );
-        let deriv_dc_alpha = if dt > 0.0 {
-            let rc = 1.0 / (TAU * DERIV_DC_BLOCK_HZ);
-            (dt / (rc + dt)).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        self.deriv_dc_state += (mixed_deriv - self.deriv_dc_state) * deriv_dc_alpha;
-        let raw_flow_deriv = (mixed_deriv - self.deriv_dc_state).clamp(-2.5, 2.5);
-        let flow_derivative = if self.voice_quality.tilt_db > 0.05 {
-            let tilt_a = klatt_tilt_pole(self.voice_quality.tilt_db, dt);
-            self.tilt_lpf = (1.0 - tilt_a) * raw_flow_deriv + tilt_a * self.tilt_lpf;
-            aerodynamic_soft_bound(self.tilt_lpf)
-        } else {
-            self.tilt_lpf = raw_flow_deriv;
-            raw_flow_deriv
-        };
-
         let raw_open_phase = (a_min / 0.14).clamp(0.0, 1.0) * voicing_clamped;
         let open_alpha = if dt > 0.0 {
             let rc = 1.0 / (TAU * OPEN_PHASE_SMOOTH_HZ);
@@ -1016,11 +1415,57 @@ impl TwoMassGlottis {
         let open_phase_norm = self.smooth_open_phase;
         let glottal_area_norm = (a_min / 0.25).clamp(0.0, 1.0);
         let aspiration_mod = (0.30 + 0.90 * open_phase_norm).clamp(0.25, 1.25);
+
+        let det_raw_3mass = aerodynamic_soft_bound(self.deriv_aa_lpf * voicing_clamped);
+        let deriv_dc_alpha = if dt > 0.0 {
+            let rc = 1.0 / (TAU * DERIV_DC_BLOCK_HZ);
+            (dt / (rc + dt)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.deriv_dc_state += (det_raw_3mass - self.deriv_dc_state) * deriv_dc_alpha;
+        let det_dc_free = det_raw_3mass - self.deriv_dc_state;
+
+        let eff_rd = (habits.glottal_rd + self.fatigue_level * 0.45 + elder_bow * 0.04)
+            .clamp(0.3, 2.7);
+        let (voiced_dsm, stochastic_glottal, max_voiced_freq_hz) = self.dsm.process(
+            det_dc_free,
+            DsmParams {
+                rd: eff_rd,
+                breathiness: voiced_asp_gain,
+                vocal_effort: habits.vocal_effort,
+                phonation_tension: tension,
+                epilarynx_twang: twang,
+                age_years: anatomy.age_years,
+                mucosal_ripple: anatomy.mucosal_ripple,
+                glottal_skew_bias: anatomy.glottal_skew_bias,
+                startup_breathy_env: 0.0,
+                voicing: voicing_clamped,
+                closure_gate: open_phase_norm,
+            },
+            rng,
+            dt,
+        );
+
+        let raw_flow_deriv = aerodynamic_soft_bound(
+            voiced_dsm + voiced_aspiration * 0.72 + vent_rasp * 1.15,
+        );
+        let flow_derivative = if self.voice_quality.tilt_db > 0.05 {
+            let tilt_a = klatt_tilt_pole(self.voice_quality.tilt_db, dt);
+            self.tilt_lpf = (1.0 - tilt_a) * raw_flow_deriv + tilt_a * self.tilt_lpf;
+            aerodynamic_soft_bound(self.tilt_lpf)
+        } else {
+            self.tilt_lpf = raw_flow_deriv;
+            raw_flow_deriv
+        };
+
         self.last_cycle = GlottalCycleState {
             flow_derivative,
             open_phase_norm,
             glottal_area_norm,
             aspiration_mod,
+            stochastic_glottal,
+            max_voiced_freq_hz,
         };
 
         // Inject normalized glottal volume velocity plus pitch-synchronous aspiration directly;
@@ -1763,6 +2208,149 @@ mod tests {
         assert!(
             deriv_min < -0.25 && deriv_max > 0.08,
             "expected asymmetric glottal flow derivative pulse: min={deriv_min:.3}, max={deriv_max:.3}"
+        );
+    }
+
+    /// Runs a 2nd-order constant-peak-gain bandpass biquad over `signal` and returns the
+    /// steady-state slice after skipping the first 40 ms filter ring-in.
+    fn bandpass_filter_steady(
+        signal: &[f32],
+        center_hz: f64,
+        quality: f64,
+        sample_rate_hz: f64,
+    ) -> Vec<f64> {
+        let omega = std::f64::consts::TAU * (center_hz / sample_rate_hz);
+        let (sin_w, cos_w) = omega.sin_cos();
+        let alpha = sin_w / (2.0 * quality);
+        let inv_a0 = 1.0 / (1.0 + alpha);
+        let b0 = alpha * inv_a0;
+        let b2 = -b0;
+        let a1 = -2.0 * cos_w * inv_a0;
+        let a2 = (1.0 - alpha) * inv_a0;
+
+        let mut z1 = 0.0_f64;
+        let mut z2 = 0.0_f64;
+        let skip = ((sample_rate_hz * 0.04) as usize).min(signal.len() / 4);
+        let mut out = Vec::with_capacity(signal.len().saturating_sub(skip));
+        for (idx, &sample) in signal.iter().enumerate() {
+            let x = f64::from(sample);
+            let y = b0 * x + z1;
+            z1 = -a1 * y + z2;
+            z2 = b2 * x - a2 * y;
+            if idx >= skip {
+                out.push(y);
+            }
+        }
+        out
+    }
+
+    /// Computes normalized autocorrelation at integer `lag` on a zero-mean bandpassed buffer.
+    fn normalized_lag_corr(buf: &[f64], lag: usize) -> f64 {
+        if lag >= buf.len() {
+            return 0.0;
+        }
+        let mut num = 0.0_f64;
+        let mut energy_cur = 0.0_f64;
+        let mut energy_lag = 0.0_f64;
+        for (&cur, &shifted) in buf.iter().zip(&buf[lag..]) {
+            num += cur * shifted;
+            energy_cur += cur * cur;
+            energy_lag += shifted * shifted;
+        }
+        num / (energy_cur * energy_lag).sqrt().max(1e-12)
+    }
+
+    #[test]
+    fn two_mass_dsm_populates_cycle_state_and_lowers_high_band_periodicity() {
+        let profile = SpeakerProfile::neutral_male();
+        let sample_rate = 48_000.0_f64;
+        let dt = (1.0 / sample_rate) as f32;
+        let ctrl = GlottalControl {
+            target_f0_hz: 120.0,
+            lung_pressure_pa: 950.0,
+            voicing: 1.0,
+            phrase_end_factor: 0.0,
+            supraglottal_pressure_pa: 0.0,
+        };
+
+        let mut glottis = TwoMassGlottis::new();
+        let mut rng = Rng::new(404);
+        let warmup = 7_200_usize;
+        let count = 24_000_usize;
+        let mut derivs = Vec::with_capacity(count);
+        let mut deriv_sum = 0.0_f64;
+        let mut stoch_sq_sum = 0.0_f64;
+        let mut modal_fm = 0.0_f32;
+
+        for idx in 0..(warmup + count) {
+            let out = glottis.step(ctrl, &profile.anatomy, &profile.habits, &mut rng, dt);
+            let st = glottis.last_cycle_state();
+            assert!(out.excitation.is_finite());
+            assert!(st.flow_derivative.is_finite() && st.flow_derivative.abs() <= 2.5 + 1e-5);
+            assert!(st.stochastic_glottal.is_finite());
+            assert!(
+                (MIN_MAX_VOICED_FREQ_HZ..=MAX_MAX_VOICED_FREQ_HZ).contains(&st.max_voiced_freq_hz),
+                "max_voiced_freq_hz out of range: {}",
+                st.max_voiced_freq_hz
+            );
+            if idx >= warmup {
+                derivs.push(st.flow_derivative);
+                deriv_sum += f64::from(st.flow_derivative);
+                stoch_sq_sum += f64::from(st.stochastic_glottal).powi(2);
+                modal_fm = st.max_voiced_freq_hz;
+            }
+        }
+
+        let mean = (deriv_sum / (count as f64)).abs();
+        let stoch_rms = (stoch_sq_sum / (count as f64)).sqrt();
+        assert!(mean < 0.04, "DSM 3-mass derivative must be zero-DC: mean={mean:.5}");
+        assert!(
+            stoch_rms > 0.002,
+            "DSM must populate non-trivial stochastic_glottal: rms={stoch_rms:.5}"
+        );
+        assert!(
+            (2_600.0..=4_100.0).contains(&modal_fm),
+            "modal 3-mass F_m should sit near ~3.4 kHz, got {modal_fm:.1} Hz"
+        );
+
+        let low_band = bandpass_filter_steady(&derivs, 500.0, 2.0, sample_rate);
+        let high_band = bandpass_filter_steady(&derivs, 5_500.0, 3.0, sample_rate);
+
+        // Detect actual self-oscillating period of the physical 3-mass ODE (80..=200 Hz).
+        let mut best_lag = 400_usize;
+        let mut low_corr = f64::NEG_INFINITY;
+        for lag in 240_usize..=600_usize {
+            let corr = normalized_lag_corr(&low_band, lag);
+            if corr > low_corr {
+                low_corr = corr;
+                best_lag = lag;
+            }
+        }
+        let high_corr = ((best_lag - 1)..=(best_lag + 1))
+            .map(|lag| normalized_lag_corr(&high_band, lag))
+            .fold(f64::NEG_INFINITY, f64::max);
+
+        assert!(
+            low_corr > 0.75,
+            "500 Hz band must preserve strong voicing periodicity: low_corr={low_corr:.3} (lag={best_lag})"
+        );
+        assert!(
+            high_corr < 0.35 && high_corr < low_corr - 0.40,
+            "5.5 kHz band must drop periodicity sharply vs 500 Hz: low={low_corr:.3}, high={high_corr:.3}"
+        );
+
+        // Verify silence safety cleanly fades stochastic_glottal to exact zero.
+        let silent = GlottalControl {
+            voicing: 0.0,
+            lung_pressure_pa: 0.0,
+            ..ctrl
+        };
+        for _ in 0..480 {
+            let _ = glottis.step(silent, &profile.anatomy, &profile.habits, &mut rng, dt);
+        }
+        assert!(
+            glottis.last_cycle_state().stochastic_glottal.abs() < 1e-6,
+            "silence must mute stochastic_glottal cleanly"
         );
     }
 }

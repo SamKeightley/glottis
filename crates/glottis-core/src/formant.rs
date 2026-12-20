@@ -31,7 +31,10 @@ use std::f32::consts::{PI, TAU};
 use crate::biometrics::{ArticulatorySetting, BiometricState};
 use crate::lungs::NonSpeechFrame;
 use crate::profile::{Anatomy, WallMaterial};
-use crate::prosody::{Allophone, ArticulationPhase, Phoneme, ScheduledPhoneme, VocalEventKind};
+use crate::prosody::{
+    Allophone, ArticulationPhase, DiphthongKind, DiscourseMelody, Phoneme, ScheduledPhoneme,
+    VocalEventKind,
+};
 use crate::rng::Rng;
 use crate::tract::TractRadiation;
 
@@ -839,7 +842,7 @@ pub struct FormantFrame {
     pub bnp: f32,
     /// Lateral `/l/` side-branch anti-resonance depth (`0.0..=1.0`).
     pub lateral_mix: f32,
-    /// Cascade voiced glottal flow-derivative excitation gain (`0.0..=1.4`).
+    /// Cascade voiced glottal flow-derivative excitation gain (`0.0..=1.5`).
     pub av: f32,
     /// Cascade glottal aspiration noise gain (`0.0..=1.0`; `/h/`, VOT, whisper, sigh, breath).
     pub ah: f32,
@@ -913,6 +916,8 @@ impl FormantFrame {
             0.0,
             schwa,
             schwa,
+            0.75,
+            DiscourseMelody::Normal,
         );
         if phoneme == Phoneme::Silence {
             frame.av = 0.0;
@@ -1003,11 +1008,69 @@ fn consonant_locus(phoneme: Phoneme, vowel_f: [f32; 4]) -> [f32; 4] {
     }
 }
 
+/// Computes physical diphthong offglide completion `reach` in `0.78..=1.0` from duration,
+/// syllable stress, and linguistic prominence (short unstressed diphthongs lightly undershoot
+/// toward `0.78`; full stressed or phrase-final diphthongs glide cleanly to `1.0`).
+#[inline]
+#[must_use]
+fn diphthong_glide_reach(dur_s: f32, stress: f32, prominence: f32) -> f32 {
+    let dur_w = ((dur_s - 0.075) / 0.115).clamp(0.0, 1.0);
+    let stress_w = stress.clamp(0.0, 1.0);
+    let prom_w = ((sanitize(prominence, 0.0, 1.5, 0.75) - 0.25) / 0.85).clamp(0.0, 1.0);
+    let drive = (0.45 * dur_w + 0.35 * stress_w + 0.20 * prom_w).clamp(0.0, 1.0);
+    lerp(0.78, 1.0, drive)
+}
+
+/// Returns target offglide bandwidths `[B1..B4]` in Hz for closed diphthong offglides (`/ɪ, ʊ/`),
+/// giving slightly tighter low-`F1` damping without reed-like ringing.
+#[inline]
+#[must_use]
+const fn diphthong_offglide_bandwidths(
+    diphthong: DiphthongKind,
+    fallback_b: [f32; 4],
+) -> [f32; 4] {
+    match diphthong {
+        DiphthongKind::None => fallback_b,
+        DiphthongKind::Ai | DiphthongKind::Ei | DiphthongKind::Oi => [76.0, 106.0, 146.0, 220.0],
+        DiphthongKind::Ou | DiphthongKind::Au => [74.0, 100.0, 142.0, 215.0],
+    }
+}
+
+/// Computes prominence-coupled dynamic amplitude gain anchored at exact `1.0` when
+/// `prominence == 0.75 && discourse_melody == DiscourseMelody::Normal`.
+///
+/// Prominent focal nuclei rise up to `1.24×` (`+1.9 dB`), reduced unstressed function words relax
+/// down to `0.62×` (`-4.2 dB`), and [`DiscourseMelody::Parenthetical`] adds an intimate `-1.8 dB`
+/// (`×0.81`) aside drop.
+#[inline]
+#[must_use]
+fn prominence_gain(prominence: f32, discourse_melody: DiscourseMelody) -> f32 {
+    let prom = sanitize(prominence, 0.0, 1.5, 0.75);
+    let base = if (prom - 0.75).abs() <= 1e-6 {
+        1.0
+    } else if prom > 0.75 {
+        let hi = ((prom - 0.75) / 0.70).clamp(0.0, 1.0);
+        1.0 + 0.24 * hi
+    } else {
+        let lo = ((0.75 - prom) / 0.57).clamp(0.0, 1.0);
+        1.0 - 0.38 * lo
+    };
+    let melody_scale = if discourse_melody == DiscourseMelody::Parenthetical {
+        0.81
+    } else {
+        1.0
+    };
+    base * melody_scale
+}
+
 /// Acoustic dominance rank used by Holmes–Mattingly–Shearme (1964) boundary coarticulation:
 /// higher-rank obstruents dictate the exact locus frequency at CV/VC boundaries.
 #[must_use]
 const fn dominance_rank(phoneme: Phoneme, phase: ArticulationPhase, allophone: Allophone) -> u8 {
-    if matches!(allophone, Allophone::Flapped) {
+    if matches!(allophone, Allophone::Syllabic) {
+        return 3;
+    }
+    if matches!(allophone, Allophone::Flapped | Allophone::Lenited) {
         return 5;
     }
     match phoneme {
@@ -1035,7 +1098,8 @@ const fn dominance_rank(phoneme: Phoneme, phase: ArticulationPhase, allophone: A
 }
 
 /// Builds the canonical steady-state [`FormantFrame`] target for a single scheduled phoneme
-/// given its neighboring previous/next vowel `[F1..F4]` contexts.
+/// given its neighboring previous/next vowel `[F1..F4]` contexts, linguistic prominence, and
+/// discourse melody tag.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn target_for_event(
     phoneme: Phoneme,
@@ -1046,13 +1110,20 @@ fn target_for_event(
     nasal_anticipate: f32,
     prev_vowel_f: [f32; 4],
     next_vowel_f: [f32; 4],
+    prominence: f32,
+    discourse_melody: DiscourseMelody,
 ) -> FormantFrame {
     let mut frame = FormantFrame::neutral_schwa();
     frame.phoneme = phoneme;
     frame.stress = stress.clamp(0.0, 1.0);
 
+    let prom_val = sanitize(prominence, 0.0, 1.5, 0.75);
+    let prom_gain = prominence_gain(prom_val, discourse_melody);
+    let fric_prom_gain = prom_gain.sqrt().clamp(0.82, 1.18);
+
     let dark_l = allophone == Allophone::DarkL;
     let is_nasal = matches!(phoneme, Phoneme::M | Phoneme::N | Phoneme::Ng);
+    let is_syllabic_n = allophone == Allophone::Syllabic && phoneme == Phoneme::N;
 
     // Choose the vowel context that governs consonant coarticulation (upcoming vowel for onsets
     // and bursts; preceding vowel for unreleased and glottalized codas).
@@ -1063,7 +1134,15 @@ fn target_for_event(
     };
 
     // 1. Determine cascade [F1..F4] and [B1..B4].
-    let (f4, b4) = if phoneme.is_vowel()
+    let (mut f4, b4) = if allophone == Allophone::Syllabic
+        && matches!(phoneme, Phoneme::L | Phoneme::N | Phoneme::R)
+    {
+        match phoneme {
+            Phoneme::L => ([460.0, 910.0, 2580.0, 3420.0], [84.0, 120.0, 168.0, 220.0]),
+            Phoneme::N => ([280.0, 1450.0, 2450.0, 3400.0], [100.0, 155.0, 200.0, 250.0]),
+            _ => ([485.0, 1340.0, 1660.0, 3250.0], [78.0, 110.0, 132.0, 215.0]),
+        }
+    } else if phoneme.is_vowel()
         || matches!(phoneme, Phoneme::L | Phoneme::R | Phoneme::W | Phoneme::Y)
     {
         base_vowel_formants(phoneme, dark_l)
@@ -1083,10 +1162,17 @@ fn target_for_event(
             [110.0, 165.0, 210.0, 260.0]
         } else if phase == ArticulationPhase::Closure {
             if phoneme.is_plosive() && !phoneme.is_voiceless() {
-                // Voiced stop occlusion voice bar: low-frequency F1 ≈ 195 Hz wall compliance resonance
-                // with wide damped upper formants behind the sealed oral constriction.
-                locus[0] = 195.0;
-                [95.0, 220.0, 280.0, 340.0]
+                if allophone == Allophone::Lenited {
+                    // Softened intervocalic voiced stop partial constriction (`F1 ≈ 265 Hz`)
+                    // keeping smooth vocalic airflow continuity instead of hard occlusion.
+                    locus[0] = 265.0;
+                    [95.0, 155.0, 200.0, 265.0]
+                } else {
+                    // Voiced stop occlusion voice bar: low-frequency F1 ≈ 195 Hz wall compliance
+                    // resonance with wide damped upper formants behind the sealed oral constriction.
+                    locus[0] = 195.0;
+                    [95.0, 220.0, 280.0, 340.0]
+                }
             } else {
                 [120.0, 160.0, 210.0, 260.0]
             }
@@ -1098,15 +1184,30 @@ fn target_for_event(
         (locus, bw)
     };
 
+    // Prominent/focused vowels (`prominence > 0.75`) gently expand F1/F2 away from neutral
+    // schwa `[500, 1500]` (exact zero shift at canonical default `prominence == 0.75`).
+    if phoneme.is_vowel() && prom_val > 0.75 + 1e-6 {
+        let hyper = ((prom_val - 0.75) / 0.70).clamp(0.0, 1.0) * 0.045;
+        f4[0] = (f4[0] + hyper * (f4[0] - 500.0)).clamp(210.0, 920.0);
+        f4[1] = (f4[1] + hyper * (f4[1] - 1500.0)).clamp(620.0, 2650.0);
+    }
+
     frame.f = [f4[0], f4[1], f4[2], f4[3], 4500.0, 5500.0, 6500.0, 7550.0];
     frame.b = [b4[0], b4[1], b4[2], b4[3], 310.0, 430.0, 440.0, 540.0];
 
     // 2. Nasal pole–zero coupling (cancels identically when oral!).
     if is_nasal {
-        frame.velum_open = 0.92;
-        frame.f[0] = 265.0;
-        frame.fnp = 275.0;
-        frame.bnp = 95.0;
+        if is_syllabic_n {
+            frame.velum_open = 0.90;
+            frame.f[0] = 280.0;
+            frame.fnp = 285.0;
+            frame.bnp = 95.0;
+        } else {
+            frame.velum_open = 0.92;
+            frame.f[0] = 265.0;
+            frame.fnp = 275.0;
+            frame.bnp = 95.0;
+        }
         // Realistic broader nasal anti-resonance bandwidths preserve audible 1–2.5 kHz nasal
         // formants (`N2/N3`) so `/m, n, ŋ/` stay distinct instead of collapsing into a sine hum.
         let (fnz, bnz) = match phoneme {
@@ -1128,11 +1229,17 @@ fn target_for_event(
 
     // 3. Lateral `/l/` side-branch anti-resonance.
     if phoneme == Phoneme::L {
-        frame.lateral_mix = if dark_l { 0.65 } else { 0.80 };
+        frame.lateral_mix = if allophone == Allophone::Syllabic {
+            0.68
+        } else if dark_l {
+            0.65
+        } else {
+            0.80
+        };
     }
 
     // 4. Voicing (`av`), cascade aspiration (`ah`), and parallel frication/burst (`af` + bands).
-    let stress_amp = 0.82 + 0.30 * frame.stress;
+    let stress_amp = 0.78 + 0.36 * frame.stress;
     match phoneme {
         Phoneme::Silence => {
             frame.av = 0.0;
@@ -1145,32 +1252,42 @@ fn target_for_event(
             frame.af = 0.0;
         }
         p if p.is_vowel() => {
-            frame.av = stress_amp;
+            frame.av = stress_amp * prom_gain;
             frame.ah = 0.0;
             frame.af = 0.0;
         }
         Phoneme::L | Phoneme::R | Phoneme::W | Phoneme::Y => {
-            // Natural slight amplitude dip on liquids/glides separates syllables clearly.
-            frame.av = 0.72 * stress_amp;
+            // Syllabic `/l̩, r̩/` act as full resonant nuclei; non-syllabic liquids/glides dip slightly.
+            let base_son_av = if allophone == Allophone::Syllabic {
+                0.74
+            } else {
+                0.72
+            };
+            frame.av = base_son_av * stress_amp * prom_gain;
             frame.ah = 0.0;
             frame.af = 0.0;
         }
         Phoneme::M | Phoneme::N | Phoneme::Ng => {
-            // Authentic nasal murmur is ~6 dB softer than vowels.
-            frame.av = 0.56 * stress_amp;
+            // Syllabic `/n̩/` sustains full resonant nucleus energy; ordinary nasals sit ~6 dB softer.
+            let base_nasal_av = if allophone == Allophone::Syllabic {
+                0.74
+            } else {
+                0.56
+            };
+            frame.av = base_nasal_av * stress_amp * prom_gain;
             frame.ah = 0.0;
             frame.af = 0.0;
         }
         Phoneme::H => {
             frame.av = 0.0;
-            frame.ah = 0.32 * (0.85 + 0.25 * frame.stress);
+            frame.ah = 0.32 * (0.85 + 0.25 * frame.stress) * fric_prom_gain;
             frame.af = 0.0;
         }
         Phoneme::S | Phoneme::Z => {
             let voiced = phoneme == Phoneme::Z;
-            frame.av = if voiced { 0.52 } else { 0.0 };
+            frame.av = if voiced { 0.52 * prom_gain } else { 0.0 };
             frame.ah = 0.0;
-            frame.af = if voiced { 0.34 } else { 0.48 };
+            frame.af = (if voiced { 0.34 } else { 0.48 }) * fric_prom_gain;
             frame.voice_mod_fric = if voiced { 0.60 } else { 0.0 };
             // Rounded upcoming vowels slightly lower sibilant peak frequency (coarticulation).
             let round_shift = if next_vowel_f[1] < 1050.0 { 0.90 } else { 1.0 };
@@ -1192,9 +1309,9 @@ fn target_for_event(
             } else {
                 1.0
             };
-            frame.av = if voiced { 0.50 } else { 0.0 };
+            frame.av = if voiced { 0.50 * prom_gain } else { 0.0 };
             frame.ah = 0.0;
-            frame.af = (if voiced { 0.32 } else { 0.45 }) * affric_boost;
+            frame.af = (if voiced { 0.32 } else { 0.45 }) * affric_boost * fric_prom_gain;
             frame.voice_mod_fric = if voiced { 0.60 } else { 0.0 };
             let round_shift = if next_vowel_f[1] < 1050.0 { 0.92 } else { 1.0 };
             frame.parallel_f = [
@@ -1210,9 +1327,18 @@ fn target_for_event(
         }
         Phoneme::F | Phoneme::V => {
             let voiced = phoneme == Phoneme::V;
-            frame.av = if voiced { 0.56 } else { 0.0 };
+            let lenited = voiced && allophone == Allophone::Lenited;
+            frame.av = if lenited {
+                0.68 * prom_gain
+            } else if voiced {
+                0.56 * prom_gain
+            } else {
+                0.0
+            };
             frame.ah = 0.0;
-            frame.af = if voiced { 0.28 } else { 0.40 };
+            frame.af = (if voiced { 0.28 } else { 0.40 })
+                * (if lenited { 0.62 } else { 1.0 })
+                * fric_prom_gain;
             frame.voice_mod_fric = if voiced { 0.55 } else { 0.0 };
             frame.parallel_f = [1400.0, 2500.0, 3600.0, 4700.0, 5900.0];
             frame.parallel_b = [240.0, 340.0, 480.0, 720.0, 1200.0];
@@ -1221,9 +1347,18 @@ fn target_for_event(
         }
         Phoneme::Th | Phoneme::Dh => {
             let voiced = phoneme == Phoneme::Dh;
-            frame.av = if voiced { 0.58 } else { 0.0 };
+            let lenited = voiced && allophone == Allophone::Lenited;
+            frame.av = if lenited {
+                0.68 * prom_gain
+            } else if voiced {
+                0.58 * prom_gain
+            } else {
+                0.0
+            };
             frame.ah = 0.0;
-            frame.af = if voiced { 0.24 } else { 0.36 };
+            frame.af = (if voiced { 0.24 } else { 0.36 })
+                * (if lenited { 0.62 } else { 1.0 })
+                * fric_prom_gain;
             frame.voice_mod_fric = if voiced { 0.55 } else { 0.0 };
             frame.parallel_f = [1550.0, 2600.0, 3650.0, 4750.0, 5900.0];
             frame.parallel_b = [240.0, 340.0, 480.0, 720.0, 1200.0];
@@ -1231,43 +1366,69 @@ fn target_for_event(
         }
         Phoneme::P | Phoneme::B | Phoneme::T | Phoneme::D | Phoneme::K | Phoneme::G => {
             let voiceless = phoneme.is_voiceless();
+            let lenited_voiced = !voiceless && allophone == Allophone::Lenited;
             if allophone == Allophone::Flapped {
-                frame.av = 0.38;
+                frame.av = 0.38 * prom_gain;
                 frame.ah = 0.0;
                 frame.af = 0.0;
             } else if allophone == Allophone::Unreleased {
-                frame.av = if voiceless { 0.0 } else { 0.16 };
+                frame.av = if voiceless { 0.0 } else { 0.16 * prom_gain };
                 frame.ah = 0.0;
                 frame.af = 0.0;
             } else if allophone == Allophone::Glottalized {
                 // Glottally reinforced coda stop `[ʔt̚]`: unreleased formant locus, zero noisy
                 // release burst, brief suppressed voicing dip during glottal closure.
-                frame.av = if voiceless { 0.04 } else { 0.10 };
+                frame.av = if voiceless { 0.04 } else { 0.10 } * prom_gain;
                 frame.ah = 0.0;
                 frame.af = 0.0;
             } else {
                 match phase {
                     ArticulationPhase::Closure => {
-                        // True clean silent stop gap for voiceless stops; physical occlusion voice
-                        // bar (`F1 ≈ 195 Hz`, damped smoothly by supraglottal buildup) for `/b, d, g/`.
-                        frame.av = if voiceless { 0.0 } else { 0.24 };
+                        // True clean silent stop gap for voiceless stops; softened continuous
+                        // voicing (`0.44`) for lenited `/b, d, g/`, or physical occlusion voice
+                        // bar (`0.24`, `F1 ≈ 195 Hz`) for canonical `/b, d, g/`.
+                        frame.av = if voiceless {
+                            0.0
+                        } else if lenited_voiced {
+                            0.44 * prom_gain
+                        } else {
+                            0.24 * prom_gain
+                        };
                         frame.ah = 0.0;
                         frame.af = 0.0;
                     }
                     ArticulationPhase::Burst => {
-                        frame.av = if voiceless { 0.0 } else { 0.24 };
-                        frame.ah = if voiceless { 0.16 } else { 0.06 };
-                        frame.af = if voiceless { 0.50 } else { 0.31 };
+                        frame.av = if voiceless {
+                            0.0
+                        } else if lenited_voiced {
+                            0.44 * prom_gain
+                        } else {
+                            0.24 * prom_gain
+                        };
+                        frame.ah = (if voiceless {
+                            0.16
+                        } else if lenited_voiced {
+                            0.03
+                        } else {
+                            0.06
+                        }) * fric_prom_gain;
+                        frame.af = (if voiceless {
+                            0.50
+                        } else if lenited_voiced {
+                            0.31 * 0.50
+                        } else {
+                            0.31
+                        }) * fric_prom_gain;
                         match phoneme {
                             Phoneme::P | Phoneme::B => {
-                                // Low diffuse labial pop (~750–1500 Hz + mild broadband).
-                                frame.parallel_f = [920.0, 1650.0, 2650.0, 3800.0, 5200.0];
+                                // Low diffuse labial pop (~850 Hz sweeping up ~250 Hz as lips part).
+                                frame.parallel_f = [850.0, 1580.0, 2600.0, 3750.0, 5150.0];
                                 frame.parallel_b = [260.0, 320.0, 420.0, 600.0, 900.0];
                                 frame.parallel_gains = [0.68, 0.36, 0.14, 0.08, 0.06, 0.30];
                             }
                             Phoneme::T | Phoneme::D => {
-                                // Crisp high alveolar burst (~3400–5600 Hz).
-                                frame.parallel_f = [1800.0, 2750.0, 3550.0, 4550.0, 5800.0];
+                                // Crisp high alveolar burst (~4.6–5.8 kHz dropping ~350 Hz on release).
+                                frame.parallel_f = [1800.0, 2750.0, 3600.0, 4650.0, 5800.0];
                                 frame.parallel_b = [220.0, 280.0, 360.0, 520.0, 820.0];
                                 frame.parallel_gains = [0.06, 0.18, 0.56, 0.68, 0.62, 0.22];
                             }
@@ -1283,12 +1444,18 @@ fn target_for_event(
                     }
                     ArticulationPhase::Aspiration => {
                         // English VOT aspiration shaped through the transitioning cascade formants!
-                        frame.av = if voiceless { 0.0 } else { 0.68 };
-                        frame.ah = if voiceless { 0.35 } else { 0.08 };
+                        frame.av = if voiceless { 0.0 } else { 0.68 * prom_gain };
+                        frame.ah = (if voiceless { 0.35 } else { 0.08 }) * fric_prom_gain;
                         frame.af = 0.0;
                     }
                     ArticulationPhase::Normal => {
-                        frame.av = if voiceless { 0.0 } else { 0.25 };
+                        frame.av = if voiceless {
+                            0.0
+                        } else if lenited_voiced {
+                            0.52 * prom_gain
+                        } else {
+                            0.25 * prom_gain
+                        };
                         frame.ah = 0.0;
                         frame.af = 0.0;
                     }
@@ -1315,9 +1482,11 @@ fn target_for_event(
 enum PlannedKind {
     Normal,
     VoicedClosure,
+    LenitedClosure,
     Glottalized,
     Burst,
     VelarBurst,
+    LenitedBurst,
     Breath,
     Flap,
 }
@@ -1339,6 +1508,11 @@ struct PlannedEvent {
     right_f: [f32; 4],
     left_b: [f32; 4],
     right_b: [f32; 4],
+    diphthong: DiphthongKind,
+    offglide_f: [f32; 4],
+    offglide_b: [f32; 4],
+    prominence: f32,
+    burst_next_f2: f32,
     trans_in_s: f32,
     trans_out_s: f32,
     in_curve: TransitionCurve,
@@ -1354,6 +1528,95 @@ struct PlannedEvent {
     left_fnz: f32,
     right_fnz: f32,
     kind: PlannedKind,
+}
+
+/// Evaluates the physical 3-stage aerodynamic plosive release burst (Stage 1: `0..2.8 ms`
+/// `sin²` separation transient with `+45%` `af` boost + broadband `AB` cue, skipped for lenited
+/// bursts; Stage 2: `u^0.4 * exp(-1.6 * u)` fast-attack aerodynamic decay with dynamic
+/// front-cavity `parallel_f[0..5]` sweeps toward the upcoming vowel cavity).
+fn apply_burst_dynamics(
+    frame: &mut FormantFrame,
+    plan: &PlannedEvent,
+    phoneme: Phoneme,
+    since_start: f32,
+    until_end: f32,
+    u: f32,
+) {
+    let is_lenited_burst = plan.kind == PlannedKind::LenitedBurst;
+
+    // Stage 1 (`0..2.8 ms`, skipped for Unreleased, Flapped, Glottalized, and Lenited):
+    // crisp smooth `sin²(π * t / 0.0028)` aerodynamic separation transient (+45% `af` boost
+    // + gentle broadband `AB` separation cue, zero single-sample discontinuity).
+    let stage1_env = if is_lenited_burst || since_start >= 0.0028 {
+        0.0
+    } else {
+        let s = (PI * (since_start / 0.0028)).sin();
+        s * s
+    };
+
+    // Stage 2: realistic fast-attack / aerodynamic-decay contour `u^0.4 * exp(-1.6 * u)`
+    // normalized by its peak (`0.25^0.4 * exp(-0.4) ≈ 0.3849`), with gentle 1.5 ms tail taper
+    // into aspiration/vowel onset and subtle velar secondary burst.
+    let aero_contour = (u.powf(0.4) * (-1.6 * u).exp()) / 0.3849;
+    let tail_taper = if until_end < 0.0015 {
+        smooth_cos(until_end / 0.0015)
+    } else {
+        1.0
+    };
+    let base_fric = 0.48 * aero_contour * tail_taper;
+    let velar_spike2 = if plan.kind == PlannedKind::VelarBurst {
+        let onset_gate = smooth_cos((since_start / 0.0015).clamp(0.0, 1.0));
+        let d2 = (since_start - 0.0048) / 0.0016;
+        0.18 * (-0.5 * d2 * d2).exp() * onset_gate * tail_taper
+    } else {
+        0.0
+    };
+    let env = (base_fric * (1.0 + 0.45 * stage1_env) + velar_spike2).min(0.92);
+    frame.af = plan.core.af * env;
+    if stage1_env > 0.0 {
+        frame.parallel_gains[5] = (plan.core.parallel_gains[5] + 0.16 * stage1_env).min(0.62);
+    }
+
+    // Dynamic Stage 2 front-cavity parallel frequency sweep across `u in [0, 1]` toward the
+    // upcoming vowel cavity as the lips or tongue blade/dorsum separate.
+    let sweep = smooth_cos(u);
+    let next_f2 = plan.burst_next_f2;
+    match phoneme {
+        Phoneme::P | Phoneme::B => {
+            // Bilabial lips part: low front-cavity pop opens upward ~250 Hz from ~850 Hz.
+            let lip_lift = lerp(210.0, 280.0, ((next_f2 - 900.0) / 1400.0).clamp(0.0, 1.0));
+            frame.parallel_f[0] = plan.core.parallel_f[0] + lip_lift * sweep;
+            frame.parallel_f[1] = plan.core.parallel_f[1] * (1.0 + 0.08 * sweep);
+            frame.parallel_f[2] = plan.core.parallel_f[2] * (1.0 + 0.06 * sweep);
+            frame.parallel_f[3] = plan.core.parallel_f[3] * (1.0 + 0.05 * sweep);
+            frame.parallel_f[4] = plan.core.parallel_f[4] * (1.0 + 0.04 * sweep);
+        }
+        Phoneme::T | Phoneme::D => {
+            // Alveolar tongue blade lowers: sharp 4.6–5.8 kHz front cavity drops ~350 Hz.
+            frame.parallel_f[0] = plan.core.parallel_f[0] * (1.0 - 0.04 * sweep);
+            frame.parallel_f[1] = plan.core.parallel_f[1] * (1.0 - 0.05 * sweep);
+            frame.parallel_f[2] = plan.core.parallel_f[2] * (1.0 - 0.06 * sweep);
+            frame.parallel_f[3] = plan.core.parallel_f[3] * (1.0 - 0.072 * sweep);
+            frame.parallel_f[4] = plan.core.parallel_f[4] * (1.0 - 0.064 * sweep);
+        }
+        Phoneme::K | Phoneme::G => {
+            // Velar dorsum separates: burst resonance tracks the upcoming vowel F2 front/back pinch.
+            let velar_base = plan.core.parallel_f[0];
+            let velar_target = lerp(velar_base, next_f2.clamp(950.0, 2750.0), 0.36)
+                .clamp(velar_base * 0.92, velar_base * 1.10);
+            let velar_cur = lerp(velar_base, velar_target, sweep);
+            let velar_ratio = (velar_cur / velar_base.max(200.0)).clamp(0.92, 1.10);
+            frame.parallel_f[0] = velar_cur;
+            frame.parallel_f[1] = plan.core.parallel_f[1] * lerp(1.0, velar_ratio, 0.85);
+            frame.parallel_f[2] = plan.core.parallel_f[2] * (1.0 - 0.04 * sweep);
+            frame.parallel_f[3] = plan.core.parallel_f[3] * (1.0 - 0.04 * sweep);
+            frame.parallel_f[4] = plan.core.parallel_f[4] * (1.0 - 0.03 * sweep);
+        }
+        _ => {}
+    }
+
+    frame.ah = plan.core.ah * smooth_cos((since_start - 0.0015) / 0.0040);
+    frame.av = lerp(plan.left_av, plan.core.av, smooth_cos(u));
 }
 
 /// Evaluates a non-speech respiratory vocalization (`sigh`, `laugh`, `grunt`, `throat-clear`,
@@ -1508,36 +1771,86 @@ impl FormantTrack {
         let neutral_v = [500.0, 1500.0, 2500.0, 3500.0];
 
         // Locate nearest preceding and following vowel [F1..F4] for exact locus coarticulation.
+        // Native diphthongs expose their onset nucleus to preceding consonants and their reached
+        // offglide target to following consonants so exit boundaries stay smoothly anchored.
         let mut prev_vowel = vec![neutral_v; n];
+        let mut has_prev_vowel = vec![false; n];
         let mut last_v = neutral_v;
+        let mut seen_prev = false;
         for i in 0..n {
+            if matches!(scheduled[i].phoneme, Phoneme::Silence | Phoneme::Breath) {
+                seen_prev = false;
+            }
             prev_vowel[i] = last_v;
+            has_prev_vowel[i] = seen_prev;
             if scheduled[i].phoneme.is_vowel() {
-                last_v = base_vowel_formants(scheduled[i].phoneme, false).0;
+                let onset_v = base_vowel_formants(scheduled[i].phoneme, false).0;
+                last_v = if scheduled[i].director.diphthong.is_diphthong() {
+                    let dur_i = (scheduled[i].end_s - scheduled[i].start_s).max(1e-4);
+                    let reach_i = diphthong_glide_reach(
+                        dur_i,
+                        scheduled[i].stress,
+                        scheduled[i].director.prominence,
+                    );
+                    let off_v = scheduled[i].director.diphthong.offglide_formants();
+                    std::array::from_fn(|k| lerp(onset_v[k], off_v[k], reach_i))
+                } else {
+                    onset_v
+                };
+                seen_prev = true;
             }
         }
         let mut next_vowel = vec![neutral_v; n];
         let mut upcoming_v = neutral_v;
+        let mut seen_next = false;
         for i in (0..n).rev() {
-            next_vowel[i] = upcoming_v;
+            if matches!(scheduled[i].phoneme, Phoneme::Silence | Phoneme::Breath) {
+                seen_next = false;
+            }
+            next_vowel[i] = if seen_next {
+                upcoming_v
+            } else if has_prev_vowel[i] {
+                prev_vowel[i]
+            } else {
+                neutral_v
+            };
             if scheduled[i].phoneme.is_vowel() {
                 upcoming_v = base_vowel_formants(scheduled[i].phoneme, false).0;
+                seen_next = true;
             }
         }
 
-        // First pass: canonical targets for each scheduled event.
+        let eff_allophone = |ev: &ScheduledPhoneme| -> Allophone {
+            if ev.allophone == Allophone::Default
+                && ev.director.is_syllabic
+                && matches!(ev.phoneme, Phoneme::L | Phoneme::N | Phoneme::R)
+            {
+                Allophone::Syllabic
+            } else {
+                ev.allophone
+            }
+        };
+
+        // First pass: canonical targets plus diphthong offglide/exit anchors per scheduled event.
         let mut cores = Vec::with_capacity(n);
+        let mut offglides_f = Vec::with_capacity(n);
+        let mut offglides_bw = Vec::with_capacity(n);
+        let mut exit_formants = Vec::with_capacity(n);
+        let mut exit_bws = Vec::with_capacity(n);
         for i in 0..n {
             let ev = &scheduled[i];
+            let allophone = eff_allophone(ev);
             let mut core = target_for_event(
                 ev.phoneme,
                 ev.phase,
-                ev.allophone,
+                allophone,
                 ev.stress,
                 ev.whisper,
                 ev.nasal_anticipate,
                 prev_vowel[i],
                 next_vowel[i],
+                ev.director.prominence,
+                ev.director.discourse_melody,
             );
             // During stop Aspiration (VOT), hold close to the stop locus on voiced stops (8 ms)
             // so the full CV formant sweep plays audibly at the start of the vowel, and sweep
@@ -1549,24 +1862,49 @@ impl FormantTrack {
                     core.f[k] = lerp(locus[k], next_vowel[i][k], sweep);
                 }
             }
+
+            let diph = if ev.phoneme.is_vowel() {
+                ev.director.diphthong
+            } else {
+                DiphthongKind::None
+            };
+            let onset_f4 = [core.f[0], core.f[1], core.f[2], core.f[3]];
+            let onset_bw4 = [core.b[0], core.b[1], core.b[2], core.b[3]];
+            let (glide_target_f, glide_target_bw, tail_f, tail_bw) = if diph.is_diphthong() {
+                let dur_i = (ev.end_s - ev.start_s).max(1e-4);
+                let reach_i = diphthong_glide_reach(dur_i, ev.stress, ev.director.prominence);
+                let target_f = diph.offglide_formants();
+                let target_bw = diphthong_offglide_bandwidths(diph, onset_bw4);
+                let end_f = std::array::from_fn(|k| lerp(onset_f4[k], target_f[k], reach_i));
+                let end_bw = std::array::from_fn(|k| lerp(onset_bw4[k], target_bw[k], reach_i));
+                (target_f, target_bw, end_f, end_bw)
+            } else {
+                (onset_f4, onset_bw4, onset_f4, onset_bw4)
+            };
+
             cores.push(core);
+            offglides_f.push(glide_target_f);
+            offglides_bw.push(glide_target_bw);
+            exit_formants.push(tail_f);
+            exit_bws.push(tail_bw);
         }
 
         // Second pass: dominance-weighted boundary frequencies & amplitude endpoints.
         let mut events = Vec::with_capacity(n);
         for i in 0..n {
             let ev = &scheduled[i];
+            let allophone = eff_allophone(ev);
             let dur = (ev.end_s - ev.start_s).max(1e-4);
             let core = cores[i];
-            let rank = dominance_rank(ev.phoneme, ev.phase, ev.allophone);
+            let rank = dominance_rank(ev.phoneme, ev.phase, allophone);
 
             let compute_boundary_f = |a_idx: usize, b_idx: usize| -> [f32; 4] {
-                let ca = &cores[a_idx];
+                let fa = exit_formants[a_idx];
                 let cb = &cores[b_idx];
                 let ea = &scheduled[a_idx];
                 let eb = &scheduled[b_idx];
-                let ra = dominance_rank(ea.phoneme, ea.phase, ea.allophone);
-                let rb = dominance_rank(eb.phoneme, eb.phase, eb.allophone);
+                let ra = dominance_rank(ea.phoneme, ea.phase, eff_allophone(ea));
+                let rb = dominance_rank(eb.phoneme, eb.phase, eff_allophone(eb));
 
                 let w_b = if ra == 0 && rb > 0 {
                     1.0
@@ -1579,7 +1917,7 @@ impl FormantTrack {
                 } else {
                     0.50
                 };
-                std::array::from_fn(|k| lerp(ca.f[k], cb.f[k], w_b))
+                std::array::from_fn(|k| lerp(fa[k], cb.f[k], w_b))
             };
 
             let left_f = if i > 0 {
@@ -1590,17 +1928,17 @@ impl FormantTrack {
             let right_f = if i + 1 < n {
                 compute_boundary_f(i, i + 1)
             } else {
-                [core.f[0], core.f[1], core.f[2], core.f[3]]
+                exit_formants[i]
             };
             let left_b = if i > 0 {
-                std::array::from_fn(|k| f32::midpoint(cores[i - 1].b[k], core.b[k]))
+                std::array::from_fn(|k| f32::midpoint(exit_bws[i - 1][k], core.b[k]))
             } else {
                 [core.b[0], core.b[1], core.b[2], core.b[3]]
             };
             let right_b = if i + 1 < n {
-                std::array::from_fn(|k| f32::midpoint(core.b[k], cores[i + 1].b[k]))
+                std::array::from_fn(|k| f32::midpoint(exit_bws[i][k], cores[i + 1].b[k]))
             } else {
-                [core.b[0], core.b[1], core.b[2], core.b[3]]
+                exit_bws[i]
             };
 
             // Transition durations & Sussman, McCaffrey & Matthews (1991) asymmetric hyperbolic
@@ -1681,6 +2019,7 @@ impl FormantTrack {
 
             // Keep inward + outward transitions well clear of vowel midpoints so every stressed
             // and unstressed vowel cleanly reaches and holds its true Peterson–Barney core!
+            let is_diphthong = ev.phoneme.is_vowel() && ev.director.diphthong.is_diphthong();
             let max_in = if ev.phoneme.is_vowel() && prev_is_stop_release {
                 dur * 0.38
             } else if ev.phoneme.is_vowel() {
@@ -1688,7 +2027,9 @@ impl FormantTrack {
             } else {
                 dur * 0.40
             };
-            let max_out = if ev.phoneme.is_vowel() && next_is_stop_closure {
+            let max_out = if is_diphthong {
+                dur * 0.22
+            } else if ev.phoneme.is_vowel() && next_is_stop_closure {
                 dur * 0.32
             } else if ev.phoneme.is_vowel() {
                 dur * 0.29
@@ -1757,26 +2098,44 @@ impl FormantTrack {
                 core.fnz
             };
 
-            let kind = if ev.allophone == Allophone::Glottalized {
+            let kind = if allophone == Allophone::Glottalized {
                 PlannedKind::Glottalized
             } else if ev.phase == ArticulationPhase::Closure
                 && ev.phoneme.is_plosive()
                 && !ev.phoneme.is_voiceless()
-                && !matches!(ev.allophone, Allophone::Unreleased | Allophone::Flapped)
+                && allophone == Allophone::Lenited
+            {
+                PlannedKind::LenitedClosure
+            } else if ev.phase == ArticulationPhase::Closure
+                && ev.phoneme.is_plosive()
+                && !ev.phoneme.is_voiceless()
+                && !matches!(allophone, Allophone::Unreleased | Allophone::Flapped)
             {
                 PlannedKind::VoicedClosure
-            } else if ev.phase == ArticulationPhase::Burst {
-                if matches!(ev.phoneme, Phoneme::K | Phoneme::G) {
+            } else if ev.phase == ArticulationPhase::Burst
+                && !matches!(
+                    allophone,
+                    Allophone::Unreleased | Allophone::Flapped | Allophone::Glottalized
+                )
+            {
+                if allophone == Allophone::Lenited {
+                    PlannedKind::LenitedBurst
+                } else if matches!(ev.phoneme, Phoneme::K | Phoneme::G) {
                     PlannedKind::VelarBurst
                 } else {
                     PlannedKind::Burst
                 }
             } else if ev.phoneme == Phoneme::Breath {
                 PlannedKind::Breath
-            } else if ev.allophone == Allophone::Flapped {
+            } else if allophone == Allophone::Flapped {
                 PlannedKind::Flap
             } else {
                 PlannedKind::Normal
+            };
+            let diphthong = if is_diphthong {
+                ev.director.diphthong
+            } else {
+                DiphthongKind::None
             };
             events.push(PlannedEvent {
                 core,
@@ -1784,6 +2143,11 @@ impl FormantTrack {
                 right_f,
                 left_b,
                 right_b,
+                diphthong,
+                offglide_f: offglides_f[i],
+                offglide_b: offglides_bw[i],
+                prominence: sanitize(ev.director.prominence, 0.0, 1.5, 0.75),
+                burst_next_f2: next_vowel[i][1],
                 trans_in_s,
                 trans_out_s,
                 in_curve,
@@ -1830,9 +2194,25 @@ impl FormantTrack {
 
         let mut frame = plan.core;
 
-        // 1. Piecewise formant & dynamic bandwidth transitions (`F1..F4`, `B1..B4`): asymmetric
-        //    Sussman hyperbolic sweeps on CV stop releases & VC closures, smooth raised-cosine
-        //    S-curves on vowel-to-vowel, glide, and liquid transitions.
+        // 1. Native continuous curved diphthong sweep (`u in 0.0..0.32` steady nucleus onset,
+        //    `u in 0.32..0.90` accelerating S-glide toward `offglide_f`/`offglide_b` scaled by
+        //    duration & prominence `reach`), plus piecewise CV/VC boundary transitions.
+        let (traj_f, traj_bw) = if plan.diphthong.is_diphthong() {
+            let reach = diphthong_glide_reach(dur, active.stress, plan.prominence);
+            let glide_phase = ((u - 0.32) / 0.58).clamp(0.0, 1.0);
+            let glide_blend = smooth_cos(glide_phase).powf(0.88) * reach;
+            (
+                std::array::from_fn(|k| lerp(plan.core.f[k], plan.offglide_f[k], glide_blend)),
+                std::array::from_fn(|k| lerp(plan.core.b[k], plan.offglide_b[k], glide_blend)),
+            )
+        } else {
+            (
+                [plan.core.f[0], plan.core.f[1], plan.core.f[2], plan.core.f[3]],
+                [plan.core.b[0], plan.core.b[1], plan.core.b[2], plan.core.b[3]],
+            )
+        };
+        frame.f[..4].copy_from_slice(&traj_f);
+        frame.b[..4].copy_from_slice(&traj_bw);
         if since_start < plan.trans_in_s && plan.trans_in_s > 1e-5 {
             let u_in = (since_start / plan.trans_in_s).clamp(0.0, 1.0);
             let w = match plan.in_curve {
@@ -1840,8 +2220,8 @@ impl FormantTrack {
                 TransitionCurve::Hyperbolic(k) => hyperbolic_locus(u_in, k),
             };
             for idx in 0..4 {
-                frame.f[idx] = lerp(plan.left_f[idx], plan.core.f[idx], w);
-                frame.b[idx] = lerp(plan.left_b[idx], plan.core.b[idx], w);
+                frame.f[idx] = lerp(plan.left_f[idx], traj_f[idx], w);
+                frame.b[idx] = lerp(plan.left_b[idx], traj_bw[idx], w);
             }
         } else if until_end < plan.trans_out_s && plan.trans_out_s > 1e-5 {
             let u_rev = (until_end / plan.trans_out_s).clamp(0.0, 1.0);
@@ -1850,8 +2230,8 @@ impl FormantTrack {
                 TransitionCurve::Hyperbolic(k) => 1.0 - hyperbolic_locus(1.0 - u_rev, k),
             };
             for idx in 0..4 {
-                frame.f[idx] = lerp(plan.right_f[idx], plan.core.f[idx], w);
-                frame.b[idx] = lerp(plan.right_b[idx], plan.core.b[idx], w);
+                frame.f[idx] = lerp(plan.right_f[idx], traj_f[idx], w);
+                frame.b[idx] = lerp(plan.right_b[idx], traj_bw[idx], w);
             }
         }
 
@@ -1864,27 +2244,22 @@ impl FormantTrack {
             (dur * 0.35).min(0.008)
         };
         let amp_ramp = (dur * 0.35).min(0.008);
-        if matches!(plan.kind, PlannedKind::Burst | PlannedKind::VelarBurst) {
-            // 4-Stage Stevens (1998) stop release burst: smooth 1.4 ms aerodynamic plosive
-            // transient + 2..10 ms constriction frication envelope (calibrated to real human
-            // -16..-22 dBFS burst peaks without popping), plus subtle velar secondary burst.
-            let trans_rise = 1.0 - (-since_start / 0.0014).exp();
-            let trans_decay = (-since_start / 0.0022).exp();
-            let transient = 0.62 * trans_rise * trans_decay;
-
-            let fric_in = smooth_cos((since_start - 0.0012) / 0.0024);
-            let fric_decay = (-((since_start - 0.0022).max(0.0)) / 0.0060).exp();
-            let frication = 0.48 * fric_in * fric_decay;
-
-            let spike2 = if plan.kind == PlannedKind::VelarBurst {
-                let d2 = (since_start - 0.0048) / 0.0016;
-                0.26 * (-0.5 * d2 * d2).exp()
-            } else {
-                0.0
-            };
-            frame.af = plan.core.af * (transient + frication + spike2).min(0.92);
-            frame.ah = plan.core.ah * smooth_cos((since_start - 0.0015) / 0.0040);
-            frame.av = lerp(plan.left_av, plan.core.av, smooth_cos(u));
+        if matches!(
+            plan.kind,
+            PlannedKind::Burst | PlannedKind::VelarBurst | PlannedKind::LenitedBurst
+        ) {
+            apply_burst_dynamics(&mut frame, plan, active.phoneme, since_start, until_end, u);
+        } else if plan.kind == PlannedKind::LenitedClosure {
+            // Intervocalic lenited voiced stop (`/b, d, g/`): partial constriction with warm
+            // continuous voicing (`av ≈ 0.44`) and soft `F1 ≈ 265 Hz` dip (no hard occlusion).
+            let dip = (PI * u).sin();
+            let dip_sq = dip * dip;
+            let edge_av = lerp(plan.left_av, plan.right_av, u).max(plan.core.av * 0.85);
+            frame.av = lerp(edge_av, plan.core.av, dip_sq);
+            let edge_f1 = lerp(plan.left_f[0], plan.right_f[0], u);
+            frame.f[0] = lerp(edge_f1, 265.0, dip_sq);
+            frame.ah = 0.0;
+            frame.af = 0.0;
         } else if plan.kind == PlannedKind::VoicedClosure {
             // Physical supraglottal cavity pressure buildup during voiced stop occlusion (/b, d, g/):
             // smoothly damps transglottal voicing over closure (`exp(-since_start / 0.042)`) while
@@ -1938,8 +2313,13 @@ impl FormantTrack {
             }
         }
 
-        // Subtle natural vocal intensity arc across vowels (peaks near 35% then tapers gently).
-        if active.phoneme.is_vowel() && frame.av > 0.0 {
+        // Subtle natural vocal intensity arc across vowels and syllabic sonorant nuclei
+        // (peaks near 35% then tapers gently).
+        if (active.phoneme.is_vowel()
+            || active.allophone == Allophone::Syllabic
+            || active.director.is_syllabic)
+            && frame.av > 0.0
+        {
             let arc = 0.94 + 0.09 * (PI * u.powf(0.85)).sin();
             frame.av *= arc;
         }
@@ -2786,7 +3166,7 @@ impl FormantTract {
         //    Butterworth lip-diffraction LPF eliminating harsh `8–16 kHz` hiss.
         let target_fric_drive = frame.af.clamp(0.0, 1.6);
         let fric_tau_s = if frame.phoneme.is_plosive() {
-            0.002 // ~6 ms 95%-rise fast aerodynamic plosive burst attack
+            0.0014 // ~4 ms 95%-rise fast aerodynamic plosive separation burst attack
         } else {
             0.006 // ~14 ms 90%-rise/decay organic fricative jet envelope
         };
@@ -4287,6 +4667,467 @@ mod tests {
         assert!(
             af_unstressed_tail < af_stressed * 0.88 && af_unstressed_tail > af_stressed * 0.70,
             "Badin oral-pressure relief should gently taper unstressed long /s/ tail (-1.5..-2.5 dB): tail={af_unstressed_tail:.3}, stressed={af_stressed:.3}"
+        );
+    }
+
+    fn make_test_event(
+        phoneme: Phoneme,
+        phase: ArticulationPhase,
+        allophone: Allophone,
+        span_s: (f32, f32),
+        stress: f32,
+        director: crate::prosody::EventDirectorMod,
+    ) -> ScheduledPhoneme {
+        ScheduledPhoneme {
+            phoneme,
+            phase,
+            allophone,
+            start_s: span_s.0,
+            end_s: span_s.1,
+            stress,
+            is_nuclear_accent: false,
+            whisper: false,
+            nasal_anticipate: 0.0,
+            gravel_boost: 0.0,
+            clause_start_s: 0.0,
+            clause_end_s: 0.5,
+            clause_kind: crate::prosody::ClauseKind::Statement,
+            director,
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn native_continuous_diphthongs_glide_smoothly_and_anchor_exit_to_offglide() {
+        let cases = [
+            (Phoneme::Ah, DiphthongKind::Ai),
+            (Phoneme::Eh, DiphthongKind::Ei),
+            (Phoneme::Oh, DiphthongKind::Ou),
+            (Phoneme::Ah, DiphthongKind::Au),
+            (Phoneme::Aw, DiphthongKind::Oi),
+        ];
+
+        for (vowel, kind) in cases {
+            let mut dir = crate::prosody::EventDirectorMod::neutral();
+            dir.diphthong = kind;
+            dir.prominence = 1.0;
+            let ev = make_test_event(
+                vowel,
+                ArticulationPhase::Normal,
+                Allophone::Default,
+                (0.0, 0.200),
+                0.95,
+                dir,
+            );
+            let track = FormantTrack::from_scheduled(&[ev]);
+            let frame_early = track.evaluate(0, 0.200 * 0.15, &ev, None);
+            let frame_mid = track.evaluate(0, 0.200 * 0.55, &ev, None);
+            let frame_late = track.evaluate(0, 0.200 * 0.88, &ev, None);
+            let frame_end = track.evaluate(0, 0.200, &ev, None);
+            let off = kind.offglide_formants();
+
+            let dist_early = (frame_early.f[0] - off[0]).hypot(frame_early.f[1] - off[1]);
+            let dist_mid = (frame_mid.f[0] - off[0]).hypot(frame_mid.f[1] - off[1]);
+            let dist_late = (frame_late.f[0] - off[0]).hypot(frame_late.f[1] - off[1]);
+            assert!(
+                dist_mid < dist_early * 0.72 && dist_late < dist_mid * 0.15 && dist_late < 25.0,
+                "{kind:?} must glide smoothly across u=0.15->0.55->0.88: early={dist_early:.1}, mid={dist_mid:.1}, late={dist_late:.1}"
+            );
+            assert!(
+                frame_late.b[0] < frame_early.b[0],
+                "{kind:?} closed offglide must tighten B1: early={:.1}, late={:.1}",
+                frame_early.b[0],
+                frame_late.b[0]
+            );
+            assert!(
+                (frame_end.f[1] - off[1]).abs() < 20.0,
+                "{kind:?} exit boundary must anchor to offglide F2 ({:.1} vs {:.1})",
+                frame_end.f[1],
+                off[1]
+            );
+        }
+
+        // Short unstressed diphthong lightly undershoots compared to a full stressed diphthong.
+        let mut short_dir = crate::prosody::EventDirectorMod::neutral();
+        short_dir.diphthong = DiphthongKind::Ai;
+        short_dir.prominence = 0.30;
+        let short_ev = make_test_event(
+            Phoneme::Ah,
+            ArticulationPhase::Normal,
+            Allophone::Default,
+            (0.0, 0.080),
+            0.15,
+            short_dir,
+        );
+        let mut full_dir = crate::prosody::EventDirectorMod::neutral();
+        full_dir.diphthong = DiphthongKind::Ai;
+        full_dir.prominence = 1.0;
+        let full_ev = make_test_event(
+            Phoneme::Ah,
+            ArticulationPhase::Normal,
+            Allophone::Default,
+            (0.0, 0.200),
+            0.95,
+            full_dir,
+        );
+        let short_f2 = FormantTrack::from_scheduled(&[short_ev])
+            .evaluate(0, 0.080 * 0.88, &short_ev, None)
+            .f[1];
+        let full_f2 = FormantTrack::from_scheduled(&[full_ev])
+            .evaluate(0, 0.200 * 0.88, &full_ev, None)
+            .f[1];
+        assert!(
+            short_f2 > 1_800.0 && short_f2 < full_f2 - 120.0,
+            "short unstressed /aɪ/ should lightly undershoot vs full stressed: short={short_f2:.1}, full={full_f2:.1}"
+        );
+
+        // Exit boundary into following /d/ ("I'd") must anchor to high-front /ɪ/ offglide, not /ɑ/.
+        let neutral_dir = crate::prosody::EventDirectorMod::neutral();
+        let id_sched = [
+            make_test_event(Phoneme::Ah, ArticulationPhase::Normal, Allophone::Default, (0.000, 0.180), 0.90, full_dir),
+            make_test_event(Phoneme::D, ArticulationPhase::Closure, Allophone::Default, (0.180, 0.220), 0.0, neutral_dir),
+            make_test_event(Phoneme::D, ArticulationPhase::Burst, Allophone::Default, (0.220, 0.230), 0.0, neutral_dir),
+        ];
+        let id_track = FormantTrack::from_scheduled(&id_sched);
+        let ai_exit = id_track.evaluate(0, 0.180, &id_sched[0], None);
+        let stop_entry = id_track.evaluate(1, 0.180, &id_sched[1], None);
+        assert!(
+            (ai_exit.f[1] - stop_entry.f[1]).abs() < 1.0 && ai_exit.f[1] > 1_850.0,
+            "/aɪ/+/d/ exit boundary must stay anchored near offglide: exit={:.1}, entry={:.1}",
+            ai_exit.f[1],
+            stop_entry.f[1]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn three_stage_aerodynamic_stop_burst_sweeps_cavity_and_stays_click_free() {
+        let neutral = crate::prosody::EventDirectorMod::neutral();
+        let build_cv = |stop: Phoneme, vowel: Phoneme| {
+            [
+                make_test_event(stop, ArticulationPhase::Closure, Allophone::Default, (0.000, 0.050), 0.0, neutral),
+                make_test_event(stop, ArticulationPhase::Burst, Allophone::Default, (0.050, 0.062), 0.0, neutral),
+                make_test_event(stop, ArticulationPhase::Aspiration, Allophone::Default, (0.062, 0.100), 0.0, neutral),
+                make_test_event(vowel, ArticulationPhase::Normal, Allophone::Default, (0.100, 0.240), 0.85, neutral),
+            ]
+        };
+
+        let labial_sched = build_cv(Phoneme::P, Phoneme::Ah);
+        let alveolar_sched = build_cv(Phoneme::T, Phoneme::Ah);
+        let velar_front_sched = build_cv(Phoneme::K, Phoneme::Ee);
+        let velar_back_sched = build_cv(Phoneme::K, Phoneme::Oo);
+
+        let labial_track = FormantTrack::from_scheduled(&labial_sched);
+        let alveolar_track = FormantTrack::from_scheduled(&alveolar_sched);
+        let velar_front_track = FormantTrack::from_scheduled(&velar_front_sched);
+        let velar_back_track = FormantTrack::from_scheduled(&velar_back_sched);
+
+        // Stage 1 onset transient (`0..2.8 ms`): exact zero start, crisp peak at 1.4 ms > Stage 2 decay.
+        for (label, sched, track) in [
+            ("P", &labial_sched, &labial_track),
+            ("T", &alveolar_sched, &alveolar_track),
+            ("K", &velar_front_sched, &velar_front_track),
+        ] {
+            let onset_frame = track.evaluate(1, 0.050, &sched[1], None);
+            let transient_frame = track.evaluate(1, 0.0514, &sched[1], None);
+            let post_transient = track.evaluate(1, 0.0530, &sched[1], None);
+            let decay_frame = track.evaluate(1, 0.0580, &sched[1], None);
+            assert!(
+                onset_frame.af <= 1e-6,
+                "{label} burst must start smoothly from zero af, got {}",
+                onset_frame.af
+            );
+            assert!(
+                transient_frame.af > post_transient.af
+                    && transient_frame.af > decay_frame.af * 1.40
+                    && transient_frame.parallel_gains[5] > post_transient.parallel_gains[5] + 0.10,
+                "{label} Stage 1 must exhibit crisp transient + AB cue and aerodynamic decay: t1={:.3}, post={:.3}, decay={:.3}, ab={:.3} vs {:.3}",
+                transient_frame.af,
+                post_transient.af,
+                decay_frame.af,
+                transient_frame.parallel_gains[5],
+                post_transient.parallel_gains[5]
+            );
+        }
+
+        // Stage 2 dynamic front-cavity sweeps: P rises ~250 Hz, T drops ~350 Hz, K tracks /i/ vs /u/.
+        let labial_early = labial_track.evaluate(1, 0.051, &labial_sched[1], None);
+        let labial_late = labial_track.evaluate(1, 0.061, &labial_sched[1], None);
+        assert!(
+            labial_late.parallel_f[0] > labial_early.parallel_f[0] + 170.0,
+            "/p/ labial burst must sweep upward as lips open: early={:.1}, late={:.1}",
+            labial_early.parallel_f[0],
+            labial_late.parallel_f[0]
+        );
+
+        let alveolar_early = alveolar_track.evaluate(1, 0.051, &alveolar_sched[1], None);
+        let alveolar_late = alveolar_track.evaluate(1, 0.061, &alveolar_sched[1], None);
+        assert!(
+            alveolar_early.parallel_f[3] - alveolar_late.parallel_f[3] > 260.0
+                && alveolar_early.parallel_f[4] - alveolar_late.parallel_f[4] > 290.0,
+            "/t/ alveolar burst must drop ~350 Hz across 4.6-5.8 kHz: f4 {:.1}->{:.1}, f5 {:.1}->{:.1}",
+            alveolar_early.parallel_f[3],
+            alveolar_late.parallel_f[3],
+            alveolar_early.parallel_f[4],
+            alveolar_late.parallel_f[4]
+        );
+
+        let front_k_early = velar_front_track.evaluate(1, 0.051, &velar_front_sched[1], None);
+        let front_k_late = velar_front_track.evaluate(1, 0.061, &velar_front_sched[1], None);
+        let back_k_early = velar_back_track.evaluate(1, 0.051, &velar_back_sched[1], None);
+        let back_k_late = velar_back_track.evaluate(1, 0.061, &velar_back_sched[1], None);
+        assert!(
+            front_k_early.parallel_f[0] > back_k_early.parallel_f[0] + 900.0
+                && front_k_late.parallel_f[0] < front_k_early.parallel_f[0] - 70.0
+                && back_k_late.parallel_f[0] < back_k_early.parallel_f[0] - 70.0,
+            "/k/ velar burst must track front/back vowel pinch and sweep cleanly: front {:.1}->{:.1}, back {:.1}->{:.1}",
+            front_k_early.parallel_f[0],
+            front_k_late.parallel_f[0],
+            back_k_early.parallel_f[0],
+            back_k_late.parallel_f[0]
+        );
+
+        // Render full /p, t, k/ bursts through FormantTract::step_hires: finite, audible, click-free.
+        let male = SpeakerProfile::neutral_male().anatomy;
+        let bio = BiometricState::healthy();
+        let accent = ArticulatorySetting::neutral();
+        let sr = 44_100.0_f32;
+        for (label, sched, track) in [
+            ("P", &labial_sched, &labial_track),
+            ("T", &alveolar_sched, &alveolar_track),
+            ("K", &velar_front_sched, &velar_front_track),
+        ] {
+            let mut tract = FormantTract::new();
+            let mut rng = Rng::new(2026);
+            let n_samp = (0.012 * sr) as usize;
+            let mut prev = 0.0_f32;
+            let mut max_jump = 0.0_f32;
+            let mut sq_sum = 0.0_f64;
+            for s in 0..n_samp {
+                let t_s = 0.050 + (s as f32) / sr;
+                let frame = track.evaluate(1, t_s, &sched[1], None);
+                let rad = tract.step_hires(
+                    &frame,
+                    0.0,
+                    0.0,
+                    IntraCycleCoupling::default(),
+                    &male,
+                    &bio,
+                    &accent,
+                    sr,
+                    &mut rng,
+                );
+                assert!(
+                    rad.mono.is_finite() && rad.mono.abs() < 1.0,
+                    "{label} burst emitted unsafe sample {}",
+                    rad.mono
+                );
+                if s > 0 {
+                    max_jump = max_jump.max((rad.mono - prev).abs());
+                }
+                prev = rad.mono;
+                sq_sum += f64::from(rad.mono) * f64::from(rad.mono);
+            }
+            let rms = (sq_sum / (n_samp as f64)).sqrt();
+            assert!(
+                rms > 0.005 && max_jump < 0.35,
+                "{label} burst must be audible and click-free (jump < 0.35): rms={rms:.4}, max_jump={max_jump:.4}"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn lenited_and_syllabic_allophones_produce_smooth_voiced_and_resonant_frames() {
+        let neutral = crate::prosody::EventDirectorMod::neutral();
+
+        // 1. Allophone::Lenited voiced stop (/d/) Closure & Burst vs canonical /d/.
+        let canon_stop = [
+            make_test_event(Phoneme::D, ArticulationPhase::Closure, Allophone::Default, (0.000, 0.050), 0.0, neutral),
+            make_test_event(Phoneme::D, ArticulationPhase::Burst, Allophone::Default, (0.050, 0.060), 0.0, neutral),
+        ];
+        let lenited_stop = [
+            make_test_event(Phoneme::D, ArticulationPhase::Closure, Allophone::Lenited, (0.000, 0.050), 0.0, neutral),
+            make_test_event(Phoneme::D, ArticulationPhase::Burst, Allophone::Lenited, (0.050, 0.060), 0.0, neutral),
+        ];
+        let canon_track = FormantTrack::from_scheduled(&canon_stop);
+        let lenited_track = FormantTrack::from_scheduled(&lenited_stop);
+
+        let canon_closure = canon_track.evaluate(0, 0.025, &canon_stop[0], None);
+        let lenited_closure = lenited_track.evaluate(0, 0.025, &lenited_stop[0], None);
+        assert!(
+            (lenited_closure.av - 0.44).abs() < 0.02 && lenited_closure.av > canon_closure.av * 2.0,
+            "lenited /d/ closure must keep warm continuous voicing (~0.44): len={:.3}, can={:.3}",
+            lenited_closure.av,
+            canon_closure.av
+        );
+        assert!(
+            (lenited_closure.f[0] - 265.0).abs() < 2.0 && canon_closure.f[0] < 205.0,
+            "lenited /d/ closure must use softer F1≈265 Hz vs hard 195 Hz occlusion: len={:.1}, can={:.1}",
+            lenited_closure.f[0],
+            canon_closure.f[0]
+        );
+
+        let canon_burst_early = canon_track.evaluate(1, 0.0514, &canon_stop[1], None);
+        let lenited_burst_early = lenited_track.evaluate(1, 0.0514, &lenited_stop[1], None);
+        let canon_burst_mid = canon_track.evaluate(1, 0.0545, &canon_stop[1], None);
+        let lenited_burst_mid = lenited_track.evaluate(1, 0.0545, &lenited_stop[1], None);
+        assert!(
+            (lenited_burst_mid.af / canon_burst_mid.af - 0.50).abs() < 0.03
+                && lenited_burst_early.parallel_gains[5]
+                    < canon_burst_early.parallel_gains[5] - 0.10,
+            "lenited /d/ burst must soften af by 50% and skip Stage 1 AB transient: ratio={:.3}, ab={:.3} vs {:.3}",
+            lenited_burst_mid.af / canon_burst_mid.af,
+            lenited_burst_early.parallel_gains[5],
+            canon_burst_early.parallel_gains[5]
+        );
+
+        // 2. Allophone::Lenited voiced fricatives (/v, ð/).
+        for ph in [Phoneme::V, Phoneme::Dh] {
+            let canon_ev = make_test_event(ph, ArticulationPhase::Normal, Allophone::Default, (0.0, 0.080), 0.0, neutral);
+            let lenited_ev = make_test_event(ph, ArticulationPhase::Normal, Allophone::Lenited, (0.0, 0.080), 0.0, neutral);
+            let canon_fric =
+                FormantTrack::from_scheduled(&[canon_ev]).evaluate(0, 0.040, &canon_ev, None);
+            let lenited_fric =
+                FormantTrack::from_scheduled(&[lenited_ev]).evaluate(0, 0.040, &lenited_ev, None);
+            assert!(
+                (lenited_fric.av - 0.68).abs() < 0.01
+                    && (lenited_fric.af / canon_fric.af - 0.62).abs() < 0.02,
+                "lenited {ph:?} must raise av to 0.68 and soften af to 62%: av={:.3}, af_ratio={:.3}",
+                lenited_fric.av,
+                lenited_fric.af / canon_fric.af
+            );
+        }
+
+        // 3. Allophone::Syllabic sonorants (/l̩, n̩, r̩/).
+        let lateral_ev = make_test_event(Phoneme::L, ArticulationPhase::Normal, Allophone::Syllabic, (0.0, 0.100), 0.40, neutral);
+        let nasal_ev = make_test_event(Phoneme::N, ArticulationPhase::Normal, Allophone::Syllabic, (0.0, 0.100), 0.40, neutral);
+        let plain_nasal_ev = make_test_event(Phoneme::N, ArticulationPhase::Normal, Allophone::Default, (0.0, 0.100), 0.40, neutral);
+        let rhotic_ev = make_test_event(Phoneme::R, ArticulationPhase::Normal, Allophone::Syllabic, (0.0, 0.100), 0.40, neutral);
+
+        let lat_frame =
+            FormantTrack::from_scheduled(&[lateral_ev]).evaluate(0, 0.050, &lateral_ev, None);
+        let syl_nasal_frame =
+            FormantTrack::from_scheduled(&[nasal_ev]).evaluate(0, 0.050, &nasal_ev, None);
+        let ord_nasal_frame = FormantTrack::from_scheduled(&[plain_nasal_ev])
+            .evaluate(0, 0.050, &plain_nasal_ev, None);
+        let rhotic_frame =
+            FormantTrack::from_scheduled(&[rhotic_ev]).evaluate(0, 0.050, &rhotic_ev, None);
+
+        assert!(
+            (lat_frame.f[0] - 460.0).abs() < 1.0
+                && (lat_frame.f[1] - 910.0).abs() < 1.0
+                && (lat_frame.lateral_mix - 0.68).abs() < 1e-4
+                && lat_frame.av > 0.65,
+            "syllabic /l̩/ must produce rich dark velarized nucleus: f={:?}, lat={:.2}, av={:.3}",
+            &lat_frame.f[0..4],
+            lat_frame.lateral_mix,
+            lat_frame.av
+        );
+        assert!(
+            (syl_nasal_frame.f[0] - 280.0).abs() < 1.0
+                && (syl_nasal_frame.f[1] - 1_450.0).abs() < 1.0
+                && (syl_nasal_frame.velum_open - 0.90).abs() < 1e-4
+                && syl_nasal_frame.av > ord_nasal_frame.av * 1.25,
+            "syllabic /n̩/ must produce warm resonant nasal nucleus: f={:?}, vel={:.2}, av={:.3} vs ord={:.3}",
+            &syl_nasal_frame.f[0..4],
+            syl_nasal_frame.velum_open,
+            syl_nasal_frame.av,
+            ord_nasal_frame.av
+        );
+        assert!(
+            (rhotic_frame.f[0] - 485.0).abs() < 1.0
+                && (rhotic_frame.f[1] - 1_340.0).abs() < 1.0
+                && (rhotic_frame.f[2] - 1_660.0).abs() < 1.0
+                && rhotic_frame.av > 0.65,
+            "syllabic /r̩/ must produce full rhotic nucleus: f={:?}, av={:.3}",
+            &rhotic_frame.f[0..4],
+            rhotic_frame.av
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn prominence_scaling_keeps_neutral_invariant_and_restores_dynamic_contrast() {
+        // 1. Exact bit-for-bit unity at neutral prominence=0.75 & DiscourseMelody::Normal.
+        assert_eq!(
+            prominence_gain(0.75, DiscourseMelody::Normal).to_bits(),
+            1.0_f32.to_bits()
+        );
+        let canon_ee = FormantFrame::canonical_for_phoneme(Phoneme::Ee, false);
+        assert!(
+            (canon_ee.f[0] - 270.0).abs() < 1e-4 && (canon_ee.f[1] - 2_290.0).abs() < 1e-4,
+            "neutral prominence=0.75 must preserve canonical /i/ formants bit-exactly: {:?}",
+            &canon_ee.f[0..4]
+        );
+
+        // 2. >= 5 dB av contrast between prominence=1.35 focal nucleus and prominence=0.22 reduced
+        //    function word even at identical stress, widening to >= 7.5 dB across stressed vs unstressed.
+        let mut focal_dir = crate::prosody::EventDirectorMod::neutral();
+        focal_dir.prominence = 1.35;
+        let mut reduced_dir = crate::prosody::EventDirectorMod::neutral();
+        reduced_dir.prominence = 0.22;
+        let mut aside_dir = crate::prosody::EventDirectorMod::neutral();
+        aside_dir.discourse_melody = DiscourseMelody::Parenthetical;
+
+        let neutral_ev = make_test_event(Phoneme::Ee, ArticulationPhase::Normal, Allophone::Default, (0.0, 0.120), 0.50, crate::prosody::EventDirectorMod::neutral());
+        let focal_ev = make_test_event(Phoneme::Ee, ArticulationPhase::Normal, Allophone::Default, (0.0, 0.120), 0.50, focal_dir);
+        let reduced_ev = make_test_event(Phoneme::Ee, ArticulationPhase::Normal, Allophone::Default, (0.0, 0.120), 0.50, reduced_dir);
+        let aside_ev = make_test_event(Phoneme::Ee, ArticulationPhase::Normal, Allophone::Default, (0.0, 0.120), 0.50, aside_dir);
+
+        let neutral_frame =
+            FormantTrack::from_scheduled(&[neutral_ev]).evaluate(0, 0.060, &neutral_ev, None);
+        let focal_frame =
+            FormantTrack::from_scheduled(&[focal_ev]).evaluate(0, 0.060, &focal_ev, None);
+        let reduced_frame =
+            FormantTrack::from_scheduled(&[reduced_ev]).evaluate(0, 0.060, &reduced_ev, None);
+        let aside_frame =
+            FormantTrack::from_scheduled(&[aside_ev]).evaluate(0, 0.060, &aside_ev, None);
+
+        let contrast_db = 20.0 * (focal_frame.av / reduced_frame.av).log10();
+        assert!(
+            contrast_db >= 5.0,
+            "prominence=1.35 vs 0.22 must produce >= 5.0 dB av contrast at equal stress, got {contrast_db:.2} dB"
+        );
+        assert!(
+            focal_frame.f[1] > neutral_frame.f[1] + 20.0,
+            "focal prominence must gently hyper-articulate /i/ F2: focal={:.1}, norm={:.1}",
+            focal_frame.f[1],
+            neutral_frame.f[1]
+        );
+        assert!(
+            (aside_frame.av / neutral_frame.av - 0.81).abs() < 1e-4,
+            "Parenthetical melody must apply exact 0.81 (-1.8 dB) drop: ratio={:.4}",
+            aside_frame.av / neutral_frame.av
+        );
+
+        let stressed_focal_ev = make_test_event(Phoneme::Ah, ArticulationPhase::Normal, Allophone::Default, (0.0, 0.140), 0.95, focal_dir);
+        let unstressed_func_ev = make_test_event(Phoneme::Ah, ArticulationPhase::Normal, Allophone::Default, (0.0, 0.070), 0.15, reduced_dir);
+        let loud_av = FormantTrack::from_scheduled(&[stressed_focal_ev])
+            .evaluate(0, 0.070, &stressed_focal_ev, None)
+            .av;
+        let soft_av = FormantTrack::from_scheduled(&[unstressed_func_ev])
+            .evaluate(0, 0.035, &unstressed_func_ev, None)
+            .av;
+        let full_contrast_db = 20.0 * (loud_av / soft_av).log10();
+        assert!(
+            full_contrast_db >= 7.5,
+            "stressed focal vs unstressed function word av contrast must be >= 7.5 dB, got {full_contrast_db:.2} dB"
+        );
+
+        // 3. Consonant frication scales softly (sqrt clamped to 0.82..=1.18) preserving CVR.
+        let sibilant_neutral = make_test_event(Phoneme::S, ArticulationPhase::Normal, Allophone::Default, (0.0, 0.080), 0.50, crate::prosody::EventDirectorMod::neutral());
+        let sibilant_reduced = make_test_event(Phoneme::S, ArticulationPhase::Normal, Allophone::Default, (0.0, 0.080), 0.50, reduced_dir);
+        let neutral_af = FormantTrack::from_scheduled(&[sibilant_neutral])
+            .evaluate(0, 0.030, &sibilant_neutral, None)
+            .af;
+        let reduced_af = FormantTrack::from_scheduled(&[sibilant_reduced])
+            .evaluate(0, 0.030, &sibilant_reduced, None)
+            .af;
+        assert!(
+            (reduced_af / neutral_af - 0.82).abs() < 0.01,
+            "unstressed consonant af must stay softly scaled (>= 0.82×) for crisp CVR: ratio={:.3}",
+            reduced_af / neutral_af
         );
     }
 }

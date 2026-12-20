@@ -16,8 +16,8 @@
 
 use crate::profile::SpeakingHabits;
 use crate::prosody::{
-    ArticulationPhase, ClauseKind, Phoneme, ScheduledPhoneme, Utterance, VocalEventKind,
-    schedule_utterance,
+    ArticulationPhase, ClauseKind, DiscourseMelody, Phoneme, ScheduledPhoneme, Utterance,
+    VocalEventKind, schedule_utterance,
 };
 
 /// Minimum allowed QTA approach rate `λ` (s⁻¹) for numerical stability.
@@ -586,6 +586,8 @@ struct SyllableSpan {
     sing_f0_hz: Option<f32>,
     intrinsic_f0_st: f32,
     voiced_obstruent_onset: bool,
+    discourse_melody: DiscourseMelody,
+    prominence: f32,
 }
 
 /// Whalen & Levitt (1995) intrinsic vowel `F0` perturbation (`IF0`) in semitones relative to
@@ -647,6 +649,7 @@ const fn is_speech_segment(seg: &ScheduledPhoneme) -> bool {
 
 /// Groups a contiguous slice of speech segments inside one clause into phonological syllables
 /// (each vowel nucleus — fusing diphthong pairs — plus surrounding onset/coda consonants).
+#[allow(clippy::too_many_lines)]
 fn syllabify_clause(clause: &[ScheduledPhoneme]) -> Vec<SyllableSpan> {
     if clause.is_empty() {
         return Vec::new();
@@ -677,6 +680,11 @@ fn syllabify_clause(clause: &[ScheduledPhoneme]) -> Vec<SyllableSpan> {
     if nuclei.is_empty() {
         let first = &clause[0];
         let last = &clause[clause.len() - 1];
+        let prominence = clause
+            .iter()
+            .map(|s| sanitize_f32(s.director.prominence, 0.0, 1.5, 0.75))
+            .reduce(f32::max)
+            .unwrap_or(0.75);
         return vec![SyllableSpan {
             start_s: first.start_s,
             end_s: last.end_s,
@@ -688,6 +696,8 @@ fn syllabify_clause(clause: &[ScheduledPhoneme]) -> Vec<SyllableSpan> {
             sing_f0_hz: first.director.sing_f0_hz,
             intrinsic_f0_st: 0.0,
             voiced_obstruent_onset: false,
+            discourse_melody: first.director.discourse_melody,
+            prominence,
         }];
     }
 
@@ -741,6 +751,11 @@ fn syllabify_clause(clause: &[ScheduledPhoneme]) -> Vec<SyllableSpan> {
         let primary_nuc = &clause[nuc_start];
         let voiced_obstruent_onset =
             nuc_start > 0 && is_voiced_obstruent(clause[nuc_start - 1].phoneme);
+        let prominence = seg_slice
+            .iter()
+            .map(|s| sanitize_f32(s.director.prominence, 0.0, 1.5, 0.75))
+            .reduce(f32::max)
+            .unwrap_or(0.75);
 
         out.push(SyllableSpan {
             start_s: seg_slice[0].start_s,
@@ -753,6 +768,8 @@ fn syllabify_clause(clause: &[ScheduledPhoneme]) -> Vec<SyllableSpan> {
             sing_f0_hz: primary_nuc.director.sing_f0_hz,
             intrinsic_f0_st: intrinsic_vowel_f0_st(primary_nuc.phoneme),
             voiced_obstruent_onset,
+            discourse_melody: primary_nuc.director.discourse_melody,
+            prominence,
         });
     }
     out
@@ -770,96 +787,102 @@ fn spoken_syllable_target(
     decl_slope: f32,
 ) -> (f32, f32, f32) {
     // Zero-mean-centered ToBI musical downstep terracing: starts lifted on initial `H*`
-    // (`+0.80 st`), steps down smoothly by `-0.65 st` per subsequent non-nuclear stressed beat
-    // down to `-1.30 st`, keeping long clauses anchored near speaker `base_f0_hz`.
+    // (`+1.00 st`), steps down smoothly by `-0.68 st` per subsequent non-nuclear stressed beat
+    // down to `-1.10 st`, keeping long clauses anchored near speaker `base_f0_hz`.
     let downstep = if role.stress >= 0.55 && !role.is_nuclear && role.focus_boost <= 0.05 {
-        (0.80 - (role.accent_index as f32) * 0.65).clamp(-1.30, 0.80)
+        (1.00 - (role.accent_index as f32) * 0.68).clamp(-1.10, 1.00)
     } else {
         0.0
     };
     let pfc_boost = role.post_focus_boost;
-    let centered_u = 0.45 - role.progress;
+    let centered_u = 0.50 - role.progress;
 
     match clause_kind {
         ClauseKind::Statement => {
             if role.is_single {
                 return (-10.0 * range_scale, -1.2 * range_scale, 26.0);
             }
-            let base_decl = centered_u * 2.2 * decl_slope;
+            let base_decl = centered_u * 2.4 * decl_slope;
             let (slope, intercept, lambda) = if role.is_last {
-                let final_drop = (-1.4 - 1.2 * decl_slope).clamp(-4.0, -1.4);
-                (-11.0, final_drop, 24.0)
+                let pfc_extra = if role.is_post_focus {
+                    0.85 * pfc_boost
+                } else {
+                    0.0
+                };
+                let final_drop = (-1.9 - 1.0 * decl_slope - pfc_extra).clamp(-4.4, -1.9);
+                let final_lam = if role.is_post_focus { 30.0 } else { 26.0 };
+                (-13.5, final_drop, final_lam)
             } else if role.is_post_focus {
-                // Xu (2009) Post-Focus Compression (PFC): lowered, flattened post-focal floor.
-                let pfc_target = (base_decl - 1.7 - 1.3 * pfc_boost).min(-1.5 - 1.3 * pfc_boost);
-                (-2.5 * (1.0 - 0.4 * pfc_boost), pfc_target, 20.0 + 4.0 * pfc_boost)
+                // Xu (2009) Post-Focus Compression (PFC): rapid drop onto lowered post-focal floor.
+                let pfc_target = (base_decl - 2.1 - 1.5 * pfc_boost).min(-2.0 - 1.5 * pfc_boost);
+                (-3.5 * (1.0 - 0.35 * pfc_boost), pfc_target, 28.0 + 10.0 * pfc_boost)
             } else if role.is_focus {
-                (4.5, base_decl + 1.75, 30.0)
+                (5.5, base_decl + 2.15, 31.0)
             } else if role.is_first {
                 if role.stress >= 0.55 {
-                    (4.0, base_decl + 1.15 * role.stress + 0.80, 26.0)
+                    (5.0, base_decl + 1.35 * role.stress + 1.00, 28.0)
                 } else {
-                    (2.0, base_decl - 0.10, 21.0)
+                    (2.0, base_decl - 0.35, 21.0)
                 }
             } else if role.stress >= 0.55 {
-                (3.0, base_decl + 1.15 * role.stress + downstep, 27.0)
+                (3.8, base_decl + 1.35 * role.stress + downstep, 28.0)
             } else {
-                (-1.5, base_decl - 0.35, 14.5)
+                (-2.5, base_decl - 1.05, 19.0)
             };
             (slope * range_scale, intercept * range_scale, lambda)
         }
         ClauseKind::Exclamation => {
-            let exc = 1.24 * range_scale;
+            let exc = 1.16 * range_scale;
             let base_decl = centered_u * 2.6 * decl_slope;
             let (slope, intercept, lambda) = if role.is_last {
                 if role.is_single {
                     (-12.0, 0.8, 32.0)
                 } else {
-                    let final_drop = (-1.2 - 1.0 * decl_slope).clamp(-3.5, -1.2);
-                    (-14.0, final_drop, 28.0)
+                    let final_drop = (-1.6 - 0.9 * decl_slope).clamp(-3.4, -1.6);
+                    (-14.5, final_drop, 28.0)
                 }
             } else if role.is_post_focus {
-                let pfc_target = (base_decl - 1.6 - 1.2 * pfc_boost).min(-1.2 - 1.1 * pfc_boost);
-                (-3.5 * (1.0 - 0.35 * pfc_boost), pfc_target, 20.0 + 4.0 * pfc_boost)
+                let pfc_target = (base_decl - 1.6 - 1.2 * pfc_boost).min(-1.3 - 1.1 * pfc_boost);
+                (-3.5 * (1.0 - 0.35 * pfc_boost), pfc_target, 21.0 + 4.0 * pfc_boost)
             } else if role.is_focus {
-                (6.5, base_decl + 2.2, 34.0)
+                (6.5, base_decl + 2.30, 34.0)
             } else if role.is_first {
                 if role.stress >= 0.55 {
-                    (7.0, base_decl + 1.55 * role.stress + 0.80, 30.0)
+                    (6.5, base_decl + 1.45 * role.stress + 0.90, 30.0)
                 } else {
-                    (3.5, base_decl + 0.35, 24.0)
+                    (3.5, base_decl + 0.25, 24.0)
                 }
             } else if role.stress >= 0.55 {
-                (4.5, base_decl + 1.45 * role.stress + downstep, 29.0)
+                (4.5, base_decl + 1.40 * role.stress + downstep, 29.0)
             } else {
-                (-2.0, base_decl - 0.30, 16.0)
+                (-2.5, base_decl - 1.05, 19.0)
             };
             (slope * exc, intercept * exc, lambda)
         }
         ClauseKind::Continuation | ClauseKind::IntermediatePhrase => {
             let is_ip = clause_kind == ClauseKind::IntermediatePhrase;
-            let base_decl = centered_u * (if is_ip { 1.5 } else { 1.9 }) * decl_slope;
+            let base_decl = centered_u * (if is_ip { 1.8 } else { 2.1 }) * decl_slope;
             let (slope, intercept, lambda) = if role.is_last {
-                // Non-final continuation rise (+1.45 st comma, +0.85 st H- intermediate phrase).
-                if is_ip { (5.5, 0.85, 23.0) } else { (8.0, 1.45, 25.0) }
+                // Non-final continuation rise (+1.65 st comma, +1.05 st H- intermediate phrase).
+                if is_ip { (6.0, 1.05, 24.0) } else { (8.5, 1.65, 26.0) }
             } else if role.is_post_focus {
                 (
-                    -2.0 * (1.0 - 0.35 * pfc_boost),
-                    base_decl - 1.1 - 1.1 * pfc_boost,
-                    18.0 + 4.0 * pfc_boost,
+                    -2.2 * (1.0 - 0.35 * pfc_boost),
+                    base_decl - 1.3 - 1.1 * pfc_boost,
+                    19.0 + 4.0 * pfc_boost,
                 )
             } else if role.is_focus {
-                (4.0, base_decl + 1.65, 29.0)
+                (4.8, base_decl + 1.95, 30.0)
             } else if role.is_first {
                 if role.stress >= 0.55 {
-                    (3.0, base_decl + 1.05 * role.stress + 0.65, 24.0)
+                    (4.0, base_decl + 1.25 * role.stress + 0.85, 26.0)
                 } else {
-                    (1.5, base_decl - 0.10, 20.0)
+                    (1.5, base_decl - 0.30, 20.0)
                 }
             } else if role.stress >= 0.55 {
-                (2.5, base_decl + 1.10 * role.stress + downstep, 25.0)
+                (3.2, base_decl + 1.25 * role.stress + downstep, 27.0)
             } else {
-                (-1.5, base_decl - 0.35, 14.0)
+                (-2.2, base_decl - 1.05, 19.0)
             };
             (slope * range_scale, intercept * range_scale, lambda)
         }
@@ -867,45 +890,47 @@ fn spoken_syllable_target(
             // Strong focus peak on WH-word + declarative fall + post-focus compression.
             let base_decl = centered_u * 2.6 * decl_slope;
             let (slope, intercept, lambda) = if role.is_last && !role.is_single {
-                let final_drop = (-1.4 - 1.1 * decl_slope).clamp(-3.8, -1.4);
-                (-10.5, final_drop, 24.0)
+                let final_drop = (-1.9 - 1.0 * decl_slope).clamp(-3.8, -1.9);
+                (-13.0, final_drop, 26.0)
             } else if role.is_first {
-                (6.5, base_decl + 1.85 + 0.55 * role.stress, 32.0)
+                (7.0, base_decl + 2.00 + 0.65 * role.stress, 32.0)
             } else if role.is_post_focus {
-                let pfc_target = (base_decl - 1.6 - 1.2 * pfc_boost).min(-1.2 - 1.0 * pfc_boost);
-                (-3.0 * (1.0 - 0.35 * pfc_boost), pfc_target, 19.0 + 4.0 * pfc_boost)
+                let pfc_target = (base_decl - 1.7 - 1.2 * pfc_boost).min(-1.4 - 1.0 * pfc_boost);
+                (-3.0 * (1.0 - 0.35 * pfc_boost), pfc_target, 20.0 + 4.0 * pfc_boost)
             } else if role.is_focus {
-                (3.5, base_decl + 1.85, 30.0)
+                (4.8, base_decl + 2.15, 31.0)
             } else if role.stress >= 0.55 {
-                (2.5, base_decl + 1.15 * role.stress + downstep, 25.0)
+                (3.4, base_decl + 1.30 * role.stress + downstep, 27.0)
             } else {
-                (-2.0, base_decl - 0.40, 15.0)
+                (-2.5, base_decl - 1.05, 19.0)
             };
             (slope * range_scale, intercept * range_scale, lambda)
         }
         ClauseKind::YesNoQuestion => {
-            // Polar yes/no question: gentle pre-boundary dip into crisp final rising target.
-            let base_decl = centered_u * 1.4 * decl_slope;
+            // Polar yes/no question (ToBI `L* H-H%`): crisp pre-boundary dip into bright final rise.
+            let base_decl = centered_u * 1.5 * decl_slope;
             let (slope, intercept, lambda) = if role.is_last {
-                (26.0, 6.2, 34.0)
+                (28.0, 6.2, 36.0)
+            } else if role.progress >= 0.65 && !role.is_first {
+                (-4.5, base_decl - 1.55, 25.0)
             } else if role.is_post_focus && pfc_boost > 0.05 {
                 (
-                    -2.0,
-                    (base_decl - 1.3 - 1.0 * pfc_boost).min(-1.0),
+                    -2.2,
+                    (base_decl - 1.4 - 1.0 * pfc_boost).min(-1.1),
                     20.0 + 3.0 * pfc_boost,
                 )
             } else if role.is_first {
                 if role.stress >= 0.55 {
-                    (2.5, base_decl + 0.95 * role.stress + 0.45, 24.0)
+                    (3.5, base_decl + 1.15 * role.stress + 0.60, 26.0)
                 } else {
-                    (1.5, base_decl - 0.10, 20.0)
+                    (1.5, base_decl - 0.25, 20.0)
                 }
             } else if role.is_focus {
-                (3.5, base_decl + 1.35, 28.0)
+                (4.2, base_decl + 1.65, 29.0)
             } else if role.stress >= 0.55 {
-                (2.0, base_decl + 1.00 * role.stress + downstep * 0.75, 24.0)
+                (2.8, base_decl + 1.15 * role.stress + downstep * 0.75, 26.0)
             } else {
-                (-1.5, base_decl - 0.40, 15.0)
+                (-2.2, base_decl - 1.00, 19.0)
             };
             (slope * range_scale, intercept * range_scale, lambda)
         }
@@ -964,18 +989,19 @@ fn clause_prosody_scales(habits: &SpeakingHabits) -> (f32, f32) {
     if !habits.f0_range_semitones.is_finite() || habits.f0_range_semitones <= 1e-4 {
         return (0.0, 0.0);
     }
-    let range_scale = (habits.f0_range_semitones / 7.0).clamp(0.45, 2.2);
     let if0_scale = if habits.prosodic_dynamics.is_finite() {
         habits.prosodic_dynamics.clamp(0.5, 1.5)
     } else {
         1.0
     };
+    let range_scale = ((habits.f0_range_semitones / 5.2) * if0_scale.sqrt()).clamp(0.55, 2.2);
     (range_scale, if0_scale)
 }
 
-/// Computes linguistically grounded Xu (2009) & `ToBI` [`PitchTarget`] entries for one clause's
-/// syllables, including zero-mean Fujisaki baseline anchoring, midpoint-anchored declination
-/// (`declination_slope`), stressed accent peak timing (`accent_peak_alignment`), downstep
+/// Computes linguistically grounded Xu (2009), `ToBI`, and discourse-melody [`PitchTarget`] entries
+/// for one clause's syllables, including zero-mean Fujisaki baseline anchoring, midpoint-anchored
+/// declination (`declination_slope`), unified prominence shaping, discourse contours
+/// ([`DiscourseMelody`]), stressed accent peak timing (`accent_peak_alignment`), downstep
 /// terracing (`H* -> !H*`), contrastive `L+H*` `[focus]` rises, post-focus compression (PFC),
 /// and clean pitch resets across `IntermediatePhrase` boundaries.
 #[allow(clippy::too_many_lines)]
@@ -996,7 +1022,14 @@ fn assign_clause_targets(
     let decl_slope = sanitize_f32(habits.declination_slope, 0.4, 1.8, 1.0);
     let peak_align = sanitize_f32(habits.accent_peak_alignment, -1.0, 1.0, 0.0);
     let focus_idx = find_focus_syllable(syllables, clause_kind);
-    let clause_focus_boost = focus_idx.map_or(0.0, |f| syllables[f].focus_boost);
+    let clause_focus_boost = focus_idx.map_or(0.0, |f| {
+        let fb = syllables[f].focus_boost;
+        if syllables[f].discourse_melody == DiscourseMelody::ContrastTarget {
+            fb.max(0.65)
+        } else {
+            fb
+        }
+    });
     let mut accent_index = 0usize;
 
     for (idx, syl) in syllables.iter().enumerate() {
@@ -1045,6 +1078,162 @@ fn assign_clause_targets(
         let (mut slope, mut raw_intercept, mut lambda) =
             spoken_syllable_target(clause_kind, role, range_scale, decl_slope);
 
+        let syl_dur = (syl.end_s - syl.start_s).max(0.0);
+        let if0_st = syl.intrinsic_f0_st * if0_scale;
+        let base_decl = (0.50 - role.progress) * 2.4 * decl_slope;
+
+        // Unified prominence pitch coupling (default `0.75` stays strictly neutral):
+        // lifts high-prominence focal peaks cleanly and guides low-prominence given/function
+        // syllables into deeper, natural unstressed valleys.
+        if range_scale > 1e-4
+            && syl.discourse_melody != DiscourseMelody::Parenthetical
+            && !role.is_post_focus
+            && !role.is_last
+        {
+            let prom_delta = syl.prominence - 0.75;
+            let p_scale = range_scale.clamp(0.80, 1.45);
+            if prom_delta > 0.01 && (is_stressed_accent || is_focus) {
+                raw_intercept += 1.85 * prom_delta * p_scale;
+                slope += 3.5 * prom_delta * p_scale;
+                lambda = (lambda + 4.5 * prom_delta).min(42.0);
+            } else if prom_delta < -0.01 {
+                let valley_gain = if is_stressed_accent { 1.40 } else { 1.10 };
+                raw_intercept += valley_gain * prom_delta * p_scale;
+            }
+        }
+
+        // True linguistic discourse melodies (`DiscourseMelody`): lists, parenthetical asides,
+        // tag questions, warm vocatives, and contrastive discourse pivots.
+        if range_scale > 1e-4 {
+            let melody_scale = range_scale.clamp(0.85, 1.35);
+            let is_melody_start =
+                idx == 0 || syllables[idx - 1].discourse_melody != syl.discourse_melody;
+            let is_melody_end =
+                idx + 1 == count || syllables[idx + 1].discourse_melody != syl.discourse_melody;
+
+            match syl.discourse_melody {
+                DiscourseMelody::Normal => {}
+                DiscourseMelody::ListItem => {
+                    if is_melody_end {
+                        slope = 9.5 * melody_scale;
+                        raw_intercept = (1.8 + 0.6 * syl.stress.clamp(0.0, 1.0)) * melody_scale;
+                        lambda = 28.0;
+                    } else if is_stressed_accent {
+                        slope = 4.5 * melody_scale;
+                        raw_intercept = (1.1 + 0.5 * syl.stress.clamp(0.0, 1.0)) * melody_scale;
+                        lambda = 27.0;
+                    }
+                }
+                DiscourseMelody::ListFinal => {
+                    if is_stressed_accent && role.is_last && syl_dur > 0.06 {
+                        let peak_end = syl.start_s + syl_dur * 0.48;
+                        let peak_st = (2.2 * range_scale - clause_phrase_mean_st
+                            + if0_st
+                            + syl.f0_shift_st)
+                            .clamp(-36.0, 36.0);
+                        let drop_st = ((-2.4 - 0.8 * decl_slope).clamp(-4.0, -2.4) * range_scale
+                            - clause_phrase_mean_st
+                            + if0_st
+                            + syl.f0_shift_st)
+                            .clamp(-36.0, 36.0);
+                        out.push(PitchTarget {
+                            start_s: syl.start_s,
+                            end_s: peak_end,
+                            slope_st_per_s: 7.0 * range_scale,
+                            intercept_st: peak_st,
+                            lambda_hz: 34.0,
+                        });
+                        out.push(PitchTarget {
+                            start_s: peak_end,
+                            end_s: syl.end_s,
+                            slope_st_per_s: -15.0 * range_scale,
+                            intercept_st: drop_st,
+                            lambda_hz: 29.0,
+                        });
+                        continue;
+                    }
+                    if is_stressed_accent {
+                        slope = 6.0 * range_scale;
+                        raw_intercept = (base_decl + 2.4) * range_scale;
+                        lambda = 32.0;
+                    } else if role.is_last || is_melody_end {
+                        let final_drop = (-2.4 - 1.0 * decl_slope).clamp(-4.2, -2.4);
+                        slope = -14.5 * range_scale;
+                        raw_intercept = final_drop * range_scale;
+                        lambda = 28.0;
+                    }
+                }
+                DiscourseMelody::Parenthetical => {
+                    let local_decl = if role.is_single { 0.0 } else { 0.5 * base_decl };
+                    let local_accent = if is_stressed_accent {
+                        0.75 * syl.stress
+                    } else {
+                        -0.65
+                    };
+                    let local_st = (local_decl + local_accent) * range_scale;
+                    slope = (slope * 0.58).clamp(-8.0, 6.0);
+                    raw_intercept = local_st * 0.58 - 1.8;
+                    lambda = lambda.clamp(16.0, 26.0);
+                }
+                DiscourseMelody::TagQuestion => {
+                    if is_melody_end && is_melody_start && syl_dur > 0.06 {
+                        let dip_end = syl.start_s + syl_dur * 0.34;
+                        let dip_st = (-1.4 * melody_scale - clause_phrase_mean_st
+                            + if0_st
+                            + syl.f0_shift_st)
+                            .clamp(-36.0, 36.0);
+                        let rise_st = (5.2 * melody_scale - clause_phrase_mean_st
+                            + if0_st
+                            + syl.f0_shift_st)
+                            .clamp(-36.0, 36.0);
+                        out.push(PitchTarget {
+                            start_s: syl.start_s,
+                            end_s: dip_end,
+                            slope_st_per_s: -6.0 * melody_scale,
+                            intercept_st: dip_st,
+                            lambda_hz: 30.0,
+                        });
+                        out.push(PitchTarget {
+                            start_s: dip_end,
+                            end_s: syl.end_s,
+                            slope_st_per_s: 26.0 * melody_scale,
+                            intercept_st: rise_st,
+                            lambda_hz: 34.0,
+                        });
+                        continue;
+                    }
+                    if is_melody_end {
+                        slope = 26.0 * melody_scale;
+                        raw_intercept = 5.2 * melody_scale;
+                        lambda = 34.0;
+                    } else {
+                        slope = -5.0 * melody_scale;
+                        raw_intercept = -1.5 * melody_scale;
+                        lambda = 28.0;
+                    }
+                }
+                DiscourseMelody::Vocative => {
+                    if is_melody_end && !is_melody_start {
+                        slope = -3.0 * melody_scale;
+                        raw_intercept = 0.55 * melody_scale;
+                        lambda = 20.0;
+                    } else {
+                        slope = slope.max(0.0) + 3.5 * melody_scale;
+                        raw_intercept = raw_intercept.max(0.0)
+                            + 1.5 * (0.65 + 0.35 * syl.stress.clamp(0.0, 1.0)) * melody_scale;
+                        lambda = lambda.clamp(20.0, 28.0);
+                    }
+                }
+                DiscourseMelody::ContrastTarget => {
+                    if is_focus || is_stressed_accent || role.is_single {
+                        slope = (7.5 + 3.0 * syl.focus_boost) * range_scale;
+                        raw_intercept = (base_decl + 2.8 + 0.6 * syl.focus_boost) * range_scale;
+                        lambda = (34.0 + 2.0 * syl.focus_boost).min(38.0);
+                    }
+                }
+            }
+        }
+
         // Zero-mean anchor: cancel the clause's average Fujisaki phrase lift so phrase-onset
         // swells and declination remain expressive without pushing median `F0` above `base_f0_hz`.
         raw_intercept -= clause_phrase_mean_st;
@@ -1053,21 +1242,22 @@ fn assign_clause_targets(
         // the syllable midpoint (`intercept += 0.5 * Δslope * dur`) and scale approach strength
         // `λ` so negative alignment yields early punchy peaks and positive alignment yields late
         // relaxed peaks with invariant mean pitch.
-        let syl_dur = (syl.end_s - syl.start_s).max(0.0);
         if range_scale > 1e-4
             && peak_align.abs() > 1e-4
             && (is_stressed_accent || is_focus)
             && !role.is_post_focus
             && !role.is_last
             && !role.is_single
+            && !matches!(
+                syl.discourse_melody,
+                DiscourseMelody::Parenthetical | DiscourseMelody::TagQuestion
+            )
         {
             let delta_slope = peak_align * 14.0 * range_scale;
             slope += delta_slope;
             raw_intercept += 0.5 * delta_slope * syl_dur;
             lambda = (lambda * (1.0 - 0.22 * peak_align)).clamp(12.0, 48.0);
         }
-
-        let if0_st = syl.intrinsic_f0_st * if0_scale;
 
         // Narrow contrastive `[focus]` (`L+H*` steep rise + strong prominence).
         let contrastive_active = syl.focus_boost > 0.05 && (is_focus || syl.stress >= 0.55);
@@ -1077,8 +1267,13 @@ fn assign_clause_targets(
             && syl_dur > 0.06
         {
             let peak_end = syl.start_s + syl_dur * 0.58;
+            let focus_lift = if syl.discourse_melody == DiscourseMelody::ContrastTarget {
+                0.8 * syl.focus_boost * range_scale
+            } else {
+                2.8 * syl.focus_boost * range_scale
+            };
             let peak_intercept = (raw_intercept.max(-clause_phrase_mean_st)
-                + 2.8 * syl.focus_boost * range_scale
+                + focus_lift
                 + if0_st
                 + syl.f0_shift_st)
                 .clamp(-36.0, 36.0);
@@ -1099,7 +1294,7 @@ fn assign_clause_targets(
             });
             continue;
         }
-        if contrastive_active {
+        if contrastive_active && syl.discourse_melody != DiscourseMelody::ContrastTarget {
             slope += 12.0 * syl.focus_boost * range_scale;
             raw_intercept += 2.8 * syl.focus_boost * range_scale;
             lambda = lambda.max(36.0);
@@ -1120,6 +1315,18 @@ fn find_focus_syllable(syllables: &[SyllableSpan], clause_kind: ClauseKind) -> O
         .iter()
         .enumerate()
         .filter(|(_, s)| s.focus_boost > 0.05)
+        .max_by(|(ia, a), (ib, b)| {
+            a.stress
+                .total_cmp(&b.stress)
+                .then_with(|| ia.cmp(ib))
+        })
+    {
+        return Some(idx);
+    }
+    if let Some((idx, _)) = syllables
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.discourse_melody == DiscourseMelody::ContrastTarget)
         .max_by(|(ia, a), (ib, b)| {
             a.stress
                 .total_cmp(&b.stress)
@@ -1193,7 +1400,14 @@ fn push_clause_phrase_command(
         ClauseKind::IntermediatePhrase => (0.19_f32, 1.9_f32),
         ClauseKind::YesNoQuestion => (0.18_f32, 1.8_f32),
     };
-    let desired_peak = (f0_range * range_frac * dyn_mod).clamp(0.4, cap_st);
+    let is_parenthetical_clause = syllables
+        .iter()
+        .all(|s| s.discourse_melody == DiscourseMelody::Parenthetical);
+    let desired_peak = if is_parenthetical_clause {
+        (f0_range * range_frac * dyn_mod * 0.35).clamp(0.15, 0.85)
+    } else {
+        (f0_range * range_frac * dyn_mod).clamp(0.4, cap_st)
+    };
     let onset_s = syllables[0].start_s;
     let peak_t = onset_s + 1.0 / DEFAULT_FUJISAKI_ALPHA_HZ;
     let existing_at_peak: f32 = phrase_commands.iter().map(|c| c.eval_st(peak_t)).sum();
@@ -1325,7 +1539,7 @@ pub fn build_qta_targets_from_scheduled(
         phrase_commands,
     );
     if f0_range_active && !has_singing {
-        let limit_st = f64::from((0.72 * habits.f0_range_semitones).clamp(4.5, 9.5));
+        let limit_st = f64::from((0.95 * habits.f0_range_semitones).clamp(5.8, 10.5));
         let center_st = if spoken_syl_count > 0 {
             f0_shift_sum / (spoken_syl_count as f64)
         } else {
@@ -1994,24 +2208,24 @@ mod tests {
                 rel_err * 100.0
             );
             assert!(
-                (4.0..=12.5).contains(&decl_span_st),
-                "profile `{}` declarative p95-p05 span must stay in 4.0..=12.5 st, got {decl_span_st:.2} st",
+                (5.5..=13.0).contains(&decl_span_st),
+                "profile `{}` declarative p95-p05 span must stay in 5.5..=13.0 st, got {decl_span_st:.2} st",
                 profile.name
             );
 
             let excl_f0 = sample_voiced_f0s(excl_text, habits);
             let excl_span_st = 12.0 * (percentile(&excl_f0, 0.95) / percentile(&excl_f0, 0.05)).log2();
             assert!(
-                (5.0..=15.0).contains(&excl_span_st),
-                "profile `{}` exclamation p95-p05 span must stay in 5.0..=15.0 st, got {excl_span_st:.2} st",
+                (6.0..=15.0).contains(&excl_span_st),
+                "profile `{}` exclamation p95-p05 span must stay in 6.0..=15.0 st, got {excl_span_st:.2} st",
                 profile.name
             );
 
             let ques_f0 = sample_voiced_f0s(ques_text, habits);
             let ques_span_st = 12.0 * (percentile(&ques_f0, 0.95) / percentile(&ques_f0, 0.05)).log2();
             assert!(
-                (5.0..=15.0).contains(&ques_span_st),
-                "profile `{}` question p95-p05 span must stay in 5.0..=15.0 st, got {ques_span_st:.2} st",
+                (6.0..=15.0).contains(&ques_span_st),
+                "profile `{}` question p95-p05 span must stay in 6.0..=15.0 st, got {ques_span_st:.2} st",
                 profile.name
             );
         }
@@ -2119,5 +2333,183 @@ mod tests {
         let (vr, ar) = bounded.derivative_at(b_mid + eps);
         assert!((vr - vl - al * (2.0 * eps)).abs() < 1e-3);
         assert!((ar - al).abs() < 1.5);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn discourse_melodies_shape_parentheticals_lists_contrast_and_tag_questions() {
+        use crate::prosody::EventDirectorMod;
+
+        let habits = SpeakerProfile::neutral_male().habits;
+        let push_syl = |events: &mut Vec<PhonemeEvent>,
+                        vowel: Phoneme,
+                        stress: f32,
+                        melody: DiscourseMelody,
+                        prominence: f32| {
+            let mut dir = EventDirectorMod::neutral();
+            dir.discourse_melody = melody;
+            dir.prominence = prominence;
+            events.push(PhonemeEvent::with_duration(Phoneme::M, 0.30, 0.05).with_director(dir));
+            events.push(PhonemeEvent::with_duration(vowel, stress, 0.14).with_director(dir));
+            events.push(PhonemeEvent::with_duration(Phoneme::N, 0.30, 0.05).with_director(dir));
+        };
+
+        // (a) Parenthetical drops median F0 cleanly below surrounding main-clause words.
+        let mut paren_events = Vec::new();
+        push_syl(&mut paren_events, Phoneme::Ah, 0.85, DiscourseMelody::Normal, 0.85);
+        push_syl(&mut paren_events, Phoneme::Eh, 0.85, DiscourseMelody::Normal, 0.85);
+        paren_events.push(
+            PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.14)
+                .with_clause_kind(ClauseKind::Continuation),
+        );
+        push_syl(&mut paren_events, Phoneme::Ah, 0.85, DiscourseMelody::Parenthetical, 0.40);
+        push_syl(&mut paren_events, Phoneme::Eh, 0.75, DiscourseMelody::Parenthetical, 0.40);
+        paren_events.push(
+            PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.14)
+                .with_clause_kind(ClauseKind::Continuation),
+        );
+        push_syl(&mut paren_events, Phoneme::Ah, 0.85, DiscourseMelody::Normal, 0.85);
+        push_syl(&mut paren_events, Phoneme::Eh, 0.85, DiscourseMelody::Normal, 0.85);
+        paren_events.push(
+            PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.16)
+                .with_clause_kind(ClauseKind::Statement),
+        );
+        let paren_utt = Utterance {
+            events: paren_events,
+            is_question: false,
+        };
+        let paren_sched = schedule_utterance(&paren_utt, &habits);
+        let paren_qta = build_qta_targets_from_scheduled(&paren_sched, &habits);
+        let paren_vowels: Vec<&ScheduledPhoneme> = paren_sched
+            .iter()
+            .filter(|s| s.phoneme.is_vowel())
+            .collect();
+        let mid_f0 = |seg: &ScheduledPhoneme| {
+            paren_qta.f0_hz_at(f32::midpoint(seg.start_s, seg.end_s), habits.base_f0_hz)
+        };
+        let main_before_f0 = f32::midpoint(mid_f0(paren_vowels[0]), mid_f0(paren_vowels[1]));
+        let aside_f0 = f32::midpoint(mid_f0(paren_vowels[2]), mid_f0(paren_vowels[3]));
+        let main_after_onset_f0 = mid_f0(paren_vowels[4]);
+        let drop_before_st = 12.0 * (aside_f0 / main_before_f0).log2();
+        let drop_after_st = 12.0 * (aside_f0 / main_after_onset_f0).log2();
+        assert!(
+            drop_before_st < -1.5 && drop_after_st < -1.5,
+            "parenthetical must drop below surrounding main clauses: before={main_before_f0:.1} Hz, aside={aside_f0:.1} Hz ({drop_before_st:+.2} st), after={main_after_onset_f0:.1} Hz ({drop_after_st:+.2} st)"
+        );
+
+        // (b) ListItem rises cleanly above preceding baseline with H- continuation step.
+        let mut list_events = Vec::new();
+        push_syl(&mut list_events, Phoneme::Ah, 0.85, DiscourseMelody::Normal, 0.75);
+        push_syl(&mut list_events, Phoneme::Eh, 0.85, DiscourseMelody::ListItem, 0.90);
+        list_events.push(
+            PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.14)
+                .with_clause_kind(ClauseKind::Continuation),
+        );
+        push_syl(&mut list_events, Phoneme::Ah, 0.85, DiscourseMelody::ListItem, 0.90);
+        list_events.push(
+            PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.14)
+                .with_clause_kind(ClauseKind::Continuation),
+        );
+        push_syl(&mut list_events, Phoneme::Ah, 0.85, DiscourseMelody::ListFinal, 1.05);
+        push_syl(&mut list_events, Phoneme::Eh, 0.30, DiscourseMelody::ListFinal, 0.75);
+        list_events.push(
+            PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.16)
+                .with_clause_kind(ClauseKind::Statement),
+        );
+        let list_utt = Utterance {
+            events: list_events,
+            is_question: false,
+        };
+        let list_sched = schedule_utterance(&list_utt, &habits);
+        let list_qta = build_qta_targets_from_scheduled(&list_sched, &habits);
+        let list_vowels: Vec<&ScheduledPhoneme> = list_sched
+            .iter()
+            .filter(|s| s.phoneme.is_vowel())
+            .collect();
+        let list_item_tail_st = list_qta.semitones_at(list_vowels[2].end_s - 0.01);
+        let list_final_peak_st = list_qta.semitones_at(list_vowels[3].end_s - 0.01);
+        let list_final_drop_st = list_qta.semitones_at(list_vowels[4].end_s - 0.01);
+        assert!(
+            list_item_tail_st > 1.2,
+            "ListItem must rise crisply above baseline: got {list_item_tail_st:+.2} st"
+        );
+        assert!(
+            list_final_peak_st > 1.0 && list_final_drop_st < -1.5,
+            "ListFinal must deliver nuclear peak then declarative drop: peak={list_final_peak_st:+.2} st, drop={list_final_drop_st:+.2} st"
+        );
+
+        // (c) ContrastTarget peaks above neutral content words and compresses post-focal tail.
+        let build_contrast_case = |melody: DiscourseMelody, prom: f32| {
+            let mut evs = Vec::new();
+            push_syl(&mut evs, Phoneme::Ah, 0.85, DiscourseMelody::Normal, 0.75);
+            push_syl(&mut evs, Phoneme::Eh, 0.85, melody, prom);
+            push_syl(&mut evs, Phoneme::Ah, 0.85, DiscourseMelody::Normal, 0.75);
+            push_syl(&mut evs, Phoneme::Eh, 0.85, DiscourseMelody::Normal, 0.75);
+            evs.push(
+                PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.16)
+                    .with_clause_kind(ClauseKind::Statement),
+            );
+            let utt = Utterance {
+                events: evs,
+                is_question: false,
+            };
+            let sched = schedule_utterance(&utt, &habits);
+            let qta = build_qta_targets_from_scheduled(&sched, &habits);
+            let vowels: Vec<ScheduledPhoneme> = sched
+                .into_iter()
+                .filter(|s| s.phoneme.is_vowel())
+                .collect();
+            (qta, vowels)
+        };
+        let (neut_qta, neut_v) = build_contrast_case(DiscourseMelody::Normal, 0.75);
+        let (cont_qta, cont_v) = build_contrast_case(DiscourseMelody::ContrastTarget, 1.20);
+        let neut_target_st = neut_qta.semitones_at(neut_v[1].end_s - 0.01);
+        let cont_target_st = cont_qta.semitones_at(cont_v[1].end_s - 0.01);
+        let neut_post_st = neut_qta.semitones_at(f32::midpoint(neut_v[2].start_s, neut_v[2].end_s));
+        let cont_post_st = cont_qta.semitones_at(f32::midpoint(cont_v[2].start_s, cont_v[2].end_s));
+        assert!(
+            cont_target_st > neut_target_st + 1.0,
+            "ContrastTarget must peak clearly above neutral word: contrast={cont_target_st:+.2} st, neutral={neut_target_st:+.2} st"
+        );
+        assert!(
+            cont_post_st < neut_post_st - 1.2,
+            "ContrastTarget must trigger post-focal compression: contrast_post={cont_post_st:+.2} st, neutral_post={neut_post_st:+.2} st"
+        );
+
+        // (d) TagQuestion dips briefly then rises strongly at sentence end.
+        let mut tag_events = Vec::new();
+        push_syl(&mut tag_events, Phoneme::Ah, 0.85, DiscourseMelody::Vocative, 0.90);
+        push_syl(&mut tag_events, Phoneme::Eh, 0.40, DiscourseMelody::Vocative, 0.80);
+        tag_events.push(
+            PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.14)
+                .with_clause_kind(ClauseKind::Continuation),
+        );
+        push_syl(&mut tag_events, Phoneme::Ah, 0.85, DiscourseMelody::TagQuestion, 1.00);
+        tag_events.push(
+            PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.16)
+                .with_clause_kind(ClauseKind::YesNoQuestion),
+        );
+        let tag_utt = Utterance {
+            events: tag_events,
+            is_question: true,
+        };
+        let tag_sched = schedule_utterance(&tag_utt, &habits);
+        let tag_qta = build_qta_targets_from_scheduled(&tag_sched, &habits);
+        let tag_vowels: Vec<&ScheduledPhoneme> = tag_sched
+            .iter()
+            .filter(|s| s.phoneme.is_vowel())
+            .collect();
+        let voc_onset_st = tag_qta.semitones_at(tag_vowels[0].end_s - 0.01);
+        let voc_settle_st = tag_qta.semitones_at(tag_vowels[1].end_s - 0.01);
+        let tag_pre_st = tag_qta.semitones_at(tag_vowels[2].start_s + 0.02);
+        let tag_end_st = tag_qta.semitones_at(tag_vowels[2].end_s - 0.01);
+        assert!(
+            voc_onset_st > 1.0 && voc_settle_st > -1.0,
+            "Vocative must open warmly and settle smoothly: onset={voc_onset_st:+.2} st, settle={voc_settle_st:+.2} st"
+        );
+        assert!(
+            tag_end_st > 2.8 && tag_end_st > tag_pre_st + 2.5,
+            "TagQuestion must dip then rise brightly at sentence end: pre={tag_pre_st:+.2} st, end={tag_end_st:+.2} st"
+        );
     }
 }

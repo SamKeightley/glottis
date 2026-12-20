@@ -2,7 +2,9 @@
 //! close-mic/far-field acoustics, and time-stamped keyframe interpolation tracks.
 
 use crate::profile::SpeakerProfile;
-use crate::prosody::{EventDirectorMod, NEUTRAL_MIC_DISTANCE_M, ScheduledPhoneme};
+use crate::prosody::{
+    DiphthongKind, DiscourseMelody, EventDirectorMod, NEUTRAL_MIC_DISTANCE_M, ScheduledPhoneme,
+};
 
 /// Canonical expressive acting presets mapped to physical vocal-tract and glottal motor parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -206,6 +208,10 @@ impl DirectorState {
         out.sing_f0_hz = self.sing_f0_hz;
         out.register_tension = self.register_tension;
         out.nasality = self.nasality;
+        out.diphthong = DiphthongKind::None;
+        out.discourse_melody = DiscourseMelody::Normal;
+        out.prominence = 0.75;
+        out.is_syllabic = false;
         out
     }
 
