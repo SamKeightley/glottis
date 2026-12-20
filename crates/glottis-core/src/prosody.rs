@@ -2379,7 +2379,8 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             }
 
             // Standard released 3-phase plosive (before vowels, approximants, or phrase boundary).
-            let coda_boundary_scale = match upcoming_coda_phrase_break(&utterance.events, idx) {
+            let stop_coda_break = upcoming_coda_phrase_break(&utterance.events, idx);
+            let coda_boundary_scale = match stop_coda_break {
                 PhraseBreakKind::Terminal => 1.20,
                 PhraseBreakKind::Continuation => 1.14,
                 PhraseBreakKind::Intermediate => 1.08,
@@ -2397,18 +2398,30 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                 / local_rate;
             let burst_dur = if is_medial_unstressed { 0.008 } else { 0.011 } / local_rate;
             // Real English VOT allophony: standard 42 ms aspiration in stressed onsets,
-            // unaspirated (12 ms) after `/s/`, and brisk (18 ms) before unstressed medial vowels.
-            let aspiration_dur = if voiceless {
+            // unaspirated (12 ms) after `/s/`, brisk (18 ms) before unstressed medial vowels,
+            // and gentle +15% trailing air release on clause-final voiceless stops ("speak.").
+            let final_stop_air_mult = if voiceless
+                && !preceded_by_s
+                && !is_medial_unstressed
+                && matches!(
+                    stop_coda_break,
+                    PhraseBreakKind::Terminal | PhraseBreakKind::Continuation
+                ) {
+                1.15
+            } else {
+                1.0
+            };
+            let aspiration_dur = (if voiceless {
                 if preceded_by_s {
                     0.012
                 } else if is_medial_unstressed {
                     0.018
                 } else {
-                    0.042
+                    0.042 * final_stop_air_mult
                 }
             } else {
                 0.008
-            } / local_rate;
+            }) / local_rate;
 
             for (phase, dur) in [
                 (ArticulationPhase::Closure, closure_dur),
@@ -2486,10 +2499,11 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
 
         // Klatt (1976), Wightman (1992), and Campbell (1992) elastic English rhythm scaling:
         // polysyllabic shortening, metrical foot compression, Campbell elastic tempo modulation,
-        // true pre-fortis clipping (0.74× vs 1.16×), consonant-cluster compression, and
-        // rime-specific pre-boundary lengthening (minimal onset vs. strong nucleus + coda).
+        // unhurried stressed-nucleus & list-item dwell, true pre-fortis clipping (0.74× vs 1.16×),
+        // consonant-cluster compression, and rime-specific pre-boundary lengthening (minimal onset
+        // vs. strong nucleus + coda + trailing voiceless fricative air).
         let dur = if ev.phoneme == Phoneme::Breath {
-            let breath_dur_scale = 0.25 + 1.20 * breath_level;
+            let breath_dur_scale = 0.72 + 0.80 * breath_level;
             (base * breath_dur_scale) / local_rate
         } else if ev.phoneme == Phoneme::Silence {
             let pause_scale = if matches!(
@@ -2508,6 +2522,69 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                 0.66 + 0.56 * stress
             } else {
                 0.84 + 0.28 * stress
+            };
+            let prom = if ev.director.prominence.is_finite() {
+                ev.director.prominence.clamp(0.0, 1.5)
+            } else {
+                0.75
+            };
+            let is_stressed_vowel_event = |p: PhonemeEvent| {
+                p.director.vocal_kind == VocalEventKind::Speech
+                    && p.phoneme.is_vowel()
+                    && !p.director.is_function_word
+                    && (p.stress.clamp(0.0, 1.0) >= 0.70 || p.director.prominence >= 0.95)
+            };
+            let post_vocalic_sonorant = ev.duration_s.is_none()
+                && matches!(
+                    ev.phoneme,
+                    Phoneme::L | Phoneme::R | Phoneme::M | Phoneme::N | Phoneme::Ng
+                )
+                && !ev.director.word_initial
+                && !ev.director.is_function_word
+                && allophone != Allophone::Syllabic
+                && (prev_ev.is_some_and(is_stressed_vowel_event)
+                    || (idx >= 2
+                        && prev_ev.is_some_and(|p| {
+                            !p.director.word_initial
+                                && matches!(p.phoneme, Phoneme::L | Phoneme::R)
+                        })
+                        && is_stressed_vowel_event(utterance.events[idx - 2])));
+            // Unhurried human stressed-vs-unstressed contrast: +12..+22% dwell on primary-stressed
+            // and prominent content vowels/diphthongs and +13..+18% resonant sustain on
+            // post-vocalic sonorants, keeping unstressed function syllables compact and nimble.
+            let stressed_dwell_scale = if ev.duration_s.is_none() && !ev.director.is_function_word {
+                if ev.phoneme.is_vowel() && (effective_stress >= 0.70 || prom >= 0.95) {
+                    let stress_w = ((effective_stress - 0.70) / 0.30).clamp(0.0, 1.0);
+                    let prom_w = ((prom - 0.85) / 0.45).clamp(0.0, 1.0);
+                    let focus_w = ev.director.focus_boost.clamp(0.0, 1.0);
+                    let dwell_drive = stress_w.max(prom_w).max(focus_w);
+                    1.12 + 0.10 * dwell_drive
+                } else if post_vocalic_sonorant {
+                    let prom_w = ((prom - 0.85) / 0.45).clamp(0.0, 1.0);
+                    1.13 + 0.05 * prom_w
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
+            };
+            // Dramatic vocal weight (+12..+18%) on spoken list items and list-final anchors.
+            let list_dwell_scale = if ev.duration_s.is_none()
+                && !ev.director.is_function_word
+                && matches!(
+                    ev.director.discourse_melody,
+                    DiscourseMelody::ListItem | DiscourseMelody::ListFinal
+                ) {
+                let is_final_item = ev.director.discourse_melody == DiscourseMelody::ListFinal;
+                if ev.phoneme.is_vowel() && effective_stress >= 0.55 {
+                    if is_final_item { 1.18 } else { 1.14 }
+                } else if post_vocalic_sonorant {
+                    if is_final_item { 1.15 } else { 1.12 }
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
             };
             let diphthong_scale = if is_native_diphthong {
                 if effective_stress >= 0.45 {
@@ -2575,7 +2652,8 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             };
             // Wightman et al. (1992) / Klatt (1976) rime-specific pre-boundary lengthening:
             // minimal slowing on onset consonants (`1.03–1.07×`), strong lengthening on the
-            // phrase-final vowel nucleus (`+36%..+48%`) and post-vocalic coda (`+26%..+36%`).
+            // phrase-final vowel nucleus (`+36%..+48%`) and post-vocalic coda (`+26%..+36%`),
+            // plus +15% natural trailing air on clause-final voiceless fricatives (`/f, θ, s, ʃ/`).
             let final_scale = if ev.phoneme.is_vowel() {
                 match upcoming_vowel_phrase_break(&utterance.events, idx) {
                     PhraseBreakKind::Terminal => {
@@ -2590,7 +2668,8 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                     PhraseBreakKind::None => 1.0,
                 }
             } else {
-                match upcoming_coda_phrase_break(&utterance.events, idx) {
+                let coda_break = upcoming_coda_phrase_break(&utterance.events, idx);
+                let base_coda_final = match coda_break {
                     PhraseBreakKind::Terminal => 1.36,
                     PhraseBreakKind::Continuation => 1.26,
                     PhraseBreakKind::Intermediate => 1.12,
@@ -2602,11 +2681,24 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                             PhraseBreakKind::None => 1.0,
                         }
                     }
-                }
+                };
+                let fric_air_tail = if ev.duration_s.is_none()
+                    && matches!(ev.phoneme, Phoneme::F | Phoneme::Th | Phoneme::S | Phoneme::Sh)
+                    && matches!(
+                        coda_break,
+                        PhraseBreakKind::Terminal | PhraseBreakKind::Continuation
+                    ) {
+                    1.15
+                } else {
+                    1.0
+                };
+                base_coda_final * fric_air_tail
             };
 
             let unscaled = base
                 * stress_scale
+                * stressed_dwell_scale
+                * list_dwell_scale
                 * diphthong_scale
                 * allophone_dur_scale
                 * coda_scale
@@ -4205,5 +4297,76 @@ mod tests {
             "parenthetical aside should drop -14..-22%, got {paren_scale:.3}"
         );
         assert!(focus_scale > paren_scale + 0.35 && focus_scale > func_scale + 0.35);
+    }
+
+    #[test]
+    fn unhurried_stressed_list_dwell_and_clause_final_fricative_air_lengthen_cleanly() {
+        let habits = SpeakerProfile::neutral_male().habits;
+
+        // 1. ListItem and ListFinal stressed vowels receive +14% and +18% dramatic dwell over Normal.
+        let measure_vowel = |melody: DiscourseMelody| -> f32 {
+            let mut dir = EventDirectorMod::neutral();
+            dir.discourse_melody = melody;
+            let utt = Utterance {
+                events: vec![
+                    PhonemeEvent::new(Phoneme::W, 0.25).with_director(dir),
+                    PhonemeEvent::new(Phoneme::Aw, 0.85).with_director(dir),
+                    PhonemeEvent::new(Phoneme::R, 0.25).with_director(dir),
+                    PhonemeEvent::new(Phoneme::M, 0.25).with_director(dir),
+                    PhonemeEvent::new(Phoneme::Ah, 0.85),
+                ],
+                is_question: false,
+            };
+            let sched = schedule_utterance(&utt, &habits);
+            let aw = sched.iter().find(|s| s.phoneme == Phoneme::Aw).expect("Aw");
+            aw.end_s - aw.start_s
+        };
+        let dur_norm = measure_vowel(DiscourseMelody::Normal);
+        let dur_item = measure_vowel(DiscourseMelody::ListItem);
+        let dur_final = measure_vowel(DiscourseMelody::ListFinal);
+        assert!(
+            ((dur_item / dur_norm) - 1.14).abs() < 0.02,
+            "ListItem dwell should add ~+14%: item={dur_item:.4}, norm={dur_norm:.4}"
+        );
+        assert!(
+            ((dur_final / dur_norm) - 1.18).abs() < 0.02,
+            "ListFinal dwell should add ~+18%: final={dur_final:.4}, norm={dur_norm:.4}"
+        );
+
+        // 2. Clause-final voiceless fricative `/θ/` ("breath.") keeps +15% trailing air duration
+        //    on top of terminal coda lengthening (`1.36 * 1.15 ≈ 1.564×` vs medial).
+        let make_fric_phrase = |terminal: bool| {
+            let mut evs = vec![
+                PhonemeEvent::new(Phoneme::R, 0.25),
+                PhonemeEvent::new(Phoneme::Eh, 0.85),
+                PhonemeEvent::new(Phoneme::Th, 0.25),
+            ];
+            if terminal {
+                evs.push(
+                    PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.28)
+                        .with_clause_kind(ClauseKind::Statement),
+                );
+            }
+            evs.push(PhonemeEvent::new(Phoneme::Ah, 0.85));
+            evs.push(PhonemeEvent::new(Phoneme::M, 0.25));
+            evs.push(PhonemeEvent::new(Phoneme::Oo, 0.85));
+            Utterance {
+                events: evs,
+                is_question: false,
+            }
+        };
+        let th_med = schedule_utterance(&make_fric_phrase(false), &habits)
+            .into_iter()
+            .find(|s| s.phoneme == Phoneme::Th)
+            .expect("medial Th");
+        let th_term = schedule_utterance(&make_fric_phrase(true), &habits)
+            .into_iter()
+            .find(|s| s.phoneme == Phoneme::Th)
+            .expect("terminal Th");
+        let th_ratio = (th_term.end_s - th_term.start_s) / (th_med.end_s - th_med.start_s);
+        assert!(
+            th_ratio > 1.50,
+            "clause-final /th/ must include +15% trailing air (> 1.50x medial), got {th_ratio:.3}x"
+        );
     }
 }

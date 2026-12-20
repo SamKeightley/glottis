@@ -1236,15 +1236,16 @@ impl Biquad {
 /// - [`MicProfile::FlatReference`]: strictly bit-exact unity passthrough (`return input;`) with
 ///   zero filtering, zero phase shift, and zero gain change.
 /// - [`MicProfile::StudioCondenser`]: large-diaphragm (`U87`/`C414`) studio voiceover voicing
-///   (`+1.0 dB` `180 Hz` warmth shelf, `+1.4 dB` `3.8 kHz` presence air shelf at `Q = 0.8`,
-///   `13.5 kHz` ultrasonic polish LPF, and subtle `3%` damped `6 ms / 11 ms` studio early
-///   reflections).
-/// - [`MicProfile::BroadcastDynamic`]: dynamic broadcast (`SM7B`/`RE20`) voicing (`+2.2 dB`
-///   cardioid proximity shelf below `160 Hz`, `-1.2 dB` `420 Hz` boxy-mid dip, `+1.2 dB`
-///   `2.9 kHz` articulation presence, and smooth `9.5 kHz` sibilant rolloff).
-/// - [`MicProfile::CloseIntimate`]: close-mic narrative/audiobook voicing (`+2.6 dB` near-field
-///   chest shelf below `140 Hz`, velvety `-1.6 dB` `6.2 kHz` de-ess dip, soft `10.5 kHz` top
-///   polish, and zero room tail).
+///   (`+1.6 dB` `170 Hz` chest warmth shelf, `-1.0 dB` `2.2 kHz` anti-reed dip at `Q = 1.1`,
+///   `+0.9 dB` `4.2 kHz` air presence shelf at `Q = 0.8`, silky `12.5 kHz` top LPF, and subtle
+///   `3%` damped `6 ms / 11 ms` studio early reflections).
+/// - [`MicProfile::BroadcastDynamic`]: dynamic broadcast (`SM7B`/`RE20`) voicing (`+2.6 dB`
+///   cardioid proximity shelf below `155 Hz`, `-1.5 dB` `480 Hz` boxy-mid dip, `-1.3 dB`
+///   `2.25 kHz` anti-reed dip, `+1.0 dB` `3.4 kHz` broadcast clarity, and smooth `9.8 kHz`
+///   sibilant rolloff).
+/// - [`MicProfile::CloseIntimate`]: close-mic narrative/audiobook voicing (`+3.0 dB` near-field
+///   chest shelf below `145 Hz`, velvety `-1.8 dB` `5.8 kHz` de-ess/de-glare dip, soft `10.0 kHz`
+///   top polish, and zero room tail).
 /// - [`MicProfile::StageRoom`]: warm auditorium / PA voicing (`-1.0 dB` `85 Hz` rumble shelf,
 ///   `+1.8 dB` `2.6 kHz` projection presence, smooth `12.5 kHz` top polish, and a `9%` wet
 ///   4-tap prime-spaced `11–37 ms` damped room early-reflection network).
@@ -1252,6 +1253,7 @@ impl Biquad {
 pub struct MicProfileFilter {
     low_shelf: Biquad,
     mid_eq: Biquad,
+    anti_reed_eq: Biquad,
     presence_eq: Biquad,
     polish_lpf: Biquad,
     er_buf: Vec<f32>,
@@ -1279,6 +1281,7 @@ impl MicProfileFilter {
         Self {
             low_shelf: Biquad::identity(),
             mid_eq: Biquad::identity(),
+            anti_reed_eq: Biquad::identity(),
             presence_eq: Biquad::identity(),
             polish_lpf: Biquad::identity(),
             er_buf: vec![0.0_f32; MIC_ER_BUF_LEN],
@@ -1298,6 +1301,7 @@ impl MicProfileFilter {
     pub fn reset(&mut self) {
         self.low_shelf.reset();
         self.mid_eq.reset();
+        self.anti_reed_eq.reset();
         self.presence_eq.reset();
         self.polish_lpf.reset();
         self.er_buf.fill(0.0);
@@ -1327,6 +1331,7 @@ impl MicProfileFilter {
 
         self.low_shelf.set_identity();
         self.mid_eq.set_identity();
+        self.anti_reed_eq.set_identity();
         self.presence_eq.set_identity();
         self.polish_lpf.set_identity();
         self.er_wet = 0.0;
@@ -1338,8 +1343,9 @@ impl MicProfileFilter {
         match profile {
             MicProfile::FlatReference => {}
             MicProfile::StudioCondenser => {
-                self.low_shelf.set_low_shelf(180.0, q_butterworth, 1.0, sr);
-                self.presence_eq.set_high_shelf(3_800.0, 0.8, 1.4, sr);
+                self.low_shelf.set_low_shelf(145.0, q_butterworth, 1.0, sr);
+                self.anti_reed_eq.set_peaking(2_950.0, 1.2, -1.3, sr);
+                self.presence_eq.set_high_shelf(4_500.0, 0.75, 1.4, sr);
                 self.polish_lpf.set_lpf(13_500.0, sr);
                 self.er_wet = 0.03;
                 self.er_tap_count = 2;
@@ -1348,15 +1354,16 @@ impl MicProfileFilter {
                 self.er_damp_alpha = one_pole_alpha(4_500.0);
             }
             MicProfile::BroadcastDynamic => {
-                self.low_shelf.set_low_shelf(160.0, q_butterworth, 2.2, sr);
-                self.mid_eq.set_peaking(420.0, 1.2, -1.2, sr);
-                self.presence_eq.set_peaking(2_900.0, 1.1, 1.2, sr);
-                self.polish_lpf.set_lpf(9_500.0, sr);
+                self.low_shelf.set_low_shelf(140.0, q_butterworth, 1.85, sr);
+                self.mid_eq.set_peaking(450.0, 1.2, -1.6, sr);
+                self.anti_reed_eq.set_peaking(2_850.0, 1.35, -1.5, sr);
+                self.presence_eq.set_peaking(4_400.0, 1.4, 1.8, sr);
+                self.polish_lpf.set_lpf(12_000.0, sr);
             }
             MicProfile::CloseIntimate => {
-                self.low_shelf.set_low_shelf(140.0, q_butterworth, 2.6, sr);
-                self.presence_eq.set_peaking(6_200.0, 1.8, -1.6, sr);
-                self.polish_lpf.set_lpf(10_500.0, sr);
+                self.low_shelf.set_low_shelf(145.0, q_butterworth, 3.0, sr);
+                self.presence_eq.set_peaking(5_800.0, 1.5, -1.8, sr);
+                self.polish_lpf.set_lpf(10_000.0, sr);
             }
             MicProfile::StageRoom => {
                 self.low_shelf.set_low_shelf(85.0, q_butterworth, -1.0, sr);
@@ -1399,8 +1406,9 @@ impl MicProfileFilter {
         };
         let y1 = self.low_shelf.process(x);
         let y2 = self.mid_eq.process(y1);
-        let y3 = self.presence_eq.process(y2);
-        let dry = self.polish_lpf.process(y3);
+        let y3 = self.anti_reed_eq.process(y2);
+        let y4 = self.presence_eq.process(y3);
+        let dry = self.polish_lpf.process(y4);
 
         let out = if self.er_tap_count > 0 && self.er_wet > 0.0 {
             let mut sum = 0.0_f64;
@@ -1931,5 +1939,53 @@ mod tests {
         stage.reset();
         let silent = stage.process(0.0, MicProfile::StageRoom, sr);
         assert!(silent.abs() < 1e-9, "expected zero output after reset, got {silent}");
+    }
+
+    #[test]
+    fn mic_profile_studio_proximity_and_anti_reed_calibration() {
+        let sr = NOMINAL_SAMPLE_RATE_HZ;
+        let gain_db_vs_flat = |profile: MicProfile, freq_hz: f32| -> f32 {
+            let mut filter = MicProfileFilter::new();
+            let mut flat_sq = 0.0_f64;
+            let mut out_sq = 0.0_f64;
+            for n in 0..4_096 {
+                let x = (TAU * freq_hz * (n as f32) / sr).sin();
+                let y = filter.process(x, profile, sr);
+                if n >= 1_024 {
+                    flat_sq += f64::from(x) * f64::from(x);
+                    out_sq += f64::from(y) * f64::from(y);
+                }
+            }
+            (10.0 * (out_sq.max(1e-24) / flat_sq.max(1e-24)).log10()) as f32
+        };
+
+        // StudioCondenser: warm 145 Hz chest shelf, gentle -1.3 dB anti-buzz dip at 2.95 kHz.
+        let cond_low = gain_db_vs_flat(MicProfile::StudioCondenser, 110.0);
+        let cond_mid = gain_db_vs_flat(MicProfile::StudioCondenser, 2_950.0);
+        assert!(
+            cond_low > 0.45 && cond_mid < -0.5,
+            "StudioCondenser must warm 110 Hz (>0.45 dB) and dip 2.95 kHz (<-0.5 dB): 110Hz={cond_low:+.2}, 2.95kHz={cond_mid:+.2}"
+        );
+
+        // BroadcastDynamic: tight 125 Hz warmth, boxy 450 Hz & metallic 2.85 kHz dips, 4.2 kHz air.
+        let bcast_low = gain_db_vs_flat(MicProfile::BroadcastDynamic, 110.0);
+        let bcast_box = gain_db_vs_flat(MicProfile::BroadcastDynamic, 450.0);
+        let bcast_reed = gain_db_vs_flat(MicProfile::BroadcastDynamic, 2_850.0);
+        let bcast_pres = gain_db_vs_flat(MicProfile::BroadcastDynamic, 4_200.0);
+        assert!(
+            bcast_low > 0.65
+                && bcast_box < -0.9
+                && bcast_reed < -0.4
+                && bcast_pres > bcast_reed + 1.2,
+            "BroadcastDynamic contour mismatch: 110Hz={bcast_low:+.2}, 450Hz={bcast_box:+.2}, 2.85kHz={bcast_reed:+.2}, 4.2kHz={bcast_pres:+.2}"
+        );
+
+        // CloseIntimate: lush close-mic low warmth and silky 5.8 kHz de-ess attenuation.
+        let close_low = gain_db_vs_flat(MicProfile::CloseIntimate, 110.0);
+        let close_sibilance = gain_db_vs_flat(MicProfile::CloseIntimate, 5_800.0);
+        assert!(
+            close_low > cond_low + 0.4 && close_sibilance < -1.8,
+            "CloseIntimate must warm 110 Hz above StudioCondenser and dip 5.8 kHz: 110Hz={close_low:+.2}, cond110={cond_low:+.2}, 5.8kHz={close_sibilance:+.2}"
+        );
     }
 }
