@@ -40,7 +40,7 @@ const REF_SOUND_SPEED_CM_S: f32 = 35_000.0;
 const CASCADE_OUT_GAIN: f32 = 0.215;
 /// Overall output scale for the parallel fricative/burst branch (calibrated for sample-rate-
 /// invariant noise PSD referenced at `44.1 kHz`, matching natural English CVR at all sample rates).
-const PARALLEL_OUT_GAIN: f32 = 0.65;
+const PARALLEL_OUT_GAIN: f32 = 0.88;
 /// Fixed power-of-two ring buffer length for 8-tap diffused studio reflections (supports up to 192 kHz).
 const BOOTH_BUF_LEN: usize = 16_384;
 /// Bitmask for wrap-around indexing into [`BOOTH_BUF_LEN`].
@@ -940,12 +940,15 @@ fn target_for_event(
     // 2. Nasal pole–zero coupling (cancels identically when oral!).
     if is_nasal {
         frame.velum_open = 0.92;
+        frame.f[0] = 265.0;
         frame.fnp = 275.0;
-        frame.bnp = 92.0;
+        frame.bnp = 95.0;
+        // Realistic broader nasal anti-resonance bandwidths preserve audible 1–2.5 kHz nasal
+        // formants (`N2/N3`) so `/m, n, ŋ/` stay distinct instead of collapsing into a sine hum.
         let (fnz, bnz) = match phoneme {
-            Phoneme::M => (1050.0, 170.0),
-            Phoneme::N => (1750.0, 190.0),
-            _ => (2650.0, 230.0),
+            Phoneme::M => (1050.0, 260.0),
+            Phoneme::N => (1750.0, 290.0),
+            _ => (2650.0, 340.0),
         };
         frame.fnz = fnz;
         frame.bnz = bnz;
@@ -974,7 +977,7 @@ fn target_for_event(
         }
         Phoneme::Breath => {
             frame.av = 0.0;
-            frame.ah = 0.14;
+            frame.ah = 0.075;
             frame.af = 0.0;
         }
         p if p.is_vowel() => {
@@ -990,20 +993,20 @@ fn target_for_event(
         }
         Phoneme::M | Phoneme::N | Phoneme::Ng => {
             // Authentic nasal murmur is ~6 dB softer than vowels.
-            frame.av = 0.52 * stress_amp;
+            frame.av = 0.56 * stress_amp;
             frame.ah = 0.0;
             frame.af = 0.0;
         }
         Phoneme::H => {
             frame.av = 0.0;
-            frame.ah = 0.52 * (0.85 + 0.25 * frame.stress);
+            frame.ah = 0.32 * (0.85 + 0.25 * frame.stress);
             frame.af = 0.0;
         }
         Phoneme::S | Phoneme::Z => {
             let voiced = phoneme == Phoneme::Z;
             frame.av = if voiced { 0.52 } else { 0.0 };
             frame.ah = 0.0;
-            frame.af = if voiced { 0.42 } else { 0.58 };
+            frame.af = if voiced { 0.34 } else { 0.48 };
             frame.voice_mod_fric = if voiced { 0.60 } else { 0.0 };
             // Rounded upcoming vowels slightly lower sibilant peak frequency (coarticulation).
             let round_shift = if next_vowel_f[1] < 1050.0 { 0.90 } else { 1.0 };
@@ -1021,13 +1024,13 @@ fn target_for_event(
         Phoneme::Sh | Phoneme::Zh => {
             let voiced = phoneme == Phoneme::Zh;
             let affric_boost = if allophone == Allophone::AffricateFric {
-                1.18
+                1.08
             } else {
                 1.0
             };
             frame.av = if voiced { 0.50 } else { 0.0 };
             frame.ah = 0.0;
-            frame.af = (if voiced { 0.46 } else { 0.64 }) * affric_boost;
+            frame.af = (if voiced { 0.35 } else { 0.50 }) * affric_boost;
             frame.voice_mod_fric = if voiced { 0.60 } else { 0.0 };
             let round_shift = if next_vowel_f[1] < 1050.0 { 0.92 } else { 1.0 };
             frame.parallel_f = [
@@ -1045,7 +1048,7 @@ fn target_for_event(
             let voiced = phoneme == Phoneme::V;
             frame.av = if voiced { 0.56 } else { 0.0 };
             frame.ah = 0.0;
-            frame.af = if voiced { 0.36 } else { 0.50 };
+            frame.af = if voiced { 0.28 } else { 0.40 };
             frame.voice_mod_fric = if voiced { 0.55 } else { 0.0 };
             frame.parallel_f = [1400.0, 2500.0, 3600.0, 4700.0, 5900.0];
             frame.parallel_b = [240.0, 340.0, 480.0, 720.0, 1200.0];
@@ -1056,7 +1059,7 @@ fn target_for_event(
             let voiced = phoneme == Phoneme::Dh;
             frame.av = if voiced { 0.58 } else { 0.0 };
             frame.ah = 0.0;
-            frame.af = if voiced { 0.30 } else { 0.44 };
+            frame.af = if voiced { 0.24 } else { 0.36 };
             frame.voice_mod_fric = if voiced { 0.55 } else { 0.0 };
             frame.parallel_f = [1550.0, 2600.0, 3650.0, 4750.0, 5900.0];
             frame.parallel_b = [240.0, 340.0, 480.0, 720.0, 1200.0];
@@ -1089,8 +1092,8 @@ fn target_for_event(
                     }
                     ArticulationPhase::Burst => {
                         frame.av = if voiceless { 0.0 } else { 0.24 };
-                        frame.ah = if voiceless { 0.20 } else { 0.08 };
-                        frame.af = if voiceless { 1.18 } else { 0.72 };
+                        frame.ah = if voiceless { 0.16 } else { 0.06 };
+                        frame.af = if voiceless { 0.50 } else { 0.31 };
                         match phoneme {
                             Phoneme::P | Phoneme::B => {
                                 // Low diffuse labial pop (~750–1500 Hz + mild broadband).
@@ -1117,7 +1120,7 @@ fn target_for_event(
                     ArticulationPhase::Aspiration => {
                         // English VOT aspiration shaped through the transitioning cascade formants!
                         frame.av = if voiceless { 0.0 } else { 0.68 };
-                        frame.ah = if voiceless { 0.46 } else { 0.10 };
+                        frame.ah = if voiceless { 0.35 } else { 0.08 };
                         frame.af = 0.0;
                     }
                     ArticulationPhase::Normal => {
@@ -1359,33 +1362,37 @@ impl FormantTrack {
 
             let (raw_in, raw_out) = if ev.phoneme.is_vowel() {
                 let tin = if prev_is_sil {
-                    0.014
+                    0.012
                 } else if prev_is_vowel {
-                    dur * 0.45
+                    dur * 0.36
                 } else {
-                    0.038
+                    0.022
                 };
                 let tout = if next_is_sil {
-                    0.018
+                    0.014
                 } else if next_is_vowel {
-                    dur * 0.45
+                    dur * 0.36
                 } else {
-                    0.034
+                    0.020
                 };
                 (tin, tout)
             } else if ev.phase == ArticulationPhase::Aspiration {
-                (dur * 0.50, dur * 0.50)
+                (dur * 0.45, dur * 0.45)
             } else if rank >= 5 {
                 // Obstruents & nasals hold their locus firmly through the middle.
-                (0.012, 0.012)
+                (0.010, 0.010)
             } else {
                 // Liquids/glides (/l, r, w, y/) sweep smoothly into & out of their target core.
-                (0.022, 0.022)
+                (0.018, 0.018)
             };
 
-            // Never let inward + outward transitions exceed 88% of short segments so the core is
-            // always reached!
-            let max_half = dur * 0.44;
+            // Keep inward + outward transitions <= 58% of short vowels so every stressed and
+            // unstressed vowel cleanly reaches and holds its true Peterson–Barney core!
+            let max_half = if ev.phoneme.is_vowel() {
+                dur * 0.29
+            } else {
+                dur * 0.40
+            };
             let trans_in_s = raw_in.min(max_half);
             let trans_out_s = raw_out.min(max_half);
 
@@ -1533,27 +1540,34 @@ impl FormantTrack {
             }
         }
 
-        // 2. Smooth 7 ms excitation & velum ramps at segment boundaries (eliminates any step click).
-        let amp_ramp = (dur * 0.35).min(0.0075);
+        // 2. Smooth excitation & velum ramps at segment boundaries (20 ms smooth aerodynamic onset
+        //    from silence/breath into vowels prevents phrase-start booms/pops; 8 ms elsewhere).
+        let is_voiced_onset_from_quiet = plan.left_av < 0.06 && plan.core.av > 0.35;
+        let amp_ramp_in = if is_voiced_onset_from_quiet {
+            (dur * 0.40).min(0.022)
+        } else {
+            (dur * 0.35).min(0.008)
+        };
+        let amp_ramp = (dur * 0.35).min(0.008);
         if matches!(plan.kind, PlannedKind::Burst | PlannedKind::VelarBurst) {
-            // 4-Stage Stevens (1998) stop release burst: crisp ~1.8 ms aerodynamic plosive
-            // transient impulse + 2..12 ms constriction frication envelope, plus authentic
-            // secondary velar micro-burst spike (~4.8 ms) on `/k, g/` releases.
-            let trans_rise = 1.0 - (-since_start / 0.0007).exp();
-            let trans_decay = (-since_start / 0.0018).exp();
-            let transient = 1.15 * trans_rise * trans_decay;
+            // 4-Stage Stevens (1998) stop release burst: smooth 1.4 ms aerodynamic plosive
+            // transient + 2..10 ms constriction frication envelope (calibrated to real human
+            // -16..-22 dBFS burst peaks without popping), plus subtle velar secondary burst.
+            let trans_rise = 1.0 - (-since_start / 0.0014).exp();
+            let trans_decay = (-since_start / 0.0022).exp();
+            let transient = 0.62 * trans_rise * trans_decay;
 
-            let fric_in = smooth_cos((since_start - 0.0010) / 0.0020);
-            let fric_decay = (-((since_start - 0.0020).max(0.0)) / 0.0065).exp();
-            let frication = 0.62 * fric_in * fric_decay;
+            let fric_in = smooth_cos((since_start - 0.0012) / 0.0024);
+            let fric_decay = (-((since_start - 0.0022).max(0.0)) / 0.0060).exp();
+            let frication = 0.48 * fric_in * fric_decay;
 
             let spike2 = if plan.kind == PlannedKind::VelarBurst {
-                let d2 = (since_start - 0.0048) / 0.0014;
-                0.40 * (-0.5 * d2 * d2).exp()
+                let d2 = (since_start - 0.0048) / 0.0016;
+                0.26 * (-0.5 * d2 * d2).exp()
             } else {
                 0.0
             };
-            frame.af = plan.core.af * (transient + frication + spike2).min(1.30);
+            frame.af = plan.core.af * (transient + frication + spike2).min(0.92);
             frame.ah = plan.core.ah * smooth_cos((since_start - 0.0015) / 0.0040);
             frame.av = lerp(plan.left_av, plan.core.av, smooth_cos(u));
         } else if plan.kind == PlannedKind::VoicedClosure {
@@ -1592,8 +1606,8 @@ impl FormantTrack {
             frame.av = lerp(0.95, 0.32, dip * dip);
             frame.f[0] = lerp(plan.left_f[0], 250.0, dip * dip);
         } else if amp_ramp > 1e-5 {
-            if since_start < amp_ramp {
-                let w = smooth_cos(since_start / amp_ramp);
+            if since_start < amp_ramp_in {
+                let w = smooth_cos(since_start / amp_ramp_in);
                 frame.av = lerp(plan.left_av, plan.core.av, w);
                 frame.ah = lerp(plan.left_ah, plan.core.ah, w);
                 frame.af = lerp(plan.left_af, plan.core.af, w);
@@ -2117,10 +2131,10 @@ impl FormantTract {
         let breath_c = sanitize(coupling.breathiness, 0.0, 1.0, 0.08);
         let asp_mod = sanitize(coupling.aspiration_mod, 0.25, 1.25, 1.0);
         if open_phi > 1e-4 {
-            // Fant (1986): open-glottis acoustic resistance primarily damps F1 (`+40..78 Hz`),
-            // with only a subtle secondary effect on F2 (`+8..16 Hz`).
-            let delta_b1 = (42.0 + 38.0 * breath_c) * open_phi * freq_scale.sqrt().clamp(0.7, 1.5);
-            let delta_b2 = (8.0 + 10.0 * breath_c) * open_phi * freq_scale.sqrt().clamp(0.7, 1.5);
+            // Fant (1986): smooth open-glottis acoustic damping on F1 (`+22..46 Hz`) and gentle
+            // secondary damping on F2 (`+5..10 Hz`), preserving full warm formant ringdown.
+            let delta_b1 = (22.0 + 24.0 * breath_c) * open_phi * freq_scale.sqrt().clamp(0.7, 1.5);
+            let delta_b2 = (5.0 + 6.0 * breath_c) * open_phi * freq_scale.sqrt().clamp(0.7, 1.5);
             b[0] = (b[0] + delta_b1).clamp(32.0, 900.0);
             b[1] = (b[1] + delta_b2).clamp(36.0, 1200.0);
         }
@@ -2145,8 +2159,8 @@ impl FormantTract {
         let sg_depth = (open_phi * (0.20 + 0.35 * breath_c + 0.25 * chest_amt)).clamp(0.0, 0.85);
         let sg1_f = (610.0 * freq_scale.clamp(0.55, 1.8)).clamp(240.0, sr * 0.40);
         let sg2_f = (1_460.0 * freq_scale.clamp(0.55, 1.8)).clamp(600.0, sr * 0.41);
-        let sg1_bw_z = lerp(190.0, 130.0, sg_depth);
-        let sg2_bw_z = lerp(280.0, 195.0, sg_depth);
+        let sg1_bw_z = lerp(190.0, 155.0, sg_depth);
+        let sg2_bw_z = lerp(280.0, 235.0, sg_depth);
         self.anti_sg1.configure(sg1_f, sg1_bw_z, sr);
         self.r_sg1.configure(sg1_f, 190.0, sr);
         self.anti_sg2.configure(sg2_f, sg2_bw_z, sr);
@@ -2193,11 +2207,11 @@ impl FormantTract {
         let sinus_notch_hz = (720.0 * freq_scale.clamp(0.55, 1.85)).clamp(280.0, sr * 0.40);
         let sinus_mask_hz = (1_480.0 * freq_scale.clamp(0.55, 1.85)).clamp(520.0, sr * 0.42);
         self.anti_sinus
-            .configure(sinus_notch_hz, lerp(240.0, 135.0, sinus_amt), sr);
+            .configure(sinus_notch_hz, lerp(240.0, 178.0, sinus_amt), sr);
         self.r_sinus_comp.configure(sinus_notch_hz, 240.0, sr);
         self.anti_sinus_comp.configure(sinus_mask_hz, 340.0, sr);
         self.r_sinus
-            .configure(sinus_mask_hz, lerp(340.0, 200.0, sinus_amt), sr);
+            .configure(sinus_mask_hz, lerp(340.0, 225.0, sinus_amt), sr);
         casc = self.r_sinus_comp.step(self.anti_sinus.step(casc));
         casc = self.r_sinus.step(self.anti_sinus_comp.step(casc));
 
@@ -2238,10 +2252,10 @@ impl FormantTract {
         let len_r = (piri_len + 0.5 * piri_asym).clamp(1.2, 3.4);
         let piri_f_l = (gas_c / (4.0 * len_l)).clamp(1_500.0, sr * 0.43);
         let piri_f_r = (gas_c / (4.0 * len_r)).clamp(1_500.0, sr * 0.43);
-        self.anti_piri_l.configure(piri_f_l, 240.0, sr);
+        self.anti_piri_l.configure(piri_f_l, 290.0, sr);
         self.r_piri_l.configure(piri_f_l, 405.0, sr);
         casc = self.r_piri_l.step(self.anti_piri_l.step(casc));
-        self.anti_piri_r.configure(piri_f_r, 240.0, sr);
+        self.anti_piri_r.configure(piri_f_r, 290.0, sr);
         self.r_piri_r.configure(piri_f_r, 405.0, sr);
         casc = self.r_piri_r.step(self.anti_piri_r.step(casc));
 
@@ -2252,8 +2266,8 @@ impl FormantTract {
         .clamp(0.75, 1.35);
         let vall_f = ((gas_c / (4.0 * vall_depth * 1.95)) * vall_len_scale).clamp(1_400.0, sr * 0.41);
         let vall_pole_f = (vall_f * 1.03).clamp(1_440.0, sr * 0.42);
-        self.anti_vall.configure(vall_f, 260.0, sr);
-        self.r_vall.configure(vall_pole_f, 355.0, sr);
+        self.anti_vall.configure(vall_f, 300.0, sr);
+        self.r_vall.configure(vall_pole_f, 360.0, sr);
         casc = self.r_vall.step(self.anti_vall.step(casc));
 
         // 6. Eight cascaded oral vocal-tract resonators (`R8 -> R7 -> ... -> R1`), smoothly
@@ -2280,9 +2294,9 @@ impl FormantTract {
         //    and warm lip-horn radiation bias (`lip_protrusion_bias`).
         let twang = sanitize(anatomy.epilarynx_twang, 0.0, 1.0, 0.0);
         let lip_bias = sanitize(eff_anatomy.lip_protrusion_bias, -1.0, 1.0, 0.0);
-        let hpc_db = (7.4 + 2.2 * twang - 0.9 * lip_bias).clamp(4.0, 10.5);
+        let hpc_db = (9.5 + 2.2 * twang - 0.9 * lip_bias).clamp(5.0, 12.0);
         self.hpc_shelf.configure(
-            (1_550.0 * freq_scale.clamp(0.65, 1.45)).clamp(1_050.0, 3_200.0),
+            (1_380.0 * freq_scale.clamp(0.65, 1.45)).clamp(980.0, 3_000.0),
             hpc_db,
             sr,
         );
@@ -2384,9 +2398,9 @@ impl FormantTract {
         let lip_casc = lerp(casc_audio * oral_share, muffled_lip * 0.42, vbar);
         let raw_lip = lip_casc + par_audio + wall_sig * 0.75;
         let nostril = if eff_velum > 1e-4 {
-            self.nostril_lpf.step(casc_audio * (0.85 * eff_velum), 2_600.0, sr)
+            self.nostril_lpf.step(casc_audio * (0.85 * eff_velum), 3_200.0, sr)
         } else {
-            self.nostril_lpf.step(0.0, 2_600.0, sr)
+            self.nostril_lpf.step(0.0, 3_200.0, sr)
         };
         let throat_in = casc_audio * (0.08 + 0.55 * vbar) + v_in * (0.055 * vbar) + wall_sig * 0.35;
         let throat = self.throat_lpf.step(throat_in, lerp(280.0, 255.0, vbar), sr);

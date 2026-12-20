@@ -1994,8 +1994,16 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             let base_closure = if voiceless { 0.052 } else { 0.048 };
 
             // Rule 1: Unreleased pre-consonantal stops (`p̚, t̚, k̚, b̚, d̚, g̚`) before another
-            // stop, nasal, or obstruent -> shortened 0.85× Closure + 6 ms gentle release (no burst/VOT).
-            if next_speech.is_some_and(|n| is_obstruent_or_nasal(n.phoneme)) {
+            // stop, nasal, obstruent, OR cross-word consonant/glide (e.g., `"but where's"`!) ->
+            // shortened 0.85× Closure + 6 ms gentle release (no explosive burst/VOT hiss).
+            let word_final_before_cons = next_speech.is_some_and(|n| {
+                n.director.word_initial
+                    && !n.phoneme.is_vowel()
+                    && !matches!(n.phoneme, Phoneme::Silence | Phoneme::Breath)
+            });
+            if next_speech.is_some_and(|n| is_obstruent_or_nasal(n.phoneme))
+                || word_final_before_cons
+            {
                 let closure_dur = base_closure * closure_scale * geminate_mult * 0.85 / local_rate;
                 let release_dur = 0.006 / local_rate;
                 for (phase, dur) in [
@@ -2030,12 +2038,27 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                 PhraseBreakKind::Intermediate => 1.08,
                 PhraseBreakKind::None => 1.0,
             };
-            let closure_dur =
-                base_closure * closure_scale * geminate_mult * coda_boundary_scale / local_rate;
-            let burst_dur = 0.011 / local_rate;
-            // English voiceless stops after /s/ ("speak", "stress", "stop") are unaspirated.
+            let is_medial_unstressed = !ev.director.word_initial
+                && matches!(plan, PlosivePlan::Normal)
+                && next_speech.is_some_and(|n| n.phoneme.is_vowel() && n.stress < 0.45);
+            let onset_closure_mult = if is_medial_unstressed { 0.80 } else { 1.0 };
+            let closure_dur = base_closure
+                * closure_scale
+                * onset_closure_mult
+                * geminate_mult
+                * coda_boundary_scale
+                / local_rate;
+            let burst_dur = if is_medial_unstressed { 0.008 } else { 0.011 } / local_rate;
+            // Real English VOT allophony: standard 42 ms aspiration in stressed onsets,
+            // unaspirated (12 ms) after `/s/`, and brisk (18 ms) before unstressed medial vowels.
             let aspiration_dur = if voiceless {
-                if preceded_by_s { 0.012 } else { 0.042 }
+                if preceded_by_s {
+                    0.012
+                } else if is_medial_unstressed {
+                    0.018
+                } else {
+                    0.042
+                }
             } else {
                 0.008
             } / local_rate;
@@ -2188,10 +2211,15 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                 * final_scale;
             // Apply stress-timed metrical foot compression (respecting the 34 ms vowel floor)
             // and unstressed function-word compression.
+            let vowel_floor = if ev.phoneme == Phoneme::Schwa {
+                0.036_f32
+            } else {
+                0.046_f32
+            };
             let footed = if ev.duration_s.is_none() && (foot_scales[idx] - 1.0).abs() > 1e-4 {
                 let scaled = unscaled * foot_scales[idx];
                 if ev.phoneme.is_vowel() {
-                    scaled.max(0.034_f32.min(unscaled))
+                    scaled.max(vowel_floor.min(unscaled))
                 } else {
                     scaled
                 }
@@ -2203,7 +2231,7 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                 && ev.phoneme.is_vowel()
                 && ev.duration_s.is_none()
             {
-                (footed * 0.88).max(0.034_f32.min(footed))
+                (footed * 0.88).max(vowel_floor.min(footed))
             } else {
                 footed
             };

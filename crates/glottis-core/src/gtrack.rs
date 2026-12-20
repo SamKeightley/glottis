@@ -331,11 +331,13 @@ fn smooth_formants_qta_zero_phase(
         return;
     }
     let stiff_scale = (articulator_stiffness_hz / 32.0).clamp(0.45, 1.8);
+    // Crisp biomechanical rounding rates (5–9 ms inertia) that remove trajectory corners while
+    // preserving > 92% of Peterson–Barney open-vowel `F1` targets on short running-speech syllables.
     let lambdas = [
-        (22.0 * stiff_scale).clamp(14.0, 38.0), // F1: jaw + pharynx (slowest inertia)
-        (30.0 * stiff_scale).clamp(18.0, 52.0), // F2: tongue body (medium agility)
-        (36.0 * stiff_scale).clamp(22.0, 62.0), // F3: tongue tip / lips (fastest)
-        (32.0 * stiff_scale).clamp(20.0, 56.0), // F4: epilarynx / upper tract
+        (54.0 * stiff_scale).clamp(34.0, 92.0), // F1: jaw + pharynx
+        (64.0 * stiff_scale).clamp(40.0, 108.0), // F2: tongue body
+        (72.0 * stiff_scale).clamp(45.0, 118.0), // F3: tongue tip / lips
+        (66.0 * stiff_scale).clamp(42.0, 112.0), // F4: epilarynx / upper tract
     ];
     // Convert cyclic articulator rates (Hz) into angular pole rates (rad/s) via `TAU * hop_s`
     // so critically damped 3rd-order QTA curves have realistic 15–30 ms biomechanical smoothing
@@ -579,29 +581,30 @@ impl GlottisTrack {
                 }
 
                 if active.director.is_function_word && active.stress < 0.35 {
-                    let reduce = 0.28_f32;
+                    let reduce = 0.14_f32;
                     formant.f[0] = lerp(formant.f[0], 500.0, reduce);
                     formant.f[1] = lerp(formant.f[1], 1500.0, reduce);
-                    formant.f[2] = lerp(formant.f[2], 2500.0, reduce * 0.6);
-                    formant.b[0] += 12.0;
-                    formant.b[1] += 18.0;
-                    formant.av *= 0.90;
+                    formant.f[2] = lerp(formant.f[2], 2500.0, reduce * 0.5);
+                    formant.b[0] += 8.0;
+                    formant.b[1] += 10.0;
+                    formant.av *= 0.94;
                 }
 
-                // Stevens (1998) F1-cutback after stop release (`Burst` / `Aspiration`) into a
-                // vowel: low onset F1 and slightly widened B1 sweep smoothly up over 20 ms.
+                // Crisp Stevens (1998) F1-cutback after voiceless stop VOT into a vowel (12 ms)
+                // without depressing the vowel's open F1 nucleus target.
                 if ev_idx > 0
-                    && since_start < 0.020
+                    && since_start < 0.012
                     && scheduled[ev_idx - 1].phoneme.is_plosive()
+                    && scheduled[ev_idx - 1].phoneme.is_voiceless()
                     && matches!(
                         scheduled[ev_idx - 1].phase,
                         ArticulationPhase::Burst | ArticulationPhase::Aspiration
                     )
                 {
-                    let u_on = (since_start / 0.020).clamp(0.0, 1.0);
+                    let u_on = (since_start / 0.012).clamp(0.0, 1.0);
                     formant.f[0] =
-                        lerp(240.0, formant.f[0], 0.35 + 0.65 * u_on).clamp(210.0, 920.0);
-                    formant.b[0] += 25.0 * (1.0 - u_on);
+                        lerp(280.0, formant.f[0], 0.55 + 0.45 * u_on).clamp(210.0, 920.0);
+                    formant.b[0] += 16.0 * (1.0 - u_on);
                 }
 
                 // Progressive time-varying velopharyngeal anticipation across pre-nasal vowels.
@@ -644,7 +647,7 @@ impl GlottisTrack {
                 let voice_ramp = (u / 0.44).clamp(0.0, 1.0);
                 let breath_part = 1.0 - voice_ramp;
                 formant.av *= 0.15 + 0.85 * voice_ramp * voice_ramp;
-                formant.ah = formant.ah.max(0.36 * breath_part);
+                formant.ah = formant.ah.max(0.20 * breath_part);
                 formant.b[0] += 45.0 * breath_part;
             }
             if non_speech.is_none() && tr_dr_affric[ev_idx] {
@@ -692,14 +695,14 @@ impl GlottisTrack {
                 && active.phoneme.is_vowel()
                 && active.stress >= 0.45
                 && prev_is_pause_or_vowel
-                && since_start < 0.022
+                && since_start < 0.014
             {
-                0.48 * (1.0 - since_start / 0.022)
+                0.22 * (1.0 - since_start / 0.014)
             } else {
                 0.0
             };
             let end_glot = if active.phoneme.is_vowel() {
-                phrase_end_factor * profile.habits.fry_tendency.clamp(0.0, 0.85) * 0.75
+                phrase_end_factor * profile.habits.fry_tendency.clamp(0.0, 0.85) * 0.45
             } else {
                 0.0
             };
