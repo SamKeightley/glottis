@@ -837,24 +837,27 @@ impl FormantFrame {
 /// `[B1, B2, B3, B4]` for vowels, liquids, glides, and neutral postures (17.5 cm adult male).
 #[must_use]
 const fn base_vowel_formants(phoneme: Phoneme, dark_l: bool) -> ([f32; 4], [f32; 4]) {
+    // Hawks & Miller (1995) living-mucosa vocal-tract bandwidths (`B1 ≈ 80–92 Hz`, `B2 ≈ 105–122 Hz`,
+    // `B3 ≈ 140–162 Hz`, `B4 ≈ 215 Hz`): avoids overly narrow reed-like formant ringing while
+    // preserving crisp, unmistakable vowel identities and warm H1 chest body.
     match phoneme {
-        Phoneme::Ah => ([730.0, 1090.0, 2440.0, 3400.0], [75.0, 95.0, 125.0, 185.0]),
-        Phoneme::Ae => ([660.0, 1720.0, 2410.0, 3400.0], [72.0, 102.0, 130.0, 185.0]),
-        Phoneme::Ee => ([270.0, 2290.0, 3010.0, 3600.0], [72.0, 92.0, 128.0, 195.0]),
-        Phoneme::Ih => ([390.0, 1990.0, 2550.0, 3500.0], [68.0, 95.0, 128.0, 185.0]),
-        Phoneme::Eh => ([530.0, 1840.0, 2480.0, 3500.0], [70.0, 98.0, 130.0, 185.0]),
-        Phoneme::Uh => ([640.0, 1190.0, 2390.0, 3400.0], [72.0, 95.0, 125.0, 185.0]),
-        Phoneme::Oo => ([300.0, 870.0, 2240.0, 3300.0], [72.0, 88.0, 122.0, 185.0]),
-        Phoneme::Uu => ([440.0, 1020.0, 2240.0, 3300.0], [66.0, 90.0, 122.0, 185.0]),
-        Phoneme::Oh => ([480.0, 900.0, 2400.0, 3350.0], [68.0, 88.0, 125.0, 185.0]),
-        Phoneme::Aw => ([570.0, 840.0, 2410.0, 3400.0], [70.0, 88.0, 125.0, 185.0]),
-        Phoneme::Er => ([490.0, 1350.0, 1690.0, 3200.0], [65.0, 95.0, 112.0, 185.0]),
-        Phoneme::R => ([420.0, 1180.0, 1600.0, 3100.0], [70.0, 95.0, 112.0, 185.0]),
-        Phoneme::L if dark_l => ([440.0, 820.0, 2620.0, 3450.0], [75.0, 110.0, 155.0, 200.0]),
-        Phoneme::L => ([350.0, 1120.0, 2650.0, 3500.0], [75.0, 112.0, 155.0, 200.0]),
-        Phoneme::W => ([290.0, 660.0, 2220.0, 3300.0], [68.0, 90.0, 135.0, 190.0]),
-        Phoneme::Y => ([270.0, 2280.0, 3020.0, 3600.0], [65.0, 98.0, 135.0, 195.0]),
-        _ => ([500.0, 1500.0, 2500.0, 3500.0], [75.0, 108.0, 140.0, 195.0]),
+        Phoneme::Ah => ([730.0, 1090.0, 2440.0, 3400.0], [88.0, 110.0, 148.0, 215.0]),
+        Phoneme::Ae => ([660.0, 1720.0, 2410.0, 3400.0], [86.0, 118.0, 152.0, 215.0]),
+        Phoneme::Ee => ([270.0, 2290.0, 3010.0, 3600.0], [82.0, 108.0, 150.0, 225.0]),
+        Phoneme::Ih => ([390.0, 1990.0, 2550.0, 3500.0], [80.0, 110.0, 150.0, 215.0]),
+        Phoneme::Eh => ([530.0, 1840.0, 2480.0, 3500.0], [84.0, 114.0, 152.0, 215.0]),
+        Phoneme::Uh => ([640.0, 1190.0, 2390.0, 3400.0], [86.0, 110.0, 148.0, 215.0]),
+        Phoneme::Oo => ([300.0, 870.0, 2240.0, 3300.0], [82.0, 102.0, 145.0, 215.0]),
+        Phoneme::Uu => ([440.0, 1020.0, 2240.0, 3300.0], [78.0, 105.0, 145.0, 215.0]),
+        Phoneme::Oh => ([480.0, 900.0, 2400.0, 3350.0], [80.0, 102.0, 148.0, 215.0]),
+        Phoneme::Aw => ([570.0, 840.0, 2410.0, 3400.0], [84.0, 104.0, 148.0, 215.0]),
+        Phoneme::Er => ([490.0, 1350.0, 1690.0, 3200.0], [78.0, 110.0, 132.0, 215.0]),
+        Phoneme::R => ([420.0, 1180.0, 1600.0, 3100.0], [82.0, 110.0, 132.0, 215.0]),
+        Phoneme::L if dark_l => ([440.0, 820.0, 2620.0, 3450.0], [86.0, 124.0, 175.0, 225.0]),
+        Phoneme::L => ([350.0, 1120.0, 2650.0, 3500.0], [86.0, 126.0, 175.0, 225.0]),
+        Phoneme::W => ([290.0, 660.0, 2220.0, 3300.0], [80.0, 105.0, 155.0, 220.0]),
+        Phoneme::Y => ([270.0, 2280.0, 3020.0, 3600.0], [78.0, 112.0, 155.0, 225.0]),
+        _ => ([500.0, 1500.0, 2500.0, 3500.0], [88.0, 122.0, 162.0, 220.0]),
     }
 }
 
@@ -1823,18 +1826,14 @@ pub struct FormantTract {
     /// Parallel pharyngo-nasal resonance branch (`N1/N2/N3`, Fujimura 1962 / Stevens 1998) fed
     /// directly by glottal excitation so `/m, n, ŋ/` preserve realistic `-18..-26 dB` 1–3.5 kHz body.
     r_nasal: [ParallelResonator; 3],
-    /// Two wide upper cross-mode resonators (`~4.8 kHz`, `~6.8 kHz`) providing faint voiced
-    /// harmonic upper-mode sheen above the 1D plane-wave cutoff (~4.5 kHz).
-    r_upper_mode: [ParallelResonator; 2],
-    /// Two-stage (`-12 dB/oct` each) high-pass blocker (`~3.0 kHz`) preventing upper cross-mode
-    /// skirts from bleeding into `F1..F3` or paranasal sinus notches.
-    upper_mode_hpf1: OnePoleLpf,
-    upper_mode_hpf2: OnePoleLpf,
-    /// High-pass filter (`~3.6 kHz`) isolating pitch-synchronous glottal-jet vowel air.
+    /// High-pass filter (`~3.4 kHz`) isolating smooth glottal-jet vowel air.
     hf_air_hpf: OnePoleLpf,
-    /// Two-stage lip-diffraction LPF (`~9.6 kHz`) keeping vowel air silky with zero ultrasonic fizz.
+    /// Two-stage lip-diffraction LPF (`~7.6 kHz`) keeping vowel air silky with zero ultrasonic fizz.
     hf_air_lpf1: OnePoleLpf,
     hf_air_lpf2: OnePoleLpf,
+    /// Syllable-rate (`~16 ms`) smoothed glottal airflow envelope gating vowel air smoothly without
+    /// sample-by-sample `F0` square-wave chopping buzz.
+    smooth_air_flow: f32,
     /// Five peak-normalized zero-DC parallel resonators (`R2P..R6P`) for fricatives and bursts.
     r_par: [ParallelResonator; 5],
     /// Front-cavity fricative anti-resonance zero (`AntiR_fric`) + matched compensation pole.
@@ -1920,12 +1919,10 @@ impl FormantTract {
             mucosal_ap1: BiquadAllpass::new(),
             mucosal_ap2: BiquadAllpass::new(),
             r_nasal: [ParallelResonator::new(); 3],
-            r_upper_mode: [ParallelResonator::new(); 2],
-            upper_mode_hpf1: OnePoleLpf::new(),
-            upper_mode_hpf2: OnePoleLpf::new(),
             hf_air_hpf: OnePoleLpf::new(),
             hf_air_lpf1: OnePoleLpf::new(),
             hf_air_lpf2: OnePoleLpf::new(),
+            smooth_air_flow: 0.0,
             r_par: [ParallelResonator::new(); 5],
             anti_fric: AntiResonator::new(),
             r_fric: Resonator::new(),
@@ -1984,14 +1981,10 @@ impl FormantTract {
         for r in &mut self.r_nasal {
             r.reset();
         }
-        for r in &mut self.r_upper_mode {
-            r.reset();
-        }
-        self.upper_mode_hpf1.reset();
-        self.upper_mode_hpf2.reset();
         self.hf_air_hpf.reset();
         self.hf_air_lpf1.reset();
         self.hf_air_lpf2.reset();
+        self.smooth_air_flow = 0.0;
         for r in &mut self.r_par {
             r.reset();
         }
@@ -2411,12 +2404,13 @@ impl FormantTract {
         }
 
         // 7. Fant (1960) analytical Higher-Pole Correction (`k >= 9`), epilarynx twang shelf,
-        //    and warm lip-horn radiation bias (`lip_protrusion_bias`).
+        //    and warm lip-horn radiation bias (`lip_protrusion_bias`). Calibrated for an 8-pole
+        //    cascade so `F2/F3` stay crisp without shelving `1.4–4 kHz` into an electronic buzz.
         let twang = sanitize(anatomy.epilarynx_twang, 0.0, 1.0, 0.0);
         let lip_bias = sanitize(eff_anatomy.lip_protrusion_bias, -1.0, 1.0, 0.0);
-        let hpc_db = (9.5 + 2.2 * twang - 0.9 * lip_bias).clamp(5.0, 12.0);
+        let hpc_db = (9.0 + 2.2 * twang - 0.9 * lip_bias).clamp(4.0, 12.0);
         self.hpc_shelf.configure(
-            (1_380.0 * freq_scale.clamp(0.65, 1.45)).clamp(980.0, 3_000.0),
+            (1_450.0 * freq_scale.clamp(0.65, 1.45)).clamp(1_020.0, 3_100.0),
             hpc_db,
             sr,
         );
@@ -2517,67 +2511,37 @@ impl FormantTract {
         let muffled_lip = self.voice_bar_lpf.step(casc_audio, 340.0, sr);
         let lip_casc = lerp(casc_audio * oral_share, muffled_lip * 0.42, vbar);
 
-        // 10a. Pitch-synchronous 4–12 kHz glottal-jet vowel air + upper cross-mode harmonic tail
-        //      (Monson et al. 2012): above ~4.5 kHz, real human tracts transition from 1D plane-wave
-        //      cascades to cross-modes + closure-modulated glottal-jet air (-26..-34 dB in 3.5–8 kHz,
-        //      -38..-48 dB in 8–16 kHz), eliminating the jarring ~80 dB vowel-to-fricative cliff.
+        // 10a. Silky syllable-smoothed glottal-jet vowel air (`3.4–7.6 kHz` with gentle `±14%`
+        //      organic breath ripple — never `F0` square-wave chopping or raw parallel glottal
+        //      impulse bypass!) bridging voiced vowels smoothly into fricatives without any buzz.
+        let inst_flow = (glottal_flow_cm3_s / 170.0).clamp(0.0, 1.40).max(open_phi);
+        let air_flow_alpha = (1.0 - (-1.0 / (sr * 0.016)).exp()).clamp(1e-4, 1.0);
+        self.smooth_air_flow += (inst_flow - self.smooth_air_flow) * air_flow_alpha;
         let vowel_air_gate = (frame.av.clamp(0.0, 1.3) * oral_share * (1.0 - vbar)).clamp(0.0, 1.3);
-        let mut hf_vowel_radiance = 0.0_f32;
-        if vowel_air_gate > 0.02 {
-            let damp_atten = (0.012 / sanitize(eff_anatomy.wall_damping, 0.004, 0.05, 0.012))
-                .sqrt()
-                .clamp(0.65, 1.35);
+        let hf_vowel_radiance = if vowel_air_gate > 0.02 && self.smooth_air_flow > 0.01 {
             let vowel_openness = ((f[0] / (520.0 * freq_scale.max(0.4))).clamp(0.45, 1.45) * 0.45
                 + (f[1] / (1_500.0 * freq_scale.max(0.4))).clamp(0.55, 1.50) * 0.55)
                 .clamp(0.55, 1.40);
             let lip_rad_scale = (1.0 - 0.14 * lip_bias).clamp(0.82, 1.18);
-
-            // Two wide upper cross-mode harmonic resonators (`~4.8 kHz`, `~6.8 kHz`) with 2nd-order
-            // `3.0 kHz` high-pass blocking so lower skirts never bleed into `F1..F3` or sinus notches.
-            let um_scale = freq_scale.powf(0.72).clamp(0.55, 1.75);
-            let um1_f = (4_800.0 * um_scale).clamp(2_200.0, sr * 0.42);
-            let um2_f = (6_850.0 * um_scale).clamp(3_200.0, sr * 0.43);
-            self.r_upper_mode[0].configure(um1_f, (820.0 * um_scale.sqrt()).clamp(320.0, 1_800.0), sr);
-            self.r_upper_mode[1].configure(um2_f, (1_180.0 * um_scale.sqrt()).clamp(450.0, 2_400.0), sr);
-            let um1 = self.r_upper_mode[0].step(v_disp) as f32;
-            let um2 = self.r_upper_mode[1].step(v_disp) as f32;
-            let um_raw = um1 * 0.020 + um2 * 0.011;
-            let um_hp1 = um_raw - self.upper_mode_hpf1.step(um_raw, 3_000.0, sr);
-            let um_hp = um_hp1 - self.upper_mode_hpf2.step(um_hp1, 3_000.0, sr);
-            let upper_harm =
-                um_hp * oral_share * (1.0 - vbar) * vowel_openness * damp_atten * lip_rad_scale;
-
-            // Cycle-locked glottal-jet air (`3.6–9.6 kHz`), strictly gated by real glottal airflow
-            // or open-phase aperture so silence, closures, and dry impulse probes emit zero hiss.
-            let flow_drive = (glottal_flow_cm3_s / 180.0).clamp(0.0, 1.35).max(open_phi);
-            let air_contrib = if flow_drive > 1e-3 {
-                let air_white = rng.next_bipolar() * sr_noise_scale;
-                let air_low = self.hf_air_hpf.step(air_white, 3_600.0, sr);
-                let air_hp = air_white - air_low;
-                let air_lp1 = self.hf_air_lpf1.step(air_hp, 9_600.0, sr);
-                let air_band = self.hf_air_lpf2.step(air_lp1, 9_600.0, sr);
-                let jet_pulse = flow_drive * (0.28 + 0.72 * open_phi) * (0.45 + 0.55 * asp_mod);
-                let air_gain = 0.024
-                    * vowel_air_gate
-                    * jet_pulse
-                    * (0.72 + 0.65 * breath_c + 0.25 * twang)
-                    * vowel_openness
-                    * lip_rad_scale;
-                air_band * air_gain
-            } else {
-                let _ = self.hf_air_hpf.step(0.0, 3_600.0, sr);
-                let _ = self.hf_air_lpf2.step(self.hf_air_lpf1.step(0.0, 9_600.0, sr), 9_600.0, sr);
-                0.0
-            };
-            hf_vowel_radiance = upper_harm + air_contrib;
+            let air_white = rng.next_bipolar() * sr_noise_scale;
+            let air_low = self.hf_air_hpf.step(air_white, 3_400.0, sr);
+            let air_hp = air_white - air_low;
+            let air_lp1 = self.hf_air_lpf1.step(air_hp, 7_600.0, sr);
+            let air_band = self.hf_air_lpf2.step(air_lp1, 7_600.0, sr);
+            let gentle_ripple = 0.86 + 0.14 * open_phi;
+            let air_gain = 0.0085
+                * vowel_air_gate
+                * self.smooth_air_flow.clamp(0.0, 1.25)
+                * gentle_ripple
+                * (0.72 + 0.65 * breath_c + 0.25 * twang)
+                * vowel_openness
+                * lip_rad_scale;
+            air_band * air_gain
         } else {
-            let _ = self.r_upper_mode[0].step(0.0);
-            let _ = self.r_upper_mode[1].step(0.0);
-            let _ = self.upper_mode_hpf1.step(0.0, 3_000.0, sr);
-            let _ = self.upper_mode_hpf2.step(0.0, 3_000.0, sr);
-            let _ = self.hf_air_hpf.step(0.0, 3_600.0, sr);
-            let _ = self.hf_air_lpf2.step(self.hf_air_lpf1.step(0.0, 9_600.0, sr), 9_600.0, sr);
-        }
+            let _ = self.hf_air_hpf.step(0.0, 3_400.0, sr);
+            let _ = self.hf_air_lpf2.step(self.hf_air_lpf1.step(0.0, 7_600.0, sr), 7_600.0, sr);
+            0.0
+        };
 
         // 10b. Parallel pharyngo-nasal resonance branch (`N1/N2/N3`, Fujimura 1962 / Stevens 1998):
         //      drives nostril radiation directly from glottal flow so `/m, n, ŋ/` carry authentic
@@ -2628,8 +2592,9 @@ impl FormantTract {
         );
         let mono = (lip + nostril + throat + chest).clamp(-4.0, 4.0);
 
-        // Backward supraglottal F1 pressure tap for two-way nonlinear glottal coupling.
-        let supraglottal_bwd = self.supra_lpf.step(casc_audio, 620.0, sr).clamp(-1.5, 1.5);
+        // Low-frequency supraglottal acoustic pressure tap (~140 Hz) for smooth two-way inertive
+        // glottal coupling without injecting 600 Hz AC F1 audio into glottal phase modulation.
+        let supraglottal_bwd = self.supra_lpf.step(casc_audio, 140.0, sr).clamp(-1.5, 1.5);
 
         TractRadiation {
             mono,
