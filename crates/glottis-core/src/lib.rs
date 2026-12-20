@@ -72,8 +72,8 @@ pub use performance::{
     MuscleFrame, MuscleScore, capture_muscle_score, reperform_muscle_score,
 };
 pub use profile::{
-    Anatomy, CharacterGender, CharacterInfo, GasMedium, SpeakerProfile, SpeakingHabits,
-    WallMaterial,
+    Anatomy, CharacterGender, CharacterInfo, GasMedium, MicProfile, SpeakerProfile,
+    SpeakingHabits, WallMaterial,
 };
 pub use prosody::{
     Allophone, ArticulationPhase, ClauseKind, EventDirectorMod, Phoneme, PhonemeEvent,
@@ -84,8 +84,8 @@ pub use qta::{
     build_qta_targets_from_scheduled,
 };
 pub use spatial::{
-    BinauralConfig, BinauralSpatializer, BoneConductionFilter, OralMicroAcoustics, SpatialConfig,
-    SpatialRadiator, lombard_effort_offsets,
+    BinauralConfig, BinauralSpatializer, BoneConductionFilter, MicProfileFilter,
+    OralMicroAcoustics, SpatialConfig, SpatialRadiator, lombard_effort_offsets,
 };
 pub use stream::StreamingSynthesizer;
 pub use synth::{GlottisKind, SynthConfig, Synthesizer, TractModel};

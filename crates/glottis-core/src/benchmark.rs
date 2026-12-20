@@ -1348,6 +1348,316 @@ pub fn run_intelligibility_benchmark() -> IntelligibilityReport {
     }
 }
 
+/// Builds a Hann analysis window of length `frame_len` and its normalized `n_fft`-point
+/// autocorrelation `R_w(tau) / R_w(0)` for Boersma (1993) window-corrected pitch/HNR tracking.
+fn build_hann_window_acf(frame_len: usize, n_fft: usize) -> (Vec<f64>, Vec<f64>) {
+    let denom = ((frame_len - 1).max(1)) as f64;
+    let window: Vec<f64> = (0..frame_len)
+        .map(|i| 0.5 - 0.5 * (TAU * (i as f64) / denom).cos())
+        .collect();
+    let mut win_re = vec![0.0_f64; n_fft];
+    let mut win_im = vec![0.0_f64; n_fft];
+    win_re[..frame_len].copy_from_slice(&window);
+    fft_radix2(&mut win_re, &mut win_im, false);
+    for (r, m) in win_re.iter_mut().zip(win_im.iter_mut()) {
+        *r = (*r) * (*r) + (*m) * (*m);
+        *m = 0.0;
+    }
+    fft_radix2(&mut win_re, &mut win_im, true);
+    let norm_r0 = win_re[0].max(1e-18);
+    let win_acf: Vec<f64> = win_re.iter().map(|&v| (v / norm_r0).max(1e-4)).collect();
+    (window, win_acf)
+}
+
+/// Applies a 3-point sliding median filter to suppress isolated single-frame pitch-tracking
+/// boundary artifacts while preserving real multi-frame prosodic pitch excursions.
+fn median_filter_3(vals: &[f32]) -> Vec<f32> {
+    if vals.len() < 3 {
+        return vals.to_vec();
+    }
+    let mut out = Vec::with_capacity(vals.len());
+    out.push(vals[0]);
+    for w in vals.windows(3) {
+        let mut tri = [w[0], w[1], w[2]];
+        tri.sort_by(f32::total_cmp);
+        out.push(tri[1]);
+    }
+    out.push(vals[vals.len() - 1]);
+    out
+}
+
+/// Selects the fundamental voiced period from a Boersma window-corrected low-pass autocorrelation
+/// curve using Praat-style octave-cost bias (`0.025 / octave`) and parabolic peak refinement.
+fn pick_voiced_pitch_lag(
+    acf: &[f64],
+    win_acf: &[f64],
+    min_lag: usize,
+    max_lag: usize,
+    sr_hz: f64,
+) -> Option<f32> {
+    if min_lag + 2 >= max_lag {
+        return None;
+    }
+    let r0 = acf[0].max(1e-18);
+    let min_lag_f = min_lag as f64;
+    let mut best_lag = 0_usize;
+    let mut best_score = f64::NEG_INFINITY;
+    let mut best_corr = 0.0_f64;
+
+    for lag in (min_lag + 1)..max_lag {
+        if win_acf[lag] < 0.18 {
+            continue;
+        }
+        let r_c = (acf[lag] / r0) / win_acf[lag];
+        let r_l = (acf[lag - 1] / r0) / win_acf[lag - 1].max(1e-4);
+        let r_r = (acf[lag + 1] / r0) / win_acf[lag + 1].max(1e-4);
+        if r_c >= r_l && r_c >= r_r && r_c >= 0.55 {
+            let octave_penalty = 0.025 * ((lag as f64) / min_lag_f).log2();
+            let score = r_c - octave_penalty;
+            if score > best_score {
+                best_score = score;
+                best_lag = lag;
+                best_corr = r_c;
+            }
+        }
+    }
+
+    if best_lag == 0 || best_corr < 0.55 {
+        return None;
+    }
+
+    let r_l = (acf[best_lag - 1] / r0) / win_acf[best_lag - 1].max(1e-4);
+    let r_c = best_corr;
+    let r_r = (acf[best_lag + 1] / r0) / win_acf[best_lag + 1].max(1e-4);
+    let curv = r_l - 2.0 * r_c + r_r;
+    let delta = if curv.abs() > 1e-9 {
+        (0.5 * (r_l - r_r) / curv).clamp(-0.5, 0.5)
+    } else {
+        0.0
+    };
+    let f0 = sr_hz / ((best_lag as f64) + delta);
+    if (55.0..=400.0).contains(&f0) {
+        Some(f0 as f32)
+    } else {
+        None
+    }
+}
+
+/// Pure-Rust autocorrelation pitch and harmonicity analyzer returning
+/// `(median_f0_hz, f0_span_p95_p05_st, mean_hnr_db)` across active voiced speech frames.
+///
+/// Uses Boersma (1993) Hann-window-corrected FFT autocorrelation with a `1100 Hz` zero-phase
+/// pitch-tracking weighting, Praat-style octave-cost protection, and 3-frame median smoothing
+/// so both deep male (`~85 Hz`) and bright female (`~230 Hz`) voices track accurately without
+/// octave halving or doubling.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn measure_voiced_f0_span_and_hnr(samples: &[f32], sample_rate_hz: f32) -> (f32, f32, f32) {
+    let sr = if sample_rate_hz.is_finite() && sample_rate_hz >= 8_000.0 {
+        sample_rate_hz
+    } else {
+        44_100.0
+    };
+    let max_abs = samples
+        .iter()
+        .fold(0.0_f32, |acc, &s| if s.is_finite() { acc.max(s.abs()) } else { acc });
+    if samples.len() < 512 || max_abs < 1e-6 {
+        return (0.0, 0.0, 0.0);
+    }
+
+    let frame_len = ((sr * 0.046).round() as usize)
+        .clamp(256, 2_048)
+        .min(samples.len());
+    let hop_len = (frame_len / 3).max(1);
+    let n_fft = (frame_len * 2).next_power_of_two();
+    let (window, win_acf) = build_hann_window_acf(frame_len, n_fft);
+
+    let min_lag = ((sr / 400.0).floor() as usize).max(4);
+    let max_lag = ((sr / 55.0).ceil() as usize).min((frame_len * 3) / 4);
+    if min_lag + 2 >= max_lag {
+        return (0.0, 0.0, 0.0);
+    }
+    let bin_hz = f64::from(sr) / (n_fft as f64);
+    let active_gate = f64::from((max_abs * 0.05).max(1e-4));
+
+    let mut re = vec![0.0_f64; n_fft];
+    let mut im = vec![0.0_f64; n_fft];
+    let mut lp_re = vec![0.0_f64; n_fft];
+    let mut lp_im = vec![0.0_f64; n_fft];
+    let mut raw_f0_vals: Vec<f32> = Vec::new();
+    let mut hnr_sum = 0.0_f64;
+    let mut voiced_count = 0_usize;
+
+    let mut pos = 0_usize;
+    while pos + frame_len <= samples.len() {
+        let slice = &samples[pos..pos + frame_len];
+        let mut sq = 0.0_f64;
+        let mut mean = 0.0_f64;
+        for &s in slice {
+            let v = if s.is_finite() { f64::from(s) } else { 0.0 };
+            sq += v * v;
+            mean += v;
+        }
+        let rms = (sq / (frame_len as f64)).sqrt();
+        if rms >= active_gate {
+            mean /= frame_len as f64;
+            re.fill(0.0);
+            im.fill(0.0);
+            for i in 0..frame_len {
+                let s = slice[i];
+                let v = if s.is_finite() { f64::from(s) - mean } else { 0.0 };
+                re[i] = v * window[i];
+            }
+            fft_radix2(&mut re, &mut im, false);
+
+            let nyq_bin = n_fft / 2;
+            let mut band_voiced = 0.0_f64;
+            let mut band_fric = 0.0_f64;
+            lp_re[0] = 0.0;
+            lp_im.fill(0.0);
+            for k in 1..nyq_bin {
+                let pwr = re[k] * re[k] + im[k] * im[k];
+                let hz = (k as f64) * bin_hz;
+                if hz < 3_500.0 {
+                    band_voiced += pwr;
+                } else if hz < 8_000.0 {
+                    band_fric += pwr;
+                }
+                let ratio = hz / 1_100.0;
+                let weight = 1.0 / (1.0 + ratio * ratio * ratio * ratio);
+                let lp_pwr = pwr * weight;
+                lp_re[k] = lp_pwr;
+                lp_re[n_fft - k] = lp_pwr;
+            }
+            let nyq_pwr = re[nyq_bin] * re[nyq_bin] + im[nyq_bin] * im[nyq_bin];
+            let nyq_ratio = ((nyq_bin as f64) * bin_hz) / 1_100.0;
+            lp_re[nyq_bin] = nyq_pwr / (1.0 + nyq_ratio.powi(4));
+
+            // Full-band inverse FFT for exact Boersma (1993) HNR.
+            for (r, m) in re.iter_mut().zip(im.iter_mut()) {
+                *r = (*r) * (*r) + (*m) * (*m);
+                *m = 0.0;
+            }
+            fft_radix2(&mut re, &mut im, true);
+            let full_r0 = re[0].max(1e-18);
+            let mut best_full_r = -1.0_f64;
+            for lag in min_lag..=max_lag {
+                if win_acf[lag] < 0.18 {
+                    continue;
+                }
+                let r_norm = (re[lag] / full_r0) / win_acf[lag];
+                if r_norm > best_full_r {
+                    best_full_r = r_norm;
+                }
+            }
+
+            if best_full_r >= 0.45 && band_voiced > band_fric * 1.2 {
+                fft_radix2(&mut lp_re, &mut lp_im, true);
+                if let Some(f0) =
+                    pick_voiced_pitch_lag(&lp_re, &win_acf, min_lag, max_lag, f64::from(sr))
+                {
+                    let r_clamped = best_full_r.clamp(0.01, 0.995);
+                    hnr_sum += 10.0 * (r_clamped / (1.0 - r_clamped)).log10();
+                    voiced_count += 1;
+                    raw_f0_vals.push(f0);
+                }
+            }
+        }
+        pos += hop_len;
+    }
+
+    if raw_f0_vals.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+
+    let mut filtered = median_filter_3(&raw_f0_vals);
+    filtered.sort_by(f32::total_cmp);
+    let n = filtered.len();
+    let median_f0_hz = filtered[n / 2];
+    let p05 = filtered[(n * 5) / 100];
+    let p95 = filtered[((n * 95) / 100).min(n - 1)];
+    let span_st = if p05 > 1.0 && p95 > p05 {
+        12.0 * (p95 / p05).log2()
+    } else {
+        0.0
+    };
+    let mean_hnr_db = if voiced_count > 0 {
+        (hnr_sum / (voiced_count as f64)) as f32
+    } else {
+        0.0
+    };
+    (median_f0_hz, span_st, mean_hnr_db)
+}
+
+/// Measures active-speech `8–16 kHz` hiss energy relative to the `0.1–4 kHz` speech core in dB.
+#[must_use]
+pub fn measure_hiss_to_core_db(samples: &[f32], sample_rate_hz: f32) -> f32 {
+    let sr = if sample_rate_hz.is_finite() && sample_rate_hz >= 8_000.0 {
+        sample_rate_hz
+    } else {
+        44_100.0
+    };
+    let max_abs = samples
+        .iter()
+        .fold(0.0_f32, |acc, &s| if s.is_finite() { acc.max(s.abs()) } else { acc });
+    if samples.len() < 256 || max_abs < 1e-6 {
+        return -100.0;
+    }
+
+    let frame_len = ((sr * 0.032).round() as usize)
+        .clamp(256, 2_048)
+        .min(samples.len());
+    let hop_len = (frame_len / 2).max(1);
+    let n_fft = (frame_len * 2).next_power_of_two();
+    let denom = ((frame_len - 1).max(1)) as f64;
+    let window: Vec<f64> = (0..frame_len)
+        .map(|i| 0.5 - 0.5 * (TAU * (i as f64) / denom).cos())
+        .collect();
+    let bin_hz = f64::from(sr) / (n_fft as f64);
+    let active_gate = f64::from((max_abs * 0.035).max(1e-4));
+
+    let mut re = vec![0.0_f64; n_fft];
+    let mut im = vec![0.0_f64; n_fft];
+    let mut core_power = 0.0_f64;
+    let mut hiss_power = 0.0_f64;
+    let nyq_bin = n_fft / 2;
+
+    let mut pos = 0_usize;
+    while pos + frame_len <= samples.len() {
+        let slice = &samples[pos..pos + frame_len];
+        let mut sq = 0.0_f64;
+        for &s in slice {
+            let v = if s.is_finite() { f64::from(s) } else { 0.0 };
+            sq += v * v;
+        }
+        if (sq / (frame_len as f64)).sqrt() >= active_gate {
+            re.fill(0.0);
+            im.fill(0.0);
+            for i in 0..frame_len {
+                let s = slice[i];
+                re[i] = if s.is_finite() {
+                    f64::from(s) * window[i]
+                } else {
+                    0.0
+                };
+            }
+            fft_radix2(&mut re, &mut im, false);
+            for k in 1..=nyq_bin {
+                let hz = (k as f64) * bin_hz;
+                let pwr = re[k] * re[k] + im[k] * im[k];
+                if (100.0..=4_000.0).contains(&hz) {
+                    core_power += pwr;
+                } else if (8_000.0..=16_000.0).contains(&hz) {
+                    hiss_power += pwr;
+                }
+            }
+        }
+        pos += hop_len;
+    }
+
+    (10.0 * (hiss_power.max(1e-24) / core_power.max(1e-24)).log10()) as f32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1542,5 +1852,100 @@ mod tests {
         let formatted = self_cmp.format_report();
         assert!(formatted.contains("Real-Recording Acoustic Forensic Comparison"));
         assert!(formatted.contains("Mean Voiced HNR"));
+    }
+
+    #[test]
+    fn character_catalog_all_20_voices_meet_naturalness_and_pitch_targets() {
+        const DECLARATIVE_TEST_SENTENCE: &str =
+            "The warm morning light moved across the quiet garden.";
+
+        let catalog = SpeakerProfile::character_catalog();
+        assert_eq!(catalog.len(), 20, "expected all 20 base characters");
+
+        let config = SynthConfig::default();
+        let sr = config.sample_rate as f32;
+        let utt = text_to_utterance(DECLARATIVE_TEST_SENTENCE);
+        let byrne = byrne_zero_mean_db();
+
+        for info in &catalog {
+            let samples = Synthesizer::new(info.profile.clone(), config).synthesize(&utt);
+            assert!(
+                !samples.is_empty(),
+                "character `{}` synthesized empty audio",
+                info.id
+            );
+
+            let mut peak = 0.0_f32;
+            let mut sq_sum = 0.0_f64;
+            let mut max_jump = 0.0_f32;
+            let mut prev = 0.0_f32;
+            for (idx, &s) in samples.iter().enumerate() {
+                assert!(
+                    s.is_finite(),
+                    "character `{}` emitted non-finite sample at index {idx}",
+                    info.id
+                );
+                peak = peak.max(s.abs());
+                sq_sum += f64::from(s) * f64::from(s);
+                if idx > 0 {
+                    max_jump = max_jump.max((s - prev).abs());
+                }
+                prev = s;
+            }
+            let rms = (sq_sum / (samples.len() as f64)).sqrt() as f32;
+            assert!(peak <= 1.0, "character `{}` peak > 1.0: {peak:.4}", info.id);
+            assert!(rms >= 0.03, "character `{}` RMS < 0.03: {rms:.4}", info.id);
+            assert!(
+                max_jump <= 0.72,
+                "character `{}` had loud impulse pop: max_jump={max_jump:.4}",
+                info.id
+            );
+
+            let (median_f0_hz, f0_span_st, mean_hnr_db) =
+                measure_voiced_f0_span_and_hnr(&samples, sr);
+            assert!(
+                median_f0_hz.is_finite() && f0_span_st.is_finite() && mean_hnr_db.is_finite(),
+                "character `{}` produced non-finite pitch/HNR metrics",
+                info.id
+            );
+            assert!(
+                f0_span_st <= 16.0,
+                "character `{}` pitch span too wide: {f0_span_st:.2} st (median F0={median_f0_hz:.1} Hz)",
+                info.id
+            );
+            let f0_lo = info.profile.habits.base_f0_hz * 0.78;
+            let f0_hi = info.profile.habits.base_f0_hz * 1.28;
+            assert!(
+                (f0_lo..=f0_hi).contains(&median_f0_hz),
+                "character `{}` median F0 {median_f0_hz:.1} Hz outside {f0_lo:.1}..={f0_hi:.1} Hz",
+                info.id
+            );
+
+            // Evaluate Byrne (1994) LTAS over active above-F0 bands (`160–8000 Hz` when F0 >= 150 Hz).
+            let ltas = measure_13band_ltas_db(&samples, sr);
+            let start_band = usize::from(info.profile.habits.base_f0_hz >= 150.0);
+            let band_count = (BYRNE_BANDS_HZ.len() - start_band) as f32;
+            let meas_mean = ltas[start_band..].iter().sum::<f32>() / band_count;
+            let byrne_mean = byrne[start_band..].iter().sum::<f32>() / band_count;
+            let ltas_mse = ltas[start_band..]
+                .iter()
+                .zip(byrne[start_band..].iter())
+                .map(|(&measured, &target)| ((measured - meas_mean) - (target - byrne_mean)).powi(2))
+                .sum::<f32>()
+                / band_count;
+            let ltas_rmse_db = ltas_mse.sqrt();
+            assert!(
+                ltas_rmse_db < 9.0,
+                "character `{}` Byrne LTAS RMSE too high: {ltas_rmse_db:.2} dB",
+                info.id
+            );
+
+            let hiss_db = measure_hiss_to_core_db(&samples, sr);
+            assert!(
+                hiss_db < -12.0,
+                "character `{}` 8–16 kHz hiss too hot vs 0.1–4 kHz core: {hiss_db:+.2} dB",
+                info.id
+            );
+        }
     }
 }

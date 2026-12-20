@@ -12,9 +12,9 @@ use std::fmt::Write as _;
 use glottis_core::wav::{decode_wav, encode_wav_stereo_i16};
 use glottis_core::{
     AccentPreset, ArticulatorySetting, BinauralConfig, BiometricState, DirectorState,
-    DirectorTrack, EmotionPreset, FacialRig, GasMedium, Phoneme, SpatialConfig, SpeakerProfile,
-    StreamingSynthesizer, SynthConfig, Synthesizer, WallMaterial, clone_voice_from_samples,
-    text_to_utterance,
+    DirectorTrack, EmotionPreset, FacialRig, GasMedium, MicProfile, Phoneme, SpatialConfig,
+    SpeakerProfile, StreamingSynthesizer, SynthConfig, Synthesizer, WallMaterial,
+    clone_voice_from_samples, text_to_utterance,
 };
 #[cfg(feature = "wasm-bindings")]
 use wasm_bindgen::prelude::wasm_bindgen;
@@ -146,13 +146,16 @@ impl WasmEngine {
             }
             let _ = write!(
                 json,
-                "{{\"id\":\"{}\",\"display_name\":\"{}\",\"gender\":\"{}\",\"age_years\":{},\"archetype\":\"{}\",\"base_f0_hz\":{:.1},\"tract_length_cm\":{:.2},\"pharynx_ratio\":{:.2},\"breathiness\":{:.3},\"wall_damping\":{:.3},\"epilarynx_twang\":{:.2},\"gravel\":{:.3}}}",
+                "{{\"id\":\"{}\",\"display_name\":\"{}\",\"gender\":\"{}\",\"age_years\":{},\"archetype\":\"{}\",\"base_f0_hz\":{:.1},\"f0_range_semitones\":{:.1},\"glottal_rd\":{:.2},\"mic_profile\":\"{}\",\"tract_length_cm\":{:.2},\"pharynx_ratio\":{:.2},\"breathiness\":{:.3},\"wall_damping\":{:.3},\"epilarynx_twang\":{:.2},\"gravel\":{:.3}}}",
                 info.id,
                 info.display_name,
                 info.gender.label(),
                 info.age_years,
                 info.archetype,
                 info.profile.habits.base_f0_hz,
+                info.profile.habits.f0_range_semitones,
+                info.profile.habits.glottal_rd,
+                info.profile.anatomy.mic_profile.as_str(),
                 info.profile.anatomy.tract_length_cm,
                 info.profile.anatomy.pharynx_ratio,
                 info.profile.habits.breathiness,
@@ -292,6 +295,98 @@ impl WasmEngine {
         self.profile = self.profile.with_wall_material(material);
         self.streaming.set_wall_material(material);
         true
+    }
+
+    /// Switches the output studio microphone voicing [`MicProfile`] (`flat`, `condenser`,
+    /// `broadcast`, `intimate`, `stage`) live on the active speaker profile.
+    ///
+    /// Returns `true` if `name` matched a valid [`MicProfile`], or `false` otherwise.
+    pub fn set_mic_profile(&mut self, name: &str) -> bool {
+        let Some(mic) = MicProfile::from_name(name) else {
+            return false;
+        };
+        self.base_profile = self.base_profile.with_mic_profile(mic);
+        self.profile = self.profile.with_mic_profile(mic);
+        self.streaming.set_profile(self.profile.clone());
+        true
+    }
+
+    /// Updates the 9 orthogonal Voice DNA anatomical fields on the active speaker profile and
+    /// schedules a smooth live morph in the streaming engine.
+    ///
+    /// Non-finite inputs preserve their previous values; finite inputs are clamped to valid
+    /// physiological bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_voice_dna_anatomy(
+        &mut self,
+        trachea_length_cm: f32,
+        subglottal_coupling: f32,
+        maxillary_sinus_hz: f32,
+        nasal_tract_damping: f32,
+        vowel_space_expansion: f32,
+        tongue_fronting_bias: f32,
+        incisor_gap_mm: f32,
+        mucosal_ripple: f32,
+        glottal_skew_bias: f32,
+    ) {
+        let a = &mut self.profile.anatomy;
+        a.trachea_length_cm = clamp_finite(trachea_length_cm, 9.0, 18.0, a.trachea_length_cm);
+        a.subglottal_coupling =
+            clamp_finite(subglottal_coupling, 0.0, 1.0, a.subglottal_coupling);
+        a.maxillary_sinus_hz =
+            clamp_finite(maxillary_sinus_hz, 500.0, 1_100.0, a.maxillary_sinus_hz);
+        a.nasal_tract_damping =
+            clamp_finite(nasal_tract_damping, 0.5, 2.0, a.nasal_tract_damping);
+        a.vowel_space_expansion =
+            clamp_finite(vowel_space_expansion, 0.75, 1.25, a.vowel_space_expansion);
+        a.tongue_fronting_bias =
+            clamp_finite(tongue_fronting_bias, -1.0, 1.0, a.tongue_fronting_bias);
+        a.incisor_gap_mm = clamp_finite(incisor_gap_mm, 0.5, 4.0, a.incisor_gap_mm);
+        a.mucosal_ripple = clamp_finite(mucosal_ripple, 0.0, 1.0, a.mucosal_ripple);
+        a.glottal_skew_bias =
+            clamp_finite(glottal_skew_bias, -0.25, 0.25, a.glottal_skew_bias);
+        self.base_profile.anatomy = self.profile.anatomy;
+        self.streaming.set_profile(self.profile.clone());
+    }
+
+    /// Updates the 8 orthogonal Voice DNA motor and prosodic habit fields on the active speaker
+    /// profile and schedules a smooth live morph in the streaming engine.
+    ///
+    /// Non-finite inputs preserve their previous values; finite inputs are clamped to valid
+    /// physical bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_voice_dna_habits(
+        &mut self,
+        voicing_onset_softness: f32,
+        phrase_final_creak_onset: f32,
+        abduction_anticipation: f32,
+        aspiration_softness: f32,
+        breath_intake_level: f32,
+        declination_slope: f32,
+        accent_peak_alignment: f32,
+        tempo_elasticity: f32,
+    ) {
+        let h = &mut self.profile.habits;
+        h.voicing_onset_softness =
+            clamp_finite(voicing_onset_softness, 0.0, 1.0, h.voicing_onset_softness);
+        h.phrase_final_creak_onset = clamp_finite(
+            phrase_final_creak_onset,
+            0.55,
+            0.95,
+            h.phrase_final_creak_onset,
+        );
+        h.abduction_anticipation =
+            clamp_finite(abduction_anticipation, 0.0, 1.0, h.abduction_anticipation);
+        h.aspiration_softness =
+            clamp_finite(aspiration_softness, 0.0, 1.0, h.aspiration_softness);
+        h.breath_intake_level =
+            clamp_finite(breath_intake_level, 0.0, 1.0, h.breath_intake_level);
+        h.declination_slope = clamp_finite(declination_slope, 0.4, 1.8, h.declination_slope);
+        h.accent_peak_alignment =
+            clamp_finite(accent_peak_alignment, -1.0, 1.0, h.accent_peak_alignment);
+        h.tempo_elasticity = clamp_finite(tempo_elasticity, 0.0, 1.0, h.tempo_elasticity);
+        self.base_profile.habits = self.profile.habits;
+        self.streaming.set_profile(self.profile.clone());
     }
 
     /// Updates live physiological biometric micro-states (`congestion`, `jaw_clench`, `hydration`,
@@ -1048,7 +1143,7 @@ mod tests {
     fn character_catalog_presets_graft_and_json_export() {
         let mut engine = WasmEngine::new(44_100);
 
-        for (id, expected_f0) in [("chloe", 238.0_f32), ("walter", 88.0_f32)] {
+        for (id, expected_f0) in [("chloe", 224.0_f32), ("walter", 88.0_f32)] {
             engine.set_preset(id).expect("valid character preset");
             assert_eq!(engine.profile().name, id);
             assert!((engine.profile().habits.base_f0_hz - expected_f0).abs() < 1e-4);
@@ -1084,5 +1179,95 @@ mod tests {
                 info.id
             );
         }
+    }
+
+    #[test]
+    fn mic_profile_and_voice_dna_setters_clamp_and_render_cleanly() {
+        let mut engine = WasmEngine::new(44_100);
+
+        assert!(!engine.set_mic_profile("tin-can"));
+        for (name, expected) in [
+            ("flat", MicProfile::FlatReference),
+            ("condenser", MicProfile::StudioCondenser),
+            ("broadcast", MicProfile::BroadcastDynamic),
+            ("intimate", MicProfile::CloseIntimate),
+            ("stage", MicProfile::StageRoom),
+        ] {
+            assert!(engine.set_mic_profile(name), "expected valid mic `{name}`");
+            assert_eq!(engine.profile().anatomy.mic_profile, expected);
+        }
+
+        engine.set_voice_dna_anatomy(14.5, 0.55, 840.0, 1.35, 1.12, -0.35, 2.2, 0.45, 0.14);
+        let a = engine.profile().anatomy;
+        assert!((a.trachea_length_cm - 14.5).abs() < 1e-5);
+        assert!((a.subglottal_coupling - 0.55).abs() < 1e-5);
+        assert!((a.maxillary_sinus_hz - 840.0).abs() < 1e-3);
+        assert!((a.nasal_tract_damping - 1.35).abs() < 1e-5);
+        assert!((a.vowel_space_expansion - 1.12).abs() < 1e-5);
+        assert!((a.tongue_fronting_bias + 0.35).abs() < 1e-5);
+        assert!((a.incisor_gap_mm - 2.2).abs() < 1e-5);
+        assert!((a.mucosal_ripple - 0.45).abs() < 1e-5);
+        assert!((a.glottal_skew_bias - 0.14).abs() < 1e-5);
+
+        // Out-of-range values clamp safely and non-finite inputs retain prior values.
+        engine.set_voice_dna_anatomy(
+            f32::NAN,
+            5.0,
+            100.0,
+            f32::INFINITY,
+            0.2,
+            3.0,
+            0.0,
+            -2.0,
+            -1.0,
+        );
+        let a_clamped = engine.profile().anatomy;
+        assert!((a_clamped.trachea_length_cm - 14.5).abs() < 1e-5);
+        assert!((a_clamped.subglottal_coupling - 1.0).abs() < 1e-5);
+        assert!((a_clamped.maxillary_sinus_hz - 500.0).abs() < 1e-3);
+        assert!((a_clamped.nasal_tract_damping - 1.35).abs() < 1e-5);
+        assert!((a_clamped.vowel_space_expansion - 0.75).abs() < 1e-5);
+        assert!((a_clamped.tongue_fronting_bias - 1.0).abs() < 1e-5);
+        assert!((a_clamped.incisor_gap_mm - 0.5).abs() < 1e-5);
+        assert!(a_clamped.mucosal_ripple.abs() < 1e-5);
+        assert!((a_clamped.glottal_skew_bias + 0.25).abs() < 1e-5);
+
+        engine.set_voice_dna_habits(0.62, 0.70, 0.75, 0.65, 0.48, 1.32, -0.45, 0.80);
+        let h = engine.profile().habits;
+        assert!((h.voicing_onset_softness - 0.62).abs() < 1e-5);
+        assert!((h.phrase_final_creak_onset - 0.70).abs() < 1e-5);
+        assert!((h.abduction_anticipation - 0.75).abs() < 1e-5);
+        assert!((h.aspiration_softness - 0.65).abs() < 1e-5);
+        assert!((h.breath_intake_level - 0.48).abs() < 1e-5);
+        assert!((h.declination_slope - 1.32).abs() < 1e-5);
+        assert!((h.accent_peak_alignment + 0.45).abs() < 1e-5);
+        assert!((h.tempo_elasticity - 0.80).abs() < 1e-5);
+
+        engine.set_voice_dna_habits(
+            f32::NAN,
+            1.5,
+            -0.5,
+            f32::NEG_INFINITY,
+            2.5,
+            0.1,
+            2.0,
+            1.5,
+        );
+        let h_clamped = engine.profile().habits;
+        assert!((h_clamped.voicing_onset_softness - 0.62).abs() < 1e-5);
+        assert!((h_clamped.phrase_final_creak_onset - 0.95).abs() < 1e-5);
+        assert!(h_clamped.abduction_anticipation.abs() < 1e-5);
+        assert!((h_clamped.aspiration_softness - 0.65).abs() < 1e-5);
+        assert!((h_clamped.breath_intake_level - 1.0).abs() < 1e-5);
+        assert!((h_clamped.declination_slope - 0.4).abs() < 1e-5);
+        assert!((h_clamped.accent_peak_alignment - 1.0).abs() < 1e-5);
+        assert!((h_clamped.tempo_elasticity - 1.0).abs() < 1e-5);
+
+        let tts = engine.synthesize_text("Hello world");
+        assert_finite_bounded(&tts, "voice_dna_tts");
+
+        engine.set_target(Phoneme::Ah, 125.0, false);
+        let streamed = render_stream(&mut engine, 32);
+        assert_finite_bounded(&streamed, "voice_dna_stream");
     }
 }

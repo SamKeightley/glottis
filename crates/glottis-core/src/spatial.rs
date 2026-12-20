@@ -1,11 +1,13 @@
 //! 4-radiator physical spatial acoustics (head-angle directional beaming, cardioid near-field
 //! proximity effect, Lombard vocal-projection offsets), cranial bone-conduction "self-voice"
 //! filtering, full 3D binaural stereo spatialization (Woodworth spherical-head ITD, near-field
-//! head-shadow ILD, pinna elevation cues), and tactile close-mic oral micro-acoustics
-//! (bilabial lip-parting clicks, alveolar moisture ticks, and warm nostril pause airflow).
+//! head-shadow ILD, pinna elevation cues), tactile close-mic oral micro-acoustics
+//! (bilabial lip-parting clicks, alveolar moisture ticks, and warm nostril pause airflow), and
+//! studio microphone capsule voicing ([`MicProfileFilter`]).
 
 use std::f32::consts::{FRAC_PI_2, SQRT_2, TAU};
 
+use crate::profile::MicProfile;
 use crate::rng::Rng;
 use crate::tract::TractRadiation;
 
@@ -48,6 +50,11 @@ const BONE_SKULL_LPF_HZ: f32 = 1150.0;
 const WOODWORTH_HEAD_RADIUS_M: f32 = 0.0875;
 /// Speed of sound in room air (m/s) for Woodworth ITD propagation.
 const ROOM_AIR_SPEED_M_S: f32 = 343.0;
+/// Fixed power-of-two ring buffer length for studio microphone early reflections
+/// (8192 samples ≈ 185 ms at 44.1 kHz, 42.6 ms at 192 kHz, covering all 6–37 ms taps).
+const MIC_ER_BUF_LEN: usize = 8_192;
+/// Bitmask for wrap-around indexing into [`MIC_ER_BUF_LEN`].
+const MIC_ER_BUF_MASK: usize = MIC_ER_BUF_LEN - 1;
 
 /// Physical microphone geometry and close-range oral micro-acoustic settings.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1083,6 +1090,342 @@ impl OralMicroAcoustics {
     }
 }
 
+/// `f64`-precision RBJ Transposed Direct Form II biquad filter (low-shelf, high-shelf, peaking,
+/// and 2-pole Butterworth low-pass) used by [`MicProfileFilter`].
+#[derive(Debug, Clone, Copy)]
+struct Biquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+impl Biquad {
+    const fn identity() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    fn set_identity(&mut self) {
+        self.b0 = 1.0;
+        self.b1 = 0.0;
+        self.b2 = 0.0;
+        self.a1 = 0.0;
+        self.a2 = 0.0;
+    }
+
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
+    fn set_low_shelf(&mut self, cutoff_hz: f64, q: f64, gain_db: f64, sr_hz: f64) {
+        let db = gain_db.clamp(-18.0, 18.0);
+        if db.abs() < 1e-4 {
+            self.set_identity();
+            return;
+        }
+        let fc = cutoff_hz.clamp(20.0, sr_hz * 0.45);
+        let q_safe = q.clamp(0.25, 12.0);
+        let amp = 10.0_f64.powf(db / 40.0);
+        let w0 = std::f64::consts::TAU * fc / sr_hz;
+        let (sin_w0, cos_w0) = w0.sin_cos();
+        let alpha = sin_w0 / (2.0 * q_safe);
+        let two_sqrt_a_alpha = 2.0 * amp.sqrt() * alpha;
+        let a0 = (amp + 1.0) + (amp - 1.0) * cos_w0 + two_sqrt_a_alpha;
+        let inv_a0 = 1.0 / a0;
+
+        self.b0 = amp * ((amp + 1.0) - (amp - 1.0) * cos_w0 + two_sqrt_a_alpha) * inv_a0;
+        self.b1 = 2.0 * amp * ((amp - 1.0) - (amp + 1.0) * cos_w0) * inv_a0;
+        self.b2 = amp * ((amp + 1.0) - (amp - 1.0) * cos_w0 - two_sqrt_a_alpha) * inv_a0;
+        self.a1 = -2.0 * ((amp - 1.0) + (amp + 1.0) * cos_w0) * inv_a0;
+        self.a2 = ((amp + 1.0) + (amp - 1.0) * cos_w0 - two_sqrt_a_alpha) * inv_a0;
+    }
+
+    fn set_high_shelf(&mut self, cutoff_hz: f64, q: f64, gain_db: f64, sr_hz: f64) {
+        let db = gain_db.clamp(-18.0, 18.0);
+        if db.abs() < 1e-4 {
+            self.set_identity();
+            return;
+        }
+        let fc = cutoff_hz.clamp(20.0, sr_hz * 0.45);
+        let q_safe = q.clamp(0.25, 12.0);
+        let amp = 10.0_f64.powf(db / 40.0);
+        let w0 = std::f64::consts::TAU * fc / sr_hz;
+        let (sin_w0, cos_w0) = w0.sin_cos();
+        let alpha = sin_w0 / (2.0 * q_safe);
+        let two_sqrt_a_alpha = 2.0 * amp.sqrt() * alpha;
+        let a0 = (amp + 1.0) - (amp - 1.0) * cos_w0 + two_sqrt_a_alpha;
+        let inv_a0 = 1.0 / a0;
+
+        self.b0 = amp * ((amp + 1.0) + (amp - 1.0) * cos_w0 + two_sqrt_a_alpha) * inv_a0;
+        self.b1 = -2.0 * amp * ((amp - 1.0) + (amp + 1.0) * cos_w0) * inv_a0;
+        self.b2 = amp * ((amp + 1.0) + (amp - 1.0) * cos_w0 - two_sqrt_a_alpha) * inv_a0;
+        self.a1 = 2.0 * ((amp - 1.0) - (amp + 1.0) * cos_w0) * inv_a0;
+        self.a2 = ((amp + 1.0) - (amp - 1.0) * cos_w0 - two_sqrt_a_alpha) * inv_a0;
+    }
+
+    fn set_peaking(&mut self, center_hz: f64, q: f64, gain_db: f64, sr_hz: f64) {
+        let db = gain_db.clamp(-18.0, 18.0);
+        if db.abs() < 1e-4 {
+            self.set_identity();
+            return;
+        }
+        let fc = center_hz.clamp(20.0, sr_hz * 0.45);
+        let q_safe = q.clamp(0.25, 20.0);
+        let amp = 10.0_f64.powf(db / 40.0);
+        let w0 = std::f64::consts::TAU * fc / sr_hz;
+        let (sin_w0, cos_w0) = w0.sin_cos();
+        let alpha = sin_w0 / (2.0 * q_safe);
+        let inv_a0 = 1.0 / (1.0 + alpha / amp);
+
+        self.b0 = (1.0 + alpha * amp) * inv_a0;
+        self.b1 = (-2.0 * cos_w0) * inv_a0;
+        self.b2 = (1.0 - alpha * amp) * inv_a0;
+        self.a1 = (-2.0 * cos_w0) * inv_a0;
+        self.a2 = (1.0 - alpha / amp) * inv_a0;
+    }
+
+    fn set_lpf(&mut self, cutoff_hz: f64, sr_hz: f64) {
+        if cutoff_hz >= sr_hz * 0.46 {
+            self.set_identity();
+            return;
+        }
+        let fc = cutoff_hz.clamp(25.0, sr_hz * 0.45);
+        let w0 = std::f64::consts::TAU * fc / sr_hz;
+        let (sin_w0, cos_w0) = w0.sin_cos();
+        let alpha = sin_w0 / std::f64::consts::SQRT_2;
+        let inv_a0 = 1.0 / (1.0 + alpha);
+        let one_minus_cos = 1.0 - cos_w0;
+
+        self.b0 = 0.5 * one_minus_cos * inv_a0;
+        self.b1 = one_minus_cos * inv_a0;
+        self.b2 = self.b0;
+        self.a1 = (-2.0 * cos_w0) * inv_a0;
+        self.a2 = (1.0 - alpha) * inv_a0;
+    }
+
+    #[inline]
+    fn process(&mut self, input: f64) -> f64 {
+        let out = self.b0 * input + self.z1;
+        self.z1 = self.b1 * input - self.a1 * out + self.z2;
+        self.z2 = self.b2 * input - self.a2 * out;
+        if self.z1.abs() < 1e-24 {
+            self.z1 = 0.0;
+        }
+        if self.z2.abs() < 1e-24 {
+            self.z2 = 0.0;
+        }
+        out
+    }
+}
+
+/// Stateful, sample-rate-invariant physical studio microphone capsule and acoustic space voicing
+/// filter for [`MicProfile`].
+///
+/// - [`MicProfile::FlatReference`]: strictly bit-exact unity passthrough (`return input;`) with
+///   zero filtering, zero phase shift, and zero gain change.
+/// - [`MicProfile::StudioCondenser`]: large-diaphragm (`U87`/`C414`) studio voiceover voicing
+///   (`+1.0 dB` `180 Hz` warmth shelf, `+1.4 dB` `3.8 kHz` presence air shelf at `Q = 0.8`,
+///   `13.5 kHz` ultrasonic polish LPF, and subtle `3%` damped `6 ms / 11 ms` studio early
+///   reflections).
+/// - [`MicProfile::BroadcastDynamic`]: dynamic broadcast (`SM7B`/`RE20`) voicing (`+2.2 dB`
+///   cardioid proximity shelf below `160 Hz`, `-1.2 dB` `420 Hz` boxy-mid dip, `+1.2 dB`
+///   `2.9 kHz` articulation presence, and smooth `9.5 kHz` sibilant rolloff).
+/// - [`MicProfile::CloseIntimate`]: close-mic narrative/audiobook voicing (`+2.6 dB` near-field
+///   chest shelf below `140 Hz`, velvety `-1.6 dB` `6.2 kHz` de-ess dip, soft `10.5 kHz` top
+///   polish, and zero room tail).
+/// - [`MicProfile::StageRoom`]: warm auditorium / PA voicing (`-1.0 dB` `85 Hz` rumble shelf,
+///   `+1.8 dB` `2.6 kHz` projection presence, smooth `12.5 kHz` top polish, and a `9%` wet
+///   4-tap prime-spaced `11–37 ms` damped room early-reflection network).
+#[derive(Debug, Clone)]
+pub struct MicProfileFilter {
+    low_shelf: Biquad,
+    mid_eq: Biquad,
+    presence_eq: Biquad,
+    polish_lpf: Biquad,
+    er_buf: Vec<f32>,
+    er_write: usize,
+    er_lpf_state: f64,
+    er_damp_alpha: f64,
+    er_wet: f64,
+    er_tap_count: usize,
+    er_tap_delays: [usize; 4],
+    er_tap_gains: [f64; 4],
+    cached_profile: Option<MicProfile>,
+    cached_sr: f32,
+}
+
+impl Default for MicProfileFilter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MicProfileFilter {
+    /// Creates a new zero-initialized studio microphone voicing filter.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            low_shelf: Biquad::identity(),
+            mid_eq: Biquad::identity(),
+            presence_eq: Biquad::identity(),
+            polish_lpf: Biquad::identity(),
+            er_buf: vec![0.0_f32; MIC_ER_BUF_LEN],
+            er_write: 0,
+            er_lpf_state: 0.0,
+            er_damp_alpha: 1.0,
+            er_wet: 0.0,
+            er_tap_count: 0,
+            er_tap_delays: [0; 4],
+            er_tap_gains: [0.0; 4],
+            cached_profile: None,
+            cached_sr: 0.0,
+        }
+    }
+
+    /// Resets all biquad filter states, early-reflection delay memory, and cached coefficients.
+    pub fn reset(&mut self) {
+        self.low_shelf.reset();
+        self.mid_eq.reset();
+        self.presence_eq.reset();
+        self.polish_lpf.reset();
+        self.er_buf.fill(0.0);
+        self.er_write = 0;
+        self.er_lpf_state = 0.0;
+        self.cached_profile = None;
+        self.cached_sr = 0.0;
+    }
+
+    /// Recomputes cached `f64` biquad coefficients and early-reflection tap geometry only when
+    /// `profile` or `sample_rate_hz` changes.
+    fn configure(&mut self, profile: MicProfile, sr_hz: f32) {
+        if self.cached_profile == Some(profile) && (self.cached_sr - sr_hz).abs() < 0.5 {
+            return;
+        }
+        let sr = f64::from(sr_hz);
+        let q_butterworth = std::f64::consts::FRAC_1_SQRT_2;
+        let max_delay = MIC_ER_BUF_LEN - 2;
+        let delay_samples = |sec: f64| -> usize {
+            ((sec * sr).round() as usize).clamp(1, max_delay)
+        };
+        let one_pole_alpha = |fc_hz: f64| -> f64 {
+            let rc = 1.0 / (std::f64::consts::TAU * fc_hz.clamp(200.0, sr * 0.45));
+            let dt = 1.0 / sr;
+            (dt / (rc + dt)).clamp(1e-4, 1.0)
+        };
+
+        self.low_shelf.set_identity();
+        self.mid_eq.set_identity();
+        self.presence_eq.set_identity();
+        self.polish_lpf.set_identity();
+        self.er_wet = 0.0;
+        self.er_tap_count = 0;
+        self.er_tap_delays = [0; 4];
+        self.er_tap_gains = [0.0; 4];
+        self.er_damp_alpha = 1.0;
+
+        match profile {
+            MicProfile::FlatReference => {}
+            MicProfile::StudioCondenser => {
+                self.low_shelf.set_low_shelf(180.0, q_butterworth, 1.0, sr);
+                self.presence_eq.set_high_shelf(3_800.0, 0.8, 1.4, sr);
+                self.polish_lpf.set_lpf(13_500.0, sr);
+                self.er_wet = 0.03;
+                self.er_tap_count = 2;
+                self.er_tap_delays = [delay_samples(0.006), delay_samples(0.011), 0, 0];
+                self.er_tap_gains = [0.62, -0.38, 0.0, 0.0];
+                self.er_damp_alpha = one_pole_alpha(4_500.0);
+            }
+            MicProfile::BroadcastDynamic => {
+                self.low_shelf.set_low_shelf(160.0, q_butterworth, 2.2, sr);
+                self.mid_eq.set_peaking(420.0, 1.2, -1.2, sr);
+                self.presence_eq.set_peaking(2_900.0, 1.1, 1.2, sr);
+                self.polish_lpf.set_lpf(9_500.0, sr);
+            }
+            MicProfile::CloseIntimate => {
+                self.low_shelf.set_low_shelf(140.0, q_butterworth, 2.6, sr);
+                self.presence_eq.set_peaking(6_200.0, 1.8, -1.6, sr);
+                self.polish_lpf.set_lpf(10_500.0, sr);
+            }
+            MicProfile::StageRoom => {
+                self.low_shelf.set_low_shelf(85.0, q_butterworth, -1.0, sr);
+                self.presence_eq.set_peaking(2_600.0, 1.0, 1.8, sr);
+                self.polish_lpf.set_lpf(12_500.0, sr);
+                self.er_wet = 0.09;
+                self.er_tap_count = 4;
+                self.er_tap_delays = [
+                    delay_samples(0.0113),
+                    delay_samples(0.0179),
+                    delay_samples(0.0263),
+                    delay_samples(0.0367),
+                ];
+                self.er_tap_gains = [0.42, -0.31, 0.22, -0.15];
+                self.er_damp_alpha = one_pole_alpha(3_800.0);
+            }
+        }
+
+        self.cached_profile = Some(profile);
+        self.cached_sr = sr_hz;
+    }
+
+    /// Processes a single audio sample through the selected studio [`MicProfile`] at
+    /// `sample_rate_hz`.
+    ///
+    /// When `profile == MicProfile::FlatReference`, returns `input` with bit-exact unity
+    /// passthrough and zero computation.
+    #[inline]
+    pub fn process(&mut self, input: f32, profile: MicProfile, sample_rate_hz: f32) -> f32 {
+        if profile == MicProfile::FlatReference {
+            return input;
+        }
+        let sr = finite_or(sample_rate_hz, NOMINAL_SAMPLE_RATE_HZ).max(8_000.0);
+        self.configure(profile, sr);
+
+        let x = if input.is_finite() {
+            f64::from(input)
+        } else {
+            0.0
+        };
+        let y1 = self.low_shelf.process(x);
+        let y2 = self.mid_eq.process(y1);
+        let y3 = self.presence_eq.process(y2);
+        let dry = self.polish_lpf.process(y3);
+
+        let out = if self.er_tap_count > 0 && self.er_wet > 0.0 {
+            let mut sum = 0.0_f64;
+            for (&delay, &gain) in self.er_tap_delays[..self.er_tap_count]
+                .iter()
+                .zip(&self.er_tap_gains[..self.er_tap_count])
+            {
+                let idx = self.er_write.wrapping_sub(delay) & MIC_ER_BUF_MASK;
+                sum += f64::from(self.er_buf[idx]) * gain;
+            }
+            self.er_lpf_state += (sum - self.er_lpf_state) * self.er_damp_alpha;
+            if self.er_lpf_state.abs() < 1e-24 {
+                self.er_lpf_state = 0.0;
+            }
+            self.er_buf[self.er_write] = dry as f32;
+            self.er_write = (self.er_write + 1) & MIC_ER_BUF_MASK;
+            dry + self.er_wet * self.er_lpf_state
+        } else {
+            dry
+        };
+
+        out as f32
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1481,5 +1824,112 @@ mod tests {
             low_l > high_l * 6.0 && low_r > high_r * 6.0,
             "expected warm low-mid self-voice output over 4.2 kHz highs: low={low_l}, high={high_l}"
         );
+    }
+
+    #[test]
+    fn mic_profile_flat_reference_is_bit_exact_identity() {
+        let mut filter = MicProfileFilter::new();
+        let probes: [f32; 9] = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.123_456_79,
+            -0.987_654_3,
+            1.0e-30,
+            -4.2e-12,
+            0.5,
+        ];
+        for sr in [44_100.0_f32, 48_000.0, 96_000.0] {
+            for &sample in &probes {
+                let out = filter.process(sample, MicProfile::FlatReference, sr);
+                assert_eq!(
+                    out.to_bits(),
+                    sample.to_bits(),
+                    "FlatReference must be bit-exact identity for {sample} at {sr} Hz"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mic_profile_studio_voicings_have_distinct_finite_responses_and_room_tail() {
+        let sr = NOMINAL_SAMPLE_RATE_HZ;
+        let measure_sine_rms = |profile: MicProfile, freq_hz: f32| -> f32 {
+            let mut filter = MicProfileFilter::new();
+            let mut sq_sum = 0.0_f64;
+            for n in 0..4_096 {
+                let x = (TAU * freq_hz * (n as f32) / sr).sin();
+                let y = filter.process(x, profile, sr);
+                assert!(
+                    y.is_finite() && y.abs() < 3.0,
+                    "{profile:?} produced non-finite or unbounded output {y} at {freq_hz} Hz"
+                );
+                if n >= 1_024 {
+                    sq_sum += f64::from(y) * f64::from(y);
+                }
+            }
+            (sq_sum / 3_072.0).sqrt() as f32
+        };
+
+        // Verify all 4 studio mic profiles stay bounded across low, mid, and high probes.
+        for &profile in MicProfile::all() {
+            let r110 = measure_sine_rms(profile, 110.0);
+            let r1k = measure_sine_rms(profile, 1_000.0);
+            let r6k = measure_sine_rms(profile, 6_200.0);
+            assert!(
+                r110 > 0.2 && r1k > 0.2 && r6k > 0.2,
+                "{profile:?} had unexpected silence: 110Hz={r110}, 1kHz={r1k}, 6.2kHz={r6k}"
+            );
+        }
+
+        // BroadcastDynamic boosts 110 Hz proximity warmth relative to FlatReference.
+        let flat_110 = measure_sine_rms(MicProfile::FlatReference, 110.0);
+        let broadcast_110 = measure_sine_rms(MicProfile::BroadcastDynamic, 110.0);
+        let broadcast_boost_db = 20.0 * (broadcast_110 / flat_110.max(1e-9)).log10();
+        assert!(
+            broadcast_boost_db > 1.2,
+            "expected BroadcastDynamic 110 Hz proximity boost > 1.2 dB vs FlatReference, got {broadcast_boost_db:+.2} dB"
+        );
+
+        // CloseIntimate gently attenuates 6.2 kHz sibilant region relative to StudioCondenser.
+        let condenser_6k2 = measure_sine_rms(MicProfile::StudioCondenser, 6_200.0);
+        let intimate_6k2 = measure_sine_rms(MicProfile::CloseIntimate, 6_200.0);
+        let deess_delta_db = 20.0 * (intimate_6k2 / condenser_6k2.max(1e-9)).log10();
+        assert!(
+            deess_delta_db < -1.5,
+            "expected CloseIntimate to attenuate 6.2 kHz vs StudioCondenser by > 1.5 dB, got {deess_delta_db:+.2} dB"
+        );
+
+        // StageRoom adds measurable 11–37 ms early-reflection impulse tail, while CloseIntimate has none.
+        let mut stage = MicProfileFilter::new();
+        let mut intimate = MicProfileFilter::new();
+        let mut stage_tail = 0.0_f64;
+        let mut intimate_tail = 0.0_f64;
+        let tail_start = (sr * 0.010).round() as usize;
+        let tail_end = (sr * 0.045).round() as usize;
+        for n in 0..tail_end {
+            let imp = if n == 0 { 1.0_f32 } else { 0.0_f32 };
+            let ys = stage.process(imp, MicProfile::StageRoom, sr);
+            let yi = intimate.process(imp, MicProfile::CloseIntimate, sr);
+            assert!(ys.is_finite() && yi.is_finite());
+            if n >= tail_start {
+                stage_tail += f64::from(ys) * f64::from(ys);
+                intimate_tail += f64::from(yi) * f64::from(yi);
+            }
+        }
+        assert!(
+            stage_tail > 1e-4,
+            "expected measurable StageRoom early-reflection tail energy > 1e-4, got {stage_tail:.6e}"
+        );
+        assert!(
+            intimate_tail < 1e-6,
+            "expected CloseIntimate to have near-zero room tail, got {intimate_tail:.6e}"
+        );
+
+        // Reset clears filter state cleanly.
+        stage.reset();
+        let silent = stage.process(0.0, MicProfile::StageRoom, sr);
+        assert!(silent.abs() < 1e-9, "expected zero output after reset, got {silent}");
     }
 }

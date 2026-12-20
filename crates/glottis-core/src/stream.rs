@@ -21,7 +21,9 @@ use crate::glottis::GlottalControl;
 use crate::profile::{Anatomy, GasMedium, SpeakerProfile, SpeakingHabits, WallMaterial};
 use crate::prosody::{ArticulationPhase, Phoneme};
 use crate::rng::Rng;
-use crate::spatial::{BinauralConfig, BinauralSpatializer, SpatialConfig, SpatialRadiator};
+use crate::spatial::{
+    BinauralConfig, BinauralSpatializer, MicProfileFilter, SpatialConfig, SpatialRadiator,
+};
 use crate::synth::{GlottisSource, SynthConfig, TractModel};
 use crate::timbre::TimbreEq;
 use crate::tract::{
@@ -52,6 +54,8 @@ pub struct StreamingSynthesizer {
     formant_tract: FormantTract,
     timbre_eq: TimbreEq,
     timbre_eq_r: TimbreEq,
+    mic_filter_l: MicProfileFilter,
+    mic_filter_r: MicProfileFilter,
     rng: Rng,
     current_state: ArticulatorTarget,
     target_phoneme: Phoneme,
@@ -130,6 +134,8 @@ impl StreamingSynthesizer {
             formant_tract: FormantTract::new(),
             timbre_eq,
             timbre_eq_r,
+            mic_filter_l: MicProfileFilter::new(),
+            mic_filter_r: MicProfileFilter::new(),
             rng: Rng::new(config.seed),
             current_state: initial_state,
             target_phoneme: Phoneme::Schwa,
@@ -256,8 +262,13 @@ impl StreamingSynthesizer {
                 self.sample_rate_hz,
             );
             let shaped = self.timbre_eq.process_sample(spatial_out);
-            *slot = if shaped.is_finite() {
-                (shaped * drive).tanh() * 0.90
+            let voiced = self.mic_filter_l.process(
+                shaped,
+                self.profile.anatomy.mic_profile,
+                self.sample_rate_hz,
+            );
+            *slot = if voiced.is_finite() {
+                (voiced * drive).tanh() * 0.90
             } else {
                 0.0
             };
@@ -280,9 +291,12 @@ impl StreamingSynthesizer {
             );
             let sl = self.timbre_eq.process_sample(l);
             let sr = self.timbre_eq_r.process_sample(r);
+            let mic = self.profile.anatomy.mic_profile;
+            let vl = self.mic_filter_l.process(sl, mic, self.sample_rate_hz);
+            let vr = self.mic_filter_r.process(sr, mic, self.sample_rate_hz);
             *slot = [
-                if sl.is_finite() { (sl * drive).tanh() * 0.90 } else { 0.0 },
-                if sr.is_finite() { (sr * drive).tanh() * 0.90 } else { 0.0 },
+                if vl.is_finite() { (vl * drive).tanh() * 0.90 } else { 0.0 },
+                if vr.is_finite() { (vr * drive).tanh() * 0.90 } else { 0.0 },
             ];
         }
     }
@@ -491,6 +505,16 @@ pub(crate) fn morph_anatomy(cur: &mut Anatomy, target: &Anatomy, alpha: f32) {
     cur.gas_density_g_cm3 += (target.gas_density_g_cm3 - cur.gas_density_g_cm3) * alpha;
     cur.syrinx_ratio += (target.syrinx_ratio - cur.syrinx_ratio) * alpha;
     cur.wall_material = target.wall_material;
+    cur.trachea_length_cm += (target.trachea_length_cm - cur.trachea_length_cm) * alpha;
+    cur.subglottal_coupling += (target.subglottal_coupling - cur.subglottal_coupling) * alpha;
+    cur.maxillary_sinus_hz += (target.maxillary_sinus_hz - cur.maxillary_sinus_hz) * alpha;
+    cur.nasal_tract_damping += (target.nasal_tract_damping - cur.nasal_tract_damping) * alpha;
+    cur.vowel_space_expansion += (target.vowel_space_expansion - cur.vowel_space_expansion) * alpha;
+    cur.tongue_fronting_bias += (target.tongue_fronting_bias - cur.tongue_fronting_bias) * alpha;
+    cur.incisor_gap_mm += (target.incisor_gap_mm - cur.incisor_gap_mm) * alpha;
+    cur.mucosal_ripple += (target.mucosal_ripple - cur.mucosal_ripple) * alpha;
+    cur.glottal_skew_bias += (target.glottal_skew_bias - cur.glottal_skew_bias) * alpha;
+    cur.mic_profile = target.mic_profile;
     for (c, &t) in cur
         .tract_eigenmodes
         .iter_mut()
@@ -522,6 +546,20 @@ pub(crate) fn morph_habits(cur: &mut SpeakingHabits, target: &SpeakingHabits, al
     cur.tremor_amount += (target.tremor_amount - cur.tremor_amount) * alpha;
     cur.vibrato_depth += (target.vibrato_depth - cur.vibrato_depth) * alpha;
     cur.fatigue_rate += (target.fatigue_rate - cur.fatigue_rate) * alpha;
+    cur.phonation_tension += (target.phonation_tension - cur.phonation_tension) * alpha;
+    cur.prosodic_dynamics += (target.prosodic_dynamics - cur.prosodic_dynamics) * alpha;
+    cur.neuromuscular_drift += (target.neuromuscular_drift - cur.neuromuscular_drift) * alpha;
+    cur.voicing_onset_softness +=
+        (target.voicing_onset_softness - cur.voicing_onset_softness) * alpha;
+    cur.phrase_final_creak_onset +=
+        (target.phrase_final_creak_onset - cur.phrase_final_creak_onset) * alpha;
+    cur.abduction_anticipation +=
+        (target.abduction_anticipation - cur.abduction_anticipation) * alpha;
+    cur.aspiration_softness += (target.aspiration_softness - cur.aspiration_softness) * alpha;
+    cur.breath_intake_level += (target.breath_intake_level - cur.breath_intake_level) * alpha;
+    cur.declination_slope += (target.declination_slope - cur.declination_slope) * alpha;
+    cur.accent_peak_alignment += (target.accent_peak_alignment - cur.accent_peak_alignment) * alpha;
+    cur.tempo_elasticity += (target.tempo_elasticity - cur.tempo_elasticity) * alpha;
 }
 
 #[cfg(test)]

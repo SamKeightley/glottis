@@ -866,6 +866,47 @@
       margin-top: 2px;
     }
 
+    .cli-preview-box {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      padding: 10px 11px;
+      border-radius: 10px;
+      background: #090e18;
+      border: 1px solid var(--border);
+    }
+
+    .cli-preview-code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.72rem;
+      line-height: 1.42;
+      color: #a5f3fc;
+      white-space: pre-wrap;
+      word-break: break-word;
+      user-select: all;
+      max-height: 92px;
+      overflow-y: auto;
+    }
+
+    .btn-copy-cli {
+      appearance: none;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      background: rgba(56, 189, 248, 0.12);
+      color: #bae6fd;
+      border-radius: 7px;
+      padding: 2px 9px;
+      font-size: 0.70rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.14s ease;
+    }
+
+    .btn-copy-cli:hover {
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.24);
+      color: #fff;
+    }
+
     footer {
       text-align: center;
       font-size: 0.76rem;
@@ -1220,6 +1261,64 @@
           <span class="binaural-badge" id="binauralBadge">Mono · JS DSP</span>
         </div>
 
+        <div class="section-divider"></div>
+
+        <div class="card-header">
+          <span class="card-title">Voice DNA &amp; Studio Mic Voicing</span>
+          <button class="btn-reset-mini" id="resetDnaBtn" type="button" title="Reset Voice DNA and Studio Mic Profile to neutral defaults">Reset</button>
+        </div>
+
+        <div class="select-field">
+          <label for="selMicProfile">Studio Mic Profile</label>
+          <select class="studio-select" id="selMicProfile">
+            <option value="flat-reference" selected>Flat Reference (Bit-Exact Unity)</option>
+            <option value="studio-condenser">Studio Condenser (U87 / C414)</option>
+            <option value="broadcast-dynamic">Broadcast Dynamic (SM7B / RE20)</option>
+            <option value="close-intimate">Close Intimate (Warm Audiobook)</option>
+            <option value="stage-room">Stage Room (Warm Auditorium)</option>
+          </select>
+        </div>
+
+        <div class="mini-controls-grid">
+          <div class="slider-row">
+            <div class="slider-label"><span>Mucosal Ripple</span><span class="slider-val" id="valMucosalRipple">0.18</span></div>
+            <input type="range" id="slMucosalRipple" min="0.00" max="1.00" step="0.01" value="0.18" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label"><span>Glottal Skew</span><span class="slider-val" id="valGlottalSkew">0.00</span></div>
+            <input type="range" id="slGlottalSkew" min="-0.25" max="0.25" step="0.01" value="0.00" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label"><span>Vowel Space</span><span class="slider-val" id="valVowelSpace">1.00</span></div>
+            <input type="range" id="slVowelSpace" min="0.75" max="1.25" step="0.01" value="1.00" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label"><span>Trachea Length</span><span class="slider-val" id="valTracheaLen">12.5 cm</span></div>
+            <input type="range" id="slTracheaLen" min="9.0" max="18.0" step="0.1" value="12.5" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label"><span>Tempo Elasticity</span><span class="slider-val" id="valTempoElasticity">0.55</span></div>
+            <input type="range" id="slTempoElasticity" min="0.00" max="1.00" step="0.01" value="0.55" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label"><span>Onset Softness</span><span class="slider-val" id="valOnsetSoftness">0.35</span></div>
+            <input type="range" id="slOnsetSoftness" min="0.00" max="1.00" step="0.01" value="0.35" />
+          </div>
+        </div>
+
+        <div class="cli-preview-box" id="cliCmdBox">
+          <div class="card-header">
+            <span class="card-title" style="font-size:0.72rem;">glottis-cli Command</span>
+            <button class="btn-copy-cli" id="copyCliBtn" type="button">Copy</button>
+          </div>
+          <code class="cli-preview-code" id="cliCmdCode">glottis-cli --profile male</code>
+        </div>
+
         <div class="metrics">
           <div class="metric-box">
             <div class="k">Segments</div>
@@ -1270,242 +1369,407 @@
         male: {
           name: "Neutral Male",
           baseF0: 118,
+          f0Range: 6.8,
+          glottalRd: 0.69,
+          micProfile: "flat-reference",
           tractLength: 17.5,
-          pharynxRatio: 0.48,
-          breathiness: 0.08,
-          wallDamping: 0.012,
+          pharynxRatio: 0.50,
+          breathiness: 0.05,
+          wallDamping: 0.011,
           stiffnessHz: 11.0,
-          twang: 0.20,
+          twang: 0.24,
           age: 32,
-          gravel: 0.02,
-          syrinxRatio: 0.0
+          gravel: 0.01,
+          syrinxRatio: 0.0,
+          tracheaLength: 12.5,
+          vowelSpace: 1.00,
+          mucosalRipple: 0.18,
+          glottalSkew: 0.00,
+          onsetSoftness: 0.35,
+          tempoElasticity: 0.55
         },
         female: {
           name: "Neutral Female",
           baseF0: 210,
+          f0Range: 8.2,
+          glottalRd: 0.78,
+          micProfile: "flat-reference",
           tractLength: 14.8,
-          pharynxRatio: 0.43,
-          breathiness: 0.14,
-          wallDamping: 0.014,
+          pharynxRatio: 0.42,
+          breathiness: 0.08,
+          wallDamping: 0.011,
           stiffnessHz: 12.5,
-          twang: 0.18,
+          twang: 0.22,
           age: 29,
-          gravel: 0.02,
-          syrinxRatio: 0.0
+          gravel: 0.01,
+          syrinxRatio: 0.0,
+          tracheaLength: 11.2,
+          vowelSpace: 1.00,
+          mucosalRipple: 0.18,
+          glottalSkew: 0.00,
+          onsetSoftness: 0.38,
+          tempoElasticity: 0.55
         },
         narrator: {
           name: "Crisp Narrator",
           baseF0: 96,
+          f0Range: 7.5,
+          glottalRd: 0.64,
+          micProfile: "flat-reference",
           tractLength: 18.4,
-          pharynxRatio: 0.50,
-          breathiness: 0.05,
-          wallDamping: 0.010,
+          pharynxRatio: 0.52,
+          breathiness: 0.04,
+          wallDamping: 0.012,
           stiffnessHz: 14.0,
           twang: 0.28,
           age: 42,
-          gravel: 0.07,
-          syrinxRatio: 0.0
+          gravel: 0.05,
+          syrinxRatio: 0.0,
+          tracheaLength: 13.2,
+          vowelSpace: 1.04,
+          mucosalRipple: 0.16,
+          glottalSkew: 0.00,
+          onsetSoftness: 0.30,
+          tempoElasticity: 0.55
         },
         veteran: {
           name: "Gravelly Veteran",
           baseF0: 86,
+          f0Range: 6.8,
+          glottalRd: 0.70,
+          micProfile: "flat-reference",
           tractLength: 18.8,
-          pharynxRatio: 0.51,
-          breathiness: 0.09,
-          wallDamping: 0.014,
+          pharynxRatio: 0.53,
+          breathiness: 0.06,
+          wallDamping: 0.012,
           stiffnessHz: 11.5,
-          twang: 0.24,
+          twang: 0.28,
           age: 56,
-          gravel: 0.42,
-          syrinxRatio: 0.0
+          gravel: 0.24,
+          syrinxRatio: 0.0,
+          tracheaLength: 13.6,
+          vowelSpace: 0.98,
+          mucosalRipple: 0.28,
+          glottalSkew: 0.04,
+          onsetSoftness: 0.32,
+          tempoElasticity: 0.55
         },
         giant: {
           name: "Giant Titan",
           baseF0: 56,
+          f0Range: 5.5,
+          glottalRd: 0.76,
+          micProfile: "flat-reference",
           tractLength: 29.0,
-          pharynxRatio: 0.54,
+          pharynxRatio: 0.56,
           breathiness: 0.11,
           wallDamping: 0.016,
           stiffnessHz: 8.5,
           twang: 0.15,
           age: 65,
           gravel: 0.38,
-          syrinxRatio: 0.0
+          syrinxRatio: 0.0,
+          tracheaLength: 18.0,
+          vowelSpace: 0.95,
+          mucosalRipple: 0.34,
+          glottalSkew: 0.06,
+          onsetSoftness: 0.35,
+          tempoElasticity: 0.55
         },
         syrinx: {
           name: "Syrinx Chorus",
           baseF0: 185,
+          f0Range: 8.2,
+          glottalRd: 0.78,
+          micProfile: "flat-reference",
           tractLength: 15.6,
-          pharynxRatio: 0.44,
-          breathiness: 0.12,
-          wallDamping: 0.012,
+          pharynxRatio: 0.42,
+          breathiness: 0.08,
+          wallDamping: 0.011,
           stiffnessHz: 12.5,
           twang: 0.35,
           age: 29,
-          gravel: 0.0,
-          syrinxRatio: 1.498
+          gravel: 0.01,
+          syrinxRatio: 1.498,
+          tracheaLength: 11.2,
+          vowelSpace: 1.00,
+          mucosalRipple: 0.18,
+          glottalSkew: 0.00,
+          onsetSoftness: 0.38,
+          tempoElasticity: 0.55
         },
         morph: {
           name: "Male / Female Morph",
           baseF0: 164,
+          f0Range: 7.5,
+          glottalRd: 0.74,
+          micProfile: "flat-reference",
           tractLength: 16.15,
           pharynxRatio: 0.46,
-          breathiness: 0.11,
-          wallDamping: 0.013,
+          breathiness: 0.065,
+          wallDamping: 0.011,
           stiffnessHz: 11.75,
-          twang: 0.19,
+          twang: 0.23,
           age: 31,
-          gravel: 0.02,
-          syrinxRatio: 0.0
+          gravel: 0.01,
+          syrinxRatio: 0.0,
+          tracheaLength: 11.85,
+          vowelSpace: 1.00,
+          mucosalRipple: 0.18,
+          glottalSkew: 0.00,
+          onsetSoftness: 0.365,
+          tempoElasticity: 0.55
         },
-        // --- Women (Ages 18–60) ---
+        // --- Women (Ages 18–60, calibrated to profile.rs CHARACTER_SPECS) ---
         chloe: {
           name: "Chloe (F, 18)",
-          baseF0: 238,
-          tractLength: 14.1,
+          baseF0: 224,
+          f0Range: 7.4,
+          glottalRd: 0.77,
+          micProfile: "studio-condenser",
+          tractLength: 14.2,
           pharynxRatio: 0.40,
-          breathiness: 0.07,
-          wallDamping: 0.010,
+          breathiness: 0.065,
+          wallDamping: 0.011,
           stiffnessHz: 13.4,
-          twang: 0.25,
+          twang: 0.21,
           age: 18,
-          gravel: 0.01,
-          syrinxRatio: 0.0
+          gravel: 0.005,
+          syrinxRatio: 0.0,
+          tracheaLength: 10.2,
+          vowelSpace: 1.05,
+          mucosalRipple: 0.13,
+          glottalSkew: 0.03,
+          onsetSoftness: 0.32,
+          tempoElasticity: 0.68
         },
         maya: {
           name: "Maya (F, 18)",
-          baseF0: 198,
+          baseF0: 194,
+          f0Range: 6.8,
+          glottalRd: 0.83,
+          micProfile: "close-intimate",
           tractLength: 14.6,
           pharynxRatio: 0.42,
-          breathiness: 0.09,
+          breathiness: 0.085,
           wallDamping: 0.012,
           stiffnessHz: 11.6,
-          twang: 0.17,
+          twang: 0.15,
           age: 18,
           gravel: 0.01,
-          syrinxRatio: 0.0
+          syrinxRatio: 0.0,
+          tracheaLength: 10.6,
+          vowelSpace: 0.91,
+          mucosalRipple: 0.22,
+          glottalSkew: -0.09,
+          onsetSoftness: 0.56,
+          tempoElasticity: 0.62
         },
         zoe: {
           name: "Zoe (F, 21)",
-          baseF0: 222,
+          baseF0: 214,
+          f0Range: 7.1,
+          glottalRd: 0.74,
+          micProfile: "broadcast-dynamic",
           tractLength: 14.4,
           pharynxRatio: 0.41,
-          breathiness: 0.06,
-          wallDamping: 0.010,
+          breathiness: 0.055,
+          wallDamping: 0.011,
           stiffnessHz: 13.8,
-          twang: 0.28,
+          twang: 0.23,
           age: 21,
-          gravel: 0.01,
-          syrinxRatio: 0.0
+          gravel: 0.006,
+          syrinxRatio: 0.0,
+          tracheaLength: 10.4,
+          vowelSpace: 1.13,
+          mucosalRipple: 0.15,
+          glottalSkew: 0.07,
+          onsetSoftness: 0.22,
+          tempoElasticity: 0.46
         },
         aria: {
           name: "Aria (F, 21)",
-          baseF0: 212,
+          baseF0: 204,
+          f0Range: 6.9,
+          glottalRd: 0.84,
+          micProfile: "close-intimate",
           tractLength: 14.7,
           pharynxRatio: 0.43,
-          breathiness: 0.11,
+          breathiness: 0.095,
           wallDamping: 0.012,
           stiffnessHz: 11.8,
-          twang: 0.16,
+          twang: 0.14,
           age: 21,
-          gravel: 0.01,
-          syrinxRatio: 0.0
+          gravel: 0.005,
+          syrinxRatio: 0.0,
+          tracheaLength: 10.8,
+          vowelSpace: 0.96,
+          mucosalRipple: 0.24,
+          glottalSkew: -0.12,
+          onsetSoftness: 0.68,
+          tempoElasticity: 0.76
         },
         elena: {
           name: "Elena (F, 30)",
-          baseF0: 204,
+          baseF0: 196,
+          f0Range: 6.3,
+          glottalRd: 0.76,
+          micProfile: "broadcast-dynamic",
           tractLength: 14.9,
           pharynxRatio: 0.43,
           breathiness: 0.06,
           wallDamping: 0.011,
           stiffnessHz: 13.6,
-          twang: 0.30,
+          twang: 0.24,
           age: 30,
           gravel: 0.01,
-          syrinxRatio: 0.0
+          syrinxRatio: 0.0,
+          tracheaLength: 11.0,
+          vowelSpace: 1.11,
+          mucosalRipple: 0.18,
+          glottalSkew: 0.06,
+          onsetSoftness: 0.28,
+          tempoElasticity: 0.50
         },
         nadia: {
           name: "Nadia (F, 30)",
-          baseF0: 176,
+          baseF0: 174,
+          f0Range: 5.9,
+          glottalRd: 0.79,
+          micProfile: "close-intimate",
           tractLength: 15.4,
           pharynxRatio: 0.45,
-          breathiness: 0.08,
+          breathiness: 0.075,
           wallDamping: 0.012,
           stiffnessHz: 12.0,
-          twang: 0.22,
+          twang: 0.18,
           age: 30,
           gravel: 0.08,
-          syrinxRatio: 0.0
+          syrinxRatio: 0.0,
+          tracheaLength: 11.5,
+          vowelSpace: 0.94,
+          mucosalRipple: 0.31,
+          glottalSkew: -0.04,
+          onsetSoftness: 0.46,
+          tempoElasticity: 0.64
         },
         claire: {
           name: "Claire (F, 40)",
-          baseF0: 192,
+          baseF0: 188,
+          f0Range: 6.0,
+          glottalRd: 0.75,
+          micProfile: "studio-condenser",
           tractLength: 15.1,
           pharynxRatio: 0.44,
           breathiness: 0.05,
           wallDamping: 0.011,
           stiffnessHz: 14.0,
-          twang: 0.27,
+          twang: 0.22,
           age: 40,
           gravel: 0.02,
-          syrinxRatio: 0.0
+          syrinxRatio: 0.0,
+          tracheaLength: 11.1,
+          vowelSpace: 1.14,
+          mucosalRipple: 0.17,
+          glottalSkew: 0.09,
+          onsetSoftness: 0.19,
+          tempoElasticity: 0.40
         },
         simone: {
           name: "Simone (F, 40)",
-          baseF0: 184,
+          baseF0: 182,
+          f0Range: 6.8,
+          glottalRd: 0.80,
+          micProfile: "studio-condenser",
           tractLength: 15.3,
           pharynxRatio: 0.45,
           breathiness: 0.07,
           wallDamping: 0.011,
           stiffnessHz: 13.2,
-          twang: 0.26,
+          twang: 0.20,
           age: 40,
           gravel: 0.02,
-          syrinxRatio: 0.0
+          syrinxRatio: 0.0,
+          tracheaLength: 11.3,
+          vowelSpace: 1.16,
+          mucosalRipple: 0.26,
+          glottalSkew: 0.02,
+          onsetSoftness: 0.38,
+          tempoElasticity: 0.82
         },
         eleanor: {
           name: "Eleanor (F, 60)",
-          baseF0: 172,
+          baseF0: 168,
+          f0Range: 5.8,
+          glottalRd: 0.82,
+          micProfile: "studio-condenser",
           tractLength: 15.5,
           pharynxRatio: 0.46,
-          breathiness: 0.09,
+          breathiness: 0.085,
           wallDamping: 0.012,
           stiffnessHz: 11.4,
-          twang: 0.21,
+          twang: 0.16,
           age: 60,
           gravel: 0.05,
-          syrinxRatio: 0.0
+          syrinxRatio: 0.0,
+          tracheaLength: 11.6,
+          vowelSpace: 1.03,
+          mucosalRipple: 0.33,
+          glottalSkew: -0.07,
+          onsetSoftness: 0.52,
+          tempoElasticity: 0.70
         },
         marta: {
           name: "Marta (F, 60)",
-          baseF0: 162,
+          baseF0: 160,
+          f0Range: 5.6,
+          glottalRd: 0.78,
+          micProfile: "broadcast-dynamic",
           tractLength: 15.7,
           pharynxRatio: 0.47,
-          breathiness: 0.08,
+          breathiness: 0.078,
           wallDamping: 0.013,
           stiffnessHz: 10.9,
-          twang: 0.23,
+          twang: 0.19,
           age: 60,
           gravel: 0.13,
-          syrinxRatio: 0.0
+          syrinxRatio: 0.0,
+          tracheaLength: 11.8,
+          vowelSpace: 0.97,
+          mucosalRipple: 0.38,
+          glottalSkew: -0.01,
+          onsetSoftness: 0.44,
+          tempoElasticity: 0.60
         },
-        // --- Men (Ages 18–60) ---
+        // --- Men (Ages 18–60, calibrated to profile.rs CHARACTER_SPECS) ---
         liam: {
           name: "Liam (M, 18)",
           baseF0: 142,
+          f0Range: 6.8,
+          glottalRd: 0.72,
+          micProfile: "studio-condenser",
           tractLength: 16.4,
           pharynxRatio: 0.47,
           breathiness: 0.06,
           wallDamping: 0.010,
           stiffnessHz: 12.8,
-          twang: 0.26,
+          twang: 0.25,
           age: 18,
-          gravel: 0.01,
-          syrinxRatio: 0.0
+          gravel: 0.008,
+          syrinxRatio: 0.0,
+          tracheaLength: 12.2,
+          vowelSpace: 1.02,
+          mucosalRipple: 0.14,
+          glottalSkew: 0.04,
+          onsetSoftness: 0.30,
+          tempoElasticity: 0.66
         },
         noah: {
           name: "Noah (M, 18)",
           baseF0: 126,
+          f0Range: 6.0,
+          glottalRd: 0.75,
+          micProfile: "close-intimate",
           tractLength: 16.9,
           pharynxRatio: 0.49,
           breathiness: 0.07,
@@ -1513,103 +1777,175 @@
           stiffnessHz: 11.2,
           twang: 0.19,
           age: 18,
-          gravel: 0.02,
-          syrinxRatio: 0.0
+          gravel: 0.015,
+          syrinxRatio: 0.0,
+          tracheaLength: 12.7,
+          vowelSpace: 0.89,
+          mucosalRipple: 0.21,
+          glottalSkew: -0.06,
+          onsetSoftness: 0.48,
+          tempoElasticity: 0.58
         },
         ethan: {
           name: "Ethan (M, 21)",
           baseF0: 132,
+          f0Range: 6.7,
+          glottalRd: 0.68,
+          micProfile: "broadcast-dynamic",
           tractLength: 16.8,
           pharynxRatio: 0.48,
-          breathiness: 0.05,
+          breathiness: 0.048,
           wallDamping: 0.010,
           stiffnessHz: 13.5,
-          twang: 0.30,
+          twang: 0.28,
           age: 21,
           gravel: 0.01,
-          syrinxRatio: 0.0
+          syrinxRatio: 0.0,
+          tracheaLength: 12.5,
+          vowelSpace: 1.10,
+          mucosalRipple: 0.16,
+          glottalSkew: 0.11,
+          onsetSoftness: 0.20,
+          tempoElasticity: 0.48
         },
         devon: {
           name: "Devon (M, 21)",
           baseF0: 112,
+          f0Range: 5.7,
+          glottalRd: 0.76,
+          micProfile: "close-intimate",
           tractLength: 17.4,
           pharynxRatio: 0.51,
-          breathiness: 0.08,
+          breathiness: 0.075,
           wallDamping: 0.012,
           stiffnessHz: 11.5,
           twang: 0.18,
           age: 21,
           gravel: 0.02,
-          syrinxRatio: 0.0
+          syrinxRatio: 0.0,
+          tracheaLength: 13.3,
+          vowelSpace: 0.92,
+          mucosalRipple: 0.25,
+          glottalSkew: -0.10,
+          onsetSoftness: 0.54,
+          tempoElasticity: 0.61
         },
         marcus: {
           name: "Marcus (M, 30)",
           baseF0: 114,
+          f0Range: 6.2,
+          glottalRd: 0.67,
+          micProfile: "broadcast-dynamic",
           tractLength: 17.6,
           pharynxRatio: 0.51,
-          breathiness: 0.05,
+          breathiness: 0.045,
           wallDamping: 0.011,
           stiffnessHz: 13.0,
-          twang: 0.28,
+          twang: 0.27,
           age: 30,
           gravel: 0.03,
-          syrinxRatio: 0.0
+          syrinxRatio: 0.0,
+          tracheaLength: 13.6,
+          vowelSpace: 1.06,
+          mucosalRipple: 0.20,
+          glottalSkew: 0.10,
+          onsetSoftness: 0.24,
+          tempoElasticity: 0.52
         },
         julian: {
           name: "Julian (M, 30)",
           baseF0: 128,
+          f0Range: 6.5,
+          glottalRd: 0.69,
+          micProfile: "studio-condenser",
           tractLength: 17.1,
           pharynxRatio: 0.49,
-          breathiness: 0.05,
+          breathiness: 0.052,
           wallDamping: 0.010,
           stiffnessHz: 13.9,
-          twang: 0.25,
+          twang: 0.24,
           age: 30,
           gravel: 0.01,
-          syrinxRatio: 0.0
+          syrinxRatio: 0.0,
+          tracheaLength: 13.0,
+          vowelSpace: 1.12,
+          mucosalRipple: 0.19,
+          glottalSkew: 0.05,
+          onsetSoftness: 0.26,
+          tempoElasticity: 0.56
         },
         david: {
           name: "David (M, 40)",
           baseF0: 104,
+          f0Range: 6.1,
+          glottalRd: 0.68,
+          micProfile: "broadcast-dynamic",
           tractLength: 18.0,
           pharynxRatio: 0.52,
-          breathiness: 0.05,
+          breathiness: 0.048,
           wallDamping: 0.011,
           stiffnessHz: 13.2,
           twang: 0.26,
           age: 40,
           gravel: 0.04,
-          syrinxRatio: 0.0
+          syrinxRatio: 0.0,
+          tracheaLength: 13.9,
+          vowelSpace: 1.08,
+          mucosalRipple: 0.27,
+          glottalSkew: 0.08,
+          onsetSoftness: 0.34,
+          tempoElasticity: 0.54
         },
         victor: {
           name: "Victor (M, 40)",
           baseF0: 96,
+          f0Range: 5.4,
+          glottalRd: 0.67,
+          micProfile: "close-intimate",
           tractLength: 18.3,
           pharynxRatio: 0.53,
-          breathiness: 0.06,
+          breathiness: 0.055,
           wallDamping: 0.012,
           stiffnessHz: 12.2,
-          twang: 0.29,
+          twang: 0.28,
           age: 40,
           gravel: 0.16,
-          syrinxRatio: 0.0
+          syrinxRatio: 0.0,
+          tracheaLength: 14.4,
+          vowelSpace: 0.95,
+          mucosalRipple: 0.36,
+          glottalSkew: 0.13,
+          onsetSoftness: 0.18,
+          tempoElasticity: 0.42
         },
         arthur: {
           name: "Arthur (M, 60)",
           baseF0: 110,
+          f0Range: 6.3,
+          glottalRd: 0.78,
+          micProfile: "studio-condenser",
           tractLength: 18.2,
           pharynxRatio: 0.53,
-          breathiness: 0.09,
+          breathiness: 0.085,
           wallDamping: 0.013,
           stiffnessHz: 11.0,
           twang: 0.20,
           age: 60,
           gravel: 0.06,
-          syrinxRatio: 0.0
+          syrinxRatio: 0.0,
+          tracheaLength: 14.1,
+          vowelSpace: 1.01,
+          mucosalRipple: 0.34,
+          glottalSkew: -0.08,
+          onsetSoftness: 0.50,
+          tempoElasticity: 0.74
         },
         walter: {
           name: "Walter (M, 60)",
           baseF0: 88,
+          f0Range: 5.5,
+          glottalRd: 0.70,
+          micProfile: "broadcast-dynamic",
           tractLength: 18.8,
           pharynxRatio: 0.55,
           breathiness: 0.07,
@@ -1618,7 +1954,67 @@
           twang: 0.25,
           age: 60,
           gravel: 0.20,
-          syrinxRatio: 0.0
+          syrinxRatio: 0.0,
+          tracheaLength: 14.8,
+          vowelSpace: 0.90,
+          mucosalRipple: 0.44,
+          glottalSkew: 0.12,
+          onsetSoftness: 0.36,
+          tempoElasticity: 0.72
+        }
+      };
+
+      // --- Studio microphone voicing profiles (mirrors glottis-core/src/spatial.rs::MicProfileFilter) ---
+      const MIC_PROFILES = {
+        "flat-reference": {
+          label: "Flat Reference",
+          cliShort: "flat",
+          lowShelf: null,
+          midPeak: null,
+          presence: null,
+          lpfHz: 0,
+          erWet: 0.0,
+          erTaps: []
+        },
+        "studio-condenser": {
+          label: "Studio Condenser",
+          cliShort: "condenser",
+          lowShelf: { hz: 180.0, q: Math.SQRT1_2, db: 1.0 },
+          midPeak: null,
+          presence: { type: "highshelf", hz: 3800.0, q: 0.8, db: 1.4 },
+          lpfHz: 13500.0,
+          erWet: 0.03,
+          erTaps: [[0.006, 0.62], [0.011, -0.38]]
+        },
+        "broadcast-dynamic": {
+          label: "Broadcast Dynamic",
+          cliShort: "broadcast",
+          lowShelf: { hz: 160.0, q: Math.SQRT1_2, db: 2.2 },
+          midPeak: { hz: 420.0, q: 1.2, db: -1.2 },
+          presence: { type: "peaking", hz: 2900.0, q: 1.1, db: 1.2 },
+          lpfHz: 9500.0,
+          erWet: 0.0,
+          erTaps: []
+        },
+        "close-intimate": {
+          label: "Close Intimate",
+          cliShort: "intimate",
+          lowShelf: { hz: 140.0, q: Math.SQRT1_2, db: 2.6 },
+          midPeak: null,
+          presence: { type: "peaking", hz: 6200.0, q: 1.8, db: -1.6 },
+          lpfHz: 10500.0,
+          erWet: 0.0,
+          erTaps: []
+        },
+        "stage-room": {
+          label: "Stage Room",
+          cliShort: "stage",
+          lowShelf: { hz: 85.0, q: Math.SQRT1_2, db: -1.0 },
+          midPeak: null,
+          presence: { type: "peaking", hz: 2600.0, q: 1.0, db: 1.8 },
+          lpfHz: 12500.0,
+          erWet: 0.09,
+          erTaps: [[0.0113, 0.42], [0.0179, -0.31], [0.0263, 0.22], [0.0367, -0.15]]
         }
       };
 
@@ -1697,6 +2093,14 @@
         azimuth: 0.0,
         elevation: 0.0,
         binauralEnabled: false,
+        micProfile: "flat-reference",
+        mucosalRipple: 0.18,
+        glottalSkew: 0.00,
+        vowelSpace: 1.00,
+        tracheaLength: 12.5,
+        tempoElasticity: 0.55,
+        onsetSoftness: 0.35,
+        graftLabel: null,
         activePhoneme: "ah",
         presetKey: "male"
       };
@@ -1734,7 +2138,12 @@
         adrenaline: new ArticulatorSpring(targets.adrenaline),
         selfVoice: new ArticulatorSpring(targets.selfVoice),
         azimuth: new ArticulatorSpring(targets.azimuth),
-        elevation: new ArticulatorSpring(targets.elevation)
+        elevation: new ArticulatorSpring(targets.elevation),
+        mucosalRipple: new ArticulatorSpring(targets.mucosalRipple),
+        glottalSkew: new ArticulatorSpring(targets.glottalSkew),
+        vowelSpace: new ArticulatorSpring(targets.vowelSpace),
+        tracheaLength: new ArticulatorSpring(targets.tracheaLength),
+        onsetSoftness: new ArticulatorSpring(targets.onsetSoftness)
       };
 
       // --- 1D Branched Kelly-Lochbaum Waveguide Engine ---
@@ -1800,6 +2209,16 @@
           b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0,
           z1: 0.0, z2: 0.0, cachedHz: 0.0, cachedQ: 0.0, cachedDb: -99.0, cachedSr: 0.0
         },
+        micLowShelf: { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0, z1: 0.0, z2: 0.0 },
+        micMidPeak:  { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0, z1: 0.0, z2: 0.0 },
+        micPresence: { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0, z1: 0.0, z2: 0.0 },
+        micPolishLp: { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0, z1: 0.0, z2: 0.0 },
+        micErBuf: new Float32Array(8192),
+        micErWrite: 0,
+        micErLp: 0.0,
+        micErAlpha: 0.45,
+        micCachedKey: "",
+        micCachedSr: 0.0,
         boneLp: 0.0,
         bioTimeS: 0.0,
         cachedCongestion: -1.0,
@@ -1886,6 +2305,127 @@
         flt.z1 = flt.b1 * x - flt.a1 * y + flt.z2;
         flt.z2 = flt.b2 * x - flt.a2 * y;
         return y;
+      }
+
+      function setIdentityBiquad(flt) {
+        flt.b0 = 1.0; flt.b1 = 0.0; flt.b2 = 0.0; flt.a1 = 0.0; flt.a2 = 0.0;
+      }
+
+      function setLowShelfBiquad(flt, fcHz, q, gainDb, sr) {
+        if (Math.abs(gainDb) < 1e-4) { setIdentityBiquad(flt); return; }
+        const fc = Math.max(20.0, Math.min(sr * 0.45, fcHz));
+        const amp = Math.pow(10.0, gainDb / 40.0);
+        const w0 = (2.0 * Math.PI * fc) / Math.max(8000.0, sr);
+        const sinW = Math.sin(w0);
+        const cosW = Math.cos(w0);
+        const alpha = sinW / (2.0 * q);
+        const twoSqrtA = 2.0 * Math.sqrt(amp) * alpha;
+        const invA0 = 1.0 / ((amp + 1.0) + (amp - 1.0) * cosW + twoSqrtA);
+        flt.b0 = amp * ((amp + 1.0) - (amp - 1.0) * cosW + twoSqrtA) * invA0;
+        flt.b1 = 2.0 * amp * ((amp - 1.0) - (amp + 1.0) * cosW) * invA0;
+        flt.b2 = amp * ((amp + 1.0) - (amp - 1.0) * cosW - twoSqrtA) * invA0;
+        flt.a1 = -2.0 * ((amp - 1.0) + (amp + 1.0) * cosW) * invA0;
+        flt.a2 = ((amp + 1.0) + (amp - 1.0) * cosW - twoSqrtA) * invA0;
+      }
+
+      function setHighShelfBiquad(flt, fcHz, q, gainDb, sr) {
+        if (Math.abs(gainDb) < 1e-4) { setIdentityBiquad(flt); return; }
+        const fc = Math.max(20.0, Math.min(sr * 0.45, fcHz));
+        const amp = Math.pow(10.0, gainDb / 40.0);
+        const w0 = (2.0 * Math.PI * fc) / Math.max(8000.0, sr);
+        const sinW = Math.sin(w0);
+        const cosW = Math.cos(w0);
+        const alpha = sinW / (2.0 * q);
+        const twoSqrtA = 2.0 * Math.sqrt(amp) * alpha;
+        const invA0 = 1.0 / ((amp + 1.0) - (amp - 1.0) * cosW + twoSqrtA);
+        flt.b0 = amp * ((amp + 1.0) + (amp - 1.0) * cosW + twoSqrtA) * invA0;
+        flt.b1 = -2.0 * amp * ((amp - 1.0) + (amp + 1.0) * cosW) * invA0;
+        flt.b2 = amp * ((amp + 1.0) + (amp - 1.0) * cosW - twoSqrtA) * invA0;
+        flt.a1 = 2.0 * ((amp - 1.0) - (amp + 1.0) * cosW) * invA0;
+        flt.a2 = ((amp + 1.0) - (amp - 1.0) * cosW - twoSqrtA) * invA0;
+      }
+
+      function setPeakingBiquad(flt, fcHz, q, gainDb, sr) {
+        if (Math.abs(gainDb) < 1e-4) { setIdentityBiquad(flt); return; }
+        const fc = Math.max(20.0, Math.min(sr * 0.45, fcHz));
+        const amp = Math.pow(10.0, gainDb / 40.0);
+        const w0 = (2.0 * Math.PI * fc) / Math.max(8000.0, sr);
+        const sinW = Math.sin(w0);
+        const cosW = Math.cos(w0);
+        const alpha = sinW / (2.0 * q);
+        const invA0 = 1.0 / (1.0 + alpha / amp);
+        flt.b0 = (1.0 + alpha * amp) * invA0;
+        flt.b1 = (-2.0 * cosW) * invA0;
+        flt.b2 = (1.0 - alpha * amp) * invA0;
+        flt.a1 = (-2.0 * cosW) * invA0;
+        flt.a2 = (1.0 - alpha / amp) * invA0;
+      }
+
+      function setLpfBiquad(flt, fcHz, sr) {
+        if (fcHz <= 0.0 || fcHz >= sr * 0.46) { setIdentityBiquad(flt); return; }
+        const fc = Math.max(25.0, Math.min(sr * 0.45, fcHz));
+        const w0 = (2.0 * Math.PI * fc) / Math.max(8000.0, sr);
+        const sinW = Math.sin(w0);
+        const cosW = Math.cos(w0);
+        const alpha = sinW / Math.SQRT2;
+        const invA0 = 1.0 / (1.0 + alpha);
+        const oneMinusCos = 1.0 - cosW;
+        flt.b0 = 0.5 * oneMinusCos * invA0;
+        flt.b1 = oneMinusCos * invA0;
+        flt.b2 = flt.b0;
+        flt.a1 = (-2.0 * cosW) * invA0;
+        flt.a2 = (1.0 - alpha) * invA0;
+      }
+
+      function configureMicProfileFilters(profileKey, sr) {
+        if (waveguide.micCachedKey === profileKey && Math.abs(waveguide.micCachedSr - sr) < 1.0) {
+          return;
+        }
+        const spec = MIC_PROFILES[profileKey] || MIC_PROFILES["flat-reference"];
+        if (spec.lowShelf) setLowShelfBiquad(waveguide.micLowShelf, spec.lowShelf.hz, spec.lowShelf.q, spec.lowShelf.db, sr);
+        else setIdentityBiquad(waveguide.micLowShelf);
+
+        if (spec.midPeak) setPeakingBiquad(waveguide.micMidPeak, spec.midPeak.hz, spec.midPeak.q, spec.midPeak.db, sr);
+        else setIdentityBiquad(waveguide.micMidPeak);
+
+        if (spec.presence) {
+          if (spec.presence.type === "highshelf") {
+            setHighShelfBiquad(waveguide.micPresence, spec.presence.hz, spec.presence.q, spec.presence.db, sr);
+          } else {
+            setPeakingBiquad(waveguide.micPresence, spec.presence.hz, spec.presence.q, spec.presence.db, sr);
+          }
+        } else {
+          setIdentityBiquad(waveguide.micPresence);
+        }
+
+        setLpfBiquad(waveguide.micPolishLp, spec.lpfHz || 0.0, sr);
+        const erFc = profileKey === "stage-room" ? 3800.0 : 4500.0;
+        const dtS = 1.0 / Math.max(8000.0, sr);
+        waveguide.micErAlpha = Math.max(1e-4, Math.min(1.0, dtS / (1.0 / (2.0 * Math.PI * erFc) + dtS)));
+        waveguide.micCachedKey = profileKey;
+        waveguide.micCachedSr = sr;
+      }
+
+      function processMicProfileSample(input, profileKey, sr) {
+        if (!profileKey || profileKey === "flat-reference") return input;
+        const spec = MIC_PROFILES[profileKey] || MIC_PROFILES["flat-reference"];
+        let dry = processBiquad(waveguide.micLowShelf, input);
+        dry = processBiquad(waveguide.micMidPeak, dry);
+        dry = processBiquad(waveguide.micPresence, dry);
+        dry = processBiquad(waveguide.micPolishLp, dry);
+        if (spec.erWet > 0.0 && spec.erTaps.length > 0) {
+          let sum = 0.0;
+          for (let t = 0; t < spec.erTaps.length; t++) {
+            const delaySmp = Math.max(1, Math.min(8190, Math.round(spec.erTaps[t][0] * sr)));
+            const idx = (waveguide.micErWrite - delaySmp) & 8191;
+            sum += waveguide.micErBuf[idx] * spec.erTaps[t][1];
+          }
+          waveguide.micErLp += (sum - waveguide.micErLp) * waveguide.micErAlpha;
+          waveguide.micErBuf[waveguide.micErWrite] = dry;
+          waveguide.micErWrite = (waveguide.micErWrite + 1) & 8191;
+          return dry + spec.erWet * waveguide.micErLp;
+        }
+        return dry;
       }
 
       function delayReadWrite(buf, writeIdx, input, delaySamples) {
@@ -2131,15 +2671,21 @@
         waveguide.minSeg = minSeg;
       }
 
-      // Rosenberg-C glottal flow waveform (adjustable open quotient for epilarynx twang crispness)
-      function glottalFlow(phase, oq = 0.58) {
-        const tp = oq * 0.69; // opening peak phase
+      // Rosenberg-C glottal flow waveform (with glottal skew bias & mucosal-wave ripple texture)
+      function glottalFlow(phase, oq = 0.58, skewBias = 0.0, mucosalRipple = 0.18) {
+        const tpRatio = Math.max(0.50, Math.min(0.84, 0.69 - skewBias * 0.45));
+        const tp = oq * tpRatio; // opening peak phase
+        let base = 0.0;
         if (phase < tp) {
-          return 0.5 * (1.0 - Math.cos((Math.PI * phase) / tp));
+          base = 0.5 * (1.0 - Math.cos((Math.PI * phase) / tp));
         } else if (phase < oq) {
-          return Math.cos((Math.PI * (phase - tp)) / (2.0 * (oq - tp)));
+          base = Math.cos((Math.PI * (phase - tp)) / (2.0 * (oq - tp)));
         }
-        return 0.0;
+        if (base > 0.0 && mucosalRipple > 0.01) {
+          const u = phase / Math.max(1e-4, oq);
+          base *= 1.0 + 0.09 * mucosalRipple * Math.sin(3.0 * Math.PI * u);
+        }
+        return base;
       }
 
       // --- Shared live-mode & TTS state objects (populated below) ---
@@ -2304,7 +2850,13 @@
         let curSelfVoice = springs.selfVoice.pos;
         let curAzimuth = springs.azimuth.pos;
         let curElevation = springs.elevation.pos;
+        let curMucosalRipple = springs.mucosalRipple.pos;
+        let curGlottalSkew = springs.glottalSkew.pos;
+        let curVowelSpace = springs.vowelSpace.pos;
+        let curTracheaLen = springs.tracheaLength.pos;
+        let curOnsetSoftness = springs.onsetSoftness.pos;
 
+        const onsetStiffScale = Math.max(0.45, Math.min(1.6, 1.35 - 0.85 * targets.onsetSoftness));
         for (let s = 0; s < subSteps; s++) {
           curF0 = springs.f0.step(effF0, stiff * 0.95, subDt);
           curLen = springs.tractLength.step(targets.tractLength, targets.stiffnessHz * 0.7, subDt);
@@ -2317,8 +2869,8 @@
           curVelum = Math.max(0.0, Math.min(1.0, springs.velum.step(effVelum, stiff * 0.85, subDt)));
           curBreath = Math.max(0.0, Math.min(0.55, springs.breathiness.step(effBreath, stiff, subDt)));
           curDamp = Math.max(0.002, Math.min(0.08, springs.wallDamping.step(targets.wallDamping, targets.stiffnessHz, subDt)));
-          curVoicing = Math.max(0.0, Math.min(1.0, springs.voicing.step(effVoicing, stiff * 1.4, subDt)));
-          curGain = Math.max(0.0, Math.min(1.2, springs.voiceGain.step(effGain, stiff * 1.6, subDt)));
+          curVoicing = Math.max(0.0, Math.min(1.0, springs.voicing.step(effVoicing, stiff * 1.4 * onsetStiffScale, subDt)));
+          curGain = Math.max(0.0, Math.min(1.2, springs.voiceGain.step(effGain, stiff * 1.6 * onsetStiffScale, subDt)));
           curWhisper = Math.max(0.0, Math.min(1.0, springs.whisper.step(effWhisper, stiff * 1.2, subDt)));
           curJawOpen = Math.max(0.0, Math.min(1.0, springs.jawOpen.step(targets.jawOpen, stiff * 1.1, subDt)));
           curSmile = Math.max(-1.0, Math.min(1.0, springs.smile.step(targets.smile, stiff * 1.1, subDt)));
@@ -2339,7 +2891,17 @@
           curSelfVoice = Math.max(0.0, Math.min(1.0, springs.selfVoice.step(targets.selfVoice, 12.0, subDt)));
           curAzimuth = Math.max(-180.0, Math.min(180.0, springs.azimuth.step(targets.azimuth, 14.0, subDt)));
           curElevation = Math.max(-90.0, Math.min(90.0, springs.elevation.step(targets.elevation, 14.0, subDt)));
+          curMucosalRipple = Math.max(0.0, Math.min(1.0, springs.mucosalRipple.step(targets.mucosalRipple, 10.0, subDt)));
+          curGlottalSkew = Math.max(-0.25, Math.min(0.25, springs.glottalSkew.step(targets.glottalSkew, 10.0, subDt)));
+          curVowelSpace = Math.max(0.75, Math.min(1.25, springs.vowelSpace.step(targets.vowelSpace, 10.0, subDt)));
+          curTracheaLen = Math.max(9.0, Math.min(18.0, springs.tracheaLength.step(targets.tracheaLength, 8.0, subDt)));
+          curOnsetSoftness = Math.max(0.0, Math.min(1.0, springs.onsetSoftness.step(targets.onsetSoftness, 10.0, subDt)));
         }
+
+        // Apply vowel-space expansion around neutral schwa articulation (0.48, 1.55 cm, 1.85 cm)
+        const scaledTPos = Math.max(0.22, Math.min(0.80, 0.48 + (curTPos - 0.48) * curVowelSpace));
+        const scaledTDiam = Math.max(0.18, Math.min(3.20, 1.55 + (curTDiam - 1.55) * curVowelSpace));
+        const scaledLip = Math.max(0.03, Math.min(3.10, 1.85 + (curLip - 1.85) * curVowelSpace));
 
         // Apply physiological aging + ARKit facial rig + accent larynx length + Lombard far-field reflex
         const accentObj = ACCENTS[targets.accentKey] || ACCENTS.neutral;
@@ -2386,7 +2948,7 @@
           updateNasalGeometry(nasalLen, curCongestion);
         }
 
-        updateTractAreas(curTPos, curTDiam, curLip, curPharynx, tractLen, curTipPos, curTipDiam, {
+        updateTractAreas(scaledTPos, scaledTDiam, scaledLip, curPharynx, tractLen, curTipPos, curTipDiam, {
           jawOpen: curJawOpen,
           smile: curSmile,
           lipPucker: curLipPucker,
@@ -2432,7 +2994,10 @@
         const dtS = 1.0 / sr;
         const lipAlpha = Math.max(1e-4, Math.min(1.0, dtS / (1.0 / (2.0 * Math.PI * lipFc) + dtS)));
         const nostrilAlpha = Math.max(1e-4, Math.min(1.0, dtS / (1.0 / (2.0 * Math.PI * nostrilFc) + dtS)));
-        const throatAlpha = Math.max(1e-4, Math.min(1.0, dtS / (1.0 / (2.0 * Math.PI * 220.0) + dtS)));
+        const throatFc = Math.max(150.0, Math.min(340.0, 220.0 * (12.5 / curTracheaLen)));
+        const throatAlpha = Math.max(1e-4, Math.min(1.0, dtS / (1.0 / (2.0 * Math.PI * throatFc) + dtS)));
+        const activeMicProfile = targets.micProfile || "flat-reference";
+        configureMicProfileFilters(activeMicProfile, sr);
 
         const proxDb = curMicDist < 0.30 ? Math.min(9.5, 5.0 * Math.log(0.30 / curMicDist)) : 0.0;
         configureProximityShelf(waveguide.proxShelf, proxDb, sr);
@@ -2523,7 +3088,7 @@
             }
           }
 
-          const flow = glottalFlow(waveguide.phase, glottalOq);
+          const flow = glottalFlow(waveguide.phase, glottalOq, curGlottalSkew, curMucosalRipple);
           // Differentiated glottal flow pulse + subtle shimmer
           let dFlow = (flow - waveguide.prevGlottal) * (sr / 44100.0) * 2.2 * waveguide.cycleAmpMod * tremorAmp;
           waveguide.prevGlottal = flow;
@@ -2533,7 +3098,7 @@
             const syrF0 = Math.max(40.0, Math.min(1200.0, effF0Base * curSyrinxRatio * (1.0 + pink * 0.005)));
             waveguide.syrinxPhase += syrF0 / sr;
             if (waveguide.syrinxPhase >= 1.0) waveguide.syrinxPhase -= 1.0;
-            const sFlow = glottalFlow(waveguide.syrinxPhase, glottalOq);
+            const sFlow = glottalFlow(waveguide.syrinxPhase, glottalOq, curGlottalSkew, curMucosalRipple);
             const dsFlow = (sFlow - waveguide.prevSyrinx) * (sr / 44100.0) * 2.2;
             waveguide.prevSyrinx = sFlow;
             dFlow = dFlow * 0.62 + dsFlow * 0.50;
@@ -2543,7 +3108,8 @@
           const white = nextWhite();
           waveguide.aspLp = 0.62 * waveguide.aspLp + 0.38 * white;
           const aspMod = 0.25 + 0.75 * (flow * voiceWeight + (1.0 - voiceWeight));
-          const aspiration = (white - waveguide.aspLp * 0.45) * noiseWeight * aspMod * 0.36;
+          const onsetBreath = 1.0 + 0.22 * curOnsetSoftness * (1.0 - voiceWeight);
+          const aspiration = (white - waveguide.aspLp * 0.45) * noiseWeight * aspMod * onsetBreath * 0.36;
           const gravelRasp = effGravel > 0.04 ? waveguide.aspLp * effGravel * voiceWeight * 0.18 : 0.0;
 
           const glottalExc = (dFlow * voiceWeight * (1.0 + pink * 0.02) + aspiration + gravelRasp) * 0.55 * gasAeroScale * curGain;
@@ -2656,6 +3222,9 @@
             waveguide.boneLp += (bc - waveguide.boneLp) * boneLpAlpha;
             boneSig = waveguide.boneLp;
           }
+
+          // Studio microphone capsule & early-reflection voicing (bit-exact unity for flat-reference)
+          rad = processMicProfileSample(rad, activeMicProfile, sr);
 
           const dcOut = rad - waveguide.dcX + 0.994 * waveguide.dcY;
           waveguide.dcX = rad;
@@ -3061,9 +3630,12 @@
       const graftStatus = document.getElementById("graftStatus");
       const selMaterial = document.getElementById("selMaterial");
       const selAccent = document.getElementById("selAccent");
+      const selMicProfile = document.getElementById("selMicProfile");
       const chkBinaural = document.getElementById("chkBinaural");
       const binauralToggleRow = document.getElementById("binauralToggleRow");
       const binauralBadge = document.getElementById("binauralBadge");
+      const cliCmdCode = document.getElementById("cliCmdCode");
+      const copyCliBtn = document.getElementById("copyCliBtn");
 
       // Mirror the categorized Core / Women / Men <optgroup> catalog into Voice Algebra graft selectors
       for (const [sel, defVal] of [
@@ -3123,6 +3695,34 @@
           }
           if (typeof wasmEngine.set_wall_material === "function") {
             wasmEngine.set_wall_material(targets.materialKey);
+          }
+          if (typeof wasmEngine.set_mic_profile === "function") {
+            wasmEngine.set_mic_profile(targets.micProfile);
+          }
+          if (typeof wasmEngine.set_voice_dna_anatomy === "function") {
+            wasmEngine.set_voice_dna_anatomy(
+              targets.tracheaLength,
+              0.30,
+              720.0,
+              1.0,
+              targets.vowelSpace,
+              0.0,
+              1.5,
+              targets.mucosalRipple,
+              targets.glottalSkew
+            );
+          }
+          if (typeof wasmEngine.set_voice_dna_habits === "function") {
+            wasmEngine.set_voice_dna_habits(
+              targets.onsetSoftness,
+              0.78,
+              0.55,
+              0.50,
+              0.35,
+              1.0,
+              0.0,
+              targets.tempoElasticity
+            );
           }
           if (typeof wasmEngine.set_accent === "function") {
             wasmEngine.set_accent(targets.accentKey);
@@ -3642,7 +4242,8 @@
 
         function pushSym(sym, durOverride, stress, isWhisper) {
           const p = PHONEMES[sym] || PHONEMES.ax;
-          const dur = durOverride != null ? durOverride : p.dur * (1.0 + stress * 0.22);
+          const elastic = 0.14 + 0.28 * (targets.tempoElasticity != null ? targets.tempoElasticity : 0.55);
+          const dur = durOverride != null ? durOverride : p.dur * (1.0 + (stress - 0.35) * elastic);
           events.push({
             sym,
             tp: p.tp, td: p.td, tip: p.tip, tipd: p.tipd, lip: p.lip, vel: p.vel,
@@ -3862,11 +4463,71 @@
         adrenaline: { el: document.getElementById("slAdrenaline"), val: document.getElementById("valAdrenaline"), fmt: (v) => v.toFixed(2) },
         selfVoice: { el: document.getElementById("slSelfVoice"), val: document.getElementById("valSelfVoice"), fmt: (v) => v.toFixed(2) },
         azimuth: { el: document.getElementById("slAzimuth"), val: document.getElementById("valAzimuth"), fmt: (v) => `${Math.round(v)}°` },
-        elevation: { el: document.getElementById("slElevation"), val: document.getElementById("valElevation"), fmt: (v) => `${Math.round(v)}°` }
+        elevation: { el: document.getElementById("slElevation"), val: document.getElementById("valElevation"), fmt: (v) => `${Math.round(v)}°` },
+        mucosalRipple: { el: document.getElementById("slMucosalRipple"), val: document.getElementById("valMucosalRipple"), fmt: (v) => v.toFixed(2) },
+        glottalSkew: { el: document.getElementById("slGlottalSkew"), val: document.getElementById("valGlottalSkew"), fmt: (v) => (v > 0 ? `+${v.toFixed(2)}` : v.toFixed(2)) },
+        vowelSpace: { el: document.getElementById("slVowelSpace"), val: document.getElementById("valVowelSpace"), fmt: (v) => v.toFixed(2) },
+        tracheaLength: { el: document.getElementById("slTracheaLen"), val: document.getElementById("valTracheaLen"), fmt: (v) => `${v.toFixed(1)} cm` },
+        tempoElasticity: { el: document.getElementById("slTempoElasticity"), val: document.getElementById("valTempoElasticity"), fmt: (v) => v.toFixed(2) },
+        onsetSoftness: { el: document.getElementById("slOnsetSoftness"), val: document.getElementById("valOnsetSoftness"), fmt: (v) => v.toFixed(2) }
       };
 
       const gasHint = document.getElementById("gasHint");
       const metGas = document.getElementById("metGas");
+
+      function updateCliCommandPreview() {
+        if (!cliCmdCode) return;
+        const parts = ["glottis-cli"];
+        if (targets.graftLabel) {
+          parts.push(`--graft ${targets.graftLabel}`);
+        } else {
+          parts.push(`--profile ${targets.presetKey || "male"}`);
+        }
+        const base = PRESETS[targets.presetKey || "male"] || PRESETS.male;
+        const micSpec = MIC_PROFILES[targets.micProfile] || MIC_PROFILES["flat-reference"];
+        if (targets.micProfile !== (base.micProfile || "flat-reference") || targets.micProfile !== "flat-reference") {
+          parts.push(`--mic ${micSpec.cliShort}`);
+        }
+        if (Math.abs(targets.mucosalRipple - base.mucosalRipple) > 0.005) {
+          parts.push(`--mucosal-ripple ${targets.mucosalRipple.toFixed(2)}`);
+        }
+        if (Math.abs(targets.glottalSkew - base.glottalSkew) > 0.005) {
+          parts.push(`--glottal-skew ${targets.glottalSkew.toFixed(2)}`);
+        }
+        if (Math.abs(targets.vowelSpace - base.vowelSpace) > 0.005) {
+          parts.push(`--vowel-space ${targets.vowelSpace.toFixed(2)}`);
+        }
+        if (Math.abs(targets.tracheaLength - base.tracheaLength) > 0.05) {
+          parts.push(`--trachea ${targets.tracheaLength.toFixed(1)}`);
+        }
+        if (Math.abs(targets.tempoElasticity - base.tempoElasticity) > 0.005) {
+          parts.push(`--tempo-elasticity ${targets.tempoElasticity.toFixed(2)}`);
+        }
+        if (Math.abs(targets.onsetSoftness - base.onsetSoftness) > 0.005) {
+          parts.push(`--onset-softness ${targets.onsetSoftness.toFixed(2)}`);
+        }
+        if (targets.gasKey !== "air") parts.push(`--gas ${targets.gasKey}`);
+        if (targets.materialKey !== "mucosa") parts.push(`--material ${targets.materialKey}`);
+        if (targets.accentKey !== "neutral") parts.push(`--accent ${targets.accentKey}`);
+        if (Math.round(targets.age) !== Math.round(targets.baseAge)) parts.push(`--age ${Math.round(targets.age)}`);
+        if (targets.congestion > 0.01) parts.push(`--congestion ${targets.congestion.toFixed(2)}`);
+        if (targets.clench > 0.01) parts.push(`--clench ${targets.clench.toFixed(2)}`);
+        if (Math.abs(targets.hydration - 0.80) > 0.01) parts.push(`--hydration ${targets.hydration.toFixed(2)}`);
+        if (Math.round(targets.bpm) !== 72) parts.push(`--bpm ${Math.round(targets.bpm)}`);
+        if (targets.adrenaline > 0.01) parts.push(`--adrenaline ${targets.adrenaline.toFixed(2)}`);
+        if (targets.selfVoice > 0.01) parts.push(`--self-voice ${targets.selfVoice.toFixed(2)}`);
+        if (Math.abs(targets.headAngle) >= 1) parts.push(`--angle ${Math.round(targets.headAngle)}`);
+        if (Math.abs(targets.micDist - 0.30) > 0.02) parts.push(`--distance ${targets.micDist.toFixed(2)}`);
+        if (targets.binauralEnabled) {
+          parts.push("--binaural");
+          if (Math.abs(targets.azimuth) >= 1) parts.push(`--azimuth ${Math.round(targets.azimuth)}`);
+          if (Math.abs(targets.elevation) >= 1) parts.push(`--elevation ${Math.round(targets.elevation)}`);
+        }
+        const safeText = ((ttsInput && ttsInput.value) || "Hello world").trim().replace(/"/g, "'");
+        if (safeText) parts.push(`--text "${safeText}"`);
+        parts.push("--out voice.wav");
+        cliCmdCode.textContent = parts.join(" ");
+      }
 
       function syncSlidersFromTargets() {
         for (const [key, ctrl] of Object.entries(controls)) {
@@ -3875,6 +4536,7 @@
         }
         selMaterial.value = targets.materialKey;
         selAccent.value = targets.accentKey;
+        if (selMicProfile) selMicProfile.value = targets.micProfile;
         chkBinaural.checked = Boolean(targets.binauralEnabled);
         document.getElementById("metPharynx").textContent = targets.pharynxRatio.toFixed(2);
         const speedMs = Math.round(targets.gasSpeedCmS / 100.0);
@@ -3882,6 +4544,7 @@
         metGas.textContent = `${speedMs} m/s`;
         updateBinauralBadge();
         updateWebAudioBinauralNodes(targets.azimuth, targets.elevation);
+        updateCliCommandPreview();
         syncWasmState();
       }
 
@@ -3899,13 +4562,53 @@
           if (key === "azimuth" || key === "elevation") {
             updateWebAudioBinauralNodes(targets.azimuth, targets.elevation);
           }
+          updateCliCommandPreview();
           syncWasmState();
         });
       }
 
+      if (selMicProfile) {
+        selMicProfile.addEventListener("change", () => {
+          if (MIC_PROFILES[selMicProfile.value]) {
+            targets.micProfile = selMicProfile.value;
+            updateCliCommandPreview();
+            syncWasmState();
+          }
+        });
+      }
+
+      document.getElementById("resetDnaBtn").addEventListener("click", () => {
+        const base = PRESETS[targets.presetKey || "male"] || PRESETS.male;
+        targets.micProfile = base.micProfile || "flat-reference";
+        targets.mucosalRipple = base.mucosalRipple != null ? base.mucosalRipple : 0.18;
+        targets.glottalSkew = base.glottalSkew != null ? base.glottalSkew : 0.0;
+        targets.vowelSpace = base.vowelSpace != null ? base.vowelSpace : 1.0;
+        targets.tracheaLength = base.tracheaLength != null ? base.tracheaLength : 12.5;
+        targets.tempoElasticity = base.tempoElasticity != null ? base.tempoElasticity : 0.55;
+        targets.onsetSoftness = base.onsetSoftness != null ? base.onsetSoftness : 0.35;
+        syncSlidersFromTargets();
+      });
+
+      if (copyCliBtn) {
+        copyCliBtn.addEventListener("click", async () => {
+          const cmd = cliCmdCode ? cliCmdCode.textContent : "";
+          if (!cmd) return;
+          try {
+            await navigator.clipboard.writeText(cmd);
+            copyCliBtn.textContent = "Copied!";
+          } catch (_) {
+            copyCliBtn.textContent = "Select & Ctrl+C";
+          }
+          setTimeout(() => { copyCliBtn.textContent = "Copy"; }, 1400);
+        });
+      }
+
+      ttsInput.addEventListener("input", updateCliCommandPreview);
+
       selMaterial.addEventListener("change", () => {
         if (WALL_MATERIALS[selMaterial.value]) {
           targets.materialKey = selMaterial.value;
+          updateCliCommandPreview();
           syncWasmState();
         }
       });
@@ -3913,6 +4616,7 @@
       selAccent.addEventListener("change", () => {
         if (ACCENTS[selAccent.value]) {
           targets.accentKey = selAccent.value;
+          updateCliCommandPreview();
           syncWasmState();
         }
       });
@@ -3921,6 +4625,7 @@
         targets.binauralEnabled = Boolean(chkBinaural.checked);
         updateBinauralBadge();
         updateWebAudioBinauralNodes(targets.azimuth, targets.elevation);
+        updateCliCommandPreview();
         syncWasmState();
       });
 
@@ -3975,7 +4680,15 @@
         targets.baseAge = p.age;
         targets.gravel = p.gravel;
         targets.syrinxRatio = p.syrinxRatio;
+        targets.micProfile = p.micProfile || "flat-reference";
+        targets.mucosalRipple = p.mucosalRipple != null ? p.mucosalRipple : 0.18;
+        targets.glottalSkew = p.glottalSkew != null ? p.glottalSkew : 0.0;
+        targets.vowelSpace = p.vowelSpace != null ? p.vowelSpace : 1.0;
+        targets.tracheaLength = p.tracheaLength != null ? p.tracheaLength : 12.5;
+        targets.tempoElasticity = p.tempoElasticity != null ? p.tempoElasticity : 0.55;
+        targets.onsetSoftness = p.onsetSoftness != null ? p.onsetSoftness : 0.35;
         targets.presetKey = presetKey;
+        targets.graftLabel = null;
         wasmProfileCustom = false;
         if (wasmEngine && typeof wasmEngine.set_preset === "function") {
           try { wasmEngine.set_preset(presetKey); } catch (_) {}
@@ -4013,14 +4726,22 @@
         targets.pharynxRatio = pTract.pharynxRatio;
         targets.wallDamping = pTract.wallDamping;
         targets.twang = pTract.twang;
+        targets.micProfile = pTract.micProfile || "flat-reference";
+        targets.tracheaLength = pTract.tracheaLength != null ? pTract.tracheaLength : 12.5;
+        targets.vowelSpace = pTract.vowelSpace != null ? pTract.vowelSpace : 1.0;
         targets.f0 = pGlottis.baseF0;
         targets.breathiness = pGlottis.breathiness;
         targets.gravel = pGlottis.gravel;
         targets.age = pGlottis.age;
         targets.baseAge = pGlottis.age;
         targets.syrinxRatio = pGlottis.syrinxRatio;
+        targets.mucosalRipple = pGlottis.mucosalRipple != null ? pGlottis.mucosalRipple : 0.18;
+        targets.glottalSkew = pGlottis.glottalSkew != null ? pGlottis.glottalSkew : 0.0;
+        targets.onsetSoftness = pGlottis.onsetSoftness != null ? pGlottis.onsetSoftness : 0.35;
         targets.stiffnessHz = pHabits.stiffnessHz;
+        targets.tempoElasticity = pHabits.tempoElasticity != null ? pHabits.tempoElasticity : 0.55;
         targets.presetKey = null;
+        targets.graftLabel = `${tractKey},${glottisKey},${habitsKey}`;
         wasmProfileCustom = false;
 
         if (wasmEngine && typeof wasmEngine.graft_presets === "function") {
@@ -4213,6 +4934,11 @@
           springs.selfVoice.step(targets.selfVoice, 12.0, dt);
           springs.azimuth.step(targets.azimuth, 14.0, dt);
           springs.elevation.step(targets.elevation, 14.0, dt);
+          springs.mucosalRipple.step(targets.mucosalRipple, 10.0, dt);
+          springs.glottalSkew.step(targets.glottalSkew, 10.0, dt);
+          springs.vowelSpace.step(targets.vowelSpace, 10.0, dt);
+          springs.tracheaLength.step(targets.tracheaLength, 8.0, dt);
+          springs.onsetSoftness.step(targets.onsetSoftness, 10.0, dt);
 
           const accentObj = ACCENTS[targets.accentKey] || ACCENTS.neutral;
           const ageOff = computeAgeOffsets(springs.age.pos, targets.baseAge);
@@ -4231,10 +4957,15 @@
             updateNasalGeometry(nLen, springs.congestion.pos);
           }
 
+          const idleVs = Math.max(0.75, Math.min(1.25, springs.vowelSpace.pos));
+          const idleTPos = Math.max(0.22, Math.min(0.80, 0.48 + (springs.tonguePos.pos - 0.48) * idleVs));
+          const idleTDiam = Math.max(0.08, Math.min(3.20, 1.55 + (springs.tongueDiam.pos - 1.55) * idleVs));
+          const idleLip = Math.max(0.03, Math.min(3.10, 1.85 + (springs.lipOpen.pos - 1.85) * idleVs));
+
           updateTractAreas(
-            springs.tonguePos.pos,
-            Math.max(0.08, springs.tongueDiam.pos),
-            Math.max(0.03, springs.lipOpen.pos),
+            idleTPos,
+            idleTDiam,
+            idleLip,
             springs.pharynxRatio.pos,
             len,
             springs.tipPos.pos,
@@ -4541,11 +5272,12 @@
         ctx.fillStyle = "rgba(148, 163, 184, 0.85)";
         ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
         const accentMeta = ACCENTS[targets.accentKey] || ACCENTS.neutral;
+        const micMeta = MIC_PROFILES[targets.micProfile] || MIC_PROFILES["flat-reference"];
         const binHud = targets.binauralEnabled
           ? ` · 3D AZ ${Math.round(springs.azimuth.pos)}° EL ${Math.round(springs.elevation.pos)}°`
           : "";
         ctx.fillText(
-          `GAS: ${gasMeta.name.toUpperCase()} (${Math.round(springs.gasSpeedCmS.pos / 100)} m/s) · WALL: ${wallMeta.name.toUpperCase()} · ACCENT: ${accentMeta.name.toUpperCase()}${binHud}`,
+          `GAS: ${gasMeta.name.toUpperCase()} (${Math.round(springs.gasSpeedCmS.pos / 100)} m/s) · WALL: ${wallMeta.name.toUpperCase()} · MIC: ${micMeta.label.toUpperCase()} · ACCENT: ${accentMeta.name.toUpperCase()}${binHud}`,
           14,
           20
         );

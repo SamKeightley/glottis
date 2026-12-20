@@ -29,8 +29,8 @@ use crate::prosody::{
 use crate::qta::build_qta_targets_from_scheduled;
 use crate::rng::Rng;
 use crate::spatial::{
-    BinauralConfig, BinauralSpatializer, OralMicroAcoustics, SpatialConfig, SpatialRadiator,
-    lombard_effort_offsets,
+    BinauralConfig, BinauralSpatializer, MicProfileFilter, OralMicroAcoustics, SpatialConfig,
+    SpatialRadiator, lombard_effort_offsets,
 };
 use crate::timbre::TimbreEq;
 use crate::tract::{
@@ -447,6 +447,8 @@ impl Synthesizer {
             TimbreEq::from_gains_db(self.profile.anatomy.timbre_eq_db, sample_rate_hz);
         let mut timbre_eq_r =
             TimbreEq::from_gains_db(self.profile.anatomy.timbre_eq_db, sample_rate_hz);
+        let mut mic_filter_l = MicProfileFilter::new();
+        let mut mic_filter_r = MicProfileFilter::new();
 
         let hyd_fx = hydration_effects(base_bio.hydration);
         let mut last_supraglottal_bwd = 0.0_f32;
@@ -590,7 +592,12 @@ impl Synthesizer {
 
             if let (Some(buf), Some(b_cfg)) = (stereo_out.as_deref_mut(), binaural_cfg) {
                 let [l, r] = binaural_spatializer.process(rad, b_cfg, sample_rate_hz);
-                buf.push([timbre_eq_l.process_sample(l), timbre_eq_r.process_sample(r)]);
+                let eq_l = timbre_eq_l.process_sample(l);
+                let eq_r = timbre_eq_r.process_sample(r);
+                buf.push([
+                    mic_filter_l.process(eq_l, sample_profile.anatomy.mic_profile, sample_rate_hz),
+                    mic_filter_r.process(eq_r, sample_profile.anatomy.mic_profile, sample_rate_hz),
+                ]);
             } else if let Some(buf) = mono_out.as_deref_mut() {
                 let spatial_sample = spatial_radiator.process_with_self_voice(
                     rad,
@@ -598,7 +605,12 @@ impl Synthesizer {
                     active_self_voice,
                     sample_rate_hz,
                 );
-                buf.push(timbre_eq_l.process_sample(spatial_sample));
+                let eq_mono = timbre_eq_l.process_sample(spatial_sample);
+                buf.push(mic_filter_l.process(
+                    eq_mono,
+                    sample_profile.anatomy.mic_profile,
+                    sample_rate_hz,
+                ));
             }
         }
     }
@@ -714,6 +726,8 @@ impl Synthesizer {
             TimbreEq::from_gains_db(self.profile.anatomy.timbre_eq_db, sample_rate_hz);
         let mut timbre_eq_r =
             TimbreEq::from_gains_db(self.profile.anatomy.timbre_eq_db, sample_rate_hz);
+        let mut mic_filter_l = MicProfileFilter::new();
+        let mut mic_filter_r = MicProfileFilter::new();
 
         let mut event_idx = 0usize;
         let mut prev_event_idx = usize::MAX;
@@ -1256,7 +1270,13 @@ impl Synthesizer {
 
             let clause_span = (active.clause_end_s - active.clause_start_s).max(1e-4);
             let clause_progress = ((t_s - active.clause_start_s) / clause_span).clamp(0.0, 1.0);
-            let phrase_end_factor = (clause_progress - 0.78).clamp(0.0, 0.22) / 0.22;
+            let creak_onset = sample_profile
+                .habits
+                .phrase_final_creak_onset
+                .clamp(0.55, 0.95);
+            let creak_span = (1.0 - creak_onset).max(0.05);
+            let phrase_end_factor =
+                (clause_progress - creak_onset).clamp(0.0, creak_span) / creak_span;
 
             // Real respiratory lung biomechanics (breath-group recoil, stress push, low-air fry).
             let is_breathing = active.phoneme == Phoneme::Breath
@@ -1598,8 +1618,16 @@ impl Synthesizer {
                     proximity_enable: b_cfg.proximity_enable,
                 };
                 let [l, r] = binaural_spatializer.process(rad, eff_binaural, sample_rate_hz);
-                let out_l = timbre_eq_l.process_sample(l + micro_sample);
-                let out_r = timbre_eq_r.process_sample(r + micro_sample);
+                let out_l = mic_filter_l.process(
+                    timbre_eq_l.process_sample(l + micro_sample),
+                    sample_profile.anatomy.mic_profile,
+                    sample_rate_hz,
+                );
+                let out_r = mic_filter_r.process(
+                    timbre_eq_r.process_sample(r + micro_sample),
+                    sample_profile.anatomy.mic_profile,
+                    sample_rate_hz,
+                );
                 buf.push([out_l, out_r]);
             } else if let Some(buf) = mono_out.as_deref_mut() {
                 let spatial_sample = spatial_radiator.process_with_self_voice(
@@ -1608,7 +1636,12 @@ impl Synthesizer {
                     active_self_voice,
                     sample_rate_hz,
                 );
-                buf.push(timbre_eq_l.process_sample(spatial_sample + micro_sample));
+                let eq_mono = timbre_eq_l.process_sample(spatial_sample + micro_sample);
+                buf.push(mic_filter_l.process(
+                    eq_mono,
+                    sample_profile.anatomy.mic_profile,
+                    sample_rate_hz,
+                ));
             }
         }
     }
@@ -2269,5 +2302,106 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mic_profile_broadcast_dynamic_warms_low_end_versus_flat_reference() {
+        use crate::profile::MicProfile;
+
+        let utt = crate::text::text_to_utterance("Hello world! This is glottis speaking.");
+        let config = SynthConfig::default();
+        let sr = f64::from(config.sample_rate);
+
+        let flat = Synthesizer::new(
+            SpeakerProfile::neutral_male().with_mic_profile(MicProfile::FlatReference),
+            config,
+        )
+        .synthesize(&utt);
+        let broadcast = Synthesizer::new(
+            SpeakerProfile::neutral_male().with_mic_profile(MicProfile::BroadcastDynamic),
+            config,
+        )
+        .synthesize(&utt);
+
+        assert_eq!(flat.len(), broadcast.len());
+        assert!(flat.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+        assert!(broadcast.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+
+        let measure_warmth_db = |sig: &[f32]| -> f64 {
+            let win_len = 1_764_usize;
+            let hop = 882_usize;
+            let denom = (win_len - 1) as f64;
+            let low_freqs = [100.0_f64, 125.0, 150.0];
+            let mid_freqs = [380.0_f64, 420.0, 470.0];
+            let goertzel = |frame: &[f64], freq: f64| -> f64 {
+                let coeff = 2.0 * (std::f64::consts::TAU * freq / sr).cos();
+                let (mut s1, mut s2) = (0.0_f64, 0.0_f64);
+                for &x in frame {
+                    let s0 = x + coeff * s1 - s2;
+                    s2 = s1;
+                    s1 = s0;
+                }
+                (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0)
+            };
+            let mut buf = vec![0.0_f64; win_len];
+            let mut low_pwr = 0.0_f64;
+            let mut mid_pwr = 0.0_f64;
+            let mut pos = 0_usize;
+            while pos + win_len <= sig.len() {
+                for (i, dst) in buf.iter_mut().enumerate() {
+                    let w = 0.54 - 0.46 * (std::f64::consts::TAU * (i as f64) / denom).cos();
+                    *dst = f64::from(sig[pos + i]) * w;
+                }
+                for &f in &low_freqs {
+                    low_pwr += goertzel(&buf, f);
+                }
+                for &f in &mid_freqs {
+                    mid_pwr += goertzel(&buf, f);
+                }
+                pos += hop;
+            }
+            10.0 * (low_pwr.max(1e-24) / mid_pwr.max(1e-24)).log10()
+        };
+
+        let flat_warmth = measure_warmth_db(&flat);
+        let broadcast_warmth = measure_warmth_db(&broadcast);
+        assert!(
+            broadcast_warmth > flat_warmth + 1.0,
+            "expected BroadcastDynamic low-end warmth > FlatReference + 1.0 dB: broadcast={broadcast_warmth:+.2} dB vs flat={flat_warmth:+.2} dB"
+        );
+    }
+
+    #[test]
+    fn two_mass_glottis_with_formant_tract_renders_clean_bounded_speech() {
+        let utt = crate::text::text_to_utterance("Hello world! This is glottis speaking.");
+        let config = SynthConfig {
+            glottis: GlottisKind::TwoMass,
+            tract_model: TractModel::Formant,
+            ..SynthConfig::default()
+        };
+        let audio = Synthesizer::new(SpeakerProfile::neutral_male(), config).synthesize(&utt);
+
+        assert!(
+            audio.len() > 20_000,
+            "expected multi-word speech buffer, got {} samples",
+            audio.len()
+        );
+        assert!(
+            audio.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+            "TwoMass + Formant tract produced non-finite or unbounded audio"
+        );
+        let rms = (audio.iter().map(|s| s * s).sum::<f32>() / (audio.len() as f32)).sqrt();
+        assert!(
+            rms > 0.05,
+            "expected audible TwoMass + Formant speech RMS > 0.05, got {rms:.4}"
+        );
+        let max_step = audio
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_step < 0.72,
+            "TwoMass + Formant tract produced unexpected loud impulse jump: {max_step:.4}"
+        );
     }
 }

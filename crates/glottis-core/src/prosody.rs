@@ -1311,7 +1311,16 @@ enum PlosivePlan {
 enum PhraseBreakKind {
     None,
     Intermediate,
-    FullIp,
+    Continuation,
+    Terminal,
+}
+
+const fn break_kind_from_clause(kind: Option<ClauseKind>) -> PhraseBreakKind {
+    match kind {
+        Some(ClauseKind::IntermediatePhrase) => PhraseBreakKind::Intermediate,
+        Some(ClauseKind::Continuation) => PhraseBreakKind::Continuation,
+        _ => PhraseBreakKind::Terminal,
+    }
 }
 
 fn weighted_rhythm_scale(base_scale: f32, prosodic_dynamics: f32) -> f32 {
@@ -1436,15 +1445,11 @@ fn upcoming_vowel_phrase_break(events: &[PhonemeEvent], vowel_idx: usize) -> Phr
     }
     for ev in &events[vowel_idx + 1..] {
         if is_phrase_break(ev) {
-            return if ev.clause_kind == Some(ClauseKind::IntermediatePhrase) {
-                PhraseBreakKind::Intermediate
-            } else {
-                PhraseBreakKind::FullIp
-            };
+            return break_kind_from_clause(ev.clause_kind);
         }
     }
     if vowel_idx + 2 >= events.len() {
-        PhraseBreakKind::FullIp
+        PhraseBreakKind::Terminal
     } else {
         PhraseBreakKind::None
     }
@@ -1460,7 +1465,7 @@ fn upcoming_coda_phrase_break(events: &[PhonemeEvent], cons_idx: usize) -> Phras
         return PhraseBreakKind::None;
     }
 
-    // Must follow at least one vowel in the same clause to be a rhyme coda consonant.
+    // Must follow at least one vowel in the same clause to be a rime coda consonant.
     let mut has_preceding_vowel = false;
     for prev in events[..cons_idx].iter().rev() {
         if is_phrase_break(prev) {
@@ -1477,11 +1482,7 @@ fn upcoming_coda_phrase_break(events: &[PhonemeEvent], cons_idx: usize) -> Phras
 
     for next in &events[cons_idx + 1..] {
         if is_phrase_break(next) {
-            return if next.clause_kind == Some(ClauseKind::IntermediatePhrase) {
-                PhraseBreakKind::Intermediate
-            } else {
-                PhraseBreakKind::FullIp
-            };
+            return break_kind_from_clause(next.clause_kind);
         }
         if next.director.vocal_kind == VocalEventKind::Speech && next.phoneme.is_vowel() {
             return PhraseBreakKind::None;
@@ -1491,8 +1492,129 @@ fn upcoming_coda_phrase_break(events: &[PhonemeEvent], cons_idx: usize) -> Phras
     if ev.phoneme.is_plosive() {
         PhraseBreakKind::None
     } else {
-        PhraseBreakKind::FullIp
+        PhraseBreakKind::Terminal
     }
+}
+
+/// Identifies continuant onset consonants belonging specifically to a phrase-final syllable
+/// (Wightman et al. 1992 / Klatt 1976), separating minimal onset slowing (`1.03–1.07×`) from
+/// strong rime (vowel nucleus + coda) lengthening.
+fn upcoming_onset_phrase_break(events: &[PhonemeEvent], cons_idx: usize) -> PhraseBreakKind {
+    let ev = events[cons_idx];
+    if ev.duration_s.is_some()
+        || ev.phoneme.is_vowel()
+        || ev.phoneme.is_plosive()
+        || matches!(ev.phoneme, Phoneme::Silence | Phoneme::Breath)
+        || ev.director.vocal_kind != VocalEventKind::Speech
+    {
+        return PhraseBreakKind::None;
+    }
+
+    for (offset, next) in events[cons_idx + 1..].iter().enumerate() {
+        if is_phrase_break(next) || matches!(next.phoneme, Phoneme::Silence | Phoneme::Breath) {
+            return PhraseBreakKind::None;
+        }
+        if next.director.vocal_kind == VocalEventKind::Speech && next.phoneme.is_vowel() {
+            return upcoming_vowel_phrase_break(events, cons_idx + 1 + offset);
+        }
+    }
+    PhraseBreakKind::None
+}
+
+/// Computes Campbell (1992) elastic clause tempo modulation multipliers scaled by
+/// `habits.tempo_elasticity` (`0.0..=1.0`):
+/// - Runs of `>= 2` consecutive unstressed function words (e.g., *"in the"*, *"to be"*, *"of a"*)
+///   compress elastically by `-9%..-13%` at `tempo_elasticity = 1.0`.
+/// - Primary-stressed and focused content-word vowel nuclei decelerate elastically by
+///   `+9%..+14%` at `tempo_elasticity = 1.0`.
+fn compute_elastic_tempo_scales(events: &[PhonemeEvent], tempo_elasticity: f32) -> Vec<f32> {
+    let len = events.len();
+    let elasticity = if tempo_elasticity.is_finite() {
+        tempo_elasticity.clamp(0.0, 1.0)
+    } else {
+        0.55
+    };
+    let mut scales = vec![1.0_f32; len];
+    if elasticity <= 1e-4 {
+        return scales;
+    }
+
+    // 1. Segment into contiguous spoken words inside each prosodic phrase to locate runs of
+    //    `>= 2` consecutive unstressed function words.
+    let mut words: Vec<(usize, usize, bool)> = Vec::new();
+    let mut idx = 0usize;
+    while idx < len {
+        let ev = events[idx];
+        let is_speech = ev.director.vocal_kind == VocalEventKind::Speech
+            && !matches!(ev.phoneme, Phoneme::Silence | Phoneme::Breath);
+        if !is_speech {
+            // Sentinel break so function-word runs never bridge across silences/breaths/clauses.
+            words.push((idx, idx, false));
+            idx += 1;
+            continue;
+        }
+        let w_start = idx;
+        idx += 1;
+        while idx < len {
+            let cur = events[idx];
+            let cur_speech = cur.director.vocal_kind == VocalEventKind::Speech
+                && !matches!(cur.phoneme, Phoneme::Silence | Phoneme::Breath);
+            if !cur_speech || cur.director.word_initial {
+                break;
+            }
+            idx += 1;
+        }
+        let is_unstr_fn = events[w_start..idx]
+            .iter()
+            .all(|e| e.director.is_function_word && e.stress.clamp(0.0, 1.0) < 0.45);
+        words.push((w_start, idx, is_unstr_fn));
+    }
+
+    let mut w = 0usize;
+    while w < words.len() {
+        if !words[w].2 {
+            w += 1;
+            continue;
+        }
+        let run_start_w = w;
+        while w < words.len() && words[w].2 {
+            w += 1;
+        }
+        let run_count = w - run_start_w;
+        if run_count >= 2 {
+            let base_compress = if run_count == 2 { 0.09_f32 } else { 0.13_f32 };
+            let ev_start = words[run_start_w].0;
+            let ev_end = words[w - 1].1;
+            for (slot, ev) in scales[ev_start..ev_end]
+                .iter_mut()
+                .zip(&events[ev_start..ev_end])
+            {
+                if ev.duration_s.is_none() && !ev.phoneme.is_plosive() {
+                    let frac = if ev.phoneme.is_vowel() { 1.0 } else { 0.70 };
+                    *slot *= 1.0 - base_compress * frac * elasticity;
+                }
+            }
+        }
+    }
+
+    // 2. Elastic deceleration on primary-stressed and focused content-word vowel nuclei.
+    for (slot, ev) in scales.iter_mut().zip(events) {
+        if ev.director.vocal_kind == VocalEventKind::Speech
+            && ev.phoneme.is_vowel()
+            && ev.duration_s.is_none()
+            && !ev.director.is_function_word
+        {
+            let stress = ev.stress.clamp(0.0, 1.0);
+            let focus = ev.director.focus_boost.clamp(0.0, 1.0);
+            if focus > 0.05 || stress >= 0.95 {
+                *slot *= 1.0 + (0.10 + 0.04 * focus) * elasticity;
+            } else if stress >= 0.75 {
+                *slot *= 1.0 + 0.09 * elasticity;
+            }
+        }
+    }
+
+    scales
 }
 
 fn compute_word_syllable_counts(events: &[PhonemeEvent]) -> Vec<usize> {
@@ -1825,7 +1947,18 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
 
     let word_syllables = compute_word_syllable_counts(&utterance.events);
     let foot_scales = compute_foot_scales(&utterance.events, habits.prosodic_dynamics);
+    let elastic_scales = compute_elastic_tempo_scales(&utterance.events, habits.tempo_elasticity);
     let plosive_plans = compute_plosive_plans(&utterance.events);
+    let breath_level = if habits.breath_intake_level.is_finite() {
+        habits.breath_intake_level.clamp(0.0, 1.0)
+    } else {
+        0.35
+    };
+    let tempo_elasticity = if habits.tempo_elasticity.is_finite() {
+        habits.tempo_elasticity.clamp(0.0, 1.0)
+    } else {
+        0.55
+    };
 
     // Track clause spans (indices into `out`) so each clause receives its own F0 contour arc.
     let mut clause_first_idx = 0usize;
@@ -2034,7 +2167,8 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
 
             // Standard released 3-phase plosive (before vowels, approximants, or phrase boundary).
             let coda_boundary_scale = match upcoming_coda_phrase_break(&utterance.events, idx) {
-                PhraseBreakKind::FullIp => 1.18,
+                PhraseBreakKind::Terminal => 1.20,
+                PhraseBreakKind::Continuation => 1.14,
                 PhraseBreakKind::Intermediate => 1.08,
                 PhraseBreakKind::None => 1.0,
             };
@@ -2127,10 +2261,24 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             stress
         };
 
-        // Klatt & stress-timed English rhythm scaling: polysyllabic shortening, metrical foot
-        // compression, true pre-fortis clipping (0.74× vs 1.16×), consonant-cluster compression,
-        // and progressive pre-boundary final rhyme lengthening (vowel + trailing coda consonant).
-        let dur = if is_affricate_fric {
+        // Klatt (1976), Wightman (1992), and Campbell (1992) elastic English rhythm scaling:
+        // polysyllabic shortening, metrical foot compression, Campbell elastic tempo modulation,
+        // true pre-fortis clipping (0.74× vs 1.16×), consonant-cluster compression, and
+        // rime-specific pre-boundary lengthening (minimal onset vs. strong nucleus + coda).
+        let dur = if ev.phoneme == Phoneme::Breath {
+            let breath_dur_scale = 0.25 + 1.20 * breath_level;
+            (base * breath_dur_scale) / local_rate
+        } else if ev.phoneme == Phoneme::Silence {
+            let pause_scale = if matches!(
+                ev.clause_kind,
+                Some(ClauseKind::Continuation | ClauseKind::IntermediatePhrase)
+            ) {
+                0.92 + 0.16 * tempo_elasticity
+            } else {
+                1.0
+            };
+            (base * pause_scale) / local_rate
+        } else if is_affricate_fric {
             ev.duration_s.unwrap_or(0.058) / local_rate
         } else {
             let stress_scale = if ev.phoneme.is_vowel() {
@@ -2185,20 +2333,35 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             } else {
                 1.0
             };
-            // Progressive pre-boundary final rhyme lengthening (vowel nucleus + trailing coda).
-            let final_scale = if matches!(ev.phoneme, Phoneme::Silence | Phoneme::Breath) {
-                1.0
-            } else if ev.phoneme.is_vowel() {
+            // Wightman et al. (1992) / Klatt (1976) rime-specific pre-boundary lengthening:
+            // minimal slowing on onset consonants (`1.03–1.07×`), strong lengthening on the
+            // phrase-final vowel nucleus (`+36%..+48%`) and post-vocalic coda (`+26%..+36%`).
+            let final_scale = if ev.phoneme.is_vowel() {
                 match upcoming_vowel_phrase_break(&utterance.events, idx) {
-                    PhraseBreakKind::FullIp => 1.26,
-                    PhraseBreakKind::Intermediate => 1.12,
+                    PhraseBreakKind::Terminal => {
+                        if effective_stress >= 0.45 { 1.48 } else { 1.40 }
+                    }
+                    PhraseBreakKind::Continuation => {
+                        if effective_stress >= 0.45 { 1.36 } else { 1.30 }
+                    }
+                    PhraseBreakKind::Intermediate => {
+                        if effective_stress >= 0.45 { 1.16 } else { 1.14 }
+                    }
                     PhraseBreakKind::None => 1.0,
                 }
             } else {
                 match upcoming_coda_phrase_break(&utterance.events, idx) {
-                    PhraseBreakKind::FullIp => 1.18,
-                    PhraseBreakKind::Intermediate => 1.08,
-                    PhraseBreakKind::None => 1.0,
+                    PhraseBreakKind::Terminal => 1.36,
+                    PhraseBreakKind::Continuation => 1.26,
+                    PhraseBreakKind::Intermediate => 1.12,
+                    PhraseBreakKind::None => {
+                        match upcoming_onset_phrase_break(&utterance.events, idx) {
+                            PhraseBreakKind::Terminal => 1.07,
+                            PhraseBreakKind::Continuation => 1.05,
+                            PhraseBreakKind::Intermediate => 1.03,
+                            PhraseBreakKind::None => 1.0,
+                        }
+                    }
                 }
             };
 
@@ -2209,17 +2372,20 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                 * poly_scale
                 * cluster_scale
                 * final_scale;
-            // Apply stress-timed metrical foot compression (respecting the 34 ms vowel floor)
-            // and unstressed function-word compression.
-            let vowel_floor = if ev.phoneme == Phoneme::Schwa {
+            // Apply stress-timed metrical foot compression (respecting the 36 ms vowel floor),
+            // unstressed function-word compression, and Campbell (1992) elastic tempo push/pull
+            // without creating sub-24 ms micro-artifacts.
+            let seg_floor = if ev.phoneme == Phoneme::Schwa {
                 0.036_f32
+            } else if ev.phoneme.is_vowel() {
+                0.044_f32
             } else {
-                0.046_f32
+                0.024_f32
             };
             let footed = if ev.duration_s.is_none() && (foot_scales[idx] - 1.0).abs() > 1e-4 {
                 let scaled = unscaled * foot_scales[idx];
                 if ev.phoneme.is_vowel() {
-                    scaled.max(vowel_floor.min(unscaled))
+                    scaled.max(seg_floor.min(unscaled))
                 } else {
                     scaled
                 }
@@ -2231,11 +2397,28 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                 && ev.phoneme.is_vowel()
                 && ev.duration_s.is_none()
             {
-                (footed * 0.88).max(vowel_floor.min(footed))
+                (footed * 0.88).max(seg_floor.min(footed))
             } else {
                 footed
             };
-            rhythmic / local_rate
+            let elastic = if ev.duration_s.is_none() && (elastic_scales[idx] - 1.0).abs() > 1e-4 {
+                let scaled = rhythmic * elastic_scales[idx];
+                if elastic_scales[idx] < 1.0 {
+                    let elastic_floor = if ev.phoneme == Phoneme::Schwa {
+                        0.026_f32
+                    } else if ev.phoneme.is_vowel() {
+                        0.030_f32
+                    } else {
+                        0.022_f32
+                    };
+                    scaled.max(elastic_floor.min(rhythmic))
+                } else {
+                    scaled
+                }
+            } else {
+                rhythmic
+            };
+            elastic / local_rate
         };
 
         let nasal_anticipate = if ev.phoneme.is_vowel() {
@@ -2276,7 +2459,11 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             allophone,
             start_s: cursor,
             end_s: cursor + dur,
-            stress: effective_stress,
+            stress: if ev.phoneme == Phoneme::Breath {
+                breath_level
+            } else {
+                effective_stress
+            },
             is_nuclear_accent: false,
             whisper: ev.whisper,
             nasal_anticipate,
@@ -3386,6 +3573,155 @@ mod tests {
         assert!(
             stmt_end < stmt_early * 0.82 && ques_end > stmt_end + 0.12,
             "declarative phrase end must taper smoothly below early clause and polar question: early={stmt_early:.3}, stmt_end={stmt_end:.3}, ques_end={ques_end:.3}"
+        );
+    }
+
+    #[test]
+    fn rime_specific_phrase_final_lengthening_stretches_nucleus_and_coda_far_more_than_onset() {
+        let habits = SpeakerProfile::neutral_male().habits;
+
+        // Compare medial vs. continuation vs. terminal CVC syllable `/m oo n/` ("moon"):
+        // onset `/m/` gets minimal slowing (~1.05-1.07x), while rime nucleus `/oo/` (+36..48%)
+        // and coda `/n/` (+26..36%) stretch strongly.
+        let build = |boundary: Option<ClauseKind>| {
+            let mut evs = vec![
+                PhonemeEvent::new(Phoneme::M, 0.25),
+                PhonemeEvent::new(Phoneme::Oo, 0.85),
+                PhonemeEvent::new(Phoneme::N, 0.25),
+            ];
+            if let Some(kind) = boundary {
+                evs.push(
+                    PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.16).with_clause_kind(kind),
+                );
+            }
+            evs.push(PhonemeEvent::new(Phoneme::Ah, 0.85));
+            Utterance {
+                events: evs,
+                is_question: false,
+            }
+        };
+
+        let measure = |u: &Utterance| -> (f32, f32, f32) {
+            let sc = schedule_utterance(u, &habits);
+            let onset = sc.iter().find(|s| s.phoneme == Phoneme::M).expect("onset M");
+            let vowel = sc.iter().find(|s| s.phoneme == Phoneme::Oo).expect("vowel Oo");
+            let coda = sc.iter().find(|s| s.phoneme == Phoneme::N).expect("coda N");
+            (
+                onset.end_s - onset.start_s,
+                vowel.end_s - vowel.start_s,
+                coda.end_s - coda.start_s,
+            )
+        };
+
+        let (onset_med, vowel_med, coda_med) = measure(&build(None));
+        let (onset_cont, vowel_cont, coda_cont) = measure(&build(Some(ClauseKind::Continuation)));
+        let (onset_term, vowel_term, coda_term) = measure(&build(Some(ClauseKind::Statement)));
+
+        let onset_ratio = onset_term / onset_med;
+        let vowel_ratio = vowel_term / vowel_med;
+        let coda_ratio = coda_term / coda_med;
+        assert!(
+            (1.02..=1.10).contains(&onset_ratio),
+            "final-syllable onset should lengthen minimally (1.03..1.08x), got {onset_ratio:.3}"
+        );
+        assert!(
+            vowel_ratio > 1.35 && coda_ratio > 1.25,
+            "phrase-final rime must lengthen strongly: vowel={vowel_ratio:.3}x, coda={coda_ratio:.3}x"
+        );
+        assert!(
+            vowel_ratio > onset_ratio + 0.25 && coda_ratio > onset_ratio + 0.18,
+            "rime must lengthen far more than onset: onset={onset_ratio:.3}, vowel={vowel_ratio:.3}, coda={coda_ratio:.3}"
+        );
+        assert!(
+            vowel_med < vowel_cont
+                && vowel_cont < vowel_term
+                && coda_med < coda_cont
+                && coda_cont < coda_term
+                && onset_med < onset_cont
+                && onset_cont < onset_term,
+            "lengthening must grade smoothly medial < continuation < terminal"
+        );
+    }
+
+    #[test]
+    fn tempo_elasticity_increases_stressed_to_unstressed_duration_contrast() {
+        use crate::text::text_to_utterance;
+
+        let utt = text_to_utterance(
+            "She walked in the quiet garden to be near the clear water today.",
+        );
+        let mut rigid = SpeakerProfile::neutral_male().habits;
+        rigid.tempo_elasticity = 0.0;
+        let mut elastic = rigid;
+        elastic.tempo_elasticity = 0.90;
+
+        let contrast_ratio = |habits: &SpeakingHabits| -> f32 {
+            let sched = schedule_utterance(&utt, habits);
+            let mut stressed_sum = 0.0_f32;
+            let mut stressed_cnt = 0usize;
+            let mut fn_sum = 0.0_f32;
+            let mut fn_cnt = 0usize;
+            for seg in &sched {
+                if seg.phoneme.is_vowel() {
+                    let dur = seg.end_s - seg.start_s;
+                    assert!(
+                        dur >= 0.022,
+                        "elastic compression must never create < 22 ms vowel artifacts: {dur:.4}"
+                    );
+                    if seg.director.is_function_word && seg.stress < 0.45 {
+                        fn_sum += dur;
+                        fn_cnt += 1;
+                    } else if !seg.director.is_function_word && seg.stress >= 0.75 {
+                        stressed_sum += dur;
+                        stressed_cnt += 1;
+                    }
+                }
+            }
+            (stressed_sum / (stressed_cnt.max(1) as f32)) / (fn_sum / (fn_cnt.max(1) as f32))
+        };
+
+        let ratio_rigid = contrast_ratio(&rigid);
+        let ratio_elastic = contrast_ratio(&elastic);
+        assert!(
+            ratio_elastic > ratio_rigid * 1.10,
+            "tempo_elasticity=0.90 must widen stressed-to-unstressed ratio over 0.0: elastic={ratio_elastic:.3}, rigid={ratio_rigid:.3}"
+        );
+    }
+
+    #[test]
+    fn breath_intake_level_scales_scheduled_breath_duration_and_intensity() {
+        use crate::text::text_to_utterance;
+
+        let utt = text_to_utterance("Hello world.");
+        let mut quiet = SpeakerProfile::neutral_male().habits;
+        quiet.breath_intake_level = 0.0;
+        let mut studio = quiet;
+        studio.breath_intake_level = 0.35;
+        let mut dramatic = quiet;
+        dramatic.breath_intake_level = 0.90;
+
+        let first_breath = |habits: &SpeakingHabits| -> (f32, f32) {
+            let sched = schedule_utterance(&utt, habits);
+            let br = sched
+                .iter()
+                .find(|s| s.phoneme == Phoneme::Breath)
+                .expect("scheduled breath");
+            (br.end_s - br.start_s, br.stress)
+        };
+
+        let (dur_quiet, level_quiet) = first_breath(&quiet);
+        let (dur_studio, level_studio) = first_breath(&studio);
+        let (dur_dramatic, level_dramatic) = first_breath(&dramatic);
+
+        assert!(
+            dur_quiet < dur_studio && dur_studio < dur_dramatic,
+            "breath duration must grow monotonically with breath_intake_level: quiet={dur_quiet:.4}, studio={dur_studio:.4}, dramatic={dur_dramatic:.4}"
+        );
+        assert!(
+            level_quiet.abs() < 1e-6
+                && (level_studio - 0.35).abs() < 1e-5
+                && (level_dramatic - 0.90).abs() < 1e-5,
+            "scheduled breath intensity must carry breath_intake_level cleanly"
         );
     }
 }

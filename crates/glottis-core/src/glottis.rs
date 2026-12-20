@@ -1,6 +1,8 @@
-//! Self-oscillating asymmetric two-mass (Ishizaka–Flanagan / Steinecke–Herzel) vocal-fold solver
-//! with two-way nonlinear source–tract coupling, ventricular false-fold collision, vocal fatigue,
-//! presbyphonic bowing, gas-density aerodynamics, and pitch-synchronous aspiration.
+//! Self-oscillating asymmetric Story–Titze (1995) 3-mass body–cover vocal-fold solver
+//! (left/right lower mucosal cover, upper mucosal cover, and coupled vocalis body) with
+//! Ishizaka–Flanagan / Steinecke–Herzel aerodynamics, two-way nonlinear source–tract coupling,
+//! ventricular false-fold collision, vocal fatigue, presbyphonic bowing, gas-density
+//! aerodynamics, pitch-synchronous aspiration, and calibrated Klatt flow-derivative output.
 
 use std::f32::consts::TAU;
 
@@ -15,6 +17,17 @@ const MIN_GAS_DENSITY: f32 = 0.000_05;
 const MAX_GAS_DENSITY: f32 = 0.02;
 /// Default estimated vocal-tract first formant frequency `F1` in Hz for Titze (2008) coupling.
 const DEFAULT_TRACT_F1_HZ: f32 = 550.0;
+/// Normalization scale (cm³/s²) mapping physical Bernoulli `dU_g/dt` onto the calibrated
+/// `~[-1.2, +0.6]` excitation range of `LfGlottis::last_flow_derivative()`.
+const DERIV_NORM_CM3_S2: f32 = 340_000.0;
+/// Gentle 1-pole anti-aliasing low-pass cutoff (Hz) softening mechanical collision edges in
+/// `flow_derivative` without dulling vocal formants.
+const DERIV_AA_CUTOFF_HZ: f32 = 5_500.0;
+/// Gentle 1-pole DC blocker cutoff (Hz) eliminating DC drift on `flow_derivative`.
+const DERIV_DC_BLOCK_HZ: f32 = 25.0;
+/// Smooth 1-pole envelope cutoff (Hz) shaping `open_phase_norm` for click-free intra-cycle
+/// formant-tract bandwidth modulation.
+const OPEN_PHASE_SMOOTH_HZ: f32 = 1_800.0;
 
 /// Normalized damped-resonator supraglottal acoustic reactance `X(F0/F1)` (Titze 2008 Fig. 2).
 ///
@@ -53,27 +66,42 @@ fn register_break_intensity(f0_hz: f32, f1_hz: f32, twang: f32, effort: f32) -> 
     (proximity * twang_stab * effort_drive).clamp(0.0, 1.0)
 }
 
-/// Mechanical state of one side (left or right) of the coupled two-mass vocal fold.
+/// Mechanical state of one side (left or right) of the coupled Story–Titze (1995) 3-mass
+/// body–cover vocal fold (lower mucosal cover, upper mucosal cover, and vocalis body).
 #[derive(Debug, Clone, Copy)]
 struct FoldSide {
-    /// Lower vocal-fold mass displacement (cm).
+    /// Lower mucosal-cover mass displacement (cm).
     x1: f32,
-    /// Upper vocal-fold mass displacement (cm).
+    /// Upper mucosal-cover mass displacement (cm).
     x2: f32,
-    /// Lower vocal-fold velocity (cm/s).
+    /// Deeper vocalis-muscle body mass displacement (cm).
+    x_b: f32,
+    /// Lower mucosal-cover velocity (cm/s).
     v1: f32,
-    /// Upper vocal-fold velocity (cm/s).
+    /// Upper mucosal-cover velocity (cm/s).
     v2: f32,
+    /// Vocalis-muscle body velocity (cm/s).
+    v_b: f32,
 }
 
-/// Mechanical parameters for one vocal fold side in CGS units (g, dyn/cm).
+/// Mechanical parameters for one Story–Titze (1995) 3-mass body–cover vocal-fold side
+/// in CGS units (g, dyn/cm).
 #[derive(Debug, Clone, Copy)]
 struct FoldParams {
+    /// Lower mucosal-cover mass `m1` (g).
     m1: f32,
+    /// Upper mucosal-cover mass `m2` (g).
     m2: f32,
-    k1: f32,
-    k2: f32,
+    /// Vocalis-muscle body mass `m_b` (g).
+    m_b: f32,
+    /// Lower cover-to-body elastic shear spring `k_1b` (dyn/cm).
+    k1b: f32,
+    /// Upper cover-to-body elastic shear spring `k_2b` (dyn/cm).
+    k2b: f32,
+    /// Vertical lower-to-upper mucosal-cover coupling spring `k_c` (dyn/cm).
     kc: f32,
+    /// Vocalis body-to-thyroid-cartilage spring `k_b` (dyn/cm).
+    kb: f32,
 }
 
 /// Instantaneous aerodynamic and collision forces applied to a single vocal-fold side.
@@ -89,45 +117,62 @@ struct FoldForces {
 }
 
 impl FoldSide {
-    /// Initializes a fold side near rest with a tiny perturbation to initiate self-oscillation.
+    /// Initializes a fold side near rest with a tiny convergent perturbation to initiate
+    /// self-sustained mucosal-wave oscillation.
     const fn new() -> Self {
         Self {
             x1: 0.002,
             x2: 0.001,
+            x_b: 0.0005,
             v1: 0.0,
             v2: 0.0,
+            v_b: 0.0,
         }
     }
 
-    /// Advances this fold side's two-mass ODE by one sub-step `sub_dt`.
+    /// Advances this fold side's Story–Titze (1995) 3-mass body–cover ODE by one sub-step `sub_dt`.
     #[inline]
     fn step_ode(&mut self, params: FoldParams, forces: FoldForces, sub_dt: f32) {
-        let damp1_ratio = if forces.closed1 {
-            1.1
-        } else {
-            (0.06 * forces.visc_scale).min(0.45)
-        };
-        let damp2_ratio = if forces.closed2 {
-            1.1
-        } else {
-            (0.14 * forces.visc_scale).min(0.65)
-        };
-        let damp1 = damp1_ratio * (params.m1 * params.k1).sqrt();
-        let damp2 = damp2_ratio * (params.m2 * params.k2).sqrt();
+        // Internal mucosal cover-to-body viscous shear damping & thyroarytenoid body damping.
+        let damp_lower_ratio = (0.056 * forces.visc_scale).min(0.42);
+        let damp_upper_ratio = (0.130 * forces.visc_scale).min(0.60);
+        let damp_body_ratio = (0.10 * forces.visc_scale).min(0.55);
 
-        let acc1 = (forces.f1 - damp1 * self.v1 - params.k1 * self.x1
-            - params.kc * (self.x1 - self.x2)
-            + forces.col1)
+        let damp_lower = damp_lower_ratio * (params.m1 * params.k1b).sqrt();
+        let damp_upper = damp_upper_ratio * (params.m2 * params.k2b).sqrt();
+        let damp_body = damp_body_ratio * (params.m_b * params.kb).sqrt();
+
+        // Midline mucosal collision impact damping acts on absolute surface velocity at contact.
+        let col_damp_lower = if forces.closed1 {
+            1.05 * (params.m1 * params.k1b).sqrt()
+        } else {
+            0.0
+        };
+        let col_damp_upper = if forces.closed2 {
+            1.00 * (params.m2 * params.k2b).sqrt()
+        } else {
+            0.0
+        };
+
+        // Cover-to-body elastic + viscous shear forces (equal and opposite reaction on body).
+        let shear_lower = params.k1b * (self.x1 - self.x_b) + damp_lower * (self.v1 - self.v_b);
+        let shear_upper = params.k2b * (self.x2 - self.x_b) + damp_upper * (self.v2 - self.v_b);
+        // Vertical lower-to-upper mucosal-cover coupling sustaining the traveling mucosal wave.
+        let cover_couple = params.kc * (self.x1 - self.x2);
+
+        let acc1 = (forces.f1 - shear_lower - cover_couple - col_damp_lower * self.v1 + forces.col1)
             / params.m1;
-        let acc2 = (forces.f2 - damp2 * self.v2 - params.k2 * self.x2
-            - params.kc * (self.x2 - self.x1)
-            + forces.col2)
+        let acc2 = (forces.f2 - shear_upper + cover_couple - col_damp_upper * self.v2 + forces.col2)
             / params.m2;
+        let acc_body = (shear_lower + shear_upper - damp_body * self.v_b - params.kb * self.x_b)
+            / params.m_b;
 
         self.v1 = (self.v1 + acc1 * sub_dt).clamp(-200.0, 200.0);
         self.v2 = (self.v2 + acc2 * sub_dt).clamp(-200.0, 200.0);
+        self.v_b = (self.v_b + acc_body * sub_dt).clamp(-120.0, 120.0);
         self.x1 = (self.x1 + self.v1 * sub_dt).clamp(-0.25, 0.35);
         self.x2 = (self.x2 + self.v2 * sub_dt).clamp(-0.25, 0.35);
+        self.x_b = (self.x_b + self.v_b * sub_dt).clamp(-0.18, 0.22);
     }
 }
 
@@ -234,13 +279,15 @@ pub struct GlottalCycleState {
     pub aspiration_mod: f32,
 }
 
-/// Coupled asymmetric 4-mass vocal-fold oscillator with ventricular false-fold resonator and
-/// dynamic mucosal fatigue state.
+/// Coupled asymmetric Story–Titze (1995) 3-mass body–cover vocal-fold oscillator (left and
+/// right lower cover, upper cover, and vocalis body masses) with ventricular false-fold
+/// resonator, dynamic mucosal fatigue state, and calibrated Klatt flow-derivative output.
 #[derive(Debug, Clone)]
 pub struct TwoMassGlottis {
-    /// Left vocal-fold lower/upper mass state.
+    /// Left vocal-fold lower cover, upper cover, and vocalis body state.
     left: FoldSide,
-    /// Right vocal-fold lower/upper mass state (detuned by `anatomy.asymmetry`).
+    /// Right vocal-fold lower cover, upper cover, and vocalis body state
+    /// (detuned by `anatomy.asymmetry`).
     right: FoldSide,
     /// Ventricular (false-fold) secondary resonator displacement (cm).
     vent_x: f32,
@@ -278,6 +325,14 @@ pub struct TwoMassGlottis {
     register_bif: f32,
     /// Previous glottal volume velocity (cm³/s) for sample-rate-invariant flow derivative.
     prev_flow_cm3_s: f32,
+    /// Whether `prev_flow_cm3_s` has been seeded (prevents startup impulse click on sample 0).
+    has_prev_flow: bool,
+    /// Gentle 1-pole (~5.5 kHz) anti-aliasing low-pass filter state on `dU_g/dt`.
+    deriv_aa_lpf: f32,
+    /// Gentle 1-pole (25 Hz) DC-blocker low-pass state on `flow_derivative`.
+    deriv_dc_state: f32,
+    /// Smooth 1-pole (~1.8 kHz) intra-cycle open-phase envelope in `[0.0, 1.0]`.
+    smooth_open_phase: f32,
     /// Fine-grained Klatt & Klatt (1990) glottal voice-quality controls.
     voice_quality: GlottalVoiceQuality,
     /// One-pole Klatt spectral-tilt low-pass filter state.
@@ -345,6 +400,10 @@ impl TwoMassGlottis {
             register_chaos_state: 0.43,
             register_bif: 0.0,
             prev_flow_cm3_s: 0.0,
+            has_prev_flow: false,
+            deriv_aa_lpf: 0.0,
+            deriv_dc_state: 0.0,
+            smooth_open_phase: 0.0,
             voice_quality: GlottalVoiceQuality {
                 oq_override: None,
                 sq_override: None,
@@ -638,11 +697,21 @@ impl TwoMassGlottis {
             * (1.0 + elder_bow * 0.18)
             * (1.0 + 0.42 * above_f1);
 
-        // Effective pitch-scaling factor Q relative to a 120 Hz reference two-mass model.
+        // Effective pitch-scaling factor Q relative to a 120 Hz reference body–cover model.
         let effective_f0 = (base_f0 * reg_f0_mod).clamp(45.0, 750.0);
-        let q = (effective_f0 / 120.0) * anatomy.fold_stiffness_scale;
+        let fold_stiff = if anatomy.fold_stiffness_scale.is_finite() {
+            anatomy.fold_stiffness_scale.clamp(0.35, 3.0)
+        } else {
+            1.0
+        };
+        let fold_mass = if anatomy.fold_mass_scale.is_finite() {
+            anatomy.fold_mass_scale.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        let q = (effective_f0 / 120.0) * fold_stiff;
 
-        // Canonical Ishizaka–Flanagan parameters (CGS units: cm, g, s, dyn/cm²).
+        // Canonical Ishizaka–Flanagan + Story–Titze (1995) body–cover parameters (CGS: cm, g, s, dyn/cm²).
         // 1 Pa = 10 dyn/cm².
         let p_sub = (lung_pressure_pa.max(0.0) * 10.0 * shimmer).max(0.0);
         let p_supra_pa = if supraglottal_pressure_pa.is_finite() {
@@ -665,11 +734,19 @@ impl TwoMassGlottis {
             0.0
         };
 
-        let mass_lower = (0.125 * anatomy.fold_mass_scale) / q.max(0.35);
-        let mass_upper = (0.025 * anatomy.fold_mass_scale) / q.max(0.35);
+        let mass_lower = (0.125 * fold_mass) / q.max(0.35);
+        let mass_upper = (0.025 * fold_mass) / q.max(0.35);
+        // Story & Titze (1995) vocalis muscle body inertia (~2.4x combined mucosal cover mass)
+        // backed by a stiff thyroarytenoid body spring (~16x cover stiffness) so series
+        // cover+body stiffness matches canonical Ishizaka–Flanagan modal stiffness (`k_eq ≈ k1`)
+        // while sustaining a true vertical mucosal traveling wave and Steinecke–Herzel dynamics.
+        let mass_body = 2.4 * (mass_lower + mass_upper);
         let stiff_lower = 80_000.0 * q;
         let stiff_upper = 8_000.0 * q;
+        let stiff_lower_body = 1.066 * stiff_lower;
+        let stiff_upper_body = 1.06 * stiff_upper;
         let stiff_couple = 25_000.0 * q * (1.0 + 0.14 * tension);
+        let stiff_body = 16.0 * stiff_lower * (1.0 + 0.18 * tension);
 
         // Left/right vocal-fold asymmetry (Steinecke–Herzel): right fold detunes in mass and
         // stiffness by `q_asym = (1 - 1.10 * asym)` so moderate asymmetry produces subtle phase
@@ -681,16 +758,20 @@ impl TwoMassGlottis {
         let left_params = FoldParams {
             m1: mass_lower,
             m2: mass_upper,
-            k1: stiff_lower,
-            k2: stiff_upper,
+            m_b: mass_body,
+            k1b: stiff_lower_body,
+            k2b: stiff_upper_body,
             kc: stiff_couple,
+            kb: stiff_body,
         };
         let right_params = FoldParams {
             m1: mass_lower / q_asym,
             m2: mass_upper / q_asym,
-            k1: stiff_lower * q_asym,
-            k2: stiff_upper * q_asym,
+            m_b: mass_body / q_asym,
+            k1b: stiff_lower_body * q_asym,
+            k2b: stiff_upper_body * q_asym,
             kc: stiff_couple * q_asym,
+            kb: stiff_body * q_asym,
         };
 
         // Abduction widens the resting glottal opening when voicing approaches 0.
@@ -719,7 +800,7 @@ impl TwoMassGlottis {
         let effort_eng = ((habits.vocal_effort - 0.70).max(0.0) / 0.30).clamp(0.0, 1.0);
         let vent_engage = gravel_eng.max(effort_eng) * voicing_clamped;
         let vent_a0 = (0.36 - 0.27 * vent_engage).max(0.04);
-        let vent_m = (0.32 * anatomy.fold_mass_scale) / q.max(0.35);
+        let vent_m = (0.32 * fold_mass) / q.max(0.35);
         let vent_k = 0.25 * stiff_lower;
 
         // Inertive aerodynamic energy-transfer gain below F1 vs. compliant thinning above F1.
@@ -821,8 +902,8 @@ impl TwoMassGlottis {
             let left_forces = FoldForces {
                 f1,
                 f2,
-                col1: 3.0 * col_scale * left_params.k1 * pen1,
-                col2: 3.0 * col_scale * left_params.k2 * pen2,
+                col1: 3.0 * col_scale * stiff_lower * pen1,
+                col2: 3.0 * col_scale * stiff_upper * pen2,
                 closed1,
                 closed2,
                 visc_scale,
@@ -830,8 +911,8 @@ impl TwoMassGlottis {
             let right_forces = FoldForces {
                 f1,
                 f2,
-                col1: 3.0 * col_scale * right_params.k1 * pen1,
-                col2: 3.0 * col_scale * right_params.k2 * pen2,
+                col1: 3.0 * col_scale * (stiff_lower * q_asym) * pen1,
+                col2: 3.0 * col_scale * (stiff_upper * q_asym) * pen2,
                 closed1,
                 closed2,
                 visc_scale,
@@ -883,17 +964,36 @@ impl TwoMassGlottis {
         };
         let vent_rasp = self.compute_ventricular_rasp(vent_engage, vent_a, vent_a0, flow_norm, rng, dt);
 
-        // Sample-rate-invariant voiced glottal flow derivative `dU_g/dt` normalized so modal
-        // closure peaks near `-1.0` with exact zero DC mean over each glottal period.
-        let flow_deriv = if dt > 1e-6 {
-            aerodynamic_soft_bound((flow - self.prev_flow_cm3_s) / (dt * 450_000.0))
+        // Sample-rate-invariant voiced glottal flow derivative `dU_g/dt` calibrated onto the same
+        // `~[-1.2, +0.6]` scale as `LfGlottis::last_flow_derivative()`, gently anti-aliased
+        // (~5.5 kHz 1-pole LPF) to tame mechanical collision edges, and DC-blocked (25 Hz 1-pole).
+        let raw_du = if self.has_prev_flow && dt > 1e-6 {
+            (flow - self.prev_flow_cm3_s) / (dt * DERIV_NORM_CM3_S2)
         } else {
             0.0
         };
         self.prev_flow_cm3_s = flow;
-        let raw_flow_deriv = aerodynamic_soft_bound(
-            flow_deriv * voicing_clamped + voiced_aspiration * 0.72 + vent_rasp * 1.15,
+        self.has_prev_flow = true;
+
+        let deriv_lpf_alpha = if dt > 0.0 {
+            let rc = 1.0 / (TAU * DERIV_AA_CUTOFF_HZ);
+            (dt / (rc + dt)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.deriv_aa_lpf += (raw_du - self.deriv_aa_lpf) * deriv_lpf_alpha;
+
+        let mixed_deriv = aerodynamic_soft_bound(
+            self.deriv_aa_lpf * voicing_clamped + voiced_aspiration * 0.72 + vent_rasp * 1.15,
         );
+        let deriv_dc_alpha = if dt > 0.0 {
+            let rc = 1.0 / (TAU * DERIV_DC_BLOCK_HZ);
+            (dt / (rc + dt)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.deriv_dc_state += (mixed_deriv - self.deriv_dc_state) * deriv_dc_alpha;
+        let raw_flow_deriv = (mixed_deriv - self.deriv_dc_state).clamp(-2.5, 2.5);
         let flow_derivative = if self.voice_quality.tilt_db > 0.05 {
             let tilt_a = klatt_tilt_pole(self.voice_quality.tilt_db, dt);
             self.tilt_lpf = (1.0 - tilt_a) * raw_flow_deriv + tilt_a * self.tilt_lpf;
@@ -902,7 +1002,18 @@ impl TwoMassGlottis {
             self.tilt_lpf = raw_flow_deriv;
             raw_flow_deriv
         };
-        let open_phase_norm = (a_min / 0.14).clamp(0.0, 1.0) * voicing_clamped;
+
+        let raw_open_phase = (a_min / 0.14).clamp(0.0, 1.0) * voicing_clamped;
+        let open_alpha = if dt > 0.0 {
+            let rc = 1.0 / (TAU * OPEN_PHASE_SMOOTH_HZ);
+            (dt / (rc + dt)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.smooth_open_phase =
+            (self.smooth_open_phase + (raw_open_phase - self.smooth_open_phase) * open_alpha)
+                .clamp(0.0, 1.0);
+        let open_phase_norm = self.smooth_open_phase;
         let glottal_area_norm = (a_min / 0.25).clamp(0.0, 1.0);
         let aspiration_mod = (0.30 + 0.90 * open_phase_norm).clamp(0.25, 1.25);
         self.last_cycle = GlottalCycleState {
@@ -1514,6 +1625,144 @@ mod tests {
         assert!(
             pressed_closed > slack_closed,
             "pressed phonation should achieve a longer glottal closed phase than slack: pressed={pressed_closed:.3}, slack={slack_closed:.3}"
+        );
+    }
+
+    /// Finds the lag (in samples) maximizing unbiased normalized cross-correlation
+    /// `E[(lead[i] - m1) * (lag_sig[i + lag] - m2)]`. Positive lag means `lead` leads `lag_sig`.
+    fn cross_corr_lag_samples(lead: &[f32], lag_sig: &[f32], max_lag: u16) -> (i32, f64) {
+        let n_f64 = lead.len().max(1) as f64;
+        let mean_lead = (lead.iter().map(|&v| f64::from(v)).sum::<f64>() / n_f64) as f32;
+        let mean_lag = (lag_sig.iter().map(|&v| f64::from(v)).sum::<f64>() / n_f64) as f32;
+        let var_lead: f64 = lead
+            .iter()
+            .map(|&v| f64::from(v - mean_lead).powi(2))
+            .sum::<f64>()
+            / n_f64;
+        let var_lag: f64 = lag_sig
+            .iter()
+            .map(|&v| f64::from(v - mean_lag).powi(2))
+            .sum::<f64>()
+            / n_f64;
+        let denom = (var_lead * var_lag).sqrt().max(1e-12);
+
+        let eval_corr = |a: &[f32], b: &[f32]| -> f64 {
+            let span = a.len().min(b.len()).max(1) as f64;
+            let dot: f64 = a
+                .iter()
+                .zip(b.iter())
+                .map(|(&va, &vb)| f64::from(va - mean_lead) * f64::from(vb - mean_lag))
+                .sum();
+            (dot / span) / denom
+        };
+
+        let mut best_lag: i32 = 0;
+        let mut best_corr = f64::NEG_INFINITY;
+        for lag in 0_u16..=max_lag {
+            let offset = usize::from(lag);
+            let corr = eval_corr(&lead[..lead.len() - offset], &lag_sig[offset..]);
+            if corr > best_corr {
+                best_corr = corr;
+                best_lag = i32::from(lag);
+            }
+        }
+        for lag in 1_u16..=max_lag {
+            let offset = usize::from(lag);
+            let corr = eval_corr(&lead[offset..], &lag_sig[..lag_sig.len() - offset]);
+            if corr > best_corr {
+                best_corr = corr;
+                best_lag = -i32::from(lag);
+            }
+        }
+        (best_lag, best_corr)
+    }
+
+    #[test]
+    fn story_titze_three_mass_body_cover_oscillates_with_mucosal_phase_lag_and_clean_derivative() {
+        let mut profile = SpeakerProfile::neutral_male();
+        profile.habits.jitter_amount = 0.0;
+        profile.habits.shimmer_amount = 0.0;
+        profile.habits.fry_tendency = 0.0;
+        profile.habits.breathiness = 0.02;
+
+        let dt = 1.0 / 44_100.0_f32;
+        let ctrl = GlottalControl {
+            target_f0_hz: 120.0,
+            lung_pressure_pa: 950.0,
+            voicing: 1.0,
+            phrase_end_factor: 0.0,
+            supraglottal_pressure_pa: 0.0,
+        };
+
+        let mut glottis = TwoMassGlottis::new();
+        let mut rng = Rng::new(2025);
+        let warmup = 4_410_usize;
+        let count = 8_820_usize;
+
+        let mut lower_cover = Vec::with_capacity(count);
+        let mut upper_cover = Vec::with_capacity(count);
+        let mut vocalis_body = Vec::with_capacity(count);
+        let mut deriv_sum = 0.0_f64;
+        let mut deriv_sq_sum = 0.0_f64;
+        let mut deriv_min = f32::MAX;
+        let mut deriv_max = f32::MIN;
+
+        for idx in 0..(warmup + count) {
+            let out = glottis.step(ctrl, &profile.anatomy, &profile.habits, &mut rng, dt);
+            let deriv = glottis.last_flow_derivative();
+            assert!(out.excitation.is_finite());
+            assert!(deriv.is_finite() && deriv.abs() <= 2.5 + 1e-5);
+            assert!((glottis.left.x_b - glottis.right.x_b).abs() < 1e-6);
+
+            if idx >= warmup {
+                lower_cover.push(glottis.left.x1);
+                upper_cover.push(glottis.left.x2);
+                vocalis_body.push(glottis.left.x_b);
+                deriv_sum += f64::from(deriv);
+                deriv_sq_sum += f64::from(deriv) * f64::from(deriv);
+                deriv_min = deriv_min.min(deriv);
+                deriv_max = deriv_max.max(deriv);
+            }
+        }
+
+        let peak_to_peak = |xs: &[f32]| -> f32 {
+            let (lo, hi) = xs
+                .iter()
+                .fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
+            hi - lo
+        };
+        let lower_ptp = peak_to_peak(&lower_cover);
+        let upper_ptp = peak_to_peak(&upper_cover);
+        let body_ptp = peak_to_peak(&vocalis_body);
+        assert!(
+            lower_ptp > 0.01 && upper_ptp > 0.01,
+            "mucosal cover should oscillate strongly: lower_ptp={lower_ptp:.5}, upper_ptp={upper_ptp:.5}"
+        );
+        assert!(
+            body_ptp > 0.002 && body_ptp < lower_ptp,
+            "vocalis body mass should genuinely oscillate behind cover: body_ptp={body_ptp:.5}, lower_ptp={lower_ptp:.5}"
+        );
+
+        let (best_lag, best_corr) = cross_corr_lag_samples(&lower_cover, &upper_cover, 140);
+        assert!(
+            best_lag > 2 && best_corr > 0.35,
+            "expected positive vertical mucosal phase lag (lower cover leads upper): best_lag={best_lag}, corr={best_corr:.3}"
+        );
+
+        let n_f64 = count as f64;
+        let deriv_mean = (deriv_sum / n_f64) as f32;
+        let deriv_rms = (deriv_sq_sum / n_f64).sqrt() as f32;
+        assert!(
+            deriv_mean.abs() < 0.05,
+            "flow_derivative must be zero-DC, got mean={deriv_mean:.5}"
+        );
+        assert!(
+            deriv_rms > 0.08,
+            "flow_derivative must be strong enough to drive FormantTract: rms={deriv_rms:.4}, min={deriv_min:.3}, max={deriv_max:.3}"
+        );
+        assert!(
+            deriv_min < -0.25 && deriv_max > 0.08,
+            "expected asymmetric glottal flow derivative pulse: min={deriv_min:.3}, max={deriv_max:.3}"
         );
     }
 }
