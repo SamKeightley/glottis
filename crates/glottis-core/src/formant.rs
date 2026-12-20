@@ -2511,8 +2511,23 @@ pub struct FormantTract {
     throat_lpf: OnePoleLpf,
     /// External subglottal chest radiation low-pass filter (~180 Hz).
     chest_lpf: OnePoleLpf,
-    /// Backward supraglottal acoustic pressure tap (`<= 140 Hz`) for smooth two-way coupling.
+    /// Fixed-size pharyngeal round-trip acoustic delay line (`~0.42 ms` male / `~0.36 ms` female)
+    /// feeding the `F1` standing-wave supraglottal pressure tap.
+    supra_delay_buf: [f32; 128],
+    /// Write cursor into [`Self::supra_delay_buf`].
+    supra_delay_idx: usize,
+    /// Sub-160 Hz DC/rumble subtraction filter for the `F1` standing-wave feedback tap.
+    supra_hpf: OnePoleLpf,
+    /// Upper-band (`1_050 Hz`) low-pass filter band-limiting the `F1` supraglottal feedback tap.
     supra_lpf: OnePoleLpf,
+    /// Compact sub-ms intra-tract cavity scattering & 3D lip-baffle micro-diffraction ring buffer.
+    scatter_buf: [f32; 256],
+    /// Write cursor into [`Self::scatter_buf`].
+    scatter_idx: usize,
+    /// Lower-band (`1_250 Hz`) high-pass subtraction filter for 3D cavity/lip micro-scattering.
+    scatter_lpf_lo: OnePoleLpf,
+    /// Upper-band (`5_200 Hz`) low-pass damper for 3D cavity/lip micro-scattering.
+    scatter_lpf_hi: OnePoleLpf,
     /// Boxed 8-tap diffused vocal-booth early-reflection processor (keeps stack footprint small).
     booth: Box<BoothReverb>,
     /// Final 35 Hz DC blocker preserving deep chest fundamentals while stripping DC offset.
@@ -2587,7 +2602,14 @@ impl FormantTract {
             nostril_lpf: OnePoleLpf::new(),
             throat_lpf: OnePoleLpf::new(),
             chest_lpf: OnePoleLpf::new(),
+            supra_delay_buf: [0.0; 128],
+            supra_delay_idx: 0,
+            supra_hpf: OnePoleLpf::new(),
             supra_lpf: OnePoleLpf::new(),
+            scatter_buf: [0.0; 256],
+            scatter_idx: 0,
+            scatter_lpf_lo: OnePoleLpf::new(),
+            scatter_lpf_hi: OnePoleLpf::new(),
             booth: BoothReverb::new_boxed(),
             dc_block: DcBlocker::new(),
             smooth_subling: 0.0,
@@ -2652,7 +2674,14 @@ impl FormantTract {
         self.nostril_lpf.reset();
         self.throat_lpf.reset();
         self.chest_lpf.reset();
+        self.supra_delay_buf.fill(0.0);
+        self.supra_delay_idx = 0;
+        self.supra_hpf.reset();
         self.supra_lpf.reset();
+        self.scatter_buf.fill(0.0);
+        self.scatter_idx = 0;
+        self.scatter_lpf_lo.reset();
+        self.scatter_lpf_hi.reset();
         self.booth.reset();
         self.dc_block.reset();
         self.smooth_subling = 0.0;
@@ -3050,6 +3079,24 @@ impl FormantTract {
             b[2] = (b[2] + delta_b3).clamp(90.0, 1_400.0);
             b[3] = (b[3] + delta_b4).clamp(120.0, 1_600.0);
             b[4] = (b[4] + delta_b5).clamp(160.0, 1_800.0);
+
+            // Pitch-synchronous open-phase subglottal inertance/compliance coupling (Fant 1986;
+            // Stevens 1998; Titze 2008): opening the glottis shifts `F1` slightly upward
+            // (`+18..+36 Hz`) and `F2` mildly (`+6..+14 Hz`) while keeping closed-phase targets
+            // exact (`ΔF == 0` when `open_phi == 0`) and preserving strict formant ordering.
+            let shift_f1_hz =
+                ((20.0 + 18.0 * breath_c) * open_phi * fs_sqrt * coup_factor).min(f[0] * 0.075);
+            let shift_f2_hz =
+                ((7.0 + 6.0 * breath_c) * open_phi * fs_sqrt * coup_factor).min(f[1] * 0.025);
+            let nyq_cap = sr * 0.42 - 1.0;
+            if f[1] < nyq_cap {
+                let f1_max = f[1].max((f[2] - 80.0).min(nyq_cap));
+                f[1] = (f[1] + shift_f2_hz).min(f1_max);
+            }
+            if f[0] < nyq_cap {
+                let f0_max = f[0].max((f[1] - 80.0).min(nyq_cap));
+                f[0] = (f[0] + shift_f1_hz).min(f0_max);
+            }
         }
 
         // Sample-rate-invariant white-noise PSD scaling (1.0 at 44.1 kHz, +3 dB/oct across 48/96/192 kHz).
@@ -3403,7 +3450,11 @@ impl FormantTract {
         //      `10.8 kHz` 2-pole Butterworth LPF): restores silky studio-microphone oral airflow
         //      (`-41..-44 dB` in `8–16 kHz`), fills the `4.0 kHz` presence band, and fuses vowels
         //      with fricatives cleanly while rolling off ultrasonic hiss above `12 kHz`.
-        let inst_flow = (glottal_flow_cm3_s / 170.0).clamp(0.0, 1.40).max(open_phi);
+        let inst_flow = if glottal_flow_cm3_s > 1e-3 {
+            (glottal_flow_cm3_s / 170.0).clamp(0.0, 1.40).max(open_phi)
+        } else {
+            0.0
+        };
         let air_flow_alpha = (1.0 - (-1.0 / (sr * 0.016)).exp()).clamp(1e-4, 1.0);
         self.smooth_air_flow += (inst_flow - self.smooth_air_flow) * air_flow_alpha;
         let av_air_fade = ((frame.av - 0.05) / 0.10).clamp(0.0, 1.0);
@@ -3476,7 +3527,35 @@ impl FormantTract {
             0.0
         };
 
-        let raw_lip = lip_casc + hf_vowel_radiance + par_audio + wall_sig * 0.75;
+        // 10c. Sub-ms intra-tract cavity scattering & 3D spherical-head lip-baffle micro-
+        //      diffraction (`1.3–5.2 kHz`): models partial reflections at the epilarynx-pharynx
+        //      step (`~0.34 ms`), palatal arch (`~0.78 ms`), and facial lip baffle (`~1.24 ms`)
+        //      for `LivingMucosa` voiced speech, draining smoothly to 0 during silence.
+        let tract_len_cm = sanitize(eff_anatomy.tract_length_cm, 8.0, 45.0, REF_TRACT_LENGTH_CM);
+        let scatter_gate = if anatomy.wall_material == WallMaterial::LivingMucosa && frame.av > 0.02
+        {
+            ((frame.av - 0.02) / 0.12).clamp(0.0, 1.0) * (1.0 - vbar)
+        } else {
+            0.0
+        };
+        let scatter_in = lip_casc * scatter_gate;
+        let len_scale = (tract_len_cm / REF_TRACT_LENGTH_CM).clamp(0.70, 1.50);
+        let d1 = ((0.000_34 * len_scale * sr).round() as usize).clamp(1, 254);
+        let d2 = ((0.000_78 * len_scale * sr).round() as usize).clamp(1, 254);
+        let d3 = ((0.001_24 * len_scale * sr).round() as usize).clamp(1, 254);
+        let s1 = self.scatter_buf[self.scatter_idx.wrapping_sub(d1) & 255];
+        let s2 = self.scatter_buf[self.scatter_idx.wrapping_sub(d2) & 255];
+        let s3 = self.scatter_buf[self.scatter_idx.wrapping_sub(d3) & 255];
+        self.scatter_buf[self.scatter_idx] = scatter_in;
+        self.scatter_idx = (self.scatter_idx + 1) & 255;
+
+        let scatter_raw = 0.032 * s1 - 0.026 * s2 + 0.018 * s3;
+        let scatter_lo = self.scatter_lpf_lo.step(scatter_raw, 1_250.0, sr);
+        let scatter_hp = scatter_raw - scatter_lo;
+        let scatter_band = self.scatter_lpf_hi.step(scatter_hp, 5_200.0, sr);
+        let lip_scatter = scatter_band.clamp(-0.25, 0.25);
+
+        let raw_lip = lip_casc + lip_scatter + hf_vowel_radiance + par_audio + wall_sig * 0.75;
         let nostril = if eff_velum > 1e-4 {
             let nostril_in = casc_audio * (0.76 * eff_velum) + nasal_par_audio;
             self.nostril_lpf.step(nostril_in, 3_400.0, sr)
@@ -3497,9 +3576,21 @@ impl FormantTract {
         );
         let mono = (lip + nostril + throat + chest).clamp(-4.0, 4.0);
 
-        // Low-frequency supraglottal acoustic pressure tap (~140 Hz) for smooth two-way inertive
-        // glottal coupling without injecting 600 Hz AC F1 audio into glottal phase modulation.
-        let supraglottal_bwd = self.supra_lpf.step(casc_audio, 140.0, sr).clamp(-1.5, 1.5);
+        // Physical pharyngeal acoustic round-trip delay (`~0.42 ms` adult male, `~0.36 ms` female)
+        // + band-limited `F1` standing-wave supraglottal pressure tap (`160–1_050 Hz`) for smooth
+        // two-way source–tract coupling.
+        let delay_s = 0.000_42 * (tract_len_cm / REF_TRACT_LENGTH_CM).clamp(0.65, 1.65);
+        let delay_samples = ((delay_s * sr).round() as usize).clamp(1, 126);
+        let supra_read_idx = self.supra_delay_idx.wrapping_sub(delay_samples) & 127;
+        let delayed_supra = self.supra_delay_buf[supra_read_idx];
+        self.supra_delay_buf[self.supra_delay_idx] = casc_audio;
+        self.supra_delay_idx = (self.supra_delay_idx + 1) & 127;
+
+        let supra_dc = self.supra_hpf.step(delayed_supra, 160.0, sr);
+        let supra_hp = delayed_supra - supra_dc;
+        let supra_f1 = self.supra_lpf.step(supra_hp, 1_050.0, sr);
+        let supraglottal_bwd =
+            (1.2 * (sanitize(supra_f1, -12.0, 12.0, 0.0) / 1.2).tanh()).clamp(-1.2, 1.2);
 
         TractRadiation {
             mono,
@@ -5783,5 +5874,166 @@ mod tests {
             h_rms > 0.015 && h_mid_frac > 0.55,
             "glottal /h/ must carry audible broadband 1.2–4.5 kHz breath air: rms={h_rms:.4}, mid_frac={h_mid_frac:.2}"
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn open_phase_formant_shift_pharyngeal_f1_feedback_and_lip_scatter_behave_physically() {
+        let mut male = SpeakerProfile::neutral_male().anatomy;
+        male.tract_length_cm = 17.5;
+        male.subglottal_coupling = 0.30;
+        male.room_mix = 0.0;
+        let mut female = male;
+        female.tract_length_cm = 14.5;
+        let bio = BiometricState::healthy();
+        let accent = ArticulatorySetting::neutral();
+        let sr = 48_000.0_f32;
+
+        let mut ah = FormantFrame::canonical_for_phoneme(Phoneme::Ah, false);
+        ah.ah = 0.0;
+        ah.af = 0.0;
+
+        // 1. Pitch-synchronous open-phase ΔF1(φ) & ΔF2(φ) shift formants upward during glottal
+        //    opening while preserving strict formant ordering (`F2 - F1 >= 80`, `F3 - F2 >= 80`).
+        let mut tr_closed = FormantTract::new();
+        let mut tr_open = FormantTract::new();
+        let mut rng_a = Rng::new(31);
+        let mut rng_b = Rng::new(31);
+        for _ in 0..8 {
+            let _ = tr_closed.step_hires(
+                &ah,
+                0.25,
+                0.0,
+                IntraCycleCoupling {
+                    open_phase_norm: 0.0,
+                    aspiration_mod: 1.0,
+                    breathiness: 0.15,
+                },
+                &male,
+                &bio,
+                &accent,
+                sr,
+                &mut rng_a,
+            );
+            let _ = tr_open.step_hires(
+                &ah,
+                0.25,
+                0.0,
+                IntraCycleCoupling {
+                    open_phase_norm: 1.0,
+                    aspiration_mod: 1.0,
+                    breathiness: 0.15,
+                },
+                &male,
+                &bio,
+                &accent,
+                sr,
+                &mut rng_b,
+            );
+        }
+        let df1 = tr_open.r_casc[0].cached_f - tr_closed.r_casc[0].cached_f;
+        let df2 = tr_open.r_casc[1].cached_f - tr_closed.r_casc[1].cached_f;
+        assert!(
+            (15.0..=38.0).contains(&df1) && (4.0..=16.0).contains(&df2),
+            "open-phase coupling must shift F1 (+15..38 Hz) and F2 (+4..16 Hz) upward: ΔF1={df1:.2} Hz, ΔF2={df2:.2} Hz"
+        );
+        assert!(
+            tr_open.r_casc[1].cached_f - tr_open.r_casc[0].cached_f >= 80.0
+                && tr_open.r_casc[2].cached_f - tr_open.r_casc[1].cached_f >= 80.0,
+            "open-phase ΔF1/ΔF2 must preserve >= 80 Hz formant separation"
+        );
+
+        // 2. Pharyngeal acoustic round-trip delay (~0.42 ms male = 20 samples @ 48 kHz;
+        //    ~0.35 ms female = 17 samples) + F1 standing-wave band-limited feedback in [-1.2, 1.2].
+        let probe_delay_onset = |anat: &Anatomy| -> (usize, f32) {
+            let mut tr = FormantTract::new();
+            let mut rng = Rng::new(7);
+            let mut first_nz = usize::MAX;
+            let mut peak_bwd = 0.0_f32;
+            for i in 0..160 {
+                let imp = if i == 0 { 1.0 } else { 0.0 };
+                let rad = tr.step_hires(
+                    &ah,
+                    imp,
+                    0.0,
+                    IntraCycleCoupling::default(),
+                    anat,
+                    &bio,
+                    &accent,
+                    sr,
+                    &mut rng,
+                );
+                assert!(
+                    rad.supraglottal_bwd.is_finite() && rad.supraglottal_bwd.abs() <= 1.2,
+                    "supraglottal_bwd out of bounds: {}",
+                    rad.supraglottal_bwd
+                );
+                if first_nz == usize::MAX && rad.supraglottal_bwd.abs() > 0.0 {
+                    first_nz = i;
+                }
+                peak_bwd = peak_bwd.max(rad.supraglottal_bwd.abs());
+            }
+            (first_nz, peak_bwd)
+        };
+        let (onset_male, peak_male) = probe_delay_onset(&male);
+        let (onset_female, peak_female) = probe_delay_onset(&female);
+        assert!(
+            (19..=22).contains(&onset_male) && peak_male > 1e-3,
+            "male pharyngeal round-trip delay should begin at ~0.42 ms (20 samples @ 48 kHz): onset={onset_male}, peak={peak_male:.4}"
+        );
+        assert!(
+            onset_female < onset_male && (16..=18).contains(&onset_female) && peak_female > 1e-3,
+            "shorter female tract must have shorter round-trip delay than male: female={onset_female}, male={onset_male}"
+        );
+
+        // Verify F1 standing-wave band (730 Hz) passes robustly through `supraglottal_bwd` and stays bounded.
+        let mut tr_f1 = FormantTract::new();
+        let mut rng_f1 = Rng::new(19);
+        let mut bwd_sq = 0.0_f64;
+        let mut lip_sq = 0.0_f64;
+        for i in 0..1_024 {
+            let exc = (TAU * 730.0 * (i as f32) / sr).sin() * 0.85;
+            let rad = tr_f1.step_hires(
+                &ah,
+                exc,
+                0.0,
+                IntraCycleCoupling::default(),
+                &male,
+                &bio,
+                &accent,
+                sr,
+                &mut rng_f1,
+            );
+            assert!(rad.supraglottal_bwd.is_finite() && rad.supraglottal_bwd.abs() <= 1.2);
+            if i >= 256 {
+                bwd_sq += f64::from(rad.supraglottal_bwd) * f64::from(rad.supraglottal_bwd);
+                lip_sq += f64::from(rad.lip) * f64::from(rad.lip);
+            }
+        }
+        let bwd_rms = (bwd_sq / 768.0).sqrt();
+        let lip_rms = (lip_sq / 768.0).sqrt();
+        assert!(
+            bwd_rms > 0.02 && bwd_rms > lip_rms * 0.50,
+            "F1-band (730 Hz) standing wave must pass robustly through supraglottal_bwd: bwd_rms={bwd_rms:.4}, lip_rms={lip_rms:.4}"
+        );
+
+        // 3. Reset clears pharyngeal delay and 3D lip-scatter ring buffers cleanly to exact zero.
+        tr_f1.reset();
+        assert!(tr_f1.supra_delay_buf.iter().all(|s| s.to_bits() == 0.0_f32.to_bits()));
+        assert!(tr_f1.scatter_buf.iter().all(|s| s.to_bits() == 0.0_f32.to_bits()));
+        let sil = FormantFrame::canonical_for_phoneme(Phoneme::Silence, false);
+        let rad_sil = tr_f1.step_hires(
+            &sil,
+            0.0,
+            0.0,
+            IntraCycleCoupling::default(),
+            &male,
+            &bio,
+            &accent,
+            sr,
+            &mut rng_f1,
+        );
+        assert_eq!(rad_sil.mono.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(rad_sil.supraglottal_bwd.to_bits(), 0.0_f32.to_bits());
     }
 }

@@ -34,6 +34,11 @@ const LIP_CARRYOVER_S: f32 = 0.025;
 const VELUM_ANTICIPATION_S: f32 = 0.090;
 /// Post-nasal velum carryover relaxation window in seconds (`35 ms` into following vowels).
 const VELUM_CARRYOVER_S: f32 = 0.035;
+/// Minimum aerodynamic ramp time constant (seconds) for phrase-final voiceless stop releases
+/// (`>= 2.6 ms`), preventing transient clicks while preserving crisp studio release articulation.
+const CLAUSE_FINAL_STOP_FRIC_TAU_S: f32 = 0.0028;
+/// Maximum parallel frication burst envelope for phrase-final voiceless stop releases (`<= 0.42`).
+const CLAUSE_FINAL_STOP_BASE_FRIC: f32 = 0.40;
 
 #[inline]
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -884,6 +889,154 @@ fn ballistic_vowel_arc(
     (pressure_scale, av_scale, tail_tilt_db, tail_oq_delta)
 }
 
+/// Computes a smooth phrase-arc and syllable-to-syllable dynamic voicing intensity multiplier for
+/// connected multi-word speech (`scheduled.len() > 2`):
+/// - Confident energetic phrase-onset lift (`+4%` smoothly decaying over the first `25%` of the
+///   breath group, skipped on parenthetical asides).
+/// - Distinct focal/nuclear stressed vowel surge (`+6%..+10%` on `stress > 0.72`, nuclear
+///   accents, or high prominence) peaking smoothly across the syllable nucleus.
+/// - Clean tuck (`-10%..-14%`) on truly unstressed reduced vowels (`stress < 0.25`, ramping
+///   smoothly below `0.30`, tempered slightly when conversational reduction is already active).
+/// - Smooth raised-cosine syllable-nucleus intensity breathing across contiguous voiced
+///   vowel/sonorant stretches so adjacent syllables sculpt dynamic RMS contrast instead of flat
+///   plateaus.
+#[must_use]
+fn syllable_dynamic_contrast_av_scale(
+    active: &ScheduledPhoneme,
+    u: f32,
+    clause_progress: f32,
+    prosodic_dynamics: f32,
+    conv_reduction: f32,
+    adjacent_voiced: (bool, bool),
+) -> f32 {
+    let u_c = u.clamp(0.0, 1.0);
+    let dyn_w = sanitize(prosodic_dynamics, 0.5, 1.5, 1.0).clamp(0.75, 1.15);
+    let stress = active.stress.clamp(0.0, 1.0);
+    let prominence = sanitize(active.director.prominence, 0.0, 1.5, 0.75);
+    let is_parenthetical = active.director.discourse_melody == DiscourseMelody::Parenthetical;
+    let (prev_voiced, next_voiced) = adjacent_voiced;
+
+    let onset_w =
+        smooth_cos(((0.25 - clause_progress.clamp(0.0, 1.0)) / 0.25).clamp(0.0, 1.0));
+    let phrase_onset_scale = if is_parenthetical {
+        1.0
+    } else {
+        1.0 + 0.04 * onset_w * dyn_w
+    };
+
+    let contrast_scale = if active.phoneme.is_vowel() {
+        if !is_parenthetical
+            && conv_reduction <= 1e-4
+            && (active.is_nuclear_accent
+                || stress > 0.72
+                || prominence > 0.95
+                || active.director.focus_boost > 0.15)
+        {
+            let s_drive = ((stress - 0.72) / 0.28).clamp(0.0, 1.0);
+            let p_drive = ((prominence - 0.85) / 0.45).clamp(0.0, 1.0);
+            let f_drive = active.director.focus_boost.clamp(0.0, 1.0);
+            let nuc_bonus = if active.is_nuclear_accent { 0.35 } else { 0.0 };
+            let drive =
+                (0.55 * s_drive + 0.35 * p_drive + 0.25 * f_drive + nuc_bonus).clamp(0.0, 1.0);
+            let engage = smooth_cos((drive / 0.15).clamp(0.0, 1.0));
+            let nuc_peak = 0.45 + 0.55 * (PI * u_c.powf(0.85)).sin();
+            1.0 + (0.06 + 0.04 * drive) * engage * nuc_peak * dyn_w
+        } else if !active.is_nuclear_accent
+            && active.director.focus_boost <= 0.10
+            && stress < 0.30
+        {
+            let unstr_w = smooth_cos(((0.30 - stress) / 0.10).clamp(0.0, 1.0));
+            let base_tuck = if active.director.is_function_word || active.phoneme == Phoneme::Schwa
+            {
+                0.14
+            } else {
+                0.115
+            };
+            let conv_temper = 1.0 - 0.32 * conv_reduction.clamp(0.0, 1.0);
+            1.0 - base_tuck * unstr_w * conv_temper * dyn_w
+        } else {
+            1.0
+        }
+    } else {
+        1.0
+    };
+
+    let syllable_env = if active.phoneme.is_vowel() {
+        let left_edge = if prev_voiced && u_c < 0.26 {
+            lerp(0.92, 1.0, smooth_cos(u_c / 0.26))
+        } else {
+            1.0
+        };
+        let right_edge = if next_voiced && u_c > 0.74 {
+            lerp(1.0, 0.92, smooth_cos((u_c - 0.74) / 0.26))
+        } else {
+            1.0
+        };
+        left_edge * right_edge
+    } else if active.allophone != Allophone::Syllabic
+        && !active.director.is_syllabic
+        && prev_voiced
+        && next_voiced
+    {
+        let valley = (PI * u_c).sin();
+        1.0 - 0.10 * valley * valley
+    } else {
+        1.0
+    };
+
+    (phrase_onset_scale * contrast_scale * syllable_env).clamp(0.72, 1.14)
+}
+
+/// Shapes a phrase-final voiceless stop release (`Burst` -> `Aspiration` immediately preceding
+/// `Silence`, `Breath`, or utterance end) into a smooth, pop-free studio airflow puff:
+/// - `Burst`: `C¹`-smooth ramp-in (`tau = 2.8 ms >= 2.6 ms`, `base_fric <= 0.42`), gentle
+///   exponential decay, capped broadband click, and seamless `ah` handoff.
+/// - `Aspiration`: moderate `ah` release puff (`0.28..=0.38`) blooming smoothly from the burst
+///   and tapering via raised-cosine down to exact `0.0` at the silence boundary.
+fn shape_clause_final_voiceless_release(
+    formant: &mut FormantFrame,
+    phase: ArticulationPhase,
+    timing: (f32, f32, f32),
+    prominence: f32,
+    asp_soft: f32,
+) {
+    let (since_start, until_end, u) = timing;
+    let u_c = u.clamp(0.0, 1.0);
+    let asp_peak = (0.34
+        * (1.0 + 0.14 * (prominence - 0.75))
+        * (1.06 - 0.12 * asp_soft))
+        .clamp(0.28, 0.38);
+    formant.av = 0.0;
+    match phase {
+        ArticulationPhase::Burst => {
+            let ramp_in = (1.0 - (-since_start / CLAUSE_FINAL_STOP_FRIC_TAU_S).exp())
+                * smooth_cos((since_start / 0.0032).clamp(0.0, 1.0));
+            let decay = (-1.65 * u_c).exp();
+            let tail_blend = if until_end < 0.0025 {
+                smooth_cos(until_end / 0.0025)
+            } else {
+                1.0
+            };
+            let final_fric_env = ((ramp_in * decay / 0.45) * tail_blend).clamp(0.0, 1.0);
+            let prom_s = (1.0 + 0.14 * (prominence - 0.75)).clamp(0.84, 1.05);
+            formant.af = (CLAUSE_FINAL_STOP_BASE_FRIC * prom_s * final_fric_env).clamp(0.0, 0.42);
+            formant.parallel_gains[5] = formant.parallel_gains[5].min(0.32);
+            let ah_bloom = smooth_cos(((u_c - 0.28) / 0.72).clamp(0.0, 1.0));
+            formant.ah = asp_peak * 0.72 * ah_bloom;
+        }
+        ArticulationPhase::Aspiration => {
+            let asp_env = if u_c < 0.22 {
+                lerp(0.72, 1.0, smooth_cos(u_c / 0.22))
+            } else {
+                smooth_cos(1.0 - (u_c - 0.22) / 0.78).powf(1.25)
+            };
+            formant.ah = asp_peak * asp_env;
+            formant.af = 0.0;
+        }
+        _ => {}
+    }
+}
+
 /// Applies a gentle symmetric zero-phase 1st-order biomechanical smoothing pass (`τ = 8 ms`)
 /// over contiguous spoken subglottal pressure runs so syllable-nucleus swells and phrase-final
 /// tapers glide seamlessly across phoneme boundaries while leaving silences and breaths intact.
@@ -1118,6 +1271,7 @@ impl GlottisTrack {
         let mut cluster_liquid_devoice = vec![false; n_ev];
         let mut tr_dr_affric = vec![false; n_ev];
         let mut clause_tail_release = vec![false; n_ev];
+        let mut clause_final_voiceless_release = vec![false; n_ev];
         let mut pause_prefix = vec![0usize; n_ev + 1];
         let mut obstruent_prefix = vec![0usize; n_ev + 1];
         let mut rounded_events = Vec::new();
@@ -1173,6 +1327,34 @@ impl GlottisTrack {
                     .is_some_and(|n| n.phoneme == Phoneme::R)
             {
                 tr_dr_affric[i] = true;
+            }
+
+            let is_boundary_at = |idx: usize| -> bool {
+                scheduled.get(idx).is_none_or(|n| {
+                    matches!(n.phoneme, Phoneme::Silence | Phoneme::Breath)
+                        || n.director.vocal_kind != VocalEventKind::Speech
+                })
+            };
+            if ev.director.vocal_kind == VocalEventKind::Speech
+                && ev.phoneme.is_plosive()
+                && ev.phoneme.is_voiceless()
+                && !matches!(
+                    ev.allophone,
+                    Allophone::Unreleased | Allophone::Glottalized | Allophone::Flapped
+                )
+            {
+                let is_final_asp =
+                    ev.phase == ArticulationPhase::Aspiration && is_boundary_at(i + 1);
+                let is_final_burst = ev.phase == ArticulationPhase::Burst
+                    && (is_boundary_at(i + 1)
+                        || (scheduled.get(i + 1).is_some_and(|n| {
+                            n.phoneme == ev.phoneme
+                                && n.phase == ArticulationPhase::Aspiration
+                                && n.director.vocal_kind == VocalEventKind::Speech
+                        }) && is_boundary_at(i + 2)));
+                if is_final_asp || is_final_burst {
+                    clause_final_voiceless_release[i] = true;
+                }
             }
         }
 
@@ -1255,6 +1437,7 @@ impl GlottisTrack {
             let active = &scheduled[ev_idx];
             let dur = (active.end_s - active.start_s).max(1e-4);
             let since_start = (t_s - active.start_s).max(0.0);
+            let until_end = (active.end_s - t_s).max(0.0);
             let u = (since_start / dur).clamp(0.0, 1.0);
 
             let non_speech = match active.director.vocal_kind {
@@ -1294,22 +1477,39 @@ impl GlottisTrack {
                 0.0
             };
 
-            // Shape scheduled studio breath intakes into an ultra-silky, quiet (`~-30 dB`) open-
-            // pharynx inhalation (`[580, 1220, 2350]`, wide damping `[280, 340, 420]`, gentle
-            // `sin²(π u)` envelope) scaled by `breath_intake_level` without harsh white-noise puffs.
+            // Shape scheduled studio breath intakes into a soft, warm (`-28..-34 dB`) open-pharynx
+            // inhalation (`[650, 1250, 2500]`, wide damping `[280, 340, 420]`, smooth `sin²(π u)`
+            // attack/release envelope) scaled by `breath_intake_level` without harsh gasps.
             if non_speech.is_none() && active.phoneme == Phoneme::Breath {
                 let env = (PI * u).sin();
                 let env2 = env * env;
                 let breath_gain = 0.35 + 0.95 * breath_lvl;
-                formant.f[0] = 580.0;
-                formant.f[1] = 1220.0;
-                formant.f[2] = 2350.0;
+                formant.f[0] = 650.0;
+                formant.f[1] = 1250.0;
+                formant.f[2] = 2500.0;
                 formant.b[0] = 280.0;
                 formant.b[1] = 340.0;
                 formant.b[2] = 420.0;
                 formant.av = 0.0;
                 formant.af = 0.0;
-                formant.ah = (0.036 * breath_gain * env2).clamp(0.0, 0.065);
+                formant.ah = (0.048 * breath_gain * env2).clamp(0.0, 0.078);
+            } else if non_speech.is_none() && clause_final_voiceless_release[ev_idx] {
+                let stop_prom = sanitize(active.director.prominence, 0.0, 1.5, 0.75);
+                shape_clause_final_voiceless_release(
+                    &mut formant,
+                    active.phase,
+                    (since_start, until_end, u),
+                    stop_prom,
+                    asp_soft,
+                );
+            } else if non_speech.is_none()
+                && active.phoneme == Phoneme::Silence
+                && ev_idx > 0
+                && clause_final_voiceless_release[ev_idx - 1]
+            {
+                // Suppress FormantTrack's midpoint `left_ah` bleed after a tapered release puff.
+                formant.ah = 0.0;
+                formant.af = 0.0;
             }
 
             // 1. Sub-phonemic Vowel-Inherent Spectral Change (VISC) + coronal /u/ fronting +
@@ -1581,10 +1781,34 @@ impl GlottisTrack {
                 };
             formant.av *= ballistic_av_scale;
 
-            // Conversational Lindblom (1990) H&H hypo-articulation on unforced function words and
-            // deeply unstressed low-prominence syllables in connected speech.
+            // Phrase-arc dynamic onset, focal stressed vs. unstressed vowel contrast, and smooth
+            // raised-cosine syllable-nucleus breathing in connected multi-word speech.
             let is_voiced_sonorant =
                 non_speech.is_none() && is_sonorant_or_vowel(active.phoneme);
+            if is_voiced_sonorant
+                && multi_word_speech
+                && active.director.sing_f0_hz.is_none()
+                && !active.whisper
+            {
+                let prev_voiced = ev_idx > 0
+                    && scheduled[ev_idx - 1].director.vocal_kind == VocalEventKind::Speech
+                    && is_sonorant_or_vowel(scheduled[ev_idx - 1].phoneme);
+                let next_voiced = ev_idx + 1 < n_ev
+                    && scheduled[ev_idx + 1].director.vocal_kind == VocalEventKind::Speech
+                    && is_sonorant_or_vowel(scheduled[ev_idx + 1].phoneme);
+                let dyn_av_scale = syllable_dynamic_contrast_av_scale(
+                    active,
+                    u,
+                    clause_progress,
+                    profile.habits.prosodic_dynamics,
+                    conv_reduction,
+                    (prev_voiced, next_voiced),
+                );
+                formant.av = (formant.av * dyn_av_scale).clamp(0.0, 1.42);
+            }
+
+            // Conversational Lindblom (1990) H&H hypo-articulation on unforced function words and
+            // deeply unstressed low-prominence syllables in connected speech.
             if conv_reduction > 1e-4 {
                 if active.phase != ArticulationPhase::Closure {
                     let is_reduced_fn_v = active.phoneme.is_vowel()
@@ -1599,7 +1823,6 @@ impl GlottisTrack {
                 }
             }
 
-            let until_end = (active.end_s - t_s).max(0.0);
             let prev_is_voiceless_obs = ev_idx > 0
                 && scheduled[ev_idx - 1].director.vocal_kind == VocalEventKind::Speech
                 && scheduled[ev_idx - 1].phoneme.is_voiceless()
@@ -1626,7 +1849,7 @@ impl GlottisTrack {
             {
                 let onset_u = (since_start / bloom_s).clamp(0.0, 1.0);
                 let bloom = smooth_cos(onset_u);
-                formant.av *= lerp(0.32, 1.0, bloom);
+                formant.av *= lerp(0.18, 1.0, bloom);
                 formant.ah = (formant.ah + 0.052 * (1.0 - bloom)).clamp(0.0, 0.95);
             }
 
@@ -3409,8 +3632,8 @@ mod tests {
             "intense effort=0.75 must swell lung pressure +18..26%, got ratio={intense_p_ratio:.3}"
         );
 
-        // 2. Silky studio `Phoneme::Breath` shaping: warm open-pharynx `[580, 1220, 2350]`
-        //    cavity, zero av/af, and subtle `sin²(π u)` ah peak near `0.036 * 0.6825 ≈ 0.0246`.
+        // 2. Warm studio `Phoneme::Breath` shaping: open-pharynx `[650, 1250, 2500]` cavity,
+        //    zero av/af, and smooth `sin²(π u)` ah peak near `0.048 * 0.6825 ≈ 0.0328`.
         let breath_sched = vec![mk_seg(
             Phoneme::Breath,
             0.00,
@@ -3425,10 +3648,10 @@ mod tests {
         let br_mid = breath_track.sample_at(0.095);
         let br_edge = breath_track.sample_at(0.004);
         assert!(
-            (br_mid.formant.f[0] - 580.0).abs() < 1.0
-                && (br_mid.formant.f[1] - 1220.0).abs() < 1.0
-                && (br_mid.formant.f[2] - 2350.0).abs() < 1.0,
-            "studio breath must use warm open-pharynx [580, 1220, 2350], got [{:.1}, {:.1}, {:.1}]",
+            (br_mid.formant.f[0] - 650.0).abs() < 1.0
+                && (br_mid.formant.f[1] - 1250.0).abs() < 1.0
+                && (br_mid.formant.f[2] - 2500.0).abs() < 1.0,
+            "studio breath must use warm open-pharynx [650, 1250, 2500], got [{:.1}, {:.1}, {:.1}]",
             br_mid.formant.f[0],
             br_mid.formant.f[1],
             br_mid.formant.f[2]
@@ -3438,8 +3661,8 @@ mod tests {
             "studio breath must keep av=0 and af=0"
         );
         assert!(
-            (br_mid.formant.ah - 0.02457).abs() < 0.002 && br_edge.formant.ah < 0.002,
-            "studio breath ah must follow subtle sin^2 envelope: mid={:.4}, edge={:.4}",
+            (br_mid.formant.ah - 0.03276).abs() < 0.002 && br_edge.formant.ah < 0.002,
+            "studio breath ah must follow smooth sin^2 envelope: mid={:.4}, edge={:.4}",
             br_mid.formant.ah,
             br_edge.formant.ah
         );
@@ -3913,6 +4136,135 @@ mod tests {
             q_end.lung_pressure_pa,
             stmt_end.formant.av,
             stmt_end.lung_pressure_pa
+        );
+    }
+
+    #[test]
+    fn focal_stressed_vs_unstressed_vowels_exhibit_healthy_dynamic_av_contrast() {
+        use crate::prosody::EventDirectorMod;
+
+        let profile = SpeakerProfile::by_name("elena").expect("elena");
+        let mk_seg = |phoneme: Phoneme,
+                      start_s: f32,
+                      end_s: f32,
+                      stress: f32,
+                      is_nuclear_accent: bool,
+                      director: EventDirectorMod| ScheduledPhoneme {
+            phoneme,
+            phase: ArticulationPhase::Normal,
+            allophone: Allophone::Default,
+            start_s,
+            end_s,
+            stress,
+            is_nuclear_accent,
+            whisper: false,
+            nasal_anticipate: 0.0,
+            gravel_boost: 0.0,
+            clause_start_s: 0.0,
+            clause_end_s: 0.90,
+            clause_kind: ClauseKind::Statement,
+            director,
+        };
+
+        let mut focal_dir = EventDirectorMod::neutral();
+        focal_dir.prominence = 1.05;
+        let mut unstr_dir = EventDirectorMod::neutral();
+        unstr_dir.is_function_word = true;
+        unstr_dir.prominence = 0.55;
+
+        let sched = vec![
+            mk_seg(Phoneme::M, 0.00, 0.06, 0.30, false, EventDirectorMod::neutral()),
+            mk_seg(Phoneme::Ah, 0.06, 0.22, 0.90, true, focal_dir),
+            mk_seg(Phoneme::N, 0.22, 0.28, 0.30, false, EventDirectorMod::neutral()),
+            mk_seg(Phoneme::Schwa, 0.28, 0.36, 0.18, false, unstr_dir),
+            mk_seg(Phoneme::M, 0.36, 0.42, 0.30, false, EventDirectorMod::neutral()),
+            mk_seg(Phoneme::Ee, 0.42, 0.58, 0.85, false, EventDirectorMod::neutral()),
+            mk_seg(Phoneme::Silence, 0.58, 0.72, 0.0, false, EventDirectorMod::neutral()),
+        ];
+        let qta = build_qta_targets_from_scheduled(&sched, &profile.habits);
+        let track = GlottisTrack::compile(&sched, &qta, &profile, None, DEFAULT_TRACK_HOP_S);
+
+        let focal_av = track.sample_at(0.06 + 0.16 * 0.35).formant.av;
+        let unstr_av = track.sample_at(f32::midpoint(0.28, 0.36)).formant.av;
+        let contrast_db = 20.0 * (focal_av / unstr_av.max(1e-4)).log10();
+
+        assert!(
+            contrast_db >= 2.5,
+            "focal vs unstressed vowel av contrast must be >= 2.5 dB: focal={focal_av:.3}, unstr={unstr_av:.3}, contrast={contrast_db:.2} dB"
+        );
+        assert!(
+            focal_av <= 1.45 && unstr_av >= 0.25,
+            "dynamic vowel av must stay bounded and intelligible: focal={focal_av:.3}, unstr={unstr_av:.3}"
+        );
+    }
+
+    #[test]
+    fn clause_final_voiceless_stop_releases_shape_smooth_pop_free_puffs() {
+        let profile = SpeakerProfile::by_name("elena").expect("elena");
+        let utt = text_to_utterance("Bright, sharp, and back. How we speak.");
+        let sched = schedule_utterance(&utt, &profile.habits);
+        let qta = build_qta_targets_from_scheduled(&sched, &profile.habits);
+        let track = GlottisTrack::compile(&sched, &qta, &profile, None, DEFAULT_TRACK_HOP_S);
+
+        let mut verified = 0_usize;
+        for (i, seg) in sched.iter().enumerate() {
+            if seg.phoneme.is_plosive()
+                && seg.phoneme.is_voiceless()
+                && seg.phase == ArticulationPhase::Burst
+                && let Some(asp) = sched.get(i + 1)
+                && asp.phoneme == seg.phoneme
+                && asp.phase == ArticulationPhase::Aspiration
+                && sched
+                    .get(i + 2)
+                    .is_none_or(|n| matches!(n.phoneme, Phoneme::Silence | Phoneme::Breath))
+            {
+                let mut burst_max_af = 0.0_f32;
+                let mut asp_peak_ah = 0.0_f32;
+                let mut max_d_af = 0.0_f32;
+                let mut prev_af = 0.0_f32;
+                for fr in &track.frames {
+                    if fr.time_s >= seg.start_s && fr.time_s <= asp.end_s {
+                        if fr.time_s < seg.end_s {
+                            burst_max_af = burst_max_af.max(fr.formant.af);
+                            max_d_af = max_d_af.max((fr.formant.af - prev_af).abs());
+                            prev_af = fr.formant.af;
+                        } else {
+                            asp_peak_ah = asp_peak_ah.max(fr.formant.ah);
+                        }
+                    }
+                }
+                let burst_start_af = track.sample_at(seg.start_s).formant.af;
+                let asp_tail_ah = track.sample_at((asp.end_s - 0.0005).max(asp.start_s)).formant.ah;
+                assert!(
+                    burst_start_af < 0.015 && burst_max_af > 0.15 && burst_max_af <= 0.42,
+                    "clause-final {:?} burst af must ramp smoothly within <= 0.42: start={burst_start_af:.4}, max={burst_max_af:.4}",
+                    seg.phoneme
+                );
+                assert!(
+                    max_d_af < 0.15,
+                    "clause-final {:?} burst frame step must stay pop-free: max_d_af={max_d_af:.4}",
+                    seg.phoneme
+                );
+                assert!(
+                    (0.28..=0.38).contains(&asp_peak_ah) && asp_tail_ah < 0.02,
+                    "clause-final {:?} aspiration puff must peak in 0.28..=0.38 and taper to 0: peak={asp_peak_ah:.4}, tail={asp_tail_ah:.4}",
+                    seg.phoneme
+                );
+                if let Some(sil) = sched.get(i + 2)
+                    && sil.phoneme == Phoneme::Silence
+                {
+                    let sil_ah = track.sample_at(sil.start_s + 0.002).formant.ah;
+                    assert!(
+                        sil_ah < 1e-4,
+                        "silence after tapered release puff must have zero ah bleed, got {sil_ah:.4}"
+                    );
+                }
+                verified += 1;
+            }
+        }
+        assert!(
+            verified >= 4,
+            "expected >= 4 clause-final voiceless stop releases (`bright,`, `sharp,`, `back.`, `speak.`), verified {verified}"
         );
     }
 }

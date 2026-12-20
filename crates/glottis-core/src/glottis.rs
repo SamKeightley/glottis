@@ -18,11 +18,12 @@ const MAX_GAS_DENSITY: f32 = 0.02;
 /// Default estimated vocal-tract first formant frequency `F1` in Hz for Titze (2008) coupling.
 const DEFAULT_TRACT_F1_HZ: f32 = 550.0;
 /// Normalization scale (cm³/s²) mapping physical Bernoulli `dU_g/dt` onto the calibrated
-/// `~[-1.2, +0.6]` excitation range of `LfGlottis::last_flow_derivative()`.
-const DERIV_NORM_CM3_S2: f32 = 340_000.0;
+/// `~[-1.0, +0.5]` excitation range of `LfGlottis::last_flow_derivative()` without saturating
+/// the elastic closure edge or overpowering unvoiced parallel consonants.
+const DERIV_NORM_CM3_S2: f32 = 860_000.0;
 /// Gentle 1-pole anti-aliasing low-pass cutoff (Hz) softening mechanical collision edges in
-/// `flow_derivative` without dulling vocal formants.
-const DERIV_AA_CUTOFF_HZ: f32 = 5_500.0;
+/// `flow_derivative` while preserving crisp `3.5–7.5 kHz` closure harmonics.
+const DERIV_AA_CUTOFF_HZ: f32 = 7_800.0;
 /// Gentle 1-pole DC blocker cutoff (Hz) eliminating DC drift on `flow_derivative`.
 const DERIV_DC_BLOCK_HZ: f32 = 25.0;
 /// Smooth 1-pole envelope cutoff (Hz) shaping `open_phase_norm` for click-free intra-cycle
@@ -522,7 +523,8 @@ pub(crate) struct DsmParams {
     pub startup_breathy_env: f32,
     /// Instantaneous voicing level in `[0.0, 1.0]` fading stochastic jet to `0.0` in silence.
     pub voicing: f32,
-    /// Smooth intra-cycle glottal velocity / closing gate in `[0.0, 1.0]` for Hilbert envelope.
+    /// Smooth intra-cycle post-GCI turbulence gate in `[0.0, 1.55]` (`0.50` = unit mean)
+    /// shaping the physiological Hilbert envelope right after glottal closure.
     pub closure_gate: f32,
 }
 
@@ -973,18 +975,19 @@ impl DsmExcitationStage {
             self.noise_split.process_upper_three(self.noise_tilt_lpf);
         let noise_b3 = self.noise_ul_lpf.process(noise_b3_raw);
 
-        // Smooth bounded GCI Hilbert envelope (0.72..1.28, floor >= 0.72 -> zero buzzy AM).
+        // Physiological bounded post-GCI Hilbert envelope: mean 1.00 at gate = 0.50,
+        // open-dome trough 0.55, post-GCI constriction jet burst peak 1.45–1.85.
         let voice_fade = if params.voicing.is_finite() {
             ((params.voicing.clamp(0.0, 1.0) - 0.005).max(0.0) / 0.025).clamp(0.0, 1.0)
         } else {
             0.0
         };
         let gate = if params.closure_gate.is_finite() {
-            params.closure_gate.clamp(0.0, 1.0)
+            params.closure_gate.clamp(0.0, 1.55)
         } else {
             0.5
         };
-        let hilbert_env = 0.72 + 0.56 * f64::from(gate);
+        let hilbert_env = (0.55 + 0.90 * f64::from(gate)).clamp(0.45, 1.95);
 
         let (det_upper_weighted, stoch_sum) = self.blend_upper_bands(
             [det_b1, det_b2, det_b3],
@@ -1062,6 +1065,27 @@ pub struct TwoMassGlottis {
     dsm: DsmExcitationStage,
     /// One-pole Klatt spectral-tilt low-pass filter state.
     tilt_lpf: f32,
+    /// Persistent biomechanical cricothyroid spring-stiffness trim (`0.32..=2.10`) steering
+    /// physical self-oscillation onto `target_f0_hz` (initialized `0.74` near empirical modal).
+    q_pitch_trim: f32,
+    /// Leaky mean lower vocal-fold cover displacement (cm) for AC opening-crossing tracking.
+    servo_x1_mean: f32,
+    /// Leaky mean absolute AC lower cover displacement (cm) setting adaptive hysteresis bands.
+    servo_x1_amp: f32,
+    /// Previous sample's AC lower vocal-fold cover displacement for fractional crossing timing.
+    servo_prev_x1_ac: f32,
+    /// Hysteresis arming flag set on the closing trough prior to the next upward opening crossing.
+    servo_armed: bool,
+    /// Whether a prior valid upward opening crossing exists in the current voiced segment.
+    servo_has_prev_cross: bool,
+    /// Elapsed time (s) since the previous upward opening crossing.
+    servo_elapsed_s: f32,
+    /// First-stage rise-delay state shaping the physical post-GCI constriction jet envelope.
+    post_gci_rise: f32,
+    /// Second-stage decay state providing the smooth post-GCI turbulence gate.
+    post_gci_env: f32,
+    /// Leaky mean of `post_gci_env` normalizing the post-GCI gate to mean `0.50`.
+    post_gci_mean: f32,
     /// Most recent pitch-synchronous intra-cycle glottal state.
     last_cycle: GlottalCycleState,
 }
@@ -1137,6 +1161,16 @@ impl TwoMassGlottis {
             },
             dsm: DsmExcitationStage::new(),
             tilt_lpf: 0.0,
+            q_pitch_trim: 0.74,
+            servo_x1_mean: 0.002,
+            servo_x1_amp: 0.004,
+            servo_prev_x1_ac: 0.0,
+            servo_armed: true,
+            servo_has_prev_cross: false,
+            servo_elapsed_s: 0.0,
+            post_gci_rise: 0.0,
+            post_gci_env: 0.0,
+            post_gci_mean: 0.0,
             last_cycle: GlottalCycleState {
                 flow_derivative: 0.0,
                 open_phase_norm: 0.0,
@@ -1329,6 +1363,124 @@ impl TwoMassGlottis {
         self.vent_rasp_lpf - self.vent_rasp_hpf
     }
 
+    /// Closed-loop biomechanical cricothyroid pitch-servo trim: measures instantaneous self-
+    /// oscillation period from hysteresis-guarded upward opening crossings of lower vocal-fold
+    /// displacement and gently steers `q_pitch_trim` (`~45 ms` time constant) using `f0 ∝ √(k/m)`.
+    fn update_pitch_servo(
+        &mut self,
+        target_f0_hz: f32,
+        voicing: f32,
+        freeze_servo: bool,
+        dt: f32,
+    ) {
+        if dt <= 1e-7 {
+            return;
+        }
+        let target_f0 = if target_f0_hz.is_finite() {
+            target_f0_hz.clamp(45.0, 750.0)
+        } else {
+            120.0
+        };
+        let x1_mean = f32::midpoint(self.left.x1, self.right.x1);
+        let track_alpha = (dt / (0.030 + dt)).clamp(0.0, 1.0);
+        self.servo_x1_mean += (x1_mean - self.servo_x1_mean) * track_alpha;
+        let x1_ac = x1_mean - self.servo_x1_mean;
+        self.servo_x1_amp += (x1_ac.abs() - self.servo_x1_amp) * track_alpha;
+
+        if voicing <= 0.25 {
+            self.servo_has_prev_cross = false;
+            self.servo_elapsed_s = 0.0;
+            self.servo_armed = true;
+            self.servo_prev_x1_ac = x1_ac;
+            return;
+        }
+
+        self.servo_elapsed_s += dt;
+        let amp_ref = self.servo_x1_amp.max(0.001_5);
+        let arm_thresh = -0.15 * amp_ref;
+        let trig_thresh = 0.20 * amp_ref;
+        let refractory_s = 0.40 / target_f0.max(50.0);
+        let max_period_s = 2.40 / target_f0.max(50.0);
+
+        if x1_ac < arm_thresh {
+            self.servo_armed = true;
+        } else if self.servo_armed
+            && self.servo_prev_x1_ac < trig_thresh
+            && x1_ac >= trig_thresh
+            && (!self.servo_has_prev_cross || self.servo_elapsed_s >= refractory_s)
+        {
+            let denom = (x1_ac - self.servo_prev_x1_ac).max(1e-7);
+            let frac = ((trig_thresh - self.servo_prev_x1_ac) / denom).clamp(0.0, 1.0);
+            let cross_offset = (1.0 - frac) * dt;
+            let measured_period_s = self.servo_elapsed_s - cross_offset;
+
+            if self.servo_has_prev_cross
+                && !freeze_servo
+                && (1e-4..=max_period_s).contains(&measured_period_s)
+            {
+                let measured_f0 = 1.0 / measured_period_s;
+                if (0.45 * target_f0..=2.20 * target_f0).contains(&measured_f0) {
+                    let ratio = (target_f0 / measured_f0).powi(2).clamp(0.45, 2.20);
+                    let desired_trim = (self.q_pitch_trim * ratio).clamp(0.32, 2.10);
+                    let servo_alpha =
+                        (measured_period_s / (0.045 + measured_period_s)).clamp(0.04, 0.45);
+                    self.q_pitch_trim += (desired_trim - self.q_pitch_trim) * servo_alpha;
+                }
+            }
+
+            self.servo_has_prev_cross = true;
+            self.servo_elapsed_s = cross_offset;
+            self.servo_armed = false;
+        } else if self.servo_elapsed_s > max_period_s {
+            self.servo_has_prev_cross = false;
+            self.servo_elapsed_s = 0.0;
+        }
+
+        self.servo_prev_x1_ac = x1_ac;
+    }
+
+    /// Computes a smooth, pitch-rate-adaptive post-GCI return-phase constriction jet envelope
+    /// peaking `~0.055 * T0` after glottal closure with normalized mean `0.50` across `[0.0, 1.45]`.
+    fn compute_post_gci_closure_gate(
+        &mut self,
+        det_dc_free: f32,
+        target_f0_hz: f32,
+        dt: f32,
+    ) -> f32 {
+        let f0_ref = if target_f0_hz.is_finite() {
+            target_f0_hz.clamp(45.0, 750.0)
+        } else {
+            120.0
+        };
+        let drive = (-det_dc_free).clamp(0.0, 1.5);
+        let tau_rise = (0.045 / f0_ref).clamp(0.000_18, 0.000_90);
+        let tau_decay = (0.110 / f0_ref).clamp(0.000_45, 0.002_20);
+        let rise_alpha = if dt > 0.0 {
+            (dt / (tau_rise + dt)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let decay_alpha = if dt > 0.0 {
+            (dt / (tau_decay + dt)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.post_gci_rise += (drive - self.post_gci_rise) * rise_alpha;
+        self.post_gci_env += (self.post_gci_rise - self.post_gci_env) * decay_alpha;
+
+        let mean_alpha = if dt > 0.0 {
+            (dt / (0.040 + dt)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.post_gci_mean += (self.post_gci_env - self.post_gci_mean) * mean_alpha;
+        if self.post_gci_mean > 1e-4 {
+            (0.50 * (self.post_gci_env / self.post_gci_mean)).clamp(0.0, 1.45)
+        } else {
+            0.50
+        }
+    }
+
     /// Advances the coupled asymmetric vocal-fold physics by one sample (`dt = 1 / sample_rate`).
     #[allow(clippy::too_many_lines)]
     pub fn step(
@@ -1469,11 +1621,12 @@ impl TwoMassGlottis {
         // cover+body stiffness matches canonical Ishizaka–Flanagan modal stiffness (`k_eq ≈ k1`)
         // while sustaining a true vertical mucosal traveling wave and Steinecke–Herzel dynamics.
         let mass_body = 2.4 * (mass_lower + mass_upper);
-        let stiff_lower = 80_000.0 * q;
-        let stiff_upper = 8_000.0 * q;
+        let stiff_trim = self.q_pitch_trim.clamp(0.32, 2.10);
+        let stiff_lower = 80_000.0 * q * stiff_trim;
+        let stiff_upper = 8_000.0 * q * stiff_trim;
         let stiff_lower_body = 1.066 * stiff_lower;
         let stiff_upper_body = 1.06 * stiff_upper;
-        let stiff_couple = 25_000.0 * q * (1.0 + 0.14 * tension);
+        let stiff_couple = 25_000.0 * q * stiff_trim * (1.0 + 0.14 * tension);
         let stiff_body = 16.0 * stiff_lower * (1.0 + 0.18 * tension);
 
         // Left/right vocal-fold asymmetry (Steinecke–Herzel): right fold detunes in mass and
@@ -1662,6 +1815,11 @@ impl TwoMassGlottis {
             );
         }
 
+        // Update closed-loop cricothyroid pitch-servo trim (holding steady during severe
+        // asymmetric bifurcations, F0–F1 register cracks, or deep vocal fry).
+        let freeze_servo = asym > 0.20 || reg_break > 0.15 || fry_strength > 0.20;
+        self.update_pitch_servo(target_f0_hz, voicing_clamped, freeze_servo, dt);
+
         // Pitch-synchronous band-limited aspiration noise + ventricular false-fold collision rasp.
         let flow_norm = (flow / 500.0).clamp(0.0, 2.5);
         let slack_air = (-tension).max(0.0) * 0.075;
@@ -1737,6 +1895,7 @@ impl TwoMassGlottis {
 
         let eff_rd = (habits.glottal_rd + self.fatigue_level * 0.45 + elder_bow * 0.04)
             .clamp(0.3, 2.7);
+        let closure_gate = self.compute_post_gci_closure_gate(det_dc_free, target_f0_hz, dt);
         let (voiced_dsm, stochastic_glottal, max_voiced_freq_hz) = self.dsm.process(
             det_dc_free,
             DsmParams {
@@ -1750,7 +1909,7 @@ impl TwoMassGlottis {
                 glottal_skew_bias: anatomy.glottal_skew_bias,
                 startup_breathy_env: 0.0,
                 voicing: voicing_clamped,
-                closure_gate: open_phase_norm,
+                closure_gate,
             },
             rng,
             dt,
@@ -3128,6 +3287,82 @@ mod tests {
         assert!(
             high_corr < 0.25,
             "5.5 kHz band must stay genuinely stochastic: corr={high_corr:.3}"
+        );
+    }
+
+    #[test]
+    fn two_mass_pitch_servo_tracks_male_and_female_f0_and_post_gci_gate() {
+        let sample_rate = 44_100.0_f32;
+        let dt = 1.0 / sample_rate;
+
+        let measure_tracked_f0 = |mut prof: SpeakerProfile, target_f0_hz: f32| -> (f32, f32) {
+            prof.habits.jitter_amount = 0.0;
+            prof.habits.shimmer_amount = 0.0;
+            prof.habits.fry_tendency = 0.0;
+            prof.habits.breathiness = 0.04;
+
+            let mut g = TwoMassGlottis::new();
+            let mut rng = Rng::new(2_027);
+            let ctrl = GlottalControl {
+                target_f0_hz,
+                lung_pressure_pa: 920.0,
+                voicing: 1.0,
+                phrase_end_factor: 0.0,
+                supraglottal_pressure_pa: 0.0,
+            };
+
+            let warmup = 9_702_usize; // ~220 ms for cricothyroid servo convergence
+            let len = 15_435_usize; // ~350 ms steady measurement window
+            let mut flows = Vec::with_capacity(len);
+            for idx in 0..(warmup + len) {
+                let out = g.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
+                assert!(out.excitation.is_finite() && out.volume_velocity_cm3_s.is_finite());
+                if idx >= warmup {
+                    flows.push(out.volume_velocity_cm3_s);
+                }
+            }
+
+            let min_f = flows.iter().copied().fold(f32::INFINITY, f32::min);
+            let max_f = flows.iter().copied().fold(0.0_f32, f32::max);
+            assert!(max_f - min_f > 30.0, "expected strong self-oscillation");
+            let thresh = f32::midpoint(min_f, max_f);
+            let min_gap = (sample_rate * 0.45 / target_f0_hz).round() as usize;
+            let mut crossings = Vec::new();
+            let mut last_idx = 0_usize;
+            for i in 1..flows.len() {
+                if flows[i - 1] < thresh
+                    && flows[i] >= thresh
+                    && (crossings.is_empty() || i - last_idx >= min_gap)
+                {
+                    let frac = (thresh - flows[i - 1]) / (flows[i] - flows[i - 1]).max(1e-6);
+                    crossings.push((i as f32) - 1.0 + frac);
+                    last_idx = i;
+                }
+            }
+            assert!(crossings.len() >= 12, "too few cycles detected at {target_f0_hz} Hz");
+            let avg_period =
+                (crossings[crossings.len() - 1] - crossings[0]) / ((crossings.len() - 1) as f32);
+            (sample_rate / avg_period, g.q_pitch_trim)
+        };
+
+        let (male_f0, male_trim) = measure_tracked_f0(SpeakerProfile::neutral_male(), 105.0);
+        let (female_f0, female_trim) = measure_tracked_f0(SpeakerProfile::neutral_female(), 205.0);
+
+        let male_err = (male_f0 - 105.0).abs() / 105.0;
+        let female_err = (female_f0 - 205.0).abs() / 205.0;
+        assert!(
+            male_err <= 0.06,
+            "male 105 Hz pitch servo must track within ±6%: got {male_f0:.2} Hz (err={:.2}%, trim={male_trim:.3})",
+            male_err * 100.0
+        );
+        assert!(
+            female_err <= 0.06,
+            "female 205 Hz pitch servo must track within ±6%: got {female_f0:.2} Hz (err={:.2}%, trim={female_trim:.3})",
+            female_err * 100.0
+        );
+        assert!(
+            (0.32..=2.10).contains(&male_trim) && (0.32..=2.10).contains(&female_trim),
+            "pitch servo trim must remain within physical bounds: male={male_trim:.3}, female={female_trim:.3}"
         );
     }
 }
