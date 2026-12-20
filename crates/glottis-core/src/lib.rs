@@ -45,8 +45,9 @@ pub use aero::{JetIncisorAero, OralAeroOutput, OralPressureChamber};
 pub use area_tables::{ConsonantGesture, VowelSubstrate, consonant_gesture, superimpose_consonant_on_vowel};
 pub use articulator::FacialRig;
 pub use benchmark::{
-    IntelligibilityReport, ProfileIntelligibility, VowelScore, evaluate_profile_intelligibility,
-    run_intelligibility_benchmark,
+    AudioForensicProfile, IntelligibilityReport, ProfileIntelligibility, ReferenceComparisonReport,
+    VowelScore, analyze_audio_forensics, compare_to_reference_audio,
+    evaluate_profile_intelligibility, run_intelligibility_benchmark,
 };
 pub use biometrics::{
     AccentPreset, ArticulatorySetting, BiometricState, CardiacModulation, HydrationEffects,

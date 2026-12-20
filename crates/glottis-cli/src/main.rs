@@ -20,8 +20,8 @@ use glottis_core::{
     DirectorTrack, EmotionPreset, GasMedium, GlottalVoiceQuality, GlottalWavetable,
     GlottalWavetableBank, GlottisKind, GlottisTrack, Phoneme, PhonemeEvent, SpatialConfig,
     SpeakerProfile, StreamingConverter, StreamingSynthesizer, SynthConfig, Synthesizer, TractModel,
-    Utterance, WallMaterial, clone_voice_from_samples, convert_voice, optimize_cloned_profile,
-    run_intelligibility_benchmark, text_to_utterance,
+    Utterance, WallMaterial, clone_voice_from_samples, compare_to_reference_audio, convert_voice,
+    optimize_cloned_profile, run_intelligibility_benchmark, text_to_utterance,
 };
 
 const STREAM_CHUNK_SIZE: usize = 512;
@@ -119,6 +119,8 @@ struct CliArgs {
     prosody_dynamics: Option<f32>,
     drift: Option<f32>,
     export_track: Option<String>,
+    compare_ref: Option<String>,
+    compare_wav: Option<String>,
     wav_format: WavFormat,
     out_path: String,
     out_path_explicit: bool,
@@ -193,6 +195,8 @@ fn print_usage() {
     eprintln!("                              (requires --features gpu; optionally pass --out <path.wav> to render probe WAV)");
     eprintln!("  --benchmark                 Run CPU (and GPU when built with --features gpu) synthesis benchmarks");
     eprintln!("  --intelligibility           Run 12-vowel Peterson-Barney, /r/, /l/, and 13-band LTAS conformance benchmark");
+    eprintln!("  --compare-ref <real.wav>    Compare rendered speech (or --compare-wav) against a real human voice WAV");
+    eprintln!("  --compare-wav <synth.wav>   Existing WAV file to diff against --compare-ref without re-synthesizing");
     eprintln!("  --fdtd-2d                   Synthesize a 0.6s /a/ vowel via 2D GPU Yee FDTD (requires --features gpu)");
     eprintln!();
     eprintln!("OUTPUT OPTIONS:");
@@ -302,6 +306,8 @@ where
         prosody_dynamics: None,
         drift: None,
         export_track: None,
+        compare_ref: None,
+        compare_wav: None,
         wav_format: WavFormat::Pcm16,
         out_path: String::from("glottis_demo.wav"),
         out_path_explicit: false,
@@ -514,6 +520,8 @@ where
             "--stream-morph" => cli.mode = RunMode::StreamMorph(next_val("--stream-morph")?),
             "--benchmark" => cli.mode = RunMode::Benchmark,
             "--intelligibility" => cli.mode = RunMode::Intelligibility,
+            "--compare-ref" => cli.compare_ref = Some(next_val("--compare-ref")?),
+            "--compare-wav" => cli.compare_wav = Some(next_val("--compare-wav")?),
             "--fdtd-2d" => cli.mode = RunMode::Fdtd2d,
             "--text" => cli.text_input = Some(next_val("--text")?),
             "--glottis" => {
@@ -1591,6 +1599,17 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+    if let Some(ref synth_wav_path) = cli.compare_wav {
+        let Some(ref ref_wav_path) = cli.compare_ref else {
+            eprintln!("error: --compare-wav requires --compare-ref <real_voice.wav>");
+            return ExitCode::FAILURE;
+        };
+        if let Err(msg) = run_compare_wav_files(synth_wav_path, ref_wav_path) {
+            eprintln!("{msg}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
 
     let (profile, wavetable_bank) = match resolve_profile(&cli) {
         Ok(p) => p,
@@ -1825,6 +1844,13 @@ fn main() -> ExitCode {
                 cli.wav_format.label(),
                 cli.out_path,
             );
+            if let Some(ref ref_wav_path) = cli.compare_ref
+                && let Err(msg) =
+                    run_compare_against_ref(&samples, config.sample_rate, &label, ref_wav_path)
+            {
+                eprintln!("{msg}");
+                return ExitCode::FAILURE;
+            }
         }
         RenderedAudio::Stereo(frames) => {
             let write_res = match cli.wav_format {
@@ -1849,9 +1875,54 @@ fn main() -> ExitCode {
                 config.sample_rate,
                 cli.out_path,
             );
+            if let Some(ref ref_wav_path) = cli.compare_ref {
+                let mono_downmix: Vec<f32> =
+                    frames.iter().map(|f| f32::midpoint(f[0], f[1])).collect();
+                if let Err(msg) = run_compare_against_ref(
+                    &mono_downmix,
+                    config.sample_rate,
+                    &label,
+                    ref_wav_path,
+                ) {
+                    eprintln!("{msg}");
+                    return ExitCode::FAILURE;
+                }
+            }
         }
     }
     ExitCode::SUCCESS
+}
+
+fn run_compare_against_ref(
+    synth_samples: &[f32],
+    synth_sr: u32,
+    synth_label: &str,
+    ref_wav_path: &str,
+) -> Result<(), String> {
+    let ref_wav = read_wav(ref_wav_path)
+        .map_err(|err| format!("error reading reference WAV `{ref_wav_path}`: {err}"))?;
+    let report = compare_to_reference_audio(
+        synth_samples,
+        synth_sr as f32,
+        synth_label,
+        &ref_wav.samples,
+        ref_wav.sample_rate as f32,
+        ref_wav_path,
+    );
+    println!();
+    print!("{}", report.format_report());
+    Ok(())
+}
+
+fn run_compare_wav_files(synth_wav_path: &str, ref_wav_path: &str) -> Result<(), String> {
+    let synth_wav = read_wav(synth_wav_path)
+        .map_err(|err| format!("error reading candidate WAV `{synth_wav_path}`: {err}"))?;
+    run_compare_against_ref(
+        &synth_wav.samples,
+        synth_wav.sample_rate,
+        synth_wav_path,
+        ref_wav_path,
+    )
 }
 
 #[cfg(test)]
@@ -1993,6 +2064,15 @@ mod tests {
         assert_eq!(hr.export_track.as_deref(), Some("out.gtrack"));
         let rt = parse_args_from(["--render-track", "edited.gtrack"]).expect("parse render-track");
         assert!(matches!(rt.mode, RunMode::RenderTrack(ref p) if p == "edited.gtrack"));
+        let cmp = parse_args_from([
+            "--compare-wav",
+            "synth.wav",
+            "--compare-ref",
+            "real_actor.wav",
+        ])
+        .expect("parse compare flags");
+        assert_eq!(cmp.compare_wav.as_deref(), Some("synth.wav"));
+        assert_eq!(cmp.compare_ref.as_deref(), Some("real_actor.wav"));
         assert!(parse_args_from(["--oversample", "3"]).is_err());
         assert!(parse_args_from(["--sample-rate", "4000"]).is_err());
     }

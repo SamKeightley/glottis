@@ -772,11 +772,14 @@ impl LfGlottis {
         } else {
             0.0
         };
+        // Mild anatomical asymmetry (< 0.12) stays largely pitch-stable so gravelly actors retain
+        // high word clarity, while strong fold asymmetry (> 0.18) triggers full Feigenbaum chaos.
+        let te_drive = asym_norm * asym_norm.sqrt();
         (
             asym_norm * (0.11 * sub2 + 0.09 * bif) - crack * 0.12,
-            asym_norm * (0.009 * sub2 + 0.012 * bif) + crack * 0.032,
-            asym_norm * (0.14 * bif - 0.07 * sub2) + crack * 0.20,
-            asym_norm * 0.05 * bif,
+            te_drive * (0.008 * sub2 + 0.010 * bif) + crack * 0.032,
+            te_drive * (0.11 * bif - 0.05 * sub2) + crack * 0.20,
+            te_drive * 0.04 * bif,
         )
     }
 
@@ -954,26 +957,34 @@ impl LfGlottis {
         let amp_min = if glot > 0.05 { 0.56 } else { 0.68 };
         let f0_min = if glot > 0.05 { 0.76 } else { 0.93 };
 
+        // Phase-stable gravelly roughness: route most of `gravel`, `subharmonic`, and ventricular
+        // false-fold grit into return-phase `Ra` spectral modulation (`cycle_ra_scale`) and cycle
+        // amplitude (`cycle_amp_mod`) rather than shifting glottal closure instant `te` by ±1 ms,
+        // preserving realistic actor clarity (HNR 8–14 dB) while keeping authentic cinema rasp!
+        let ra_rough_offset =
+            sub * 0.14 * (-sub_signal) + gravel * 0.22 * rough + vent_engage * 0.10 * (-sub2);
+        self.cycle_ra_scale = (self.cycle_ra_scale + ra_rough_offset).clamp(0.72, 1.45);
+
         self.cycle_amp_mod = (1.0
-            + sub * 0.12 * sub_signal
-            + gravel * 0.09 * rough
+            + sub * 0.10 * sub_signal
+            + gravel * 0.085 * rough
             + asym_amp
             + vent_occlude
             + reg_amp
             + glot_amp)
             .clamp(amp_min, 1.24);
         self.cycle_f0_mod = (1.0
-            + sub * 0.007 * sub_signal
-            + gravel * 0.006 * rough
+            + sub * 0.003 * sub_signal
+            + gravel * 0.003 * rough
             + asym_f0
             + reg_f0
             + glot_f0)
             .clamp(f0_min, 1.07);
         self.cycle_rd_mod =
-            (sub * 0.11 * (-sub_signal) + gravel * 0.18 * rough + asym_rd + reg_rd + glot_rd)
+            (sub * 0.025 * (-sub_signal) + gravel * 0.035 * rough + asym_rd + reg_rd + glot_rd)
                 .clamp(-0.35, 0.70);
         self.cycle_skew_mod =
-            (sub * 0.05 * sub_signal + gravel * 0.07 * rough + asym_skew + reg_skew + glot_skew)
+            (sub * 0.012 * sub_signal + gravel * 0.015 * rough + asym_skew + reg_skew + glot_skew)
                 .clamp(-0.14, 0.14);
     }
 
@@ -1315,15 +1326,15 @@ impl LfGlottis {
         let aspiration =
             hp_asp * self.smooth_voicing + self.asp_lpf2 * (1.0 - self.smooth_voicing);
 
-        // Band-shaped (320–1400 Hz) epilaryngeal / false-fold friction noise peaking near the
-        // high-velocity closing phase, enhanced when ventricular false folds engage.
+        // Band-shaped (360–2100 Hz) epilaryngeal / false-fold friction noise peaking near the
+        // high-velocity closing phase, delivering audible cinema gravel without pitch-period chaos.
         let closing_focus = if phase_eff >= self.lf_coeffs.tp && phase_eff <= self.lf_coeffs.te + 0.08
         {
             1.0_f32
         } else {
             0.35_f32
         };
-        let rasp_drive = (eff_gravel + vent_engage * 0.35).clamp(0.0, 1.35);
+        let rasp_drive = (eff_gravel + vent_engage * 0.40).clamp(0.0, 1.40);
         let raw_rumble = rng.next_bipolar()
             * sr_noise_scale
             * rasp_drive
@@ -1332,15 +1343,15 @@ impl LfGlottis {
             * self.smooth_voicing
             * pressure_norm
             * aero_asp_factor
-            * 0.11;
+            * 0.135;
         let lowpass_alpha = if dt > 0.0 {
-            let rc = 1.0 / (TAU * 1_400.0);
+            let rc = 1.0 / (TAU * 2_100.0);
             (dt / (rc + dt)).clamp(0.0, 1.0)
         } else {
             1.0
         };
         let highpass_alpha = if dt > 0.0 {
-            let rc = 1.0 / (TAU * 320.0);
+            let rc = 1.0 / (TAU * 360.0);
             (dt / (rc + dt)).clamp(0.0, 1.0)
         } else {
             1.0
@@ -2614,6 +2625,55 @@ mod tests {
         assert!(
             drift_te_span > 0.01,
             "neuromuscular_drift should smoothly wander OQ/te over 1 s: span={drift_te_span:.4}"
+        );
+    }
+
+    #[test]
+    fn gravelly_veteran_keeps_phase_stable_closure_while_delivering_spectral_rasp() {
+        let profile = SpeakerProfile::gravelly_veteran();
+        let sr = 44_100.0_f32;
+        let dt = 1.0 / sr;
+        let ctrl = GlottalControl {
+            target_f0_hz: profile.habits.base_f0_hz,
+            lung_pressure_pa: 950.0,
+            voicing: 1.0,
+            phrase_end_factor: 0.0,
+            supraglottal_pressure_pa: 0.0,
+        };
+        let mut g = LfGlottis::new();
+        let mut rng = Rng::new(77);
+        let mut last_idx = 0_u64;
+        let mut f0_mods = Vec::new();
+        let mut ra_scales = Vec::new();
+        let mut te_vals = Vec::new();
+        for i in 0..44_100 {
+            let _ = g.step(ctrl, &profile.anatomy, &profile.habits, &mut rng, dt);
+            if i >= 4_410 && g.cycle_index != last_idx {
+                last_idx = g.cycle_index;
+                f0_mods.push(g.cycle_f0_mod);
+                ra_scales.push(g.cycle_ra_scale);
+                te_vals.push(g.lf_coeffs.te);
+            }
+        }
+        let span = |xs: &[f32]| -> f32 {
+            let lo = xs.iter().copied().fold(f32::INFINITY, f32::min);
+            let hi = xs.iter().copied().fold(0.0_f32, f32::max);
+            hi - lo
+        };
+        assert!(
+            span(&f0_mods) < 0.03,
+            "phase-stable veteran gravel must not induce chaotic period jitter: f0_span={:.4}",
+            span(&f0_mods)
+        );
+        assert!(
+            span(&te_vals) < 0.055,
+            "phase-stable veteran gravel must keep closure instant te steady: te_span={:.4}",
+            span(&te_vals)
+        );
+        assert!(
+            span(&ra_scales) > 0.08,
+            "veteran gravel should carry audible spectral roughness via return-phase Ra modulation: ra_span={:.4}",
+            span(&ra_scales)
         );
     }
 }
