@@ -1295,18 +1295,19 @@ impl LfGlottis {
             * 0.04;
         let eff_breathiness = habits.breathiness + self.fatigue_level * 0.12 + tension_chink_air;
         let voiced_asp_gain = (eff_breathiness + rd_breath_boost + chink_boost)
-            * (0.25 + 0.75 * pulse)
+            * (0.68 + 0.32 * pulse)
             * pressure_norm
             * aero_asp_factor
             * self.smooth_voicing
-            * 0.13;
+            * 0.30;
         let unvoiced_asp_gain =
             0.12 * pressure_norm * aero_asp_factor * (1.0 - self.smooth_voicing);
         let raw_asp = rng.next_bipolar() * sr_noise_scale * (voiced_asp_gain + unvoiced_asp_gain);
         // Klatt & Klatt (1990): 2nd-order (-12 dB/oct) voiced glottal aspiration sits cleanly in
-        // the warm F3/F4 band (900–3200 Hz) with zero ultrasonic static, while unvoiced whisper/VOT
-        // spans a clean 4.2 kHz bandwidth.
-        let asp_cutoff_hz = 3_200.0 + (1.0 - self.smooth_voicing) * 1_000.0;
+        // the F3/F4 band (1550–3800 Hz) inside the vocal tract cascade, softening robotic >35 dB
+        // upper-harmonic buzz into organic human breathy timbre without adding low-band mud or
+        // ultrasonic hiss; unvoiced whisper/VOT spans a clean 4.2 kHz bandwidth.
+        let asp_cutoff_hz = 3_800.0 + (1.0 - self.smooth_voicing) * 400.0;
         let asp_alpha = if dt > 0.0 {
             let rc = 1.0 / (TAU * asp_cutoff_hz);
             (dt / (rc + dt)).clamp(0.0, 1.0)
@@ -1314,7 +1315,7 @@ impl LfGlottis {
             1.0
         };
         let asp_hp_alpha = if dt > 0.0 {
-            let rc = 1.0 / (TAU * 900.0);
+            let rc = 1.0 / (TAU * 1_550.0);
             (dt / (rc + dt)).clamp(0.0, 1.0)
         } else {
             1.0
@@ -1326,26 +1327,19 @@ impl LfGlottis {
         let aspiration =
             hp_asp * self.smooth_voicing + self.asp_lpf2 * (1.0 - self.smooth_voicing);
 
-        // Band-shaped (360–2100 Hz) epilaryngeal / false-fold friction noise peaking near the
-        // high-velocity closing phase, delivering audible cinema gravel without pitch-period chaos.
-        let closing_focus = if phase_eff >= self.lf_coeffs.tp && phase_eff <= self.lf_coeffs.te + 0.08
-        {
-            1.0_f32
-        } else {
-            0.35_f32
-        };
+        // Band-shaped (360–2000 Hz) epilaryngeal / false-fold friction noise smoothly modulated
+        // across the glottal cycle (no discontinuous hard step gating) for warm organic gravel.
         let rasp_drive = (eff_gravel + vent_engage * 0.40).clamp(0.0, 1.40);
         let raw_rumble = rng.next_bipolar()
             * sr_noise_scale
             * rasp_drive
-            * (0.25 + 0.75 * pulse)
-            * closing_focus
+            * (0.52 + 0.48 * pulse)
             * self.smooth_voicing
             * pressure_norm
             * aero_asp_factor
-            * 0.135;
+            * 0.115;
         let lowpass_alpha = if dt > 0.0 {
-            let rc = 1.0 / (TAU * 2_100.0);
+            let rc = 1.0 / (TAU * 2_000.0);
             (dt / (rc + dt)).clamp(0.0, 1.0)
         } else {
             1.0
@@ -1430,14 +1424,14 @@ impl LfGlottis {
 
 /// Computes normalized LF cycle timings `(tp, te, ra)` from Fant's `Rd` parameter and skew offset.
 ///
-/// Uses a physically calibrated return-phase curve that preserves crisp modal glottal closure
-/// (`Rd = 0.5..1.0 -> Ra ≈ 0.005..0.013`, corner `f_a ≈ 1.5–3.5 kHz`) for clear F2/F3 harmonic
-/// excitation while opening smoothly into soft breathy spectral tilt for `Rd > 1.0`.
+/// Follows a smooth human return-phase trajectory (`Rd = 0.65..1.0 -> Ra ≈ 0.012..0.022`,
+/// spectral corner `f_a ≈ 1050–1850 Hz`) so vocal-fold closure stays warm, velvety, and clear
+/// without the razor-sharp 3–4 kHz sawtooth buzz of under-damped return phases.
 #[inline]
 fn lf_timing_params(rd: f32, skew_mod: f32) -> (f32, f32, f32) {
     let rd_excess = (rd - 0.5).max(0.0);
-    let return_param = (0.0045 + 0.011 * rd_excess + 0.024 * rd_excess * rd_excess)
-        .clamp(0.004, 0.14);
+    let return_param = (0.009 + 0.0165 * rd_excess + 0.018 * rd_excess * rd_excess)
+        .clamp(0.008, 0.115);
     let skew_param = ((22.4 + 11.8 * rd) * 0.01 + skew_mod).clamp(0.18, 0.62);
 
     let freq_denom = (0.11 * rd - return_param * (0.5 + 1.2 * skew_param)).max(0.015);
