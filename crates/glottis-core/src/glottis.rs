@@ -131,6 +131,23 @@ impl FoldSide {
     }
 }
 
+/// Smooth aerodynamic soft-bounding: strictly linear for `|x| <= 1.75` and `C¹`-continuous
+/// hyperbolic tangent compression approaching `±2.5` asymptotically above `1.75`, eliminating
+/// brick-wall clipping aliasing when `Rd` is tight or vocal effort is high.
+#[inline]
+pub(crate) fn aerodynamic_soft_bound(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    let ax = x.abs();
+    if ax <= 1.75 {
+        x
+    } else {
+        let excess = (ax - 1.75) / 0.75;
+        x.signum() * (1.75 + 0.75 * excess.tanh())
+    }
+}
+
 /// Computes the exact Klatt & Klatt (1990) first-order glottal spectral-tilt pole `a` in
 /// `[0.0, 0.985]` for the unity-DC filter `y[n] = (1 - a) * x[n] + a * y[n - 1]` whose
 /// attenuation at `3000 Hz` equals `tilt_db` dB at sample period `dt = 1 / sample_rate`.
@@ -233,6 +250,10 @@ pub struct TwoMassGlottis {
     vent_rasp_lpf: f32,
     /// One-pole high-pass state (~260 Hz) removing sub-bass rumble from ventricular rasp.
     vent_rasp_hpf: f32,
+    /// First-stage aspiration low-pass filter state (`-6 dB/oct`).
+    asp_lpf: f32,
+    /// Second-stage aspiration low-pass filter state (`-12 dB/oct` combined).
+    asp_lpf2: f32,
     /// Dynamic vocal-fold mucosal fatigue level (`0.0` = fresh, `1.0` = heavily fatigued).
     fatigue_level: f32,
     /// Pink noise filter for biological tension jitter.
@@ -310,6 +331,8 @@ impl TwoMassGlottis {
             vent_v: 0.0,
             vent_rasp_lpf: 0.0,
             vent_rasp_hpf: 0.0,
+            asp_lpf: 0.0,
+            asp_lpf2: 0.0,
             fatigue_level: 0.0,
             jitter_noise: PinkNoise::new(),
             shimmer_noise: PinkNoise::new(),
@@ -489,7 +512,13 @@ impl TwoMassGlottis {
 
         let squeeze = 1.0 - (vent_a / vent_a0.max(1e-3)).clamp(0.0, 1.0);
         let impact = if vent_a <= 0.0 { 0.85 } else { 0.0 };
+        let sr_noise_scale = if dt > 1e-7 {
+            ((1.0 / dt) / 44_100.0).sqrt().clamp(0.5, 2.5)
+        } else {
+            1.0
+        };
         let raw_rasp = rng.next_bipolar()
+            * sr_noise_scale
             * vent_engage
             * (0.30 + 0.70 * squeeze + impact)
             * flow_norm
@@ -629,11 +658,18 @@ impl TwoMassGlottis {
         let d1 = 0.25_f32; // lower thickness (cm)
         let d2 = 0.05_f32; // upper thickness (cm)
 
+        // Laver (1980) phonation tension continuum (`-1.0` = slack/breathy, `+1.0` = pressed/tense).
+        let tension = if habits.phonation_tension.is_finite() {
+            habits.phonation_tension.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+
         let mass_lower = (0.125 * anatomy.fold_mass_scale) / q.max(0.35);
         let mass_upper = (0.025 * anatomy.fold_mass_scale) / q.max(0.35);
         let stiff_lower = 80_000.0 * q;
         let stiff_upper = 8_000.0 * q;
-        let stiff_couple = 25_000.0 * q;
+        let stiff_couple = 25_000.0 * q * (1.0 + 0.14 * tension);
 
         // Left/right vocal-fold asymmetry (Steinecke–Herzel): right fold detunes in mass and
         // stiffness by `q_asym = (1 - 1.10 * asym)` so moderate asymmetry produces subtle phase
@@ -659,14 +695,24 @@ impl TwoMassGlottis {
 
         // Abduction widens the resting glottal opening when voicing approaches 0.
         // Resting glottis is slightly convergent (a01 > a02) to sustain the mucosal wave.
+        // Laver (1980) phonation tension models true medial compression: slack phonation widens
+        // resting chink (`+0.045 cm²`), while pressed phonation compresses folds tightly into
+        // slight prephonatory contact (down to `-0.014 cm²`), lengthening the closed phase.
         let abduction_area = (1.0 - voicing_clamped) * 0.28;
-        let base_a02 = anatomy.glottal_rest_area_cm2 + abduction_area + bow_chink + fatigue_chink;
+        let tension_chink = if tension < 0.0 {
+            (-tension) * 0.045 * voicing_clamped
+        } else {
+            -tension * 0.024 * voicing_clamped
+        };
+        let base_a02 =
+            (anatomy.glottal_rest_area_cm2 + abduction_area + bow_chink + fatigue_chink + tension_chink)
+                .max(-0.014);
         let a02 = if let Some(oq) = self.voice_quality.oq_override {
-            (base_a02 + (oq - 0.56) * 0.05 * voicing_clamped).max(0.002)
+            (base_a02 + (oq - 0.56) * 0.05 * voicing_clamped).max(-0.014)
         } else {
             base_a02
         };
-        let a01 = a02 + 0.018 * voicing_clamped;
+        let a01 = a02 + (0.018 + 0.006 * tension.max(0.0)) * voicing_clamped;
 
         // Coupled ventricular (false-fold) engagement when gravel > 0.15 or vocal_effort > 0.70.
         let gravel_eng = ((habits.gravel - 0.15).max(0.0) / 0.85).clamp(0.0, 1.0);
@@ -807,32 +853,51 @@ impl TwoMassGlottis {
             );
         }
 
-        // Pitch-synchronous aspiration noise + ventricular false-fold collision rasp.
+        // Pitch-synchronous band-limited aspiration noise + ventricular false-fold collision rasp.
         let flow_norm = (flow / 500.0).clamp(0.0, 2.5);
-        let voiced_asp_gain = habits.breathiness
-            + self.fatigue_level * 0.08
-            + elder_bow * 0.05;
+        let slack_air = (-tension).max(0.0) * 0.075;
+        let voiced_asp_gain =
+            (habits.breathiness + self.fatigue_level * 0.08 + elder_bow * 0.05 + slack_air)
+                .clamp(0.0, 0.75);
         let aspiration_gain = voiced_asp_gain + (1.0 - voicing_clamped) * 0.35;
-        let asp_rand = rng.next_bipolar();
-        let aspiration = asp_rand * aspiration_gain * flow_norm * 0.45;
-        let voiced_aspiration = asp_rand * voiced_asp_gain * flow_norm * 0.45 * voicing_clamped;
+        let sr_noise_scale = if dt > 1e-7 {
+            ((1.0 / dt) / 44_100.0).sqrt().clamp(0.5, 2.5)
+        } else {
+            1.0
+        };
+        let raw_asp = rng.next_bipolar() * sr_noise_scale * aspiration_gain * flow_norm * 0.45;
+        let asp_cutoff_hz = 3_200.0 + (1.0 - voicing_clamped) * 1_000.0;
+        let asp_alpha = if dt > 0.0 {
+            let rc = 1.0 / (TAU * asp_cutoff_hz);
+            (dt / (rc + dt)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.asp_lpf += (raw_asp - self.asp_lpf) * asp_alpha;
+        self.asp_lpf2 += (self.asp_lpf - self.asp_lpf2) * asp_alpha;
+        let aspiration = self.asp_lpf2;
+        let voiced_aspiration = if aspiration_gain > 1e-6 {
+            aspiration * (voiced_asp_gain / aspiration_gain) * voicing_clamped
+        } else {
+            0.0
+        };
         let vent_rasp = self.compute_ventricular_rasp(vent_engage, vent_a, vent_a0, flow_norm, rng, dt);
 
         // Sample-rate-invariant voiced glottal flow derivative `dU_g/dt` normalized so modal
         // closure peaks near `-1.0` with exact zero DC mean over each glottal period.
         let flow_deriv = if dt > 1e-6 {
-            ((flow - self.prev_flow_cm3_s) / (dt * 450_000.0)).clamp(-1.8, 1.8)
+            aerodynamic_soft_bound((flow - self.prev_flow_cm3_s) / (dt * 450_000.0))
         } else {
             0.0
         };
         self.prev_flow_cm3_s = flow;
-        let raw_flow_deriv =
-            (flow_deriv * voicing_clamped + voiced_aspiration * 0.75 + vent_rasp * 1.15)
-                .clamp(-2.5, 2.5);
+        let raw_flow_deriv = aerodynamic_soft_bound(
+            flow_deriv * voicing_clamped + voiced_aspiration * 0.72 + vent_rasp * 1.15,
+        );
         let flow_derivative = if self.voice_quality.tilt_db > 0.05 {
             let tilt_a = klatt_tilt_pole(self.voice_quality.tilt_db, dt);
             self.tilt_lpf = (1.0 - tilt_a) * raw_flow_deriv + tilt_a * self.tilt_lpf;
-            self.tilt_lpf.clamp(-2.5, 2.5)
+            aerodynamic_soft_bound(self.tilt_lpf)
         } else {
             self.tilt_lpf = raw_flow_deriv;
             raw_flow_deriv
@@ -849,7 +914,7 @@ impl TwoMassGlottis {
 
         // Inject normalized glottal volume velocity plus pitch-synchronous aspiration directly;
         // the vocal tract's lip-radiation filter supplies the single +6 dB/octave differentiation.
-        let excitation = (flow_norm * 1.5 * voicing_clamped + aspiration + vent_rasp).clamp(-2.5, 2.5);
+        let excitation = aerodynamic_soft_bound(flow_norm * 1.5 * voicing_clamped + aspiration + vent_rasp);
 
         GlottalOutput {
             excitation,
@@ -1373,6 +1438,82 @@ mod tests {
         assert!(
             (10.0..=14.0).contains(&delta_db),
             "expected 12 dB spectral tilt around 3 kHz vs 200 Hz, got {delta_db:.2} dB"
+        );
+    }
+
+    #[test]
+    fn aerodynamic_soft_bound_is_linear_below_threshold_and_smoothly_bounded() {
+        for &v in &[-1.75_f32, -1.2, -0.5, 0.0, 0.75, 1.5, 1.75] {
+            assert!((aerodynamic_soft_bound(v) - v).abs() < 1e-6);
+        }
+        assert!(aerodynamic_soft_bound(f32::NAN).abs() < 1e-6);
+        let y_hi = aerodynamic_soft_bound(4.0);
+        let y_very_hi = aerodynamic_soft_bound(20.0);
+        assert!(y_hi > 1.75 && y_hi < 2.5, "soft bound out of range: {y_hi}");
+        assert!(y_very_hi < 2.5001 && y_very_hi > y_hi);
+        // Check C1 slope continuity across +1.75.
+        let eps = 1e-4_f32;
+        let slope_hi = (aerodynamic_soft_bound(1.75 + eps) - aerodynamic_soft_bound(1.75)) / eps;
+        assert!(
+            (slope_hi - 1.0).abs() < 1e-3,
+            "expected C1 unit slope at knee 1.75, got {slope_hi}"
+        );
+    }
+
+    #[test]
+    fn two_mass_phonation_tension_shifts_glottal_adduction_and_closure() {
+        let mut base = SpeakerProfile::neutral_male();
+        base.habits.jitter_amount = 0.0;
+        base.habits.shimmer_amount = 0.0;
+        base.habits.fry_tendency = 0.0;
+        base.habits.breathiness = 0.02;
+
+        let mut slack = base.clone();
+        slack.habits.phonation_tension = -1.0;
+        let mut pressed = base;
+        pressed.habits.phonation_tension = 1.0;
+
+        let dt = 1.0 / 44_100.0;
+        let ctrl = GlottalControl {
+            target_f0_hz: 120.0,
+            lung_pressure_pa: 950.0,
+            voicing: 1.0,
+            phrase_end_factor: 0.0,
+            supraglottal_pressure_pa: 0.0,
+        };
+
+        let measure = |prof: &SpeakerProfile| -> (f32, f32) {
+            let mut g = TwoMassGlottis::new();
+            let mut rng = Rng::new(33);
+            let mut area_sum = 0.0_f64;
+            let mut closed_count = 0_u32;
+            let warmup = 4_410;
+            let count = 8_820_u32;
+            for i in 0..(warmup + count as usize) {
+                let out = g.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
+                assert!(out.excitation.is_finite());
+                if i >= warmup {
+                    area_sum += f64::from(out.glottal_area_cm2);
+                    if out.glottal_area_cm2 <= 0.005 {
+                        closed_count += 1;
+                    }
+                }
+            }
+            (
+                (area_sum / f64::from(count)) as f32,
+                (closed_count as f32) / (count as f32),
+            )
+        };
+
+        let (slack_area, slack_closed) = measure(&slack);
+        let (pressed_area, pressed_closed) = measure(&pressed);
+        assert!(
+            slack_area > pressed_area * 1.08,
+            "slack phonation should sustain wider mean glottal aperture than pressed: slack={slack_area:.5}, pressed={pressed_area:.5}"
+        );
+        assert!(
+            pressed_closed > slack_closed,
+            "pressed phonation should achieve a longer glottal closed phase than slack: pressed={pressed_closed:.3}, slack={slack_closed:.3}"
         );
     }
 }

@@ -111,6 +111,13 @@ struct CliArgs {
     oq: Option<f32>,
     sq: Option<f32>,
     tilt_db: f32,
+    tension: Option<f32>,
+    pharynx_ratio: Option<f32>,
+    palatal_vault: Option<f32>,
+    sibilant_sharpness: Option<f32>,
+    nasality: Option<f32>,
+    prosody_dynamics: Option<f32>,
+    drift: Option<f32>,
     export_track: Option<String>,
     wav_format: WavFormat,
     out_path: String,
@@ -155,6 +162,13 @@ fn print_usage() {
     eprintln!("  --oq <0.25..0.88>           Klatt glottal Open Quotient override (smaller = pressed, larger = soft)");
     eprintln!("  --sq <1.0..5.0>             Klatt glottal Speed Quotient / opening-to-closing skew override");
     eprintln!("  --tilt <0..28>              Klatt spectral tilt attenuation in dB at 3 kHz (0 = bright, 18 = velvety)");
+    eprintln!("  --tension <-1.0..1.0>       Phonation tension continuum (-1 = slack/breathy, 0 = modal, +1 = pressed/tense)");
+    eprintln!("  --pharynx-ratio <0.35..0.62> Pharynx-to-tract length ratio (lower = bright oral, higher = deep pharyngeal)");
+    eprintln!("  --palatal-vault <-1.0..1.0> Palatal arch height (-1 = flat low palate, +1 = high cathedral vault)");
+    eprintln!("  --sibilant-sharpness <-1.0..1.0> Dentition sibilant sharpness (-1 = soft/lispy, +1 = keen bright /s, z, sh/)");
+    eprintln!("  --nasality <-0.5..0.5>      Baseline velopharyngeal coupling bias (-0.5 = denasal, +0.5 = warm mask nasality)");
+    eprintln!("  --prosody-dynamics <0.4..1.8> Stress-timed rhythmic contrast & metrical dynamics multiplier (default: 1.0)");
+    eprintln!("  --drift <0.0..1.0>          Slow 1-3 Hz neuromuscular motor-unit drift & return-phase micro-variation");
     eprintln!();
     eprintln!("MODE:");
     eprintln!("  --text <sentence>           Synthesize English text with inline physics/acting tags:");
@@ -280,6 +294,13 @@ where
         oq: None,
         sq: None,
         tilt_db: 0.0,
+        tension: None,
+        pharynx_ratio: None,
+        palatal_vault: None,
+        sibilant_sharpness: None,
+        nasality: None,
+        prosody_dynamics: None,
+        drift: None,
         export_track: None,
         wav_format: WavFormat::Pcm16,
         out_path: String::from("glottis_demo.wav"),
@@ -411,6 +432,52 @@ where
             "--sq" => cli.sq = Some(parse_f32_range("--sq", &next_val("--sq")?, 1.0, 5.0)?),
             "--tilt" => {
                 cli.tilt_db = parse_f32_range("--tilt", &next_val("--tilt")?, 0.0, 28.0)?;
+            }
+            "--tension" => {
+                cli.tension = Some(parse_f32_range("--tension", &next_val("--tension")?, -1.0, 1.0)?);
+            }
+            "--pharynx-ratio" => {
+                cli.pharynx_ratio = Some(parse_f32_range(
+                    "--pharynx-ratio",
+                    &next_val("--pharynx-ratio")?,
+                    0.35,
+                    0.62,
+                )?);
+            }
+            "--palatal-vault" => {
+                cli.palatal_vault = Some(parse_f32_range(
+                    "--palatal-vault",
+                    &next_val("--palatal-vault")?,
+                    -1.0,
+                    1.0,
+                )?);
+            }
+            "--sibilant-sharpness" => {
+                cli.sibilant_sharpness = Some(parse_f32_range(
+                    "--sibilant-sharpness",
+                    &next_val("--sibilant-sharpness")?,
+                    -1.0,
+                    1.0,
+                )?);
+            }
+            "--nasality" => {
+                cli.nasality = Some(parse_f32_range(
+                    "--nasality",
+                    &next_val("--nasality")?,
+                    -0.5,
+                    0.5,
+                )?);
+            }
+            "--prosody-dynamics" => {
+                cli.prosody_dynamics = Some(parse_f32_range(
+                    "--prosody-dynamics",
+                    &next_val("--prosody-dynamics")?,
+                    0.4,
+                    1.8,
+                )?);
+            }
+            "--drift" => {
+                cli.drift = Some(parse_f32_range("--drift", &next_val("--drift")?, 0.0, 1.0)?);
             }
             "--sample-rate" => {
                 let raw = next_val("--sample-rate")?;
@@ -667,6 +734,27 @@ fn resolve_profile(
     }
     if let Some(ratio) = cli.syrinx_ratio {
         profile.anatomy.syrinx_ratio = ratio;
+    }
+    if let Some(tension) = cli.tension {
+        profile.habits.phonation_tension = tension.clamp(-1.0, 1.0);
+    }
+    if let Some(pharynx_ratio) = cli.pharynx_ratio {
+        profile.anatomy.pharynx_ratio = pharynx_ratio.clamp(0.35, 0.62);
+    }
+    if let Some(palatal_vault) = cli.palatal_vault {
+        profile.anatomy.palatal_vault = palatal_vault.clamp(-1.0, 1.0);
+    }
+    if let Some(sibilant_sharpness) = cli.sibilant_sharpness {
+        profile.anatomy.sibilant_sharpness = sibilant_sharpness.clamp(-1.0, 1.0);
+    }
+    if let Some(nasality) = cli.nasality {
+        profile.anatomy.nasal_coupling_bias = nasality.clamp(-0.5, 0.5);
+    }
+    if let Some(prosody_dynamics) = cli.prosody_dynamics {
+        profile.habits.prosodic_dynamics = prosody_dynamics.clamp(0.4, 1.8);
+    }
+    if let Some(drift) = cli.drift {
+        profile.habits.neuromuscular_drift = drift.clamp(0.0, 1.0);
     }
 
     Ok((profile, bank))
@@ -1917,6 +2005,89 @@ mod tests {
         assert!(parse_args_from(["--congestion", "1.5"]).is_err());
         assert!(parse_args_from(["--elevation", "120"]).is_err());
         assert!(parse_args_from(["--self-voice", "-0.1"]).is_err());
+    }
+
+    #[test]
+    fn parse_and_clamp_fine_grained_voice_character_flags() {
+        let cli = parse_args_from([
+            "--profile",
+            "male",
+            "--tension",
+            "-0.45",
+            "--pharynx-ratio",
+            "0.58",
+            "--palatal-vault",
+            "0.65",
+            "--sibilant-sharpness",
+            "-0.30",
+            "--nasality",
+            "0.25",
+            "--prosody-dynamics",
+            "1.45",
+            "--drift",
+            "0.72",
+        ])
+        .expect("parse 7 voice-character flags");
+
+        let (profile, _) = resolve_profile(&cli).expect("resolve character profile");
+        assert!((profile.habits.phonation_tension - (-0.45)).abs() < 1e-6);
+        assert!((profile.anatomy.pharynx_ratio - 0.58).abs() < 1e-6);
+        assert!((profile.anatomy.palatal_vault - 0.65).abs() < 1e-6);
+        assert!((profile.anatomy.sibilant_sharpness - (-0.30)).abs() < 1e-6);
+        assert!((profile.anatomy.nasal_coupling_bias - 0.25).abs() < 1e-6);
+        assert!((profile.habits.prosodic_dynamics - 1.45).abs() < 1e-6);
+        assert!((profile.habits.neuromuscular_drift - 0.72).abs() < 1e-6);
+
+        // Parser rejects out-of-range values for every character flag.
+        assert!(parse_args_from(["--tension", "-1.1"]).is_err());
+        assert!(parse_args_from(["--tension", "1.1"]).is_err());
+        assert!(parse_args_from(["--pharynx-ratio", "0.30"]).is_err());
+        assert!(parse_args_from(["--pharynx-ratio", "0.65"]).is_err());
+        assert!(parse_args_from(["--palatal-vault", "-1.5"]).is_err());
+        assert!(parse_args_from(["--palatal-vault", "1.5"]).is_err());
+        assert!(parse_args_from(["--sibilant-sharpness", "-1.2"]).is_err());
+        assert!(parse_args_from(["--sibilant-sharpness", "1.2"]).is_err());
+        assert!(parse_args_from(["--nasality", "-0.6"]).is_err());
+        assert!(parse_args_from(["--nasality", "0.6"]).is_err());
+        assert!(parse_args_from(["--prosody-dynamics", "0.3"]).is_err());
+        assert!(parse_args_from(["--prosody-dynamics", "1.9"]).is_err());
+        assert!(parse_args_from(["--drift", "-0.05"]).is_err());
+        assert!(parse_args_from(["--drift", "1.05"]).is_err());
+
+        // `resolve_profile` strictly clamps even programmatic out-of-range overrides.
+        let mut hi = parse_args_from(["--profile", "female"]).expect("female base");
+        hi.tension = Some(3.0);
+        hi.pharynx_ratio = Some(0.99);
+        hi.palatal_vault = Some(2.5);
+        hi.sibilant_sharpness = Some(4.0);
+        hi.nasality = Some(1.5);
+        hi.prosody_dynamics = Some(5.0);
+        hi.drift = Some(2.0);
+        let (hi_p, _) = resolve_profile(&hi).expect("resolve clamped high");
+        assert!((hi_p.habits.phonation_tension - 1.0).abs() < 1e-6);
+        assert!((hi_p.anatomy.pharynx_ratio - 0.62).abs() < 1e-6);
+        assert!((hi_p.anatomy.palatal_vault - 1.0).abs() < 1e-6);
+        assert!((hi_p.anatomy.sibilant_sharpness - 1.0).abs() < 1e-6);
+        assert!((hi_p.anatomy.nasal_coupling_bias - 0.5).abs() < 1e-6);
+        assert!((hi_p.habits.prosodic_dynamics - 1.8).abs() < 1e-6);
+        assert!((hi_p.habits.neuromuscular_drift - 1.0).abs() < 1e-6);
+
+        let mut lo = parse_args_from(["--profile", "female"]).expect("female base");
+        lo.tension = Some(-3.0);
+        lo.pharynx_ratio = Some(0.10);
+        lo.palatal_vault = Some(-2.5);
+        lo.sibilant_sharpness = Some(-4.0);
+        lo.nasality = Some(-1.5);
+        lo.prosody_dynamics = Some(0.05);
+        lo.drift = Some(-1.0);
+        let (lo_p, _) = resolve_profile(&lo).expect("resolve clamped low");
+        assert!((lo_p.habits.phonation_tension - (-1.0)).abs() < 1e-6);
+        assert!((lo_p.anatomy.pharynx_ratio - 0.35).abs() < 1e-6);
+        assert!((lo_p.anatomy.palatal_vault - (-1.0)).abs() < 1e-6);
+        assert!((lo_p.anatomy.sibilant_sharpness - (-1.0)).abs() < 1e-6);
+        assert!((lo_p.anatomy.nasal_coupling_bias - (-0.5)).abs() < 1e-6);
+        assert!((lo_p.habits.prosodic_dynamics - 0.4).abs() < 1e-6);
+        assert!((lo_p.habits.neuromuscular_drift - 0.0).abs() < 1e-6);
     }
 
     #[cfg(feature = "gpu")]

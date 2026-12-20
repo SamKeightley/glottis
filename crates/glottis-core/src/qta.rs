@@ -359,6 +359,7 @@ struct SyllableSpan {
     vowel_start_s: f32,
     stress: f32,
     is_nuclear: bool,
+    focus_boost: f32,
     f0_shift_st: f32,
     sing_f0_hz: Option<f32>,
     intrinsic_f0_st: f32,
@@ -390,12 +391,16 @@ const fn is_voiced_obstruent(phoneme: Phoneme) -> bool {
     )
 }
 
-/// Positional and focus flags describing one syllable inside its prosodic clause.
+/// Positional, accent-terracing, and focus flags describing one syllable inside its prosodic clause.
 #[derive(Debug, Clone, Copy)]
 #[allow(clippy::struct_excessive_bools)]
 struct SyllableRole {
     progress: f32,
     stress: f32,
+    accent_index: usize,
+    is_nuclear: bool,
+    focus_boost: f32,
+    post_focus_boost: f32,
     is_first: bool,
     is_last: bool,
     is_single: bool,
@@ -455,6 +460,7 @@ fn syllabify_clause(clause: &[ScheduledPhoneme]) -> Vec<SyllableSpan> {
             vowel_start_s: first.start_s,
             stress: first.stress,
             is_nuclear: false,
+            focus_boost: first.director.focus_boost.clamp(0.0, 1.0),
             f0_shift_st: first.director.f0_shift_st,
             sing_f0_hz: first.director.sing_f0_hz,
             intrinsic_f0_st: 0.0,
@@ -505,6 +511,10 @@ fn syllabify_clause(clause: &[ScheduledPhoneme]) -> Vec<SyllableSpan> {
             .map(|s| s.stress.clamp(0.0, 1.0))
             .fold(0.0_f32, f32::max);
         let is_nuclear = nuc_slice.iter().any(|s| s.is_nuclear_accent);
+        let focus_boost = nuc_slice
+            .iter()
+            .map(|s| s.director.focus_boost.clamp(0.0, 1.0))
+            .fold(0.0_f32, f32::max);
         let primary_nuc = &clause[nuc_start];
         let voiced_obstruent_onset =
             nuc_start > 0 && is_voiced_obstruent(clause[nuc_start - 1].phoneme);
@@ -515,6 +525,7 @@ fn syllabify_clause(clause: &[ScheduledPhoneme]) -> Vec<SyllableSpan> {
             vowel_start_s: primary_nuc.start_s,
             stress,
             is_nuclear,
+            focus_boost,
             f0_shift_st: primary_nuc.director.f0_shift_st,
             sing_f0_hz: primary_nuc.director.sing_f0_hz,
             intrinsic_f0_st: intrinsic_vowel_f0_st(primary_nuc.phoneme),
@@ -525,29 +536,41 @@ fn syllabify_clause(clause: &[ScheduledPhoneme]) -> Vec<SyllableSpan> {
 }
 
 /// Computes `(slope_st_per_s, intercept_st, lambda_hz)` for a single spoken syllable given its
-/// clause contour type and prosodic role (Xu 2009 declination, focus lift, and PFC).
+/// clause contour type, `ToBI` pitch-accent downstep terrace (`H* -> !H* -> !H*`), and Xu (2009)
+/// focus / Post-Focus Compression (PFC) role.
+#[allow(clippy::too_many_lines)]
 fn spoken_syllable_target(
     clause_kind: ClauseKind,
     role: SyllableRole,
     range_scale: f32,
 ) -> (f32, f32, f32) {
+    // ToBI musical downstep terracing: each successive non-nuclear stressed accent steps down
+    // smoothly by -1.15 st (bounded at -4.0 st) and resets fresh at each IP / IntermediatePhrase.
+    let downstep = if role.stress >= 0.55 && !role.is_nuclear && role.focus_boost <= 0.05 {
+        -((role.accent_index as f32) * 1.15).min(4.0)
+    } else {
+        0.0
+    };
+    let pfc_boost = role.post_focus_boost;
+
     match clause_kind {
         ClauseKind::Statement => {
             if role.is_single {
                 return (-14.0 * range_scale, -1.6 * range_scale, 28.0);
             }
-            let base_decl = 2.0 - 3.4 * role.progress;
+            let base_decl = 2.2 - 2.6 * role.progress;
             let (slope, intercept, lambda) = if role.is_last {
                 (-14.0, -3.2, 24.0)
             } else if role.is_post_focus {
-                // Xu (2009) Post-Focus Compression (PFC): lowered, flattened targets.
-                (-3.5, (base_decl - 1.5).min(-1.2), 16.0)
+                // Xu (2009) Post-Focus Compression (PFC): lowered, flattened post-focal floor.
+                let pfc_target = (base_decl - 2.1 - 1.3 * pfc_boost).min(-1.7 - 0.9 * pfc_boost);
+                (-3.0 * (1.0 - 0.4 * pfc_boost), pfc_target, 20.0 + 4.0 * pfc_boost)
             } else if role.is_focus {
                 (5.0, base_decl + 2.8, 32.0)
             } else if role.is_first {
                 (4.5, 2.2 + 0.8 * role.stress, 25.0)
             } else if role.stress >= 0.55 {
-                (3.5, base_decl + 1.8 * role.stress, 27.0)
+                (3.5, base_decl + 2.1 * role.stress + downstep, 27.0)
             } else {
                 (-2.0, base_decl - 0.3, 14.5)
             };
@@ -555,7 +578,7 @@ fn spoken_syllable_target(
         }
         ClauseKind::Exclamation => {
             let exc = 1.35 * range_scale;
-            let base_decl = 2.8 - 3.8 * role.progress;
+            let base_decl = 2.8 - 3.2 * role.progress;
             let (slope, intercept, lambda) = if role.is_last {
                 if role.is_single {
                     (-16.0, 1.2, 34.0)
@@ -563,31 +586,41 @@ fn spoken_syllable_target(
                     (-18.0, -2.0, 30.0)
                 }
             } else if role.is_post_focus {
-                (-5.0, (base_decl - 1.4).min(-0.8), 18.0)
+                let pfc_target = (base_decl - 1.8 - 1.2 * pfc_boost).min(-1.2 - 0.8 * pfc_boost);
+                (-4.0 * (1.0 - 0.35 * pfc_boost), pfc_target, 20.0 + 4.0 * pfc_boost)
             } else if role.is_focus {
                 (8.0, base_decl + 3.4, 36.0)
             } else if role.is_first {
                 (9.0, 3.0 + 0.8 * role.stress, 32.0)
             } else if role.stress >= 0.55 {
-                (5.0, base_decl + 2.2 * role.stress, 30.0)
+                (5.0, base_decl + 2.2 * role.stress + downstep, 30.0)
             } else {
                 (-2.5, base_decl, 16.0)
             };
             (slope * exc, intercept * exc, lambda)
         }
-        ClauseKind::Continuation => {
-            let base_decl = 1.6 - 2.2 * role.progress;
+        ClauseKind::Continuation | ClauseKind::IntermediatePhrase => {
+            let is_ip = clause_kind == ClauseKind::IntermediatePhrase;
+            let base_decl = if is_ip {
+                1.2 - 1.6 * role.progress
+            } else {
+                1.6 - 2.2 * role.progress
+            };
             let (slope, intercept, lambda) = if role.is_last {
-                // Mild non-final continuation rise (+1.6 st).
-                (9.0, 1.6, 25.0)
+                // Non-final continuation rise (+1.6 st comma, +0.9 st H- intermediate phrase).
+                if is_ip { (6.0, 0.9, 23.0) } else { (9.0, 1.6, 25.0) }
             } else if role.is_post_focus {
-                (-2.0, base_decl - 0.9, 15.5)
+                (
+                    -2.0 * (1.0 - 0.35 * pfc_boost),
+                    base_decl - 1.1 - 1.1 * pfc_boost,
+                    18.0 + 4.0 * pfc_boost,
+                )
             } else if role.is_focus {
                 (4.5, base_decl + 2.3, 30.0)
             } else if role.is_first {
                 (3.5, 1.8 + 0.6 * role.stress, 24.0)
             } else if role.stress >= 0.55 {
-                (3.0, base_decl + 1.5 * role.stress, 25.0)
+                (3.0, base_decl + 1.6 * role.stress + downstep, 25.0)
             } else {
                 (-1.5, base_decl - 0.2, 14.0)
             };
@@ -595,17 +628,18 @@ fn spoken_syllable_target(
         }
         ClauseKind::WhQuestion => {
             // Strong focus peak on WH-word + declarative fall + post-focus compression.
-            let base_decl = 2.6 - 4.0 * role.progress;
+            let base_decl = 2.6 - 3.4 * role.progress;
             let (slope, intercept, lambda) = if role.is_last && !role.is_single {
                 (-12.0, -3.0, 24.0)
             } else if role.is_first {
                 (7.5, 3.4 + 0.6 * role.stress, 34.0)
             } else if role.is_post_focus {
-                (-4.0, (base_decl - 1.6).min(-1.0), 16.0)
+                let pfc_target = (base_decl - 1.8 - 1.2 * pfc_boost).min(-1.2 - 0.8 * pfc_boost);
+                (-3.5 * (1.0 - 0.35 * pfc_boost), pfc_target, 19.0 + 4.0 * pfc_boost)
             } else if role.is_focus {
                 (4.0, base_decl + 2.6, 32.0)
             } else if role.stress >= 0.55 {
-                (2.5, base_decl + 1.5 * role.stress, 26.0)
+                (2.5, base_decl + 1.6 * role.stress + downstep, 26.0)
             } else {
                 (-2.5, base_decl - 0.4, 15.0)
             };
@@ -616,12 +650,18 @@ fn spoken_syllable_target(
             let base_decl = 1.2 - 1.6 * role.progress;
             let (slope, intercept, lambda) = if role.is_last {
                 (22.0, 5.5, 33.0)
+            } else if role.is_post_focus && pfc_boost > 0.05 {
+                (
+                    -2.0,
+                    (base_decl - 1.4 - 1.0 * pfc_boost).min(-1.0),
+                    20.0 + 3.0 * pfc_boost,
+                )
             } else if role.is_first {
                 (3.0, 1.5 + 0.5 * role.stress, 24.0)
             } else if role.is_focus {
                 (4.0, base_decl + 1.8, 28.0)
             } else if role.stress >= 0.55 {
-                (2.5, base_decl + 1.2 * role.stress, 24.0)
+                (2.5, base_decl + 1.4 * role.stress + downstep, 24.0)
             } else {
                 (-1.5, base_decl - 0.4, 15.0)
             };
@@ -630,7 +670,54 @@ fn spoken_syllable_target(
     }
 }
 
-/// Computes linguistically grounded Xu (2009) [`PitchTarget`] entries for one clause's syllables.
+fn push_syllable_target_with_onset_dip(
+    syl: &SyllableSpan,
+    slope: f32,
+    intercept: f32,
+    lambda: f32,
+    out: &mut Vec<PitchTarget>,
+) {
+    if syl.voiced_obstruent_onset {
+        let dip_end_s = (syl.vowel_start_s + 0.035).min(syl.end_s - 0.035);
+        if dip_end_s > syl.start_s + 0.015 && syl.end_s - dip_end_s > 0.015 {
+            let y_at_dip_end = intercept - slope * (syl.end_s - dip_end_s);
+            out.push(PitchTarget {
+                start_s: syl.start_s,
+                end_s: dip_end_s,
+                slope_st_per_s: slope,
+                intercept_st: (y_at_dip_end - 0.45).clamp(-36.0, 36.0),
+                lambda_hz: lambda.max(28.0),
+            });
+            out.push(PitchTarget {
+                start_s: dip_end_s,
+                end_s: syl.end_s,
+                slope_st_per_s: slope,
+                intercept_st: intercept,
+                lambda_hz: lambda,
+            });
+        } else {
+            out.push(PitchTarget {
+                start_s: syl.start_s,
+                end_s: syl.end_s,
+                slope_st_per_s: slope,
+                intercept_st: (intercept - 0.45).clamp(-36.0, 36.0),
+                lambda_hz: lambda,
+            });
+        }
+    } else {
+        out.push(PitchTarget {
+            start_s: syl.start_s,
+            end_s: syl.end_s,
+            slope_st_per_s: slope,
+            intercept_st: intercept,
+            lambda_hz: lambda,
+        });
+    }
+}
+
+/// Computes linguistically grounded Xu (2009) & `ToBI` [`PitchTarget`] entries for one clause's
+/// syllables, including downstep terracing (`H* -> !H*`), contrastive `L+H*` `[focus]` rises,
+/// post-focus compression (PFC), and clean pitch resets across `IntermediatePhrase` boundaries.
 fn assign_clause_targets(
     syllables: &[SyllableSpan],
     clause_kind: ClauseKind,
@@ -645,6 +732,8 @@ fn assign_clause_targets(
     let base_f0 = habits.base_f0_hz.clamp(MIN_F0_HZ, MAX_F0_HZ);
     let range_scale = (habits.f0_range_semitones / 7.0).clamp(0.45, 2.2);
     let focus_idx = find_focus_syllable(syllables, clause_kind);
+    let clause_focus_boost = focus_idx.map_or(0.0, |f| syllables[f].focus_boost);
+    let mut accent_index = 0usize;
 
     for (idx, syl) in syllables.iter().enumerate() {
         if let Some(sing_hz) = syl.sing_f0_hz {
@@ -660,6 +749,14 @@ fn assign_clause_targets(
             continue;
         }
 
+        let is_stressed_accent = syl.stress >= 0.55;
+        let cur_accent_idx = accent_index;
+        if is_stressed_accent {
+            accent_index += 1;
+        }
+
+        let is_focus = focus_idx == Some(idx);
+        let is_post_focus = focus_idx.is_some_and(|f| idx > f);
         let role = SyllableRole {
             progress: if count > 1 {
                 (idx as f32) / ((count - 1) as f32)
@@ -667,50 +764,61 @@ fn assign_clause_targets(
                 1.0
             },
             stress: syl.stress,
+            accent_index: cur_accent_idx,
+            is_nuclear: syl.is_nuclear,
+            focus_boost: syl.focus_boost,
+            post_focus_boost: if is_post_focus {
+                clause_focus_boost
+            } else {
+                0.0
+            },
             is_first: idx == 0,
             is_last: idx + 1 == count,
             is_single: count == 1,
-            is_focus: focus_idx == Some(idx),
-            is_post_focus: focus_idx.is_some_and(|f| idx > f),
+            is_focus,
+            is_post_focus,
         };
-        let (slope, raw_intercept, lambda) = spoken_syllable_target(clause_kind, role, range_scale);
-        let intercept = (raw_intercept + syl.intrinsic_f0_st + syl.f0_shift_st).clamp(-36.0, 36.0);
-        if syl.voiced_obstruent_onset {
-            let dip_end_s = (syl.vowel_start_s + 0.035).min(syl.end_s - 0.035);
-            if dip_end_s > syl.start_s + 0.015 && syl.end_s - dip_end_s > 0.015 {
-                let y_at_dip_end = intercept - slope * (syl.end_s - dip_end_s);
+        let (mut slope, mut raw_intercept, mut lambda) =
+            spoken_syllable_target(clause_kind, role, range_scale);
+
+        // Narrow contrastive `[focus]` (`L+H*` steep rise + strong prominence).
+        let contrastive_active = syl.focus_boost > 0.05 && (is_focus || syl.stress >= 0.55);
+        if contrastive_active && role.is_last && clause_kind != ClauseKind::YesNoQuestion {
+            let dur = syl.end_s - syl.start_s;
+            if dur > 0.06 {
+                let peak_end = syl.start_s + dur * 0.58;
+                let peak_intercept = (raw_intercept.max(0.0)
+                    + 3.2 * syl.focus_boost * range_scale
+                    + syl.intrinsic_f0_st
+                    + syl.f0_shift_st)
+                    .clamp(-36.0, 36.0);
                 out.push(PitchTarget {
                     start_s: syl.start_s,
-                    end_s: dip_end_s,
+                    end_s: peak_end,
+                    slope_st_per_s: 14.0 * syl.focus_boost * range_scale,
+                    intercept_st: peak_intercept,
+                    lambda_hz: 36.0,
+                });
+                let tail_intercept =
+                    (raw_intercept + syl.intrinsic_f0_st + syl.f0_shift_st).clamp(-36.0, 36.0);
+                out.push(PitchTarget {
+                    start_s: peak_end,
+                    end_s: syl.end_s,
                     slope_st_per_s: slope,
-                    intercept_st: (y_at_dip_end - 0.45).clamp(-36.0, 36.0),
+                    intercept_st: tail_intercept,
                     lambda_hz: lambda.max(28.0),
                 });
-                out.push(PitchTarget {
-                    start_s: dip_end_s,
-                    end_s: syl.end_s,
-                    slope_st_per_s: slope,
-                    intercept_st: intercept,
-                    lambda_hz: lambda,
-                });
-            } else {
-                out.push(PitchTarget {
-                    start_s: syl.start_s,
-                    end_s: syl.end_s,
-                    slope_st_per_s: slope,
-                    intercept_st: (intercept - 0.45).clamp(-36.0, 36.0),
-                    lambda_hz: lambda,
-                });
+                continue;
             }
-        } else {
-            out.push(PitchTarget {
-                start_s: syl.start_s,
-                end_s: syl.end_s,
-                slope_st_per_s: slope,
-                intercept_st: intercept,
-                lambda_hz: lambda,
-            });
         }
+        if contrastive_active {
+            slope += 14.0 * syl.focus_boost * range_scale;
+            raw_intercept += 3.2 * syl.focus_boost * range_scale;
+            lambda = lambda.max(36.0);
+        }
+
+        let intercept = (raw_intercept + syl.intrinsic_f0_st + syl.f0_shift_st).clamp(-36.0, 36.0);
+        push_syllable_target_with_onset_dip(syl, slope, intercept, lambda, out);
     }
 }
 
@@ -719,6 +827,18 @@ fn assign_clause_targets(
 fn find_focus_syllable(syllables: &[SyllableSpan], clause_kind: ClauseKind) -> Option<usize> {
     if syllables.is_empty() {
         return None;
+    }
+    if let Some((idx, _)) = syllables
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.focus_boost > 0.05)
+        .max_by(|(ia, a), (ib, b)| {
+            a.stress
+                .total_cmp(&b.stress)
+                .then_with(|| ia.cmp(ib))
+        })
+    {
+        return Some(idx);
     }
     if let Some(emph) = syllables.iter().position(|s| s.stress >= 0.98) {
         return Some(emph);
@@ -1170,5 +1290,119 @@ mod tests {
             obs_entry < son_entry - 0.10,
             "voiced obstruent onset should dip syllable entry F0: obs={obs_entry:.3}, son={son_entry:.3}"
         );
+    }
+
+    #[test]
+    fn tobi_downstep_terraces_non_nuclear_peaks_and_resets_across_intermediate_phrases() {
+        let habits = SpeakerProfile::neutral_male().habits;
+
+        // Four non-nuclear stressed beats inside one clause terrace smoothly downward (H* -> !H* -> !H*).
+        let utt = text_to_utterance("People are talking softly about clear water.");
+        let sched = schedule_utterance(&utt, &habits);
+        let qta = build_qta_targets_from_scheduled(&sched, &habits);
+
+        // Extract stressed syllable vowel endpoints for the first three non-nuclear beats
+        // ("Peo-", "talk-", "soft-").
+        let stressed_vowels: Vec<&ScheduledPhoneme> = sched
+            .iter()
+            .filter(|s| s.phoneme.is_vowel() && s.stress >= 0.55 && !s.is_nuclear_accent)
+            .collect();
+        assert!(
+            stressed_vowels.len() >= 3,
+            "expected >= 3 non-nuclear stressed vowels, got {}",
+            stressed_vowels.len()
+        );
+        let peak0 = qta.semitones_at(stressed_vowels[0].end_s - 0.01);
+        let peak1 = qta.semitones_at(stressed_vowels[1].end_s - 0.01);
+        let peak2 = qta.semitones_at(stressed_vowels[2].end_s - 0.01);
+        assert!(
+            peak0 > peak1 + 0.5 && peak1 > peak2 + 0.5,
+            "ToBI downstep must terrace successive stressed peaks downward: p0={peak0:.2}, p1={peak1:.2}, p2={peak2:.2}"
+        );
+
+        // Long unpunctuated sentence with automatic IntermediatePhrase resets pitch into phrase 2.
+        let ip_utt = text_to_utterance(
+            "I walked through the quiet forest because the morning air felt cool.",
+        );
+        let ip_sched = schedule_utterance(&ip_utt, &habits);
+        assert!(
+            ip_sched
+                .iter()
+                .any(|s| s.clause_kind == ClauseKind::IntermediatePhrase),
+            "expected IntermediatePhrase clause in scheduled timeline"
+        );
+        let ip_qta = build_qta_targets_from_scheduled(&ip_sched, &habits);
+        let phrase1_last = ip_sched
+            .iter()
+            .rfind(|s| is_speech_segment(s) && s.clause_kind == ClauseKind::IntermediatePhrase)
+            .expect("phrase 1 end");
+        let phrase2_first_stressed = ip_sched
+            .iter()
+            .find(|s| {
+                s.clause_kind == ClauseKind::Statement && s.phoneme.is_vowel() && s.stress >= 0.55
+            })
+            .expect("phrase 2 stressed onset");
+        let ip_end_st = ip_qta.semitones_at(phrase1_last.end_s - 0.01);
+        let p2_reset_st = ip_qta.semitones_at(f32::midpoint(
+            phrase2_first_stressed.start_s,
+            phrase2_first_stressed.end_s,
+        ));
+        assert!(
+            ip_end_st > -1.5 && p2_reset_st > ip_end_st,
+            "IntermediatePhrase should stay lifted (H-) and reset upward into phrase 2: ip_end={ip_end_st:.2}, p2_onset={p2_reset_st:.2}"
+        );
+    }
+
+    #[test]
+    fn contrastive_focus_tag_boosts_focused_peak_and_triggers_strong_pfc() {
+        let habits = SpeakerProfile::neutral_male().habits;
+        let neutral_utt = text_to_utterance("The clear voice spoke slowly today.");
+        let focus_utt = text_to_utterance("The [focus] clear [/focus] voice spoke slowly today.");
+
+        let neutral_sched = schedule_utterance(&neutral_utt, &habits);
+        let focus_sched = schedule_utterance(&focus_utt, &habits);
+        let neutral_qta = build_qta_targets_from_scheduled(&neutral_sched, &habits);
+        let focus_qta = build_qta_targets_from_scheduled(&focus_sched, &habits);
+
+        // Focused syllable ("clear") gets steep L+H* peak well above neutral.
+        let clear_n = neutral_sched
+            .iter()
+            .find(|s| s.phoneme == Phoneme::Ih)
+            .expect("neutral clear");
+        let clear_f = focus_sched
+            .iter()
+            .find(|s| s.phoneme == Phoneme::Ih)
+            .expect("focused clear");
+        let st_clear_n = neutral_qta.semitones_at(clear_n.end_s - 0.01);
+        let st_clear_f = focus_qta.semitones_at(clear_f.end_s - 0.01);
+        assert!(
+            st_clear_f > st_clear_n + 2.0,
+            "contrastive [focus] must lift focused syllable peak: focus={st_clear_f:.2}, neutral={st_clear_n:.2}"
+        );
+
+        // Subsequent stressed word ("slowly" /oh/) undergoes strong Post-Focus Compression (PFC).
+        let slowly_n = neutral_sched
+            .iter()
+            .rfind(|s| s.phoneme == Phoneme::Oh)
+            .expect("neutral slowly");
+        let slowly_f = focus_sched
+            .iter()
+            .rfind(|s| s.phoneme == Phoneme::Oh)
+            .expect("post-focus slowly");
+        let st_post_n = neutral_qta.semitones_at(f32::midpoint(slowly_n.start_s, slowly_n.end_s));
+        let st_post_f = focus_qta.semitones_at(f32::midpoint(slowly_f.start_s, slowly_f.end_s));
+        assert!(
+            st_post_f < st_post_n - 1.5,
+            "contrastive [focus] must strongly compress post-focus pitch: post_focus={st_post_f:.2}, neutral={st_post_n:.2}"
+        );
+
+        // Verify exact C² continuity across all segments of the focused contour.
+        for pair in focus_qta.segments.windows(2) {
+            let (ep, ev, ea) = pair[0].eval_local(pair[0].dur_s);
+            let (bp, bv, ba) = pair[1].eval_local(0.0);
+            assert!((ep - bp).abs() < 1e-8);
+            assert!((ev - bv).abs() < 1e-7);
+            assert!((ea - ba).abs() < 1e-6);
+        }
     }
 }
