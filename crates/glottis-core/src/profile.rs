@@ -234,6 +234,58 @@ pub struct SpeakerProfile {
     pub habits: SpeakingHabits,
 }
 
+/// Biological vocal-tract sex category for base speaker characters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CharacterGender {
+    /// Female vocal-tract morphology (Fitch & Giedd 1999: shorter pharynx ratio, lighter folds).
+    Female,
+    /// Male vocal-tract morphology (post-pubertal laryngeal descent, elongated pharynx).
+    Male,
+}
+
+impl CharacterGender {
+    /// Returns a human-readable gender label (`"Female"` or `"Male"`).
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Female => "Female",
+            Self::Male => "Male",
+        }
+    }
+
+    /// Returns a compact single-letter gender tag (`"F"` or `"M"`).
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Female => "F",
+            Self::Male => "M",
+        }
+    }
+}
+
+impl std::fmt::Display for CharacterGender {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Metadata and complete physical voice profile for a base character in the speaker catalog.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CharacterInfo {
+    /// Short CLI/WASM preset identifier (e.g. `"chloe"`, `"walter"`).
+    pub id: &'static str,
+    /// Human-readable display name (e.g. `"Chloe"`).
+    pub display_name: &'static str,
+    /// Biological vocal-tract sex category (`Female` or `Male`).
+    pub gender: CharacterGender,
+    /// Character age in years (`18`, `21`, `30`, `40`, or `60`).
+    pub age_years: u8,
+    /// Concise vocal character description / archetype.
+    pub archetype: &'static str,
+    /// Complete physical anatomy and motor-habits speaker profile.
+    pub profile: SpeakerProfile,
+}
+
 impl SpeakerProfile {
     /// Adult male reference profile (~17.5 cm tract, ~118 Hz base `F0`).
     #[must_use]
@@ -389,7 +441,7 @@ impl SpeakerProfile {
                 shimmer_amount: 0.009,
                 breathiness: 0.04,
                 fry_tendency: 0.12,
-                glottal_rd: 0.66,
+                glottal_rd: 0.64,
                 gravel: 0.05,
                 subharmonic: 0.03,
                 vocal_effort: 0.55,
@@ -527,6 +579,41 @@ impl SpeakerProfile {
         p.habits.base_f0_hz = 185.0;
         p.habits.vibrato_depth = 0.25;
         p
+    }
+
+    /// Returns the catalog of 20 physically distinct base characters (10 women and 10 men,
+    /// two of each sex at ages 18, 21, 30, 40, and 60), grounded in Fitch & Giedd (1999),
+    /// Huber et al. (1999), Linville (2001), and Xue & Hao (2003).
+    #[must_use]
+    pub fn character_catalog() -> Vec<CharacterInfo> {
+        CHARACTER_SPECS
+            .iter()
+            .map(CharacterSpec::to_info)
+            .collect()
+    }
+
+    /// Resolves any built-in speaker profile by preset or character name (case-insensitive).
+    ///
+    /// Supports all 6 original core presets (`male`/`neutral-male`, `female`/`neutral-female`,
+    /// `narrator`/`crisp-narrator`, `veteran`/`gravelly-veteran`, `giant`/`giant-titan`/`titan`,
+    /// `syrinx`/`syrinx-chorus`), the 50/50 `morph` blend, and all 20 base characters from
+    /// [`Self::character_catalog`] (e.g. `"chloe"`, `"elena"`, `"marcus"`, `"walter"`).
+    #[must_use]
+    pub fn by_name(name: &str) -> Option<Self> {
+        let normalized = name.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "male" | "neutral-male" | "neutral_male" => Some(Self::neutral_male()),
+            "female" | "neutral-female" | "neutral_female" => Some(Self::neutral_female()),
+            "narrator" | "crisp-narrator" | "crisp_narrator" => Some(Self::crisp_narrator()),
+            "veteran" | "gravelly-veteran" | "gravelly_veteran" => Some(Self::gravelly_veteran()),
+            "giant" | "giant-titan" | "giant_titan" | "titan" => Some(Self::giant_titan()),
+            "syrinx" | "syrinx-chorus" | "syrinx_chorus" => Some(Self::syrinx_chorus()),
+            "morph" => Some(Self::neutral_male().lerp(&Self::neutral_female(), 0.5)),
+            other => CHARACTER_SPECS
+                .iter()
+                .find(|spec| spec.id == other)
+                .map(CharacterSpec::to_profile),
+        }
     }
 
     /// Orthogonal **Voice Algebra**: grafts `tract_source`'s skull/cavity geometry,
@@ -1005,6 +1092,982 @@ impl SpeakerProfile {
     }
 }
 
+struct CharacterSpec {
+    id: &'static str,
+    display_name: &'static str,
+    gender: CharacterGender,
+    age_years: u8,
+    archetype: &'static str,
+    tract_length_cm: f32,
+    pharynx_ratio: f32,
+    nasal_length_cm: f32,
+    fold_mass_scale: f32,
+    fold_stiffness_scale: f32,
+    glottal_rest_area_cm2: f32,
+    wall_damping: f32,
+    piriform_length_cm: f32,
+    piriform_asymmetry_cm: f32,
+    vallecula_depth_cm: f32,
+    palatal_vault: f32,
+    sibilant_sharpness: f32,
+    nasal_coupling_bias: f32,
+    lip_protrusion_bias: f32,
+    chest_resonance: f32,
+    tract_eigenmodes: [f32; 4],
+    epilarynx_twang: f32,
+    larynx_height: f32,
+    asymmetry: f32,
+    base_f0_hz: f32,
+    f0_range_semitones: f32,
+    speaking_rate: f32,
+    articulator_stiffness_hz: f32,
+    jitter_amount: f32,
+    shimmer_amount: f32,
+    breathiness: f32,
+    fry_tendency: f32,
+    glottal_rd: f32,
+    gravel: f32,
+    subharmonic: f32,
+    vocal_effort: f32,
+    tremor_amount: f32,
+    fatigue_rate: f32,
+    phonation_tension: f32,
+    prosodic_dynamics: f32,
+    neuromuscular_drift: f32,
+}
+
+impl CharacterSpec {
+    fn to_profile(&self) -> SpeakerProfile {
+        SpeakerProfile {
+            name: String::from(self.id),
+            anatomy: Anatomy {
+                tract_length_cm: self.tract_length_cm,
+                pharynx_ratio: self.pharynx_ratio,
+                nasal_length_cm: self.nasal_length_cm,
+                fold_mass_scale: self.fold_mass_scale,
+                fold_stiffness_scale: self.fold_stiffness_scale,
+                glottal_rest_area_cm2: self.glottal_rest_area_cm2,
+                wall_damping: self.wall_damping,
+                piriform_length_cm: self.piriform_length_cm,
+                piriform_asymmetry_cm: self.piriform_asymmetry_cm,
+                vallecula_depth_cm: self.vallecula_depth_cm,
+                palatal_vault: self.palatal_vault,
+                sibilant_sharpness: self.sibilant_sharpness,
+                nasal_coupling_bias: self.nasal_coupling_bias,
+                lip_protrusion_bias: self.lip_protrusion_bias,
+                chest_resonance: self.chest_resonance,
+                room_mix: 0.04,
+                timbre_eq_db: [0.0; 8],
+                tract_eigenmodes: self.tract_eigenmodes,
+                epilarynx_twang: self.epilarynx_twang,
+                larynx_height: self.larynx_height,
+                asymmetry: self.asymmetry,
+                age_years: f32::from(self.age_years),
+                gas_sound_speed_cm_s: 35_000.0,
+                gas_density_g_cm3: 0.001_14,
+                syrinx_ratio: 0.0,
+                wall_material: WallMaterial::LivingMucosa,
+            },
+            habits: SpeakingHabits {
+                base_f0_hz: self.base_f0_hz,
+                f0_range_semitones: self.f0_range_semitones,
+                speaking_rate: self.speaking_rate,
+                articulator_stiffness_hz: self.articulator_stiffness_hz,
+                jitter_amount: self.jitter_amount,
+                shimmer_amount: self.shimmer_amount,
+                breathiness: self.breathiness,
+                fry_tendency: self.fry_tendency,
+                glottal_rd: self.glottal_rd,
+                gravel: self.gravel,
+                subharmonic: self.subharmonic,
+                vocal_effort: self.vocal_effort,
+                tremor_amount: self.tremor_amount,
+                vibrato_depth: 0.0,
+                fatigue_rate: self.fatigue_rate,
+                phonation_tension: self.phonation_tension,
+                prosodic_dynamics: self.prosodic_dynamics,
+                neuromuscular_drift: self.neuromuscular_drift,
+            },
+        }
+    }
+
+    fn to_info(&self) -> CharacterInfo {
+        CharacterInfo {
+            id: self.id,
+            display_name: self.display_name,
+            gender: self.gender,
+            age_years: self.age_years,
+            archetype: self.archetype,
+            profile: self.to_profile(),
+        }
+    }
+}
+
+const CHARACTER_SPECS: [CharacterSpec; 20] = [
+    // --- 10 Female Base Characters (2 each at ages 18, 21, 30, 40, 60) ---
+    CharacterSpec {
+        id: "chloe",
+        display_name: "Chloe",
+        gender: CharacterGender::Female,
+        age_years: 18,
+        archetype: "Bright energetic young soprano",
+        tract_length_cm: 14.1,
+        pharynx_ratio: 0.40,
+        nasal_length_cm: 10.3,
+        fold_mass_scale: 0.62,
+        fold_stiffness_scale: 1.20,
+        glottal_rest_area_cm2: 0.020,
+        wall_damping: 0.010,
+        piriform_length_cm: 1.52,
+        piriform_asymmetry_cm: 0.19,
+        vallecula_depth_cm: 0.90,
+        palatal_vault: 0.18,
+        sibilant_sharpness: 0.06,
+        nasal_coupling_bias: 0.02,
+        lip_protrusion_bias: -0.09,
+        chest_resonance: 0.13,
+        tract_eigenmodes: [0.07, -0.04, 0.05, 0.06],
+        epilarynx_twang: 0.25,
+        larynx_height: 0.14,
+        asymmetry: 0.0,
+        base_f0_hz: 238.0,
+        f0_range_semitones: 9.4,
+        speaking_rate: 1.07,
+        articulator_stiffness_hz: 34.5,
+        jitter_amount: 0.0036,
+        shimmer_amount: 0.010,
+        breathiness: 0.065,
+        fry_tendency: 0.03,
+        glottal_rd: 0.78,
+        gravel: 0.005,
+        subharmonic: 0.0,
+        vocal_effort: 0.53,
+        tremor_amount: 0.0,
+        fatigue_rate: 0.0,
+        phonation_tension: -0.02,
+        prosodic_dynamics: 1.18,
+        neuromuscular_drift: 0.21,
+    },
+    CharacterSpec {
+        id: "maya",
+        display_name: "Maya",
+        gender: CharacterGender::Female,
+        age_years: 18,
+        archetype: "Warm mellow indie alto",
+        tract_length_cm: 14.6,
+        pharynx_ratio: 0.42,
+        nasal_length_cm: 10.6,
+        fold_mass_scale: 0.74,
+        fold_stiffness_scale: 1.09,
+        glottal_rest_area_cm2: 0.025,
+        wall_damping: 0.012,
+        piriform_length_cm: 1.66,
+        piriform_asymmetry_cm: 0.22,
+        vallecula_depth_cm: 1.02,
+        palatal_vault: 0.06,
+        sibilant_sharpness: -0.09,
+        nasal_coupling_bias: 0.03,
+        lip_protrusion_bias: 0.05,
+        chest_resonance: 0.19,
+        tract_eigenmodes: [-0.04, 0.05, -0.03, 0.04],
+        epilarynx_twang: 0.17,
+        larynx_height: 0.02,
+        asymmetry: 0.0,
+        base_f0_hz: 198.0,
+        f0_range_semitones: 7.6,
+        speaking_rate: 0.99,
+        articulator_stiffness_hz: 31.2,
+        jitter_amount: 0.0040,
+        shimmer_amount: 0.011,
+        breathiness: 0.09,
+        fry_tendency: 0.09,
+        glottal_rd: 0.86,
+        gravel: 0.01,
+        subharmonic: 0.0,
+        vocal_effort: 0.46,
+        tremor_amount: 0.0,
+        fatigue_rate: 0.0,
+        phonation_tension: -0.10,
+        prosodic_dynamics: 1.02,
+        neuromuscular_drift: 0.25,
+    },
+    CharacterSpec {
+        id: "zoe",
+        display_name: "Zoe",
+        gender: CharacterGender::Female,
+        age_years: 21,
+        archetype: "Crisp articulate presenter",
+        tract_length_cm: 14.4,
+        pharynx_ratio: 0.41,
+        nasal_length_cm: 10.5,
+        fold_mass_scale: 0.67,
+        fold_stiffness_scale: 1.16,
+        glottal_rest_area_cm2: 0.018,
+        wall_damping: 0.010,
+        piriform_length_cm: 1.58,
+        piriform_asymmetry_cm: 0.25,
+        vallecula_depth_cm: 0.96,
+        palatal_vault: 0.15,
+        sibilant_sharpness: 0.08,
+        nasal_coupling_bias: -0.01,
+        lip_protrusion_bias: -0.06,
+        chest_resonance: 0.16,
+        tract_eigenmodes: [0.06, -0.02, 0.07, -0.03],
+        epilarynx_twang: 0.28,
+        larynx_height: 0.09,
+        asymmetry: 0.0,
+        base_f0_hz: 222.0,
+        f0_range_semitones: 8.6,
+        speaking_rate: 1.04,
+        articulator_stiffness_hz: 35.4,
+        jitter_amount: 0.0033,
+        shimmer_amount: 0.0095,
+        breathiness: 0.055,
+        fry_tendency: 0.04,
+        glottal_rd: 0.74,
+        gravel: 0.006,
+        subharmonic: 0.0,
+        vocal_effort: 0.54,
+        tremor_amount: 0.0,
+        fatigue_rate: 0.0,
+        phonation_tension: 0.04,
+        prosodic_dynamics: 1.15,
+        neuromuscular_drift: 0.20,
+    },
+    CharacterSpec {
+        id: "aria",
+        display_name: "Aria",
+        gender: CharacterGender::Female,
+        age_years: 21,
+        archetype: "Soft airy storyteller",
+        tract_length_cm: 14.7,
+        pharynx_ratio: 0.43,
+        nasal_length_cm: 10.7,
+        fold_mass_scale: 0.70,
+        fold_stiffness_scale: 1.11,
+        glottal_rest_area_cm2: 0.026,
+        wall_damping: 0.012,
+        piriform_length_cm: 1.69,
+        piriform_asymmetry_cm: 0.17,
+        vallecula_depth_cm: 1.04,
+        palatal_vault: 0.12,
+        sibilant_sharpness: -0.11,
+        nasal_coupling_bias: 0.05,
+        lip_protrusion_bias: 0.02,
+        chest_resonance: 0.17,
+        tract_eigenmodes: [0.03, 0.02, -0.05, 0.07],
+        epilarynx_twang: 0.16,
+        larynx_height: 0.04,
+        asymmetry: 0.0,
+        base_f0_hz: 212.0,
+        f0_range_semitones: 8.5,
+        speaking_rate: 0.98,
+        articulator_stiffness_hz: 31.8,
+        jitter_amount: 0.0042,
+        shimmer_amount: 0.0115,
+        breathiness: 0.11,
+        fry_tendency: 0.05,
+        glottal_rd: 0.90,
+        gravel: 0.005,
+        subharmonic: 0.0,
+        vocal_effort: 0.44,
+        tremor_amount: 0.0,
+        fatigue_rate: 0.0,
+        phonation_tension: -0.14,
+        prosodic_dynamics: 1.12,
+        neuromuscular_drift: 0.24,
+    },
+    CharacterSpec {
+        id: "elena",
+        display_name: "Elena",
+        gender: CharacterGender::Female,
+        age_years: 30,
+        archetype: "Poised resonant broadcast anchor",
+        tract_length_cm: 14.9,
+        pharynx_ratio: 0.43,
+        nasal_length_cm: 10.9,
+        fold_mass_scale: 0.73,
+        fold_stiffness_scale: 1.12,
+        glottal_rest_area_cm2: 0.019,
+        wall_damping: 0.011,
+        piriform_length_cm: 1.74,
+        piriform_asymmetry_cm: 0.28,
+        vallecula_depth_cm: 1.08,
+        palatal_vault: 0.17,
+        sibilant_sharpness: 0.04,
+        nasal_coupling_bias: 0.01,
+        lip_protrusion_bias: -0.02,
+        chest_resonance: 0.22,
+        tract_eigenmodes: [0.05, 0.04, 0.03, -0.02],
+        epilarynx_twang: 0.30,
+        larynx_height: 0.01,
+        asymmetry: 0.0,
+        base_f0_hz: 204.0,
+        f0_range_semitones: 8.1,
+        speaking_rate: 1.01,
+        articulator_stiffness_hz: 35.0,
+        jitter_amount: 0.0034,
+        shimmer_amount: 0.0095,
+        breathiness: 0.06,
+        fry_tendency: 0.05,
+        glottal_rd: 0.76,
+        gravel: 0.01,
+        subharmonic: 0.0,
+        vocal_effort: 0.55,
+        tremor_amount: 0.0,
+        fatigue_rate: 0.0,
+        phonation_tension: 0.05,
+        prosodic_dynamics: 1.16,
+        neuromuscular_drift: 0.21,
+    },
+    CharacterSpec {
+        id: "nadia",
+        display_name: "Nadia",
+        gender: CharacterGender::Female,
+        age_years: 30,
+        archetype: "Rich smoky contralto",
+        tract_length_cm: 15.4,
+        pharynx_ratio: 0.45,
+        nasal_length_cm: 11.2,
+        fold_mass_scale: 0.83,
+        fold_stiffness_scale: 1.03,
+        glottal_rest_area_cm2: 0.021,
+        wall_damping: 0.012,
+        piriform_length_cm: 1.84,
+        piriform_asymmetry_cm: 0.31,
+        vallecula_depth_cm: 1.15,
+        palatal_vault: -0.04,
+        sibilant_sharpness: -0.13,
+        nasal_coupling_bias: -0.02,
+        lip_protrusion_bias: 0.09,
+        chest_resonance: 0.28,
+        tract_eigenmodes: [-0.06, 0.08, -0.02, 0.05],
+        epilarynx_twang: 0.22,
+        larynx_height: -0.14,
+        asymmetry: 0.018,
+        base_f0_hz: 176.0,
+        f0_range_semitones: 7.4,
+        speaking_rate: 0.97,
+        articulator_stiffness_hz: 32.0,
+        jitter_amount: 0.0044,
+        shimmer_amount: 0.012,
+        breathiness: 0.075,
+        fry_tendency: 0.12,
+        glottal_rd: 0.78,
+        gravel: 0.08,
+        subharmonic: 0.02,
+        vocal_effort: 0.51,
+        tremor_amount: 0.0,
+        fatigue_rate: 0.01,
+        phonation_tension: 0.02,
+        prosodic_dynamics: 1.08,
+        neuromuscular_drift: 0.26,
+    },
+    CharacterSpec {
+        id: "claire",
+        display_name: "Claire",
+        gender: CharacterGender::Female,
+        age_years: 40,
+        archetype: "Authoritative executive and clinician",
+        tract_length_cm: 15.1,
+        pharynx_ratio: 0.44,
+        nasal_length_cm: 11.0,
+        fold_mass_scale: 0.77,
+        fold_stiffness_scale: 1.08,
+        glottal_rest_area_cm2: 0.018,
+        wall_damping: 0.011,
+        piriform_length_cm: 1.78,
+        piriform_asymmetry_cm: 0.27,
+        vallecula_depth_cm: 1.11,
+        palatal_vault: 0.11,
+        sibilant_sharpness: 0.05,
+        nasal_coupling_bias: -0.02,
+        lip_protrusion_bias: -0.05,
+        chest_resonance: 0.24,
+        tract_eigenmodes: [0.04, -0.03, 0.06, -0.04],
+        epilarynx_twang: 0.27,
+        larynx_height: -0.04,
+        asymmetry: 0.008,
+        base_f0_hz: 192.0,
+        f0_range_semitones: 7.2,
+        speaking_rate: 1.00,
+        articulator_stiffness_hz: 35.6,
+        jitter_amount: 0.0035,
+        shimmer_amount: 0.0098,
+        breathiness: 0.05,
+        fry_tendency: 0.07,
+        glottal_rd: 0.74,
+        gravel: 0.02,
+        subharmonic: 0.0,
+        vocal_effort: 0.56,
+        tremor_amount: 0.0,
+        fatigue_rate: 0.0,
+        phonation_tension: 0.10,
+        prosodic_dynamics: 1.10,
+        neuromuscular_drift: 0.22,
+    },
+    CharacterSpec {
+        id: "simone",
+        display_name: "Simone",
+        gender: CharacterGender::Female,
+        age_years: 40,
+        archetype: "Expressive warm theater voice",
+        tract_length_cm: 15.3,
+        pharynx_ratio: 0.45,
+        nasal_length_cm: 11.1,
+        fold_mass_scale: 0.80,
+        fold_stiffness_scale: 1.06,
+        glottal_rest_area_cm2: 0.022,
+        wall_damping: 0.011,
+        piriform_length_cm: 1.81,
+        piriform_asymmetry_cm: 0.30,
+        vallecula_depth_cm: 1.14,
+        palatal_vault: 0.20,
+        sibilant_sharpness: -0.02,
+        nasal_coupling_bias: 0.03,
+        lip_protrusion_bias: 0.07,
+        chest_resonance: 0.26,
+        tract_eigenmodes: [0.09, 0.05, -0.02, 0.06],
+        epilarynx_twang: 0.26,
+        larynx_height: -0.06,
+        asymmetry: 0.01,
+        base_f0_hz: 184.0,
+        f0_range_semitones: 9.2,
+        speaking_rate: 0.98,
+        articulator_stiffness_hz: 34.2,
+        jitter_amount: 0.0039,
+        shimmer_amount: 0.0108,
+        breathiness: 0.07,
+        fry_tendency: 0.06,
+        glottal_rd: 0.80,
+        gravel: 0.02,
+        subharmonic: 0.0,
+        vocal_effort: 0.54,
+        tremor_amount: 0.0,
+        fatigue_rate: 0.0,
+        phonation_tension: -0.03,
+        prosodic_dynamics: 1.24,
+        neuromuscular_drift: 0.24,
+    },
+    CharacterSpec {
+        id: "eleanor",
+        display_name: "Eleanor",
+        gender: CharacterGender::Female,
+        age_years: 60,
+        archetype: "Distinguished warm matriarch",
+        tract_length_cm: 15.5,
+        pharynx_ratio: 0.46,
+        nasal_length_cm: 11.3,
+        fold_mass_scale: 0.84,
+        fold_stiffness_scale: 1.01,
+        glottal_rest_area_cm2: 0.024,
+        wall_damping: 0.012,
+        piriform_length_cm: 1.88,
+        piriform_asymmetry_cm: 0.33,
+        vallecula_depth_cm: 1.19,
+        palatal_vault: 0.08,
+        sibilant_sharpness: -0.10,
+        nasal_coupling_bias: 0.04,
+        lip_protrusion_bias: 0.06,
+        chest_resonance: 0.28,
+        tract_eigenmodes: [-0.03, 0.07, 0.02, -0.05],
+        epilarynx_twang: 0.21,
+        larynx_height: -0.09,
+        asymmetry: 0.02,
+        base_f0_hz: 172.0,
+        f0_range_semitones: 7.8,
+        speaking_rate: 0.93,
+        articulator_stiffness_hz: 31.0,
+        jitter_amount: 0.0048,
+        shimmer_amount: 0.013,
+        breathiness: 0.09,
+        fry_tendency: 0.09,
+        glottal_rd: 0.84,
+        gravel: 0.05,
+        subharmonic: 0.01,
+        vocal_effort: 0.49,
+        tremor_amount: 0.03,
+        fatigue_rate: 0.02,
+        phonation_tension: -0.05,
+        prosodic_dynamics: 1.09,
+        neuromuscular_drift: 0.30,
+    },
+    CharacterSpec {
+        id: "marta",
+        display_name: "Marta",
+        gender: CharacterGender::Female,
+        age_years: 60,
+        archetype: "Wise slightly husky mentor",
+        tract_length_cm: 15.7,
+        pharynx_ratio: 0.47,
+        nasal_length_cm: 11.4,
+        fold_mass_scale: 0.88,
+        fold_stiffness_scale: 0.98,
+        glottal_rest_area_cm2: 0.023,
+        wall_damping: 0.013,
+        piriform_length_cm: 1.92,
+        piriform_asymmetry_cm: 0.35,
+        vallecula_depth_cm: 1.22,
+        palatal_vault: -0.08,
+        sibilant_sharpness: -0.16,
+        nasal_coupling_bias: -0.01,
+        lip_protrusion_bias: 0.11,
+        chest_resonance: 0.32,
+        tract_eigenmodes: [-0.07, 0.09, -0.04, 0.03],
+        epilarynx_twang: 0.23,
+        larynx_height: -0.14,
+        asymmetry: 0.03,
+        base_f0_hz: 162.0,
+        f0_range_semitones: 7.1,
+        speaking_rate: 0.91,
+        articulator_stiffness_hz: 30.2,
+        jitter_amount: 0.0052,
+        shimmer_amount: 0.014,
+        breathiness: 0.08,
+        fry_tendency: 0.13,
+        glottal_rd: 0.80,
+        gravel: 0.13,
+        subharmonic: 0.04,
+        vocal_effort: 0.51,
+        tremor_amount: 0.03,
+        fatigue_rate: 0.03,
+        phonation_tension: 0.06,
+        prosodic_dynamics: 1.06,
+        neuromuscular_drift: 0.32,
+    },
+    // --- 10 Male Base Characters (2 each at ages 18, 21, 30, 40, 60) ---
+    CharacterSpec {
+        id: "liam",
+        display_name: "Liam",
+        gender: CharacterGender::Male,
+        age_years: 18,
+        archetype: "Bright youthful tenor",
+        tract_length_cm: 16.4,
+        pharynx_ratio: 0.47,
+        nasal_length_cm: 11.7,
+        fold_mass_scale: 0.96,
+        fold_stiffness_scale: 1.09,
+        glottal_rest_area_cm2: 0.016,
+        wall_damping: 0.010,
+        piriform_length_cm: 1.96,
+        piriform_asymmetry_cm: 0.26,
+        vallecula_depth_cm: 1.20,
+        palatal_vault: 0.13,
+        sibilant_sharpness: 0.03,
+        nasal_coupling_bias: 0.02,
+        lip_protrusion_bias: -0.07,
+        chest_resonance: 0.21,
+        tract_eigenmodes: [0.06, -0.05, 0.04, -0.01],
+        epilarynx_twang: 0.26,
+        larynx_height: 0.10,
+        asymmetry: 0.0,
+        base_f0_hz: 142.0,
+        f0_range_semitones: 8.4,
+        speaking_rate: 1.06,
+        articulator_stiffness_hz: 33.6,
+        jitter_amount: 0.0038,
+        shimmer_amount: 0.0105,
+        breathiness: 0.06,
+        fry_tendency: 0.06,
+        glottal_rd: 0.72,
+        gravel: 0.008,
+        subharmonic: 0.0,
+        vocal_effort: 0.52,
+        tremor_amount: 0.0,
+        fatigue_rate: 0.0,
+        phonation_tension: 0.01,
+        prosodic_dynamics: 1.14,
+        neuromuscular_drift: 0.22,
+    },
+    CharacterSpec {
+        id: "noah",
+        display_name: "Noah",
+        gender: CharacterGender::Male,
+        age_years: 18,
+        archetype: "Relaxed warm young baritone",
+        tract_length_cm: 16.9,
+        pharynx_ratio: 0.49,
+        nasal_length_cm: 11.9,
+        fold_mass_scale: 1.07,
+        fold_stiffness_scale: 1.03,
+        glottal_rest_area_cm2: 0.017,
+        wall_damping: 0.011,
+        piriform_length_cm: 2.02,
+        piriform_asymmetry_cm: 0.29,
+        vallecula_depth_cm: 1.25,
+        palatal_vault: 0.02,
+        sibilant_sharpness: -0.07,
+        nasal_coupling_bias: 0.01,
+        lip_protrusion_bias: 0.04,
+        chest_resonance: 0.26,
+        tract_eigenmodes: [-0.02, 0.04, -0.04, 0.05],
+        epilarynx_twang: 0.19,
+        larynx_height: 0.02,
+        asymmetry: 0.0,
+        base_f0_hz: 126.0,
+        f0_range_semitones: 7.2,
+        speaking_rate: 0.99,
+        articulator_stiffness_hz: 30.8,
+        jitter_amount: 0.0040,
+        shimmer_amount: 0.0112,
+        breathiness: 0.07,
+        fry_tendency: 0.11,
+        glottal_rd: 0.75,
+        gravel: 0.015,
+        subharmonic: 0.0,
+        vocal_effort: 0.47,
+        tremor_amount: 0.0,
+        fatigue_rate: 0.0,
+        phonation_tension: -0.05,
+        prosodic_dynamics: 0.98,
+        neuromuscular_drift: 0.25,
+    },
+    CharacterSpec {
+        id: "ethan",
+        display_name: "Ethan",
+        gender: CharacterGender::Male,
+        age_years: 21,
+        archetype: "Crisp energetic host",
+        tract_length_cm: 16.8,
+        pharynx_ratio: 0.48,
+        nasal_length_cm: 11.8,
+        fold_mass_scale: 1.03,
+        fold_stiffness_scale: 1.06,
+        glottal_rest_area_cm2: 0.013,
+        wall_damping: 0.010,
+        piriform_length_cm: 2.00,
+        piriform_asymmetry_cm: 0.32,
+        vallecula_depth_cm: 1.23,
+        palatal_vault: 0.14,
+        sibilant_sharpness: 0.07,
+        nasal_coupling_bias: 0.0,
+        lip_protrusion_bias: -0.04,
+        chest_resonance: 0.25,
+        tract_eigenmodes: [0.07, 0.01, 0.06, -0.03],
+        epilarynx_twang: 0.30,
+        larynx_height: 0.06,
+        asymmetry: 0.0,
+        base_f0_hz: 132.0,
+        f0_range_semitones: 8.2,
+        speaking_rate: 1.04,
+        articulator_stiffness_hz: 34.8,
+        jitter_amount: 0.0034,
+        shimmer_amount: 0.0096,
+        breathiness: 0.048,
+        fry_tendency: 0.06,
+        glottal_rd: 0.68,
+        gravel: 0.01,
+        subharmonic: 0.0,
+        vocal_effort: 0.56,
+        tremor_amount: 0.0,
+        fatigue_rate: 0.0,
+        phonation_tension: 0.07,
+        prosodic_dynamics: 1.18,
+        neuromuscular_drift: 0.20,
+    },
+    CharacterSpec {
+        id: "devon",
+        display_name: "Devon",
+        gender: CharacterGender::Male,
+        age_years: 21,
+        archetype: "Smooth mellow podcast baritone",
+        tract_length_cm: 17.4,
+        pharynx_ratio: 0.51,
+        nasal_length_cm: 12.2,
+        fold_mass_scale: 1.18,
+        fold_stiffness_scale: 0.99,
+        glottal_rest_area_cm2: 0.018,
+        wall_damping: 0.012,
+        piriform_length_cm: 2.12,
+        piriform_asymmetry_cm: 0.36,
+        vallecula_depth_cm: 1.32,
+        palatal_vault: -0.03,
+        sibilant_sharpness: -0.12,
+        nasal_coupling_bias: 0.02,
+        lip_protrusion_bias: 0.10,
+        chest_resonance: 0.34,
+        tract_eigenmodes: [-0.05, 0.06, -0.03, 0.07],
+        epilarynx_twang: 0.18,
+        larynx_height: -0.08,
+        asymmetry: 0.005,
+        base_f0_hz: 112.0,
+        f0_range_semitones: 6.9,
+        speaking_rate: 0.96,
+        articulator_stiffness_hz: 31.4,
+        jitter_amount: 0.0041,
+        shimmer_amount: 0.0115,
+        breathiness: 0.075,
+        fry_tendency: 0.13,
+        glottal_rd: 0.76,
+        gravel: 0.02,
+        subharmonic: 0.0,
+        vocal_effort: 0.46,
+        tremor_amount: 0.0,
+        fatigue_rate: 0.0,
+        phonation_tension: -0.08,
+        prosodic_dynamics: 1.04,
+        neuromuscular_drift: 0.25,
+    },
+    CharacterSpec {
+        id: "marcus",
+        display_name: "Marcus",
+        gender: CharacterGender::Male,
+        age_years: 30,
+        archetype: "Balanced commanding leading man",
+        tract_length_cm: 17.6,
+        pharynx_ratio: 0.51,
+        nasal_length_cm: 12.4,
+        fold_mass_scale: 1.19,
+        fold_stiffness_scale: 1.01,
+        glottal_rest_area_cm2: 0.012,
+        wall_damping: 0.011,
+        piriform_length_cm: 2.16,
+        piriform_asymmetry_cm: 0.37,
+        vallecula_depth_cm: 1.35,
+        palatal_vault: 0.07,
+        sibilant_sharpness: 0.01,
+        nasal_coupling_bias: -0.01,
+        lip_protrusion_bias: 0.01,
+        chest_resonance: 0.34,
+        tract_eigenmodes: [0.03, 0.06, 0.02, -0.02],
+        epilarynx_twang: 0.28,
+        larynx_height: -0.06,
+        asymmetry: 0.01,
+        base_f0_hz: 114.0,
+        f0_range_semitones: 7.4,
+        speaking_rate: 1.00,
+        articulator_stiffness_hz: 34.0,
+        jitter_amount: 0.0035,
+        shimmer_amount: 0.010,
+        breathiness: 0.045,
+        fry_tendency: 0.09,
+        glottal_rd: 0.67,
+        gravel: 0.03,
+        subharmonic: 0.01,
+        vocal_effort: 0.56,
+        tremor_amount: 0.0,
+        fatigue_rate: 0.0,
+        phonation_tension: 0.08,
+        prosodic_dynamics: 1.12,
+        neuromuscular_drift: 0.22,
+    },
+    CharacterSpec {
+        id: "julian",
+        display_name: "Julian",
+        gender: CharacterGender::Male,
+        age_years: 30,
+        archetype: "Refined articulate tenor-baritone",
+        tract_length_cm: 17.1,
+        pharynx_ratio: 0.49,
+        nasal_length_cm: 12.1,
+        fold_mass_scale: 1.06,
+        fold_stiffness_scale: 1.05,
+        glottal_rest_area_cm2: 0.014,
+        wall_damping: 0.010,
+        piriform_length_cm: 2.06,
+        piriform_asymmetry_cm: 0.34,
+        vallecula_depth_cm: 1.28,
+        palatal_vault: 0.16,
+        sibilant_sharpness: 0.02,
+        nasal_coupling_bias: 0.01,
+        lip_protrusion_bias: -0.03,
+        chest_resonance: 0.26,
+        tract_eigenmodes: [0.08, -0.02, 0.05, 0.01],
+        epilarynx_twang: 0.25,
+        larynx_height: 0.03,
+        asymmetry: 0.0,
+        base_f0_hz: 128.0,
+        f0_range_semitones: 8.0,
+        speaking_rate: 1.02,
+        articulator_stiffness_hz: 35.5,
+        jitter_amount: 0.0033,
+        shimmer_amount: 0.0094,
+        breathiness: 0.052,
+        fry_tendency: 0.05,
+        glottal_rd: 0.69,
+        gravel: 0.01,
+        subharmonic: 0.0,
+        vocal_effort: 0.52,
+        tremor_amount: 0.0,
+        fatigue_rate: 0.0,
+        phonation_tension: 0.04,
+        prosodic_dynamics: 1.15,
+        neuromuscular_drift: 0.21,
+    },
+    CharacterSpec {
+        id: "david",
+        display_name: "David",
+        gender: CharacterGender::Male,
+        age_years: 40,
+        archetype: "Grounded warm documentary narrator",
+        tract_length_cm: 18.0,
+        pharynx_ratio: 0.52,
+        nasal_length_cm: 12.6,
+        fold_mass_scale: 1.28,
+        fold_stiffness_scale: 0.97,
+        glottal_rest_area_cm2: 0.012,
+        wall_damping: 0.011,
+        piriform_length_cm: 2.24,
+        piriform_asymmetry_cm: 0.40,
+        vallecula_depth_cm: 1.41,
+        palatal_vault: 0.04,
+        sibilant_sharpness: -0.05,
+        nasal_coupling_bias: 0.0,
+        lip_protrusion_bias: 0.08,
+        chest_resonance: 0.38,
+        tract_eigenmodes: [0.02, 0.08, -0.01, 0.04],
+        epilarynx_twang: 0.26,
+        larynx_height: -0.14,
+        asymmetry: 0.012,
+        base_f0_hz: 104.0,
+        f0_range_semitones: 7.3,
+        speaking_rate: 0.96,
+        articulator_stiffness_hz: 34.4,
+        jitter_amount: 0.0036,
+        shimmer_amount: 0.010,
+        breathiness: 0.048,
+        fry_tendency: 0.11,
+        glottal_rd: 0.68,
+        gravel: 0.04,
+        subharmonic: 0.02,
+        vocal_effort: 0.54,
+        tremor_amount: 0.0,
+        fatigue_rate: 0.0,
+        phonation_tension: 0.06,
+        prosodic_dynamics: 1.13,
+        neuromuscular_drift: 0.23,
+    },
+    CharacterSpec {
+        id: "victor",
+        display_name: "Victor",
+        gender: CharacterGender::Male,
+        age_years: 40,
+        archetype: "Intense slightly gravelly detective",
+        tract_length_cm: 18.3,
+        pharynx_ratio: 0.53,
+        nasal_length_cm: 12.8,
+        fold_mass_scale: 1.36,
+        fold_stiffness_scale: 0.94,
+        glottal_rest_area_cm2: 0.013,
+        wall_damping: 0.012,
+        piriform_length_cm: 2.30,
+        piriform_asymmetry_cm: 0.43,
+        vallecula_depth_cm: 1.46,
+        palatal_vault: -0.07,
+        sibilant_sharpness: -0.14,
+        nasal_coupling_bias: -0.03,
+        lip_protrusion_bias: 0.03,
+        chest_resonance: 0.42,
+        tract_eigenmodes: [-0.04, 0.10, -0.06, -0.02],
+        epilarynx_twang: 0.29,
+        larynx_height: -0.22,
+        asymmetry: 0.035,
+        base_f0_hz: 96.0,
+        f0_range_semitones: 6.4,
+        speaking_rate: 0.95,
+        articulator_stiffness_hz: 32.8,
+        jitter_amount: 0.0044,
+        shimmer_amount: 0.0125,
+        breathiness: 0.055,
+        fry_tendency: 0.14,
+        glottal_rd: 0.67,
+        gravel: 0.16,
+        subharmonic: 0.08,
+        vocal_effort: 0.58,
+        tremor_amount: 0.01,
+        fatigue_rate: 0.02,
+        phonation_tension: 0.16,
+        prosodic_dynamics: 1.11,
+        neuromuscular_drift: 0.27,
+    },
+    CharacterSpec {
+        id: "arthur",
+        display_name: "Arthur",
+        gender: CharacterGender::Male,
+        age_years: 60,
+        archetype: "Warm grandfatherly professor",
+        tract_length_cm: 18.2,
+        pharynx_ratio: 0.53,
+        nasal_length_cm: 12.7,
+        fold_mass_scale: 1.24,
+        fold_stiffness_scale: 0.95,
+        glottal_rest_area_cm2: 0.020,
+        wall_damping: 0.013,
+        piriform_length_cm: 2.28,
+        piriform_asymmetry_cm: 0.41,
+        vallecula_depth_cm: 1.44,
+        palatal_vault: 0.09,
+        sibilant_sharpness: -0.15,
+        nasal_coupling_bias: 0.03,
+        lip_protrusion_bias: 0.12,
+        chest_resonance: 0.38,
+        tract_eigenmodes: [0.05, 0.07, -0.05, 0.08],
+        epilarynx_twang: 0.20,
+        larynx_height: -0.12,
+        asymmetry: 0.025,
+        base_f0_hz: 110.0,
+        f0_range_semitones: 7.5,
+        speaking_rate: 0.92,
+        articulator_stiffness_hz: 30.6,
+        jitter_amount: 0.0050,
+        shimmer_amount: 0.0135,
+        breathiness: 0.085,
+        fry_tendency: 0.12,
+        glottal_rd: 0.78,
+        gravel: 0.06,
+        subharmonic: 0.02,
+        vocal_effort: 0.48,
+        tremor_amount: 0.03,
+        fatigue_rate: 0.02,
+        phonation_tension: -0.06,
+        prosodic_dynamics: 1.08,
+        neuromuscular_drift: 0.31,
+    },
+    CharacterSpec {
+        id: "walter",
+        display_name: "Walter",
+        gender: CharacterGender::Male,
+        age_years: 60,
+        archetype: "Deep weathered gravelly sage",
+        tract_length_cm: 18.8,
+        pharynx_ratio: 0.55,
+        nasal_length_cm: 13.1,
+        fold_mass_scale: 1.44,
+        fold_stiffness_scale: 0.89,
+        glottal_rest_area_cm2: 0.016,
+        wall_damping: 0.013,
+        piriform_length_cm: 2.42,
+        piriform_asymmetry_cm: 0.47,
+        vallecula_depth_cm: 1.54,
+        palatal_vault: -0.11,
+        sibilant_sharpness: -0.18,
+        nasal_coupling_bias: -0.02,
+        lip_protrusion_bias: 0.14,
+        chest_resonance: 0.48,
+        tract_eigenmodes: [-0.08, 0.11, -0.05, 0.06],
+        epilarynx_twang: 0.25,
+        larynx_height: -0.32,
+        asymmetry: 0.05,
+        base_f0_hz: 88.0,
+        f0_range_semitones: 6.5,
+        speaking_rate: 0.89,
+        articulator_stiffness_hz: 29.4,
+        jitter_amount: 0.0054,
+        shimmer_amount: 0.0145,
+        breathiness: 0.07,
+        fry_tendency: 0.16,
+        glottal_rd: 0.70,
+        gravel: 0.20,
+        subharmonic: 0.10,
+        vocal_effort: 0.54,
+        tremor_amount: 0.04,
+        fatigue_rate: 0.04,
+        phonation_tension: 0.14,
+        prosodic_dynamics: 1.07,
+        neuromuscular_drift: 0.34,
+    },
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1060,5 +2123,235 @@ mod tests {
         assert!((vet_parsed.anatomy.piriform_length_cm - vet.anatomy.piriform_length_cm).abs() < 1e-3);
         assert!((vet_parsed.anatomy.chest_resonance - vet.anatomy.chest_resonance).abs() < 1e-3);
         assert!((vet_parsed.anatomy.room_mix - vet.anatomy.room_mix).abs() < 1e-3);
+    }
+
+    #[test]
+    fn character_catalog_demographics_and_lookup() {
+        use std::collections::HashSet;
+
+        let catalog = SpeakerProfile::character_catalog();
+        assert_eq!(catalog.len(), 20, "expected exactly 20 base characters");
+
+        let female_count = catalog
+            .iter()
+            .filter(|c| c.gender == CharacterGender::Female)
+            .count();
+        let male_count = catalog
+            .iter()
+            .filter(|c| c.gender == CharacterGender::Male)
+            .count();
+        assert_eq!(female_count, 10, "expected 10 female characters");
+        assert_eq!(male_count, 10, "expected 10 male characters");
+
+        for age in [18_u8, 21, 30, 40, 60] {
+            let f_age = catalog
+                .iter()
+                .filter(|c| c.gender == CharacterGender::Female && c.age_years == age)
+                .count();
+            let m_age = catalog
+                .iter()
+                .filter(|c| c.gender == CharacterGender::Male && c.age_years == age)
+                .count();
+            assert_eq!(f_age, 2, "expected 2 female characters at age {age}");
+            assert_eq!(m_age, 2, "expected 2 male characters at age {age}");
+        }
+
+        let core_names: HashSet<&str> = [
+            "male",
+            "neutral-male",
+            "neutral_male",
+            "female",
+            "neutral-female",
+            "neutral_female",
+            "narrator",
+            "crisp-narrator",
+            "crisp_narrator",
+            "veteran",
+            "gravelly-veteran",
+            "gravelly_veteran",
+            "giant",
+            "giant-titan",
+            "giant_titan",
+            "titan",
+            "syrinx",
+            "syrinx-chorus",
+            "syrinx_chorus",
+            "morph",
+        ]
+        .into_iter()
+        .collect();
+
+        let mut ids = HashSet::new();
+        for info in &catalog {
+            assert!(ids.insert(info.id), "duplicate character id `{}`", info.id);
+            assert!(
+                !core_names.contains(info.id),
+                "character id `{}` collides with a core preset",
+                info.id
+            );
+            assert_ne!(info.display_name, "");
+            assert_ne!(info.archetype, "");
+            assert_eq!(info.profile.name, info.id);
+
+            let resolved = SpeakerProfile::by_name(info.id)
+                .unwrap_or_else(|| panic!("by_name failed for `{}`", info.id));
+            assert_eq!(resolved, info.profile);
+
+            let upper = format!("  {}  ", info.id.to_ascii_uppercase());
+            assert_eq!(
+                SpeakerProfile::by_name(&upper),
+                Some(info.profile.clone()),
+                "case-insensitive by_name failed for `{}`",
+                info.id
+            );
+        }
+
+        assert_eq!(CharacterGender::Female.label(), "Female");
+        assert_eq!(CharacterGender::Female.short_label(), "F");
+        assert_eq!(CharacterGender::Male.to_string(), "Male");
+        assert_eq!(CharacterGender::Male.short_label(), "M");
+    }
+
+    #[test]
+    fn character_catalog_bounds_and_distinct_fingerprints() {
+        use std::collections::HashSet;
+
+        let catalog = SpeakerProfile::character_catalog();
+        let mut fingerprints = HashSet::new();
+        let mut piriform_lens = HashSet::new();
+        let mut piriform_asyms = HashSet::new();
+        let mut valleculas = HashSet::new();
+        let mut lip_biases = HashSet::new();
+        let mut sibilants = HashSet::new();
+        let mut vaults = HashSet::new();
+        let mut eigenmodes = HashSet::new();
+
+        for info in &catalog {
+            let a = &info.profile.anatomy;
+            let h = &info.profile.habits;
+
+            assert!(a.nasal_length_cm.is_finite() && (9.5..=14.0).contains(&a.nasal_length_cm));
+            assert!(a.fold_mass_scale.is_finite() && (0.5..=1.6).contains(&a.fold_mass_scale));
+            assert!(
+                a.fold_stiffness_scale.is_finite()
+                    && (0.8..=1.3).contains(&a.fold_stiffness_scale)
+            );
+            assert!(a.wall_damping.is_finite() && (0.008..=0.016).contains(&a.wall_damping));
+            assert!((1.4..=2.8).contains(&a.piriform_length_cm));
+            assert!((0.0..=0.9).contains(&a.piriform_asymmetry_cm));
+            assert!((0.6..=2.4).contains(&a.vallecula_depth_cm));
+            assert!((-1.0..=1.0).contains(&a.palatal_vault));
+            assert!((-0.20..=0.08).contains(&a.sibilant_sharpness));
+            assert!((-0.5..=0.5).contains(&a.nasal_coupling_bias));
+            assert!((-1.0..=1.0).contains(&a.lip_protrusion_bias));
+            assert!((0.0..=1.0).contains(&a.chest_resonance));
+            assert!((0.0..=1.0).contains(&a.epilarynx_twang));
+            assert!((-1.0..=1.0).contains(&a.larynx_height));
+            assert!((0.0..=0.5).contains(&a.asymmetry));
+            assert!((a.age_years - f32::from(info.age_years)).abs() < 1e-6);
+            assert!(a.tract_eigenmodes.iter().all(|&m| (-0.5..=0.5).contains(&m)));
+
+            assert!((80.0..=260.0).contains(&h.base_f0_hz));
+            assert!((5.0..=11.0).contains(&h.f0_range_semitones));
+            assert!((0.85..=1.15).contains(&h.speaking_rate));
+            assert!((25.0..=40.0).contains(&h.articulator_stiffness_hz));
+            assert!((0.002..=0.02).contains(&h.jitter_amount));
+            assert!((0.005..=0.04).contains(&h.shimmer_amount));
+            assert!((0.03..=0.14).contains(&h.breathiness));
+            assert!((0.0..=0.5).contains(&h.fry_tendency));
+            assert!((0.0..=0.30).contains(&h.gravel));
+            assert!((0.0..=0.20).contains(&h.subharmonic));
+            assert!((0.35..=0.70).contains(&h.vocal_effort));
+            assert!((0.0..=0.10).contains(&h.tremor_amount));
+            assert!((-0.30..=0.30).contains(&h.phonation_tension));
+            assert!((0.80..=1.40).contains(&h.prosodic_dynamics));
+            assert!((0.20..=0.34).contains(&h.neuromuscular_drift));
+
+            match info.gender {
+                CharacterGender::Female => {
+                    assert!((0.40..=0.47).contains(&a.pharynx_ratio));
+                    assert!((14.1..=15.7).contains(&a.tract_length_cm));
+                    assert!((0.74..=0.90).contains(&h.glottal_rd));
+                    assert!((0.018..=0.026).contains(&a.glottal_rest_area_cm2));
+                }
+                CharacterGender::Male => {
+                    assert!((0.47..=0.55).contains(&a.pharynx_ratio));
+                    assert!((16.4..=18.8).contains(&a.tract_length_cm));
+                    assert!((0.66..=0.78).contains(&h.glottal_rd));
+                }
+            }
+
+            let fp = (
+                h.base_f0_hz.to_bits(),
+                a.tract_length_cm.to_bits(),
+                a.pharynx_ratio.to_bits(),
+                a.tract_eigenmodes.map(f32::to_bits),
+            );
+            assert!(fingerprints.insert(fp), "duplicate fingerprint for `{}`", info.id);
+            assert!(piriform_lens.insert(a.piriform_length_cm.to_bits()));
+            assert!(piriform_asyms.insert(a.piriform_asymmetry_cm.to_bits()));
+            assert!(valleculas.insert(a.vallecula_depth_cm.to_bits()));
+            assert!(lip_biases.insert(a.lip_protrusion_bias.to_bits()));
+            assert!(sibilants.insert(a.sibilant_sharpness.to_bits()));
+            assert!(vaults.insert(a.palatal_vault.to_bits()));
+            assert!(eigenmodes.insert(a.tract_eigenmodes.map(f32::to_bits)));
+        }
+    }
+
+    #[test]
+    fn by_name_preserves_all_six_core_presets_and_morph() {
+        assert_eq!(
+            SpeakerProfile::by_name("male"),
+            Some(SpeakerProfile::neutral_male())
+        );
+        assert_eq!(
+            SpeakerProfile::by_name("neutral-male"),
+            Some(SpeakerProfile::neutral_male())
+        );
+        assert_eq!(
+            SpeakerProfile::by_name("female"),
+            Some(SpeakerProfile::neutral_female())
+        );
+        assert_eq!(
+            SpeakerProfile::by_name("neutral_female"),
+            Some(SpeakerProfile::neutral_female())
+        );
+        assert_eq!(
+            SpeakerProfile::by_name("narrator"),
+            Some(SpeakerProfile::crisp_narrator())
+        );
+        assert_eq!(
+            SpeakerProfile::by_name("crisp-narrator"),
+            Some(SpeakerProfile::crisp_narrator())
+        );
+        assert_eq!(
+            SpeakerProfile::by_name("veteran"),
+            Some(SpeakerProfile::gravelly_veteran())
+        );
+        assert_eq!(
+            SpeakerProfile::by_name("gravelly-veteran"),
+            Some(SpeakerProfile::gravelly_veteran())
+        );
+        assert_eq!(
+            SpeakerProfile::by_name("giant"),
+            Some(SpeakerProfile::giant_titan())
+        );
+        assert_eq!(
+            SpeakerProfile::by_name("titan"),
+            Some(SpeakerProfile::giant_titan())
+        );
+        assert_eq!(
+            SpeakerProfile::by_name("syrinx"),
+            Some(SpeakerProfile::syrinx_chorus())
+        );
+        assert_eq!(
+            SpeakerProfile::by_name("syrinx-chorus"),
+            Some(SpeakerProfile::syrinx_chorus())
+        );
+        assert_eq!(
+            SpeakerProfile::by_name("morph"),
+            Some(SpeakerProfile::neutral_male().lerp(&SpeakerProfile::neutral_female(), 0.5))
+        );
+        assert_eq!(SpeakerProfile::by_name("nonexistent-voice"), None);
     }
 }

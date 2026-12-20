@@ -487,6 +487,8 @@ pub struct LfGlottis {
     tremor_phase: f32,
     /// Singing cricothyroid vibrato phase (`5.5 Hz`).
     vibrato_phase: f32,
+    /// Linville (2001) `4.8 Hz` senescent neuromuscular shimmer phase (active only for `age > 55 y`).
+    senescent_phase: f32,
     /// Smoothed voicing gain (`0.0` = abducted/unvoiced, `1.0` = modal voicing).
     smooth_voicing: f32,
     /// Dynamic vocal-fold fatigue accumulator (`0.0` = fresh, `1.0` = fatigued).
@@ -583,6 +585,7 @@ impl LfGlottis {
             fry_phase: 0.0,
             tremor_phase: 0.0,
             vibrato_phase: 0.0,
+            senescent_phase: 0.0,
             smooth_voicing: 0.0,
             fatigue_level: 0.0,
             jitter_noise: PinkNoise::new(),
@@ -1084,6 +1087,21 @@ impl LfGlottis {
         let (drift_f0_mod, drift_rd_offset, drift_oq_offset) =
             self.step_neuromuscular_drift(habits.neuromuscular_drift, rng, dt);
 
+        // Linville (2001) physiological laryngeal aging (presbyphonic bowing strictly for
+        // `age_years > 55`): subtle posterior chink, return-phase `Rd` softness (`+0.04 * elder_bow`),
+        // and `4.8 Hz` senescent neuromuscular shimmer (`±3.5% * elder_bow`); exact identity `<= 55 y`.
+        let elder_bow = if anatomy.age_years.is_finite() {
+            ((anatomy.age_years - 55.0).max(0.0) / 40.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let senescent_amp_mod = if elder_bow > 1e-4 {
+            self.senescent_phase = (self.senescent_phase + 4.8 * dt).fract();
+            1.0 + elder_bow * 0.035 * (self.senescent_phase * TAU).sin()
+        } else {
+            1.0
+        };
+
         // Laver (1980) phonation tension continuum (`-1.0` = slack/breathy, `+1.0` = pressed/tense).
         let tension = if habits.phonation_tension.is_finite() {
             habits.phonation_tension.clamp(-1.0, 1.0)
@@ -1169,7 +1187,8 @@ impl LfGlottis {
             + self.fatigue_level * 0.45
             + epi_rd_offset
             + tension_rd_offset
-            + drift_rd_offset)
+            + drift_rd_offset
+            + elder_bow * 0.04)
             .clamp(0.3, 2.7);
         let total_skew = (self.cycle_skew_mod + epi_skew_mod + tension_skew_offset).clamp(-0.14, 0.14);
         self.lf_coeffs.update_modulated(
@@ -1213,9 +1232,14 @@ impl LfGlottis {
 
         // Dual-source avian syrinx: secondary phase accumulator at `effective_f0 * syrinx_ratio`.
         let syrinx_active = anatomy.syrinx_ratio.is_finite() && anatomy.syrinx_ratio > 0.05;
+        let syrinx_phase_now = if syrinx_active {
+            self.syrinx_phase
+        } else {
+            0.0
+        };
         let syrinx_phase_eff = if syrinx_active {
-            let sp = self.syrinx_phase;
-            (sp - inertive_beta * sp * (1.0 - sp)).clamp(0.0, 1.0)
+            (syrinx_phase_now - inertive_beta * syrinx_phase_now * (1.0 - syrinx_phase_now))
+                .clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -1266,7 +1290,8 @@ impl LfGlottis {
             * fry_amp_mod
             * self.cycle_amp_mod
             * tremor_amp_mod
-            * vib_amp_mod)
+            * vib_amp_mod
+            * senescent_amp_mod)
             .clamp(0.0, 550.0);
 
         let primary_voiced_flow = pulse * peak_flow * self.smooth_voicing;
@@ -1279,9 +1304,6 @@ impl LfGlottis {
         let unvoiced_flow =
             (1.0 - self.smooth_voicing) * 320.0 * pressure_norm * aero_flow_factor;
         let volume_velocity_cm3_s = (voiced_flow + unvoiced_flow).clamp(0.0, 550.0);
-
-        // Presbyphonic age-related bowing (> 55 y) adds subtle posterior chink & breathiness.
-        let elder_bow = ((anatomy.age_years - 55.0).max(0.0) / 40.0).clamp(0.0, 1.0);
 
         // Pitch-synchronous aspiration during voicing + open-glottis aspiration when abducted.
         let sr_noise_scale = if dt > 1e-7 {
@@ -1299,7 +1321,7 @@ impl LfGlottis {
             * pressure_norm
             * aero_asp_factor
             * self.smooth_voicing
-            * 0.30;
+            * 0.20;
         let unvoiced_asp_gain =
             0.12 * pressure_norm * aero_asp_factor * (1.0 - self.smooth_voicing);
         let raw_asp = rng.next_bipolar() * sr_noise_scale * (voiced_asp_gain + unvoiced_asp_gain);
@@ -1378,10 +1400,27 @@ impl LfGlottis {
             lf_deriv
         };
         self.prev_wt_pulse = pulse;
-        let combined_deriv = if syrinx_active {
-            0.62 * primary_deriv + 0.38 * self.lf_coeffs.eval_derivative(syrinx_phase_eff)
+        // Hanson (1997) posterior cartilaginous glottal chink fundamental warmth (`H1* - H2*`):
+        // speakers with larger resting posterior chink (`> 0.015 cm²`, characteristic of adult
+        // female & warm mellow voices) plus softer `Rd` (`> 0.72`) radiate an in-phase, exact
+        // zero-DC sinusoidal fundamental wave `+sin(2π φ)` warming `H1` by ~+1.5..+3.5 dB while
+        // leaving tight modal/pressed male voices (`chink <= 0.015`, `Rd <= 0.72`) untouched.
+        let eff_chink_cm2 = if anatomy.glottal_rest_area_cm2.is_finite() {
+            (anatomy.glottal_rest_area_cm2 + elder_bow * 0.008).clamp(0.0, 0.08)
         } else {
-            primary_deriv
+            0.015
+        };
+        let chink_excess = ((eff_chink_cm2 - 0.015).max(0.0) / 0.018).clamp(0.0, 1.0);
+        let rd_softness = ((rd - 0.72).max(0.0) / 0.90).clamp(0.0, 1.0);
+        let h1_warmth = (0.115 * chink_excess + 0.035 * rd_softness * (0.30 + 0.70 * chink_excess))
+            .clamp(0.0, 0.14);
+        let primary_h1 = h1_warmth * (phase_now * TAU).sin();
+        let combined_deriv = if syrinx_active {
+            let syrinx_h1 = h1_warmth * (syrinx_phase_now * TAU).sin();
+            0.62 * (primary_deriv + primary_h1)
+                + 0.38 * (self.lf_coeffs.eval_derivative(syrinx_phase_eff) + syrinx_h1)
+        } else {
+            primary_deriv + primary_h1
         };
         let amp_scale = (peak_flow / 420.0).clamp(0.0, 1.6) * self.smooth_voicing;
         let voiced_asp = hp_asp * self.smooth_voicing;
@@ -2668,6 +2707,179 @@ mod tests {
             span(&ra_scales) > 0.08,
             "veteran gravel should carry audible spectral roughness via return-phase Ra modulation: ra_span={:.4}",
             span(&ra_scales)
+        );
+    }
+
+    #[test]
+    fn hanson_posterior_chink_boosts_h1_warmth_with_zero_dc_and_preserves_tilt() {
+        let mut base = SpeakerProfile::neutral_male();
+        base.anatomy.epilarynx_twang = 0.0;
+        base.habits.phonation_tension = 0.0;
+        base.habits.jitter_amount = 0.0;
+        base.habits.shimmer_amount = 0.0;
+        base.habits.gravel = 0.0;
+        base.habits.subharmonic = 0.0;
+        base.habits.breathiness = 0.0;
+        base.habits.fry_tendency = 0.0;
+        base.habits.neuromuscular_drift = 0.0;
+        base.habits.glottal_rd = 0.90;
+
+        let mut tight = base.clone();
+        tight.anatomy.glottal_rest_area_cm2 = 0.010;
+        let mut chinky = base;
+        chinky.anatomy.glottal_rest_area_cm2 = 0.032;
+
+        let sr = 48_000.0_f32;
+        let dt = 1.0 / sr;
+        let f0 = 100.0_f32; // Exact 480 samples/cycle at 48 kHz
+        let ctrl = GlottalControl {
+            target_f0_hz: f0,
+            lung_pressure_pa: 950.0,
+            voicing: 1.0,
+            phrase_end_factor: 0.0,
+            supraglottal_pressure_pa: 0.0,
+        };
+
+        let capture = |prof: &SpeakerProfile, tilt_db: f32| -> Vec<f32> {
+            let mut g = LfGlottis::new();
+            g.set_voice_quality(GlottalVoiceQuality {
+                tilt_db,
+                ..GlottalVoiceQuality::default()
+            });
+            let mut rng = Rng::new(55);
+            let warmup = 4_800; // 10 cycles
+            let len = 19_200; // 40 exact cycles
+            let mut derivs = Vec::with_capacity(len);
+            for i in 0..(warmup + len) {
+                let _ = g.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
+                if i >= warmup {
+                    derivs.push(g.last_flow_derivative());
+                }
+            }
+            derivs
+        };
+
+        let d_tight = capture(&tight, 0.0);
+        let d_chink = capture(&chinky, 0.0);
+        let d_chink_tilted = capture(&chinky, 12.0);
+
+        let h1_tight = dft_magnitude(&d_tight, f0, sr).max(1e-6);
+        let h2_tight = dft_magnitude(&d_tight, f0 * 2.0, sr).max(1e-6);
+        let h1_chink = dft_magnitude(&d_chink, f0, sr).max(1e-6);
+        let h2_chink = dft_magnitude(&d_chink, f0 * 2.0, sr).max(1e-6);
+
+        let h1_boost_db = 20.0 * (h1_chink / h1_tight).log10();
+        assert!(
+            (1.5..=5.0).contains(&h1_boost_db),
+            "Hanson posterior chink should warm H1 by +1.5..+5.0 dB, got {h1_boost_db:+.2} dB"
+        );
+        assert!(
+            (h1_chink / h2_chink) > (h1_tight / h2_tight) * 1.15,
+            "posterior chink should raise H1/H2 spectral warmth ratio cleanly"
+        );
+
+        let dc_mean = (d_chink.iter().map(|&v| f64::from(v)).sum::<f64>()
+            / (d_chink.len() as f64))
+            .abs();
+        assert!(
+            dc_mean < 5e-3,
+            "Hanson H1 fundamental wave must preserve exact zero DC mean, got {dc_mean:.5}"
+        );
+
+        // Verify klatt_tilt_pole still delivers exact 10..14 dB attenuation at 3 kHz vs 200 Hz.
+        let ratio_flat = dft_magnitude(&d_chink, 3_000.0, sr)
+            / dft_magnitude(&d_chink, 200.0, sr).max(1e-6);
+        let ratio_tilt = dft_magnitude(&d_chink_tilted, 3_000.0, sr)
+            / dft_magnitude(&d_chink_tilted, 200.0, sr).max(1e-6);
+        let tilt_atten_db = 20.0 * (ratio_flat / ratio_tilt.max(1e-6)).log10();
+        assert!(
+            (10.0..=14.0).contains(&tilt_atten_db),
+            "klatt_tilt_pole must remain intact with posterior chink: got {tilt_atten_db:.2} dB"
+        );
+    }
+
+    #[test]
+    fn linville_senescent_aging_activates_strictly_above_55() {
+        let mut base = SpeakerProfile::neutral_male();
+        base.habits.jitter_amount = 0.0;
+        base.habits.shimmer_amount = 0.0;
+        base.habits.gravel = 0.0;
+        base.habits.subharmonic = 0.0;
+        base.habits.breathiness = 0.0;
+        base.habits.fry_tendency = 0.0;
+        base.habits.neuromuscular_drift = 0.0;
+        base.habits.tremor_amount = 0.0;
+        base.habits.vibrato_depth = 0.0;
+
+        let sr = 44_100.0_f32;
+        let dt = 1.0 / sr;
+        let ctrl = GlottalControl {
+            target_f0_hz: 120.0,
+            lung_pressure_pa: 950.0,
+            voicing: 1.0,
+            phrase_end_factor: 0.0,
+            supraglottal_pressure_pa: 0.0,
+        };
+
+        let run_age = |age_years: f32| -> (Vec<f32>, f32, f32, f32) {
+            let mut prof = base.clone();
+            prof.anatomy.age_years = age_years;
+            let mut g = LfGlottis::new();
+            let mut rng = Rng::new(101);
+            let warmup = 4_410;
+            let total = 26_460; // 500 ms post-warmup (> 2 cycles of 4.8 Hz shimmer)
+            let mut trace = Vec::with_capacity(total - warmup);
+            let mut area_min = f32::INFINITY;
+            let mut peaks = Vec::new();
+            let mut cyc_peak = 0.0_f32;
+            let mut last_cyc = 0_u64;
+            let mut started = false;
+            for i in 0..total {
+                let out = g.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
+                if i < warmup {
+                    last_cyc = g.cycle_index;
+                    continue;
+                }
+                trace.push(out.volume_velocity_cm3_s);
+                area_min = area_min.min(out.glottal_area_cm2);
+                cyc_peak = cyc_peak.max(out.volume_velocity_cm3_s);
+                if g.cycle_index != last_cyc {
+                    last_cyc = g.cycle_index;
+                    if started {
+                        peaks.push(cyc_peak);
+                    }
+                    started = true;
+                    cyc_peak = 0.0;
+                }
+            }
+            let lo = peaks.iter().copied().fold(f32::INFINITY, f32::min);
+            let hi = peaks.iter().copied().fold(0.0_f32, f32::max);
+            (trace, area_min, g.lf_coeffs.cached_rd, hi - lo)
+        };
+
+        let (trace_32, _, rd_32, _) = run_age(32.0);
+        let (trace_55, area_55, rd_55, sp_55) = run_age(55.0);
+        let (_, area_80, rd_80, sp_80) = run_age(80.0);
+
+        let max_32_55_diff = trace_32
+            .iter()
+            .zip(&trace_55)
+            .fold(0.0_f32, |acc, (&a, &b)| acc.max((a - b).abs()));
+        assert!(
+            max_32_55_diff < 1e-6 && (rd_32 - rd_55).abs() < 1e-6,
+            "age <= 55 must remain 100% invariant: max_diff={max_32_55_diff}, rd_32={rd_32}, rd_55={rd_55}"
+        );
+        assert!(
+            area_80 > area_55 + 0.004,
+            "presbyphonic bowing at 80y must widen resting glottal area: 55y={area_55:.4}, 80y={area_80:.4}"
+        );
+        assert!(
+            rd_80 > rd_55 + 0.02,
+            "senescent aging at 80y should soften Rd (+0.04 * elder_bow): 55y={rd_55:.4}, 80y={rd_80:.4}"
+        );
+        assert!(
+            sp_80 > sp_55 + 5.0,
+            "4.8 Hz senescent neuromuscular shimmer at 80y should modulate cycle peaks: 55y={sp_55:.2}, 80y={sp_80:.2}"
         );
     }
 }

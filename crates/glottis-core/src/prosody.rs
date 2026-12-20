@@ -2432,6 +2432,77 @@ pub fn evaluate_f0_hz(
     habits.base_f0_hz * 2.0_f32.powf(total_semitones / 12.0)
 }
 
+/// Evaluates the biomechanical subglottal syllable pressure arc multiplier for `active` at
+/// normalized segment progression `u` (`0.0..=1.0`) and clause progress `clause_progress`
+/// (`0.0..=1.0`).
+///
+/// Models two coupled respiratory forces (Ladefoged 1967; Lieberman 1967; Strik & Boves 1995):
+/// 1. **Syllable-nucleus chest pulse**: primary stressed and nuclear vowels receive a smooth
+///    raised-sine `+12%` diaphragm push peaking across the vowel core, while unstressed vowels
+///    relax smoothly by `-14%` for effortless stress-timed gliding.
+/// 2. **Breath-group phrase-final taper**: gradual elastic recoil across the clause followed
+///    by a smoothstep terminal subglottal pressure decay whose depth tracks [`ClauseKind`]
+///    (deepest on declarative statements, well-supported on yes/no questions and continuations).
+#[must_use]
+pub fn subglottal_pressure_arc_scale(
+    active: &ScheduledPhoneme,
+    u: f32,
+    clause_progress: f32,
+    prosodic_dynamics: f32,
+) -> f32 {
+    let u_clamped = if u.is_finite() { u.clamp(0.0, 1.0) } else { 0.5 };
+    let prog = if clause_progress.is_finite() {
+        clause_progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dyn_w = if prosodic_dynamics.is_finite() {
+        prosodic_dynamics.clamp(0.5, 1.5)
+    } else {
+        1.0
+    };
+    let stress = active.stress.clamp(0.0, 1.0);
+
+    // 1. Syllable-nucleus respiratory swell (smooth raised-sine arch peaking at vowel core).
+    let nucleus_arch = (std::f32::consts::PI * u_clamped).sin();
+    let syllable_scale = if active.phoneme.is_vowel() {
+        if active.is_nuclear_accent || stress >= 0.75 {
+            let prom_w = if active.is_nuclear_accent {
+                1.0
+            } else {
+                ((stress - 0.65) / 0.20).clamp(0.5, 1.0)
+            };
+            let focus_extra = 0.04 * active.director.focus_boost.clamp(0.0, 1.0);
+            let push = (0.12 * prom_w + focus_extra) * dyn_w;
+            1.0 + push * (0.30 + 0.70 * nucleus_arch)
+        } else if stress < 0.45 {
+            let unstr_w = ((0.55 - stress) / 0.25).clamp(0.0, 1.0);
+            let relax = 0.14 * unstr_w * dyn_w;
+            (1.0 - relax) * (0.97 + 0.03 * nucleus_arch)
+        } else {
+            let blend = ((stress - 0.45) / 0.30).clamp(0.0, 1.0);
+            let mid_offset = (-0.056 + 0.116 * blend) * dyn_w;
+            1.0 + mid_offset * (0.40 + 0.60 * nucleus_arch)
+        }
+    } else {
+        1.0
+    };
+
+    // 2. Breath-group elastic recoil + smoothstep phrase-final subglottal pressure taper.
+    let recoil = 0.06 * prog;
+    let tail = ((prog - 0.72) / 0.28).clamp(0.0, 1.0);
+    let tail_smooth = tail * tail * (3.0 - 2.0 * tail);
+    let final_drop = match active.clause_kind {
+        ClauseKind::Statement | ClauseKind::WhQuestion => 0.22,
+        ClauseKind::Exclamation => 0.14,
+        ClauseKind::Continuation | ClauseKind::IntermediatePhrase => 0.10,
+        ClauseKind::YesNoQuestion => 0.06,
+    };
+    let phrase_scale = (1.0 - (recoil + final_drop * tail_smooth) * dyn_w).clamp(0.65, 1.05);
+
+    (syllable_scale * phrase_scale).clamp(0.55, 1.25)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3264,6 +3335,57 @@ mod tests {
         assert!(
             c_med < c_ip && c_ip < c_full,
             "coda consonant must lengthen progressively: med={c_med:.4}, ip={c_ip:.4}, full={c_full:.4}"
+        );
+    }
+
+    #[test]
+    fn subglottal_pressure_arc_swells_stressed_nuclei_relaxes_unstressed_and_tapers_phrase_end() {
+        let make_vowel = |stress: f32, is_nuclear_accent: bool, clause_kind: ClauseKind| {
+            ScheduledPhoneme {
+                phoneme: Phoneme::Ah,
+                phase: ArticulationPhase::Normal,
+                allophone: Allophone::Default,
+                start_s: 0.0,
+                end_s: 0.12,
+                stress,
+                is_nuclear_accent,
+                whisper: false,
+                nasal_anticipate: 0.0,
+                gravel_boost: 0.0,
+                clause_start_s: 0.0,
+                clause_end_s: 1.0,
+                clause_kind,
+                director: EventDirectorMod::neutral(),
+            }
+        };
+
+        let nuclear = make_vowel(0.90, true, ClauseKind::Statement);
+        let unstressed = make_vowel(0.25, false, ClauseKind::Statement);
+        let question = make_vowel(0.90, true, ClauseKind::YesNoQuestion);
+
+        // Primary stressed / nuclear vowel swells ~+12% at nucleus core vs edges and early clause.
+        let nuc_edge = subglottal_pressure_arc_scale(&nuclear, 0.0, 0.0, 1.0);
+        let nuc_core = subglottal_pressure_arc_scale(&nuclear, 0.5, 0.0, 1.0);
+        assert!(
+            (nuc_core - 1.12).abs() < 0.01 && nuc_core > nuc_edge + 0.06,
+            "nuclear vowel must swell smoothly to ~1.12x at core: edge={nuc_edge:.3}, core={nuc_core:.3}"
+        );
+
+        // Unstressed vowel relaxes ~-14% for natural stress-timed glide.
+        let unstr_core = subglottal_pressure_arc_scale(&unstressed, 0.5, 0.0, 1.0);
+        assert!(
+            (unstr_core - 0.86).abs() < 0.01 && unstr_core < nuc_core - 0.20,
+            "unstressed vowel must relax to ~0.86x: unstr={unstr_core:.3}, nuc={nuc_core:.3}"
+        );
+
+        // Phrase-final breath-group decay tapers declarative statements cleanly while keeping
+        // polar yes/no questions better supported at clause end.
+        let stmt_early = subglottal_pressure_arc_scale(&nuclear, 0.5, 0.25, 1.0);
+        let stmt_end = subglottal_pressure_arc_scale(&nuclear, 0.5, 0.98, 1.0);
+        let ques_end = subglottal_pressure_arc_scale(&question, 0.5, 0.98, 1.0);
+        assert!(
+            stmt_end < stmt_early * 0.82 && ques_end > stmt_end + 0.12,
+            "declarative phrase end must taper smoothly below early clause and polar question: early={stmt_early:.3}, stmt_end={stmt_end:.3}, ques_end={ques_end:.3}"
         );
     }
 }

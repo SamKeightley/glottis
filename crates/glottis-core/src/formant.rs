@@ -39,8 +39,9 @@ const REF_SOUND_SPEED_CM_S: f32 = 35_000.0;
 /// Overall output scale for the cascade branch so modal vowels sit comfortably near `0.20` RMS.
 const CASCADE_OUT_GAIN: f32 = 0.215;
 /// Overall output scale for the parallel fricative/burst branch (calibrated for sample-rate-
-/// invariant noise PSD referenced at `44.1 kHz`, matching natural English CVR at all sample rates).
-const PARALLEL_OUT_GAIN: f32 = 0.90;
+/// invariant noise PSD referenced at `44.1 kHz` with full-branch Shadle lip-diffraction LPF,
+/// matching natural English CVR across male and female profiles without ultrasonic hiss).
+const PARALLEL_OUT_GAIN: f32 = 1.05;
 /// Fixed power-of-two ring buffer length for 8-tap diffused studio reflections (supports up to 192 kHz).
 const BOOTH_BUF_LEN: usize = 16_384;
 /// Bitmask for wrap-around indexing into [`BOOTH_BUF_LEN`].
@@ -455,6 +456,79 @@ impl BiquadAllpass {
         let y = self.b0 * x + self.z1;
         self.z1 = self.b1 * (x - y) + self.z2;
         self.z2 = x - self.b0 * y;
+        if self.z1.abs() < 1e-24 {
+            self.z1 = 0.0;
+        }
+        if self.z2.abs() < 1e-24 {
+            self.z2 = 0.0;
+        }
+        y
+    }
+}
+
+/// Exact 2nd-order (`-12 dB/oct`) Butterworth low-pass biquad in `f64` precision modeling
+/// Shadle (1985/1990) physical lip-diffraction radiation roll-off on the parallel frication/burst
+/// branch and high-frequency vowel air without attenuating in-band sibilant body.
+#[derive(Debug, Clone, Copy)]
+struct BiquadLpf {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+    cached_fc: f32,
+    cached_sr: f32,
+}
+
+impl BiquadLpf {
+    const fn new() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: 0.0,
+            z2: 0.0,
+            cached_fc: -1.0,
+            cached_sr: -1.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
+    #[inline]
+    fn configure(&mut self, fc_hz: f32, sample_rate_hz: f32) {
+        let sr = sample_rate_hz.max(8_000.0);
+        let fc = sanitize(fc_hz, 200.0, sr * 0.44, 6_500.0);
+        if (self.cached_fc - fc).abs() < 2.0 && (self.cached_sr - sr).abs() < 0.5 {
+            return;
+        }
+        let w0 = std::f64::consts::TAU * f64::from(fc) / f64::from(sr);
+        let (sin_w0, cos_w0) = w0.sin_cos();
+        // Exact 2nd-order Butterworth (`Q = 1/sqrt(2)` -> `alpha = sin(w0) / sqrt(2)`).
+        let alpha = sin_w0 * std::f64::consts::FRAC_1_SQRT_2;
+        let inv_a0 = 1.0 / (1.0 + alpha).max(1e-12);
+        let one_minus_cos = 1.0 - cos_w0;
+        self.b0 = (one_minus_cos * 0.5) * inv_a0;
+        self.b1 = one_minus_cos * inv_a0;
+        self.b2 = self.b0;
+        self.a1 = (-2.0 * cos_w0) * inv_a0;
+        self.a2 = (1.0 - alpha) * inv_a0;
+        self.cached_fc = fc;
+        self.cached_sr = sr;
+    }
+
+    #[inline]
+    fn step(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
         if self.z1.abs() < 1e-24 {
             self.z1 = 0.0;
         }
@@ -1092,7 +1166,7 @@ fn target_for_event(
                 5750.0 * round_shift,
             ];
             frame.parallel_b = [200.0, 280.0, 420.0, 680.0, 1150.0];
-            frame.parallel_gains = [0.0, 0.0, 0.14, 0.36, 0.72, 0.08];
+            frame.parallel_gains = [0.0, 0.0, 0.14, 0.44, 0.76, 0.05];
             frame.fric_zero_hz = 2_850.0 * round_shift;
         }
         Phoneme::Sh | Phoneme::Zh => {
@@ -1104,7 +1178,7 @@ fn target_for_event(
             };
             frame.av = if voiced { 0.50 } else { 0.0 };
             frame.ah = 0.0;
-            frame.af = (if voiced { 0.35 } else { 0.50 }) * affric_boost;
+            frame.af = (if voiced { 0.32 } else { 0.45 }) * affric_boost;
             frame.voice_mod_fric = if voiced { 0.60 } else { 0.0 };
             let round_shift = if next_vowel_f[1] < 1050.0 { 0.92 } else { 1.0 };
             frame.parallel_f = [
@@ -1308,6 +1382,26 @@ fn apply_fant_cavity_scaling(f: &mut [f32; 8], f1_ref: f32, f2_ref: f32, pharynx
     f[0] *= lerp(eff_oral, eff_phar, phar_w1).clamp(0.84, 1.18);
     f[1] *= lerp(eff_oral, eff_phar, phar_w2).clamp(0.84, 1.18);
     f[2] *= lerp(eff_oral, eff_phar, phar_w3).clamp(0.88, 1.14);
+}
+
+/// Applies Xue & Hao (2003) lifespan vocal-tract morphometry across `age_years` (`18..=95`),
+/// returning the mucosal wall-damping bandwidth multiplier (`age_bw_scale`).
+///
+/// - Ages `28..=45` (canonical `32 y` male, `29 y` female, `42 y` narrator): exact `1.0` identity,
+///   keeping all 12 Peterson–Barney vowel targets invariant.
+/// - Youth (`18..28`): taut mucosal elasticity (up to `-5%` wall damping at `18 y`).
+/// - Senescence (`45..=95`): pharyngeal lengthening & oral-cavity volume expansion gently lower
+///   `F1` (`-1.0%` at `60 y`, `-3.5%` at `95 y`) and `F2` (`-1.3%` at `60 y`, `-4.5%` at `95 y`)
+///   while softening mucosal wall damping (`+8%` at `60 y`, `+22%` at `95 y`).
+fn apply_xue_hao_lifespan_aging(f: &mut [f32; 8], age_years: f32) -> f32 {
+    let age = sanitize(age_years, 5.0, 95.0, 32.0);
+    let youth = ((28.0 - age).max(0.0) / 10.0).clamp(0.0, 1.0);
+    let senescence = ((age - 45.0).max(0.0) / 50.0).clamp(0.0, 1.0);
+    if senescence > 0.0 {
+        f[0] *= 1.0 - 0.035 * senescence;
+        f[1] *= 1.0 - 0.045 * senescence;
+    }
+    1.0 - 0.05 * youth + (0.27 * senescence - 0.05 * senescence * senescence)
 }
 
 /// Precomputed Holmes–Mattingly–Shearme (1964) continuous formant & excitation trajectory over an
@@ -1828,9 +1922,9 @@ pub struct FormantTract {
     r_nasal: [ParallelResonator; 3],
     /// High-pass filter (`~3.4 kHz`) isolating smooth glottal-jet vowel air.
     hf_air_hpf: OnePoleLpf,
-    /// Two-stage lip-diffraction LPF (`~7.6 kHz`) keeping vowel air silky with zero ultrasonic fizz.
-    hf_air_lpf1: OnePoleLpf,
-    hf_air_lpf2: OnePoleLpf,
+    /// 2nd-order (`-12 dB/oct`) Butterworth lip-diffraction LPF (`6.6 kHz`) keeping vowel air
+    /// subliminal and silky with zero ultrasonic hiss.
+    hf_air_lpf: BiquadLpf,
     /// Syllable-rate (`~16 ms`) smoothed glottal airflow envelope gating vowel air smoothly without
     /// sample-by-sample `F0` square-wave chopping buzz.
     smooth_air_flow: f32,
@@ -1839,6 +1933,13 @@ pub struct FormantTract {
     /// Front-cavity fricative anti-resonance zero (`AntiR_fric`) + matched compensation pole.
     anti_fric: AntiResonator,
     r_fric: Resonator,
+    /// Full-branch 2nd-order (`-12 dB/oct`) Shadle (1985/1990) lip-diffraction Butterworth LPF
+    /// shaping obstacle-jet (`/s, z/`), palatal (`/ʃ, ʒ/`), and wall-jet (`/f, v, θ, ð/`, burst)
+    /// upper radiation cutoffs to eliminate harsh `9–16 kHz` digital hiss.
+    par_lpf: BiquadLpf,
+    /// Smooth aerodynamic constriction-jet drive envelope (`~6 ms` fast attack on stop bursts,
+    /// `~14 ms` organic jet buildup/decay on fricatives).
+    smooth_fric_drive: f32,
     /// Metamaterial wall-body primary resonator.
     wall_res1: ParallelResonator,
     /// Metamaterial wall-body secondary resonator.
@@ -1920,12 +2021,13 @@ impl FormantTract {
             mucosal_ap2: BiquadAllpass::new(),
             r_nasal: [ParallelResonator::new(); 3],
             hf_air_hpf: OnePoleLpf::new(),
-            hf_air_lpf1: OnePoleLpf::new(),
-            hf_air_lpf2: OnePoleLpf::new(),
+            hf_air_lpf: BiquadLpf::new(),
             smooth_air_flow: 0.0,
             r_par: [ParallelResonator::new(); 5],
             anti_fric: AntiResonator::new(),
             r_fric: Resonator::new(),
+            par_lpf: BiquadLpf::new(),
+            smooth_fric_drive: 0.0,
             wall_res1: ParallelResonator::new(),
             wall_res2: ParallelResonator::new(),
             asp_lpf1: OnePoleLpf::new(),
@@ -1982,14 +2084,15 @@ impl FormantTract {
             r.reset();
         }
         self.hf_air_hpf.reset();
-        self.hf_air_lpf1.reset();
-        self.hf_air_lpf2.reset();
+        self.hf_air_lpf.reset();
         self.smooth_air_flow = 0.0;
         for r in &mut self.r_par {
             r.reset();
         }
         self.anti_fric.reset();
         self.r_fric.reset();
+        self.par_lpf.reset();
+        self.smooth_fric_drive = 0.0;
         self.wall_res1.reset();
         self.wall_res2.reset();
         self.asp_lpf1.reset();
@@ -2062,6 +2165,9 @@ impl FormantTract {
         // Fant (1966) non-uniform pharynx-to-mouth cavity scaling normalized to adult male 0.50.
         apply_fant_cavity_scaling(&mut f, frame.f[0], frame.f[1], pharynx);
 
+        // Xue & Hao (2003) lifespan vocal-tract morphometry (exact 1.0 identity on ages 28..=45).
+        let age_bw_scale = apply_xue_hao_lifespan_aging(&mut f, anatomy.age_years);
+
         // Speaker-specific palatal arch/vault height & resting lip protrusion/fullness bias.
         f[0] *= (1.0 - 0.045 * lip_bias).clamp(0.92, 1.08);
         f[1] *= ((1.0 + 0.045 * palatal_vault) * (1.0 - 0.055 * lip_bias)).clamp(0.88, 1.12);
@@ -2113,10 +2219,12 @@ impl FormantTract {
             f[k] = f[k].max(lo);
         }
 
-        // Scale bandwidths by frequency scale, tissue damping, epilarynx twang, and wall material.
+        // Scale bandwidths by frequency scale, tissue damping, epilarynx twang, wall material,
+        // and Xue & Hao (2003) lifespan mucosal elasticity.
         let damp_ratio = (sanitize(anatomy.wall_damping, 0.004, 0.05, 0.012) / 0.012).clamp(0.65, 1.9);
         let wall_bw_scale = wall_body_spec(anatomy.wall_material).bw_scale;
-        let bw_base_scale = base_scale.sqrt().clamp(0.55, 1.8) * damp_ratio * wall_bw_scale;
+        let bw_base_scale =
+            base_scale.sqrt().clamp(0.55, 1.8) * damp_ratio * wall_bw_scale * age_bw_scale;
         let mut b = frame.b;
         for (k, bw) in b.iter_mut().enumerate() {
             let twang_narrow = if k == 2 || k == 3 {
@@ -2236,9 +2344,14 @@ impl FormantTract {
         let breath_c = sanitize(coupling.breathiness, 0.0, 1.0, 0.08);
         let asp_mod = sanitize(coupling.aspiration_mod, 0.25, 1.25, 1.0);
         if open_phi > 1e-4 {
-            // Fant (1986): smooth open-glottis acoustic damping on F1 (`+22..46 Hz`) and gentle
-            // secondary damping on F2 (`+5..10 Hz`), preserving full warm formant ringdown.
-            let delta_b1 = (22.0 + 24.0 * breath_c) * open_phi * freq_scale.sqrt().clamp(0.7, 1.5);
+            // Fant (1986) + Hanson (1997): smooth open-glottis acoustic damping on F1 (`+22..46 Hz`
+            // plus posterior cartilaginous chink coupling `ΔB1_chink`) and gentle secondary damping
+            // on F2 (`+5..10 Hz`), giving female & breathy voices warm soft F1 damping without
+            // muting F2.
+            let chink_area = sanitize(eff_anatomy.glottal_rest_area_cm2, 0.0, 0.08, 0.015);
+            let chink_b1 = ((chink_area - 0.012).max(0.0) / 0.03) * 14.0;
+            let delta_b1 =
+                (22.0 + 24.0 * breath_c + chink_b1) * open_phi * freq_scale.sqrt().clamp(0.7, 1.5);
             let delta_b2 = (5.0 + 6.0 * breath_c) * open_phi * freq_scale.sqrt().clamp(0.7, 1.5);
             b[0] = (b[0] + delta_b1).clamp(32.0, 900.0);
             b[1] = (b[1] + delta_b2).clamp(36.0, 1200.0);
@@ -2418,12 +2531,26 @@ impl FormantTract {
 
         let casc_audio = (casc as f32) * CASCADE_OUT_GAIN;
 
-        // 8. Parallel frication & stop-burst branch (`+R2P - R3P + R4P - R5P + R6P - AB`) with
-        //    sample-rate-invariant noise PSD, 2nd-order 6.8 kHz lip-diffraction LPF on `AB`,
-        //    `sibilant_sharpness` sculpting, and front-cavity fricative anti-resonance zero.
-        let fric_drive = frame.af.clamp(0.0, 1.6);
-        let mut par_audio = 0.0_f32;
-        if fric_drive > 1e-5 {
+        // 8. Shadle (1985/1990) aeroacoustic parallel frication & stop-burst branch
+        //    (`+R2P - R3P + R4P - R5P + R6P - AB`) with smooth aerodynamic constriction-jet
+        //    envelope (`~6 ms` fast burst attack, `~14 ms` organic fricative buildup/decay),
+        //    sample-rate-invariant noise PSD, `sibilant_sharpness` sculpting, front-cavity
+        //    fricative anti-resonance zero, and full-branch 2nd-order (`-12 dB/oct`) Butterworth
+        //    lip-diffraction LPF eliminating harsh `9–16 kHz` digital hiss.
+        let target_fric_drive = frame.af.clamp(0.0, 1.6);
+        let fric_tau_s = if frame.phoneme.is_plosive() {
+            0.002 // ~6 ms 95%-rise fast aerodynamic plosive burst attack
+        } else {
+            0.006 // ~14 ms 90%-rise/decay organic fricative jet envelope
+        };
+        let fric_env_alpha = (1.0 - (-1.0 / (sr * fric_tau_s)).exp()).clamp(1e-4, 1.0);
+        self.smooth_fric_drive += (target_fric_drive - self.smooth_fric_drive) * fric_env_alpha;
+        if self.smooth_fric_drive < 1e-5 && target_fric_drive <= 1e-5 {
+            self.smooth_fric_drive = 0.0;
+        }
+        let fric_drive = self.smooth_fric_drive;
+        let has_par_gains = frame.parallel_gains.iter().any(|&g| g > 1e-5);
+        let par_audio = if fric_drive > 1e-5 && has_par_gains {
             let flow_mod = if frame.voice_mod_fric > 1e-4 {
                 let norm_flow = (glottal_flow_cm3_s / 300.0).clamp(0.0, 1.4);
                 lerp(1.0, 0.45 + 0.55 * norm_flow, frame.voice_mod_fric)
@@ -2455,8 +2582,8 @@ impl FormantTract {
                     sum += signs[idx] * f64::from(gain) * band_out;
                 }
             }
-            // Band-limited broadband bypass `AB` (`1.4 kHz` HPF + 2nd-order `6.8 kHz` physical
-            // lip-diffraction LPF) eliminating ultrasonic hiss above 10 kHz on `/f, v, th, dh, p/`.
+            // Band-limited broadband bypass `AB` (`1.4 kHz` HPF + 2nd-order `6.8 kHz` LPF)
+            // for diffuse labiodental/dental fricatives (`/f, v, θ, ð/`) and stop pops.
             let ab_gain = frame.parallel_gains[5];
             let ab_low = self.ab_hpf_lpf.step(white, 1_400.0, sr);
             let ab_hp = white - ab_low;
@@ -2472,14 +2599,28 @@ impl FormantTract {
                 self.r_fric.configure(fz, 520.0, sr);
                 sum = self.r_fric.step(self.anti_fric.step(sum));
             }
-            par_audio = (sum as f32) * PARALLEL_OUT_GAIN;
+
+            // Shadle (1985/1990) obstacle-jet vs. wall-jet full-branch 2nd-order (`-12 dB/oct`)
+            // lip-diffraction LPF cutting harsh `> 7.4 kHz` hiss while preserving crisp sibilance.
+            let base_diffract_hz = match frame.phoneme {
+                Phoneme::S | Phoneme::Z => 7_400.0,
+                Phoneme::Sh | Phoneme::Zh => 6_200.0,
+                _ => 5_800.0,
+            };
+            let sib_diffract = (1.0 + 0.12 * sib_sharp).clamp(0.84, 1.16);
+            let par_cutoff_hz = (base_diffract_hz * sib_diffract * freq_scale.powf(0.45))
+                .clamp(4_500.0, 9_200.0)
+                .min(sr * 0.42);
+            self.par_lpf.configure(par_cutoff_hz, sr);
+            (self.par_lpf.step(sum) as f32) * PARALLEL_OUT_GAIN
         } else {
             // Drain parallel filters smoothly to zero when silent so bursts start cleanly.
             for r in &mut self.r_par {
                 let _ = r.step(0.0);
             }
             let _ = self.ab_lpf2.step(self.ab_lpf1.step(0.0, 6_800.0, sr), 6_800.0, sr);
-        }
+            (self.par_lpf.step(0.0) as f32) * PARALLEL_OUT_GAIN
+        };
 
         // 9. Acoustic metamaterial wall-body resonance (transparent for `LivingMucosa`).
         let wall_spec = wall_body_spec(anatomy.wall_material);
@@ -2511,9 +2652,11 @@ impl FormantTract {
         let muffled_lip = self.voice_bar_lpf.step(casc_audio, 340.0, sr);
         let lip_casc = lerp(casc_audio * oral_share, muffled_lip * 0.42, vbar);
 
-        // 10a. Silky syllable-smoothed glottal-jet vowel air (`3.4–7.6 kHz` with gentle `±14%`
-        //      organic breath ripple — never `F0` square-wave chopping or raw parallel glottal
-        //      impulse bypass!) bridging voiced vowels smoothly into fricatives without any buzz.
+        // 10a. Silky syllable-smoothed glottal-jet vowel air (`3.4–6.6 kHz` with 2nd-order
+        //      Butterworth lip-diffraction roll-off and gentle `±14%` organic breath ripple —
+        //      never `F0` square-wave chopping or raw parallel glottal impulse bypass!) sitting at
+        //      a subliminal, hiss-free `-48..-55 dB` above 8 kHz while bridging vowels into
+        //      fricatives smoothly without any buzz.
         let inst_flow = (glottal_flow_cm3_s / 170.0).clamp(0.0, 1.40).max(open_phi);
         let air_flow_alpha = (1.0 - (-1.0 / (sr * 0.016)).exp()).clamp(1e-4, 1.0);
         self.smooth_air_flow += (inst_flow - self.smooth_air_flow) * air_flow_alpha;
@@ -2526,10 +2669,10 @@ impl FormantTract {
             let air_white = rng.next_bipolar() * sr_noise_scale;
             let air_low = self.hf_air_hpf.step(air_white, 3_400.0, sr);
             let air_hp = air_white - air_low;
-            let air_lp1 = self.hf_air_lpf1.step(air_hp, 7_600.0, sr);
-            let air_band = self.hf_air_lpf2.step(air_lp1, 7_600.0, sr);
+            self.hf_air_lpf.configure(6_600.0, sr);
+            let air_band = self.hf_air_lpf.step(f64::from(air_hp)) as f32;
             let gentle_ripple = 0.86 + 0.14 * open_phi;
-            let air_gain = 0.0085
+            let air_gain = 0.0042
                 * vowel_air_gate
                 * self.smooth_air_flow.clamp(0.0, 1.25)
                 * gentle_ripple
@@ -2539,7 +2682,7 @@ impl FormantTract {
             air_band * air_gain
         } else {
             let _ = self.hf_air_hpf.step(0.0, 3_400.0, sr);
-            let _ = self.hf_air_lpf2.step(self.hf_air_lpf1.step(0.0, 7_600.0, sr), 7_600.0, sr);
+            let _ = self.hf_air_lpf.step(0.0);
             0.0
         };
 
@@ -3295,12 +3438,14 @@ mod tests {
             );
         }
 
-        // 3. Pitch-synchronous 4–12 kHz vowel air eliminates the -95 dB 8 kHz+ cliff on voiced
-        //    vowels while remaining completely silent on `Phoneme::Silence`.
+        // 3. Subliminal 3.4–6.6 kHz vowel air eliminates the -95 dB 8 kHz+ cliff on voiced
+        //    vowels while staying hiss-free and completely silent on `Phoneme::Silence`.
+        //    (Note: the artificial `-1.2` pulse on open `/a/` is ~7 dB louder in `<1 kHz` than
+        //    modal LF running speech, so its relative 8–16 kHz floor sits ~6 dB lower.)
         let (_, vowel_air_db, _) = measure_band_db(Phoneme::Ah, &bio);
         assert!(
-            (-58.0..=-26.0).contains(&vowel_air_db),
-            "voiced vowel 8–14 kHz air floor should sit in natural -58..-26 dB (no -95 dB cliff), got {vowel_air_db:+.1} dB"
+            (-66.0..=-26.0).contains(&vowel_air_db),
+            "voiced vowel 8–16 kHz air floor should sit in subliminal -66..-26 dB (no -95 dB cliff), got {vowel_air_db:+.1} dB"
         );
         let sil_frame = FormantFrame::canonical_for_phoneme(Phoneme::Silence, false);
         let mut tr_sil = FormantTract::new();
@@ -3313,6 +3458,193 @@ mod tests {
         assert!(
             sil_peak < 1e-6,
             "silence must emit zero high-frequency air bleed, got peak {sil_peak}"
+        );
+    }
+
+    #[test]
+    fn shadle_lip_diffraction_cuts_ultrasonic_hiss_and_smooths_fricative_onset() {
+        let male = SpeakerProfile::neutral_male().anatomy;
+        let bio = BiometricState::healthy();
+        let accent = ArticulatorySetting::neutral();
+        let sr = 48_000.0_f64;
+
+        // 1. Steady-state /s/: verify 2nd-order Shadle lip-diffraction LPF cuts >10 kHz hiss by
+        //    >= 10 dB relative to the crisp 4–6.5 kHz sibilant peak while preserving in-band RMS.
+        let s_frame = FormantFrame::canonical_for_phoneme(Phoneme::S, false);
+        let mut tr_s = FormantTract::new();
+        let mut rng_s = Rng::new(2026);
+        let warmup = 2_400_usize; // 50 ms
+        let n = 16_384_usize;
+        for _ in 0..warmup {
+            let _ = tr_s.step(&s_frame, 0.0, 0.0, &male, &bio, &accent, sr as f32, &mut rng_s);
+        }
+        let mut raw_sq = 0.0_f64;
+        let mut sig = vec![0.0_f64; n];
+        let denom = (n - 1) as f64;
+        for (i, slot) in sig.iter_mut().enumerate() {
+            let r = tr_s.step(&s_frame, 0.0, 0.0, &male, &bio, &accent, sr as f32, &mut rng_s);
+            let v = f64::from(r.lip);
+            raw_sq += v * v;
+            let win = 0.5 - 0.5 * (std::f64::consts::TAU * (i as f64) / denom).cos();
+            *slot = v * win;
+        }
+        let s_rms = (raw_sq / (n as f64)).sqrt();
+        assert!(
+            s_rms > 0.02,
+            "/s/ must preserve crisp audible sibilant energy, got RMS={s_rms:.4}"
+        );
+        let mean_band_power = |freqs_hz: &[f64]| -> f64 {
+            let total: f64 = freqs_hz
+                .iter()
+                .map(|&f| {
+                    let m = goertzel_mag(&sig, f, sr);
+                    m * m
+                })
+                .sum();
+            total / (freqs_hz.len() as f64)
+        };
+        let sib_pow = mean_band_power(&[4_200.0, 4_800.0, 5_400.0, 6_000.0, 6_400.0]);
+        let ultra_pow = mean_band_power(&[10_500.0, 12_000.0, 13_500.0, 15_000.0, 17_000.0]);
+        let cut_db = 10.0 * (sib_pow / ultra_pow.max(1e-24)).log10();
+        assert!(
+            cut_db >= 10.0,
+            "Shadle lip-diffraction LPF must cut >10 kHz hiss by >= 10 dB vs 4–6.5 kHz sibilant peak, got {cut_db:.2} dB"
+        );
+
+        // 2. Smooth aerodynamic constriction-jet onset: /s/ swells organically (~14 ms) instead of
+        //    gating on in 1 sample, while stop burst /t/ attacks much faster (~6 ms).
+        let mut tr_onset = FormantTract::new();
+        let mut rng_on = Rng::new(71);
+        let early_n = 144_usize; // 3 ms
+        let steady_start = 1_440_usize; // 30 ms
+        let total_n = 2_880_usize; // 60 ms
+        let mut early_sq = 0.0_f64;
+        let mut steady_sq = 0.0_f64;
+        let mut s_env_at_3ms = 0.0_f32;
+        for i in 0..total_n {
+            let r = tr_onset.step(&s_frame, 0.0, 0.0, &male, &bio, &accent, sr as f32, &mut rng_on);
+            let e = f64::from(r.lip) * f64::from(r.lip);
+            if i < early_n {
+                early_sq += e;
+                if i + 1 == early_n {
+                    s_env_at_3ms = tr_onset.smooth_fric_drive;
+                }
+            } else if i >= steady_start {
+                steady_sq += e;
+            }
+        }
+        let early_rms = (early_sq / (early_n as f64)).sqrt();
+        let steady_rms = (steady_sq / ((total_n - steady_start) as f64)).sqrt();
+        assert!(
+            early_rms < steady_rms * 0.55 && steady_rms > 0.015,
+            "fricative constriction-jet onset should swell smoothly: early_rms={early_rms:.4}, steady_rms={steady_rms:.4}"
+        );
+
+        let mut t_burst = s_frame;
+        t_burst.phoneme = Phoneme::T;
+        let mut burst_tract = FormantTract::new();
+        let mut rng_b = Rng::new(71);
+        for _ in 0..early_n {
+            let _ = burst_tract.step(&t_burst, 0.0, 0.0, &male, &bio, &accent, sr as f32, &mut rng_b);
+        }
+        assert!(
+            burst_tract.smooth_fric_drive > s_env_at_3ms * 1.5,
+            "stop burst attack (~6 ms) must rise faster than fricative jet (~14 ms): burst={:.4}, fric={s_env_at_3ms:.4}",
+            burst_tract.smooth_fric_drive
+        );
+    }
+
+    #[test]
+    fn xue_hao_lifespan_aging_and_hanson_chink_damping_behave_physically() {
+        let mut base = SpeakerProfile::neutral_male().anatomy;
+        base.pharynx_ratio = 0.50;
+        base.lip_protrusion_bias = 0.0;
+        base.palatal_vault = 0.0;
+        base.epilarynx_twang = 0.0;
+        base.age_years = 32.0;
+
+        let mut age_18 = base;
+        age_18.age_years = 18.0;
+        let mut age_28 = base;
+        age_28.age_years = 28.0;
+        let mut age_45 = base;
+        age_45.age_years = 45.0;
+        let mut age_65 = base;
+        age_65.age_years = 65.0;
+        let mut age_95 = base;
+        age_95.age_years = 95.0;
+
+        let bio = BiometricState::healthy();
+        let accent = ArticulatorySetting::neutral();
+        let ah = FormantFrame::canonical_for_phoneme(Phoneme::Ah, false);
+
+        let (f_18, b_18, _) = FormantTract::resolve_formants(&ah, &age_18, &bio, &accent, 44_100.0);
+        let (f_28, b_28, _) = FormantTract::resolve_formants(&ah, &age_28, &bio, &accent, 44_100.0);
+        let (f_32, b_32, _) = FormantTract::resolve_formants(&ah, &base, &bio, &accent, 44_100.0);
+        let (f_45, b_45, _) = FormantTract::resolve_formants(&ah, &age_45, &bio, &accent, 44_100.0);
+        let (f_65, b_65, _) = FormantTract::resolve_formants(&ah, &age_65, &bio, &accent, 44_100.0);
+        let (f_95, b_95, _) = FormantTract::resolve_formants(&ah, &age_95, &bio, &accent, 44_100.0);
+
+        // 1. Exact 1.0 identity across prime adult plateau 28..=45 (preserves 0.01 Bark vowels),
+        //    and youth age 18 keeps unshifted F1/F2 formants while gaining taut mucosal elasticity.
+        assert!((f_32[0] - ah.f[0]).abs() < 1e-3 && (f_32[1] - ah.f[1]).abs() < 1e-3);
+        assert!((f_18[0] - f_32[0]).abs() < 1e-4 && (f_18[1] - f_32[1]).abs() < 1e-4);
+        assert!((f_28[0] - f_32[0]).abs() < 1e-4 && (f_45[0] - f_32[0]).abs() < 1e-4);
+        assert!((b_28[0] - b_32[0]).abs() < 1e-4 && (b_45[0] - b_32[0]).abs() < 1e-4);
+
+        // 2. Senescent pharyngeal lengthening lowers F1 & F2 and softens mucosal damping,
+        //    while 18 y youth retains crisp taut elasticity (-5% wall damping).
+        assert!(
+            f_65[0] < f_32[0] * 0.99 && f_95[0] < f_65[0] * 0.985,
+            "aging past 45 must gently lower F1: 32y={:.1}, 65y={:.1}, 95y={:.1}",
+            f_32[0],
+            f_65[0],
+            f_95[0]
+        );
+        assert!(
+            f_65[1] < f_32[1] * 0.988 && f_95[1] < f_65[1] * 0.98,
+            "aging past 45 must gently lower F2: 32y={:.1}, 65y={:.1}, 95y={:.1}",
+            f_32[1],
+            f_65[1],
+            f_95[1]
+        );
+        assert!(
+            b_18[0] < b_32[0] * 0.96 && b_65[0] > b_32[0] * 1.08 && b_95[0] > b_65[0] * 1.08,
+            "lifespan mucosal damping must rise monotonically from 18y to 65y to 95y: 18y={:.1}, 32y={:.1}, 65y={:.1}, 95y={:.1}",
+            b_18[0],
+            b_32[0],
+            b_65[0],
+            b_95[0]
+        );
+
+        // 3. Hanson (1997) chink-coupled open-phase ΔB1 damps F1 warmly without muting F2.
+        let mut tight = base;
+        tight.glottal_rest_area_cm2 = 0.010;
+        let mut chinky = base;
+        chinky.glottal_rest_area_cm2 = 0.036;
+        let coupling = IntraCycleCoupling {
+            open_phase_norm: 1.0,
+            aspiration_mod: 1.0,
+            breathiness: 0.08,
+        };
+        let mut tr_tight = FormantTract::new();
+        let mut tr_chink = FormantTract::new();
+        let mut rng_t = Rng::new(17);
+        let mut rng_c = Rng::new(17);
+        let mut e_tight_f1 = 0.0_f64;
+        let mut e_chink_f1 = 0.0_f64;
+        for i in 0..1024 {
+            let exc = (TAU * 730.0 * (i as f32) / 44_100.0).sin() * 0.5;
+            let rt = tr_tight.step_hires(&ah, exc, 0.0, coupling, &tight, &bio, &accent, 44_100.0, &mut rng_t);
+            let rc = tr_chink.step_hires(&ah, exc, 0.0, coupling, &chinky, &bio, &accent, 44_100.0, &mut rng_c);
+            if i >= 256 {
+                e_tight_f1 += f64::from(rt.lip) * f64::from(rt.lip);
+                e_chink_f1 += f64::from(rc.lip) * f64::from(rc.lip);
+            }
+        }
+        assert!(
+            e_chink_f1 < e_tight_f1 * 0.93,
+            "Hanson posterior chink should add warm open-phase ΔB1 damping on F1: chink={e_chink_f1:.4}, tight={e_tight_f1:.4}"
         );
     }
 }
