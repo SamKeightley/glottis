@@ -803,6 +803,7 @@ pub fn analyze_discourse(text: &str) -> DiscourseAnalysis {
     detect_negation_and_intensifier_focus(&raw, &mut tokens);
     apply_given_new_deaccenting(&raw, &mut tokens);
     ensure_clause_nuclear_focus(&raw, &mut tokens);
+    shape_clause_anchor_hierarchy(&raw, &mut tokens);
 
     // Stage 3: Affective tone smoothing & tasteful acoustic acting projection.
     apply_affective_acting(&raw, &mut tokens);
@@ -2844,13 +2845,262 @@ fn ensure_clause_nuclear_focus(raw: &[RawToken], tokens: &mut [TokenAnalysis]) {
             });
             if let Some(idx) = candidate {
                 tokens[idx].is_nuclear_focus = true;
-                tokens[idx].prominence = tokens[idx].prominence.max(1.08);
+                tokens[idx].prominence = tokens[idx].prominence.max(1.10);
                 if tokens[idx].role == DiscourseRole::Normal {
                     tokens[idx].role = DiscourseRole::ContentFocus;
                 }
             }
         }
         s_start = s_end;
+    }
+}
+
+const fn is_closed_class_function_pos(pos: PosTag) -> bool {
+    matches!(
+        pos,
+        PosTag::Determiner
+            | PosTag::Preposition
+            | PosTag::Conjunction
+            | PosTag::Pronoun
+            | PosTag::Auxiliary
+            | PosTag::Modal
+    )
+}
+
+const fn is_preexisting_anchor(tok: &TokenAnalysis) -> bool {
+    tok.is_nuclear_focus
+        || matches!(
+            tok.role,
+            DiscourseRole::ContrastTarget
+                | DiscourseRole::ListItem
+                | DiscourseRole::ListFinal
+                | DiscourseRole::CompoundHead
+                | DiscourseRole::PhrasalParticle
+        )
+}
+
+const fn is_promotable_content(tok: &TokenAnalysis) -> bool {
+    matches!(tok.role, DiscourseRole::Normal) && !tok.is_nuclear_focus && is_content_pos(tok.pos)
+}
+
+fn is_reducible_function_token(
+    raw: &[RawToken],
+    tokens: &[TokenAnalysis],
+    c_start: usize,
+    c_end: usize,
+    idx: usize,
+) -> bool {
+    let tok = &tokens[idx];
+    if tok.role != DiscourseRole::Normal || tok.is_nuclear_focus {
+        return false;
+    }
+    if is_closed_class_function_pos(tok.pos) {
+        return true;
+    }
+    if raw[idx].word == "just"
+        && idx > c_start
+        && matches!(
+            tokens[idx - 1].pos,
+            PosTag::Auxiliary | PosTag::Modal | PosTag::Pronoun
+        )
+    {
+        return true;
+    }
+    tok.pos == PosTag::WhWord
+        && !raw[idx].has(FLAG_CLAUSE_START)
+        && raw[c_end - 1].trailing_punct != Some('?')
+        && idx > c_start
+        && tokens[idx - 1].pos == PosTag::Preposition
+        && idx + 1 < c_end
+        && tokens[idx + 1].pos == PosTag::Pronoun
+}
+
+fn reduce_function_word_runs(
+    raw: &[RawToken],
+    tokens: &mut [TokenAnalysis],
+    c_start: usize,
+    c_end: usize,
+) {
+    let mut i = c_start;
+    while i < c_end {
+        if !is_reducible_function_token(raw, tokens, c_start, c_end, i) {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        while i < c_end && is_reducible_function_token(raw, tokens, c_start, c_end, i) {
+            i += 1;
+        }
+        let run_len = i - run_start;
+        if run_len >= 2 {
+            let run_rate = if run_len >= 3 { 1.12 } else { 1.09 };
+            for tok in &mut tokens[run_start..i] {
+                let target_prom = match tok.pos {
+                    PosTag::Determiner | PosTag::Preposition | PosTag::Conjunction => 0.18,
+                    PosTag::Pronoun | PosTag::Auxiliary => 0.22,
+                    _ => 0.26,
+                };
+                tok.prominence = tok.prominence.min(target_prom).clamp(0.18, 0.28);
+                tok.rate_mult = (tok.rate_mult * run_rate).clamp(0.78, 1.25);
+            }
+        }
+    }
+}
+
+fn select_clause_anchors(
+    tokens: &[TokenAnalysis],
+    content_indices: &[usize],
+    c_end: usize,
+) -> Vec<usize> {
+    let max_anchors = if content_indices.len() >= 7 { 3 } else { 2 };
+    let mut anchors: Vec<usize> = Vec::with_capacity(max_anchors.max(4));
+
+    // 1. Pre-existing focal and syntactic/discourse anchors are always preserved.
+    for (c_pos, &tok_idx) in content_indices.iter().enumerate() {
+        if is_preexisting_anchor(&tokens[tok_idx]) {
+            anchors.push(c_pos);
+        }
+    }
+
+    let spaced = |c_pos: usize, existing: &[usize]| -> bool {
+        existing.iter().all(|&a| a.abs_diff(c_pos) >= 2)
+    };
+
+    // 2. Clause-final noun head gets anchor priority when the clause tail lacks focus
+    //    (e.g., `"stone"` in `"carrying ... over smooth dark stone."`).
+    if let Some(last_c) = content_indices.len().checked_sub(1)
+        && anchors.len() < max_anchors
+    {
+        let last_tok = &tokens[content_indices[last_c]];
+        if is_promotable_content(last_tok)
+            && matches!(last_tok.pos, PosTag::Noun | PosTag::ProperNoun)
+            && spaced(last_c, &anchors)
+        {
+            anchors.push(last_c);
+        }
+    }
+
+    // 3. Earliest descriptive `Adj + Noun` phrase heads (e.g., `"quiet"` in `"quiet wind"`,
+    //    `"blue"` in `"blue valley"`, `"human"` in `"simple human voice"`).
+    for (c_pos, &tok_idx) in content_indices.iter().enumerate() {
+        if anchors.len() >= max_anchors {
+            break;
+        }
+        if is_promotable_content(&tokens[tok_idx])
+            && tokens[tok_idx].pos == PosTag::Adjective
+            && tok_idx + 1 < c_end
+            && matches!(tokens[tok_idx + 1].pos, PosTag::Noun | PosTag::ProperNoun)
+            && spaced(c_pos, &anchors)
+        {
+            anchors.push(c_pos);
+        }
+    }
+
+    // 4. Stacked modifier `Adj + Adj + Noun` opening anchor when the final noun is already
+    //    anchored (e.g., `"smooth"` in `"smooth dark stone"`).
+    for (c_pos, &tok_idx) in content_indices.iter().enumerate() {
+        if anchors.len() >= max_anchors {
+            break;
+        }
+        if is_promotable_content(&tokens[tok_idx])
+            && tokens[tok_idx].pos == PosTag::Adjective
+            && tok_idx + 2 < c_end
+            && tokens[tok_idx + 1].pos == PosTag::Adjective
+            && matches!(tokens[tok_idx + 2].pos, PosTag::Noun | PosTag::ProperNoun)
+            && spaced(c_pos, &anchors)
+        {
+            anchors.push(c_pos);
+        }
+    }
+
+    // 5. Fallback for modifier-free clauses: opening imperative/subject head, then spaced nouns.
+    if anchors.len() < max_anchors {
+        for (c_pos, &tok_idx) in content_indices.iter().enumerate().take(2) {
+            if is_promotable_content(&tokens[tok_idx])
+                && matches!(
+                    tokens[tok_idx].pos,
+                    PosTag::Noun | PosTag::ProperNoun | PosTag::Verb
+                )
+                && spaced(c_pos, &anchors)
+            {
+                anchors.push(c_pos);
+                break;
+            }
+        }
+    }
+    for (c_pos, &tok_idx) in content_indices.iter().enumerate() {
+        if anchors.len() >= max_anchors {
+            break;
+        }
+        if is_promotable_content(&tokens[tok_idx])
+            && matches!(tokens[tok_idx].pos, PosTag::Noun | PosTag::ProperNoun)
+            && spaced(c_pos, &anchors)
+        {
+            anchors.push(c_pos);
+        }
+    }
+
+    anchors
+}
+
+/// Shapes long narrative clauses (`>= 5` normal content words) into 2–3 sweeping semantic
+/// phrase anchors separated by smoothly subordinated melodic bridge words, and gently reduces
+/// runs of `>= 2` consecutive closed-class function words.
+fn shape_clause_anchor_hierarchy(raw: &[RawToken], tokens: &mut [TokenAnalysis]) {
+    let mut c_start = 0usize;
+    while c_start < raw.len() {
+        let cid = raw[c_start].clause_id;
+        let mut c_end = c_start + 1;
+        while c_end < raw.len() && raw[c_end].clause_id == cid {
+            c_end += 1;
+        }
+
+        reduce_function_word_runs(raw, tokens, c_start, c_end);
+
+        let has_special_clause_role = tokens[c_start..c_end].iter().any(|t| {
+            matches!(
+                t.role,
+                DiscourseRole::Parenthetical
+                    | DiscourseRole::Vocative
+                    | DiscourseRole::TagQuestion
+                    | DiscourseRole::ListItem
+                    | DiscourseRole::ListFinal
+            )
+        });
+        let normal_content_count = tokens[c_start..c_end]
+            .iter()
+            .filter(|t| is_promotable_content(t))
+            .count();
+
+        if !has_special_clause_role && normal_content_count >= 5 {
+            let content_indices: Vec<usize> = (c_start..c_end)
+                .filter(|&i| {
+                    is_content_pos(tokens[i].pos)
+                        || tokens[i].role == DiscourseRole::PhrasalParticle
+                })
+                .collect();
+            let anchors = select_clause_anchors(tokens, &content_indices, c_end);
+
+            for (c_pos, &tok_idx) in content_indices.iter().enumerate() {
+                if anchors.contains(&c_pos) {
+                    if !is_preexisting_anchor(&tokens[tok_idx]) {
+                        tokens[tok_idx].prominence =
+                            (tokens[tok_idx].prominence + 0.24).clamp(1.02, 1.18);
+                    } else if tokens[tok_idx].is_nuclear_focus {
+                        tokens[tok_idx].prominence = tokens[tok_idx].prominence.max(1.10);
+                    }
+                    tokens[tok_idx].rate_mult =
+                        (tokens[tok_idx].rate_mult * 0.94).clamp(0.78, 1.25);
+                } else if is_promotable_content(&tokens[tok_idx]) {
+                    tokens[tok_idx].prominence =
+                        (tokens[tok_idx].prominence * 0.76).clamp(0.56, 0.70);
+                    tokens[tok_idx].rate_mult =
+                        (tokens[tok_idx].rate_mult * 1.04).clamp(0.78, 1.25);
+                }
+            }
+        }
+
+        c_start = c_end;
     }
 }
 
@@ -3482,5 +3732,97 @@ mod tests {
             studio_effort.abs() < 0.08 && studio_tilt.abs() < 0.8,
             "neutral studio sentence should stay balanced: effort={studio_effort:.3}, tilt={studio_tilt:.2} dB"
         );
+    }
+
+    #[test]
+    fn shapes_long_narrative_clause_anchor_hierarchy_and_function_runs() {
+        let long = analyze_discourse(
+            "Listen closely to the quiet wind moving through the blue valley before the world wakes.",
+        );
+        let quiet = find_tok(&long, "quiet");
+        let blue = find_tok(&long, "blue");
+        let world = find_tok(&long, "world");
+        let moving = find_tok(&long, "moving");
+
+        // Primary semantic anchors bloom clearly above subordinated intermediate bridge words.
+        assert!(
+            quiet.prominence >= 0.95 && blue.prominence >= 0.95 && world.prominence >= 1.05,
+            "expected phrase anchors >= 0.95: quiet={:.2}, blue={:.2}, world={:.2}",
+            quiet.prominence,
+            blue.prominence,
+            world.prominence
+        );
+        assert!(
+            quiet.rate_mult < 1.0 && blue.rate_mult < 1.0 && moving.rate_mult > blue.rate_mult + 0.05,
+            "anchors should hold gentle poise while bridges glide brisker: quiet={:.3}, blue={:.3}, moving={:.3}",
+            quiet.rate_mult,
+            blue.rate_mult,
+            moving.rate_mult
+        );
+        for word in ["closely", "wind", "moving", "valley"] {
+            let bridge = find_tok(&long, word);
+            assert!(
+                (0.52..=0.72).contains(&bridge.prominence),
+                "expected subordinated bridge `{word}` in 0.52..=0.72, got {:.2}",
+                bridge.prominence
+            );
+            assert!(
+                quiet.prominence > bridge.prominence + 0.22
+                    && blue.prominence > bridge.prominence + 0.22,
+                "anchors must clearly outrank bridge `{word}` ({:.2})",
+                bridge.prominence
+            );
+        }
+
+        // Consecutive function-word runs ("to the", "through the", "before the") reduce cleanly.
+        for idx in [2_usize, 3, 7, 8, 11, 12] {
+            let fn_tok = &long.tokens[idx];
+            assert!(
+                (0.18..=0.28).contains(&fn_tok.prominence) && fn_tok.rate_mult >= 1.05,
+                "expected reduced function-word run token `{}`: prom={:.2}, rate={:.3}",
+                fn_tok.word,
+                fn_tok.prominence,
+                fn_tok.rate_mult
+            );
+        }
+
+        // Also verifies "is just", "simple" before "human voice", and "of how we" reduction.
+        let hedge = analyze_discourse(
+            "You'd think a simple human voice is just air and vibration, right?",
+        );
+        assert!(find_tok(&hedge, "human").prominence >= 0.95);
+        assert!((0.52..=0.72).contains(&find_tok(&hedge, "simple").prominence));
+        assert!((0.18..=0.28).contains(&find_tok(&hedge, "is").prominence));
+        assert!((0.18..=0.28).contains(&find_tok(&hedge, "just").prominence));
+
+        let smooth_tail = analyze_discourse(
+            "Usually, from one soft breath, and the subtle measure of how we speak.",
+        );
+        for word in ["of", "how", "we"] {
+            let tok = find_tok(&smooth_tail, word);
+            assert!(
+                (0.18..=0.28).contains(&tok.prominence) && tok.rate_mult >= 1.05,
+                "expected reduced lead-in `{word}`: prom={:.2}, rate={:.3}",
+                tok.prominence,
+                tok.rate_mult
+            );
+        }
+
+        // Short clauses (< 5 normal content words) stay untouched by anchor subordination.
+        let short = analyze_discourse("The clear voice spoke slowly today.");
+        assert!(find_tok(&short, "clear").prominence >= 0.78);
+        assert!(find_tok(&short, "spoke").prominence >= 0.80);
+
+        // Opening declarative greeting assigns strong nuclear prominence to "morning" above "good".
+        let morning_script = analyze_discourse(
+            "Good morning. Listen closely to the quiet wind moving through the blue valley before the world wakes.",
+        );
+        let good = find_tok(&morning_script, "good");
+        let morning = find_tok(&morning_script, "morning");
+        assert!(morning.is_nuclear_focus && morning.prominence >= 1.08);
+        assert!(morning.prominence > good.prominence + 0.15);
+        assert!((1.02..=1.18).contains(&find_tok(&morning_script, "quiet").prominence));
+        assert!((1.02..=1.18).contains(&find_tok(&morning_script, "blue").prominence));
+        assert!((0.56..=0.70).contains(&find_tok(&morning_script, "moving").prominence));
     }
 }
