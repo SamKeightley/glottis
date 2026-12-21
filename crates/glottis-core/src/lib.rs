@@ -43,33 +43,42 @@ pub mod timbre;
 pub mod tract;
 pub mod wav;
 
-pub use aero::{JetIncisorAero, OralAeroOutput, OralPressureChamber};
-pub use area_tables::{ConsonantGesture, VowelSubstrate, consonant_gesture, superimpose_consonant_on_vowel};
-pub use articulator::FacialRig;
+pub use aero::{
+    JetIncisorAero, OralAeroOutput, OralPressureChamber, PlosiveChamberState, PlosivePhase,
+};
+pub use area_tables::{
+    ConsonantGesture, SENSITIVITY_MIN_AREA_CM2, VowelSubstrate, compute_formant_sensitivities,
+    consonant_gesture, lock_area_to_formants, superimpose_consonant_on_vowel,
+};
+pub use articulator::{ArkitFaceFrame, FacialRig, apply_arkit_to_areas};
 pub use benchmark::{
     AudioForensicProfile, IntelligibilityReport, ProfileIntelligibility, ReferenceComparisonReport,
     VowelScore, analyze_audio_forensics, compare_to_reference_audio,
     evaluate_profile_intelligibility, run_intelligibility_benchmark,
 };
 pub use biometrics::{
-    AccentPreset, ArticulatorySetting, BiometricState, CardiacModulation, HydrationEffects,
-    accent_velum_bias, apply_articulatory_setting, apply_jaw_clench, apply_nasal_congestion,
-    cardiac_modulation, hydration_effects,
+    AccentPreset, ArticulatorySetting, BiometricEnvelope, BiometricState, CardiacModulation,
+    DEFAULT_BIOMETRIC_SLEW_S, HydrationEffects, accent_velum_bias, apply_articulatory_setting,
+    apply_jaw_clench, apply_nasal_congestion, cardiac_modulation, hydration_effects,
 };
 pub use clone::{
     CloneReport, build_ame_weights, clone_voice_from_samples, compute_qcp_lpc_coeffs,
     estimate_epilarynx_twang, estimate_subharmonic_ratio, estimate_tract_eigenmodes,
-    extract_effort_glottal_wavetables, extract_glottal_wavetable, optimize_cloned_profile,
+    extract_effort_glottal_wavetables, extract_glottal_manifold, extract_glottal_wavetable,
+    optimize_cloned_profile,
 };
 pub use convert::{StreamingConverter, convert_voice};
-pub use director::{DirectorState, DirectorTrack, EmotionPreset};
+pub use director::{DirectorState, DirectorTrack, EmotionPreset, NeuromuscularSynergy};
 pub use formant::{
     FormantFrame, FormantTrack, FormantTract, IntraCycleCoupling, OversampleDecimator,
 };
-pub use glottis::{GlottalCycleState, GlottalVoiceQuality};
+pub use glottis::{ContinuumGlottis, GlottalCycleState, GlottalVoiceQuality, RIBBON_STRIPS};
 pub use gtrack::{DEFAULT_TRACK_HOP_S, GlottisTrack, TrackFrame, phoneme_from_code, phoneme_to_code};
-pub use lf_glottis::{GlottalWavetable, GlottalWavetableBank, LfGlottis};
-pub use lungs::{LungModel, LungOutput, NonSpeechFrame, NonSpeechKind, evaluate_non_speech};
+pub use lf_glottis::{GlottalManifold, GlottalWavetable, GlottalWavetableBank, LfGlottis};
+pub use lungs::{
+    LungModel, LungOutput, NonSpeechFrame, NonSpeechKind, evaluate_non_speech,
+    evaluate_pre_speech_breath,
+};
 pub use nlp::{
     AffectiveTone, DiscourseAnalysis, DiscourseRole, PosTag, TokenAnalysis, analyze_discourse,
 };
@@ -78,7 +87,7 @@ pub use performance::{
 };
 pub use profile::{
     Anatomy, CharacterGender, CharacterInfo, GasMedium, MicProfile, SpeakerProfile,
-    SpeakingHabits, WallMaterial,
+    SpeakingHabits, VoiceAlgebraSpec, WallMaterial,
 };
 pub use prosody::{
     Allophone, ArticulationPhase, ClauseKind, DiphthongKind, DiscourseMelody, EventDirectorMod,
@@ -89,10 +98,10 @@ pub use qta::{
     build_qta_targets_from_scheduled,
 };
 pub use spatial::{
-    BinauralConfig, BinauralSpatializer, BoneConductionFilter, MicProfileFilter,
-    OralMicroAcoustics, SpatialConfig, SpatialRadiator, lombard_effort_offsets,
+    BinauralConfig, BinauralSpatializer, BoneConductionFilter, HeadMotionModel, HeadPoseOffset,
+    MicProfileFilter, OralMicroAcoustics, SpatialConfig, SpatialRadiator, lombard_effort_offsets,
 };
-pub use stream::StreamingSynthesizer;
+pub use stream::{MpeVoiceState, StreamingSynthesizer};
 pub use synth::{GlottisKind, SynthConfig, Synthesizer, TractModel};
 pub use text::{parse_pitch_spec_hz, text_to_utterance};
 pub use timbre::TimbreEq;

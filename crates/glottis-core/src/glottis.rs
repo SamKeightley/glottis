@@ -1,10 +1,12 @@
 //! Self-oscillating asymmetric Story–Titze (1995) 3-mass body–cover vocal-fold solver
-//! (left/right lower mucosal cover, upper mucosal cover, and coupled vocalis body) with
-//! Ishizaka–Flanagan / Steinecke–Herzel aerodynamics, two-way nonlinear source–tract coupling,
-//! ventricular false-fold collision, vocal fatigue, presbyphonic bowing, gas-density
-//! aerodynamics, pitch-synchronous aspiration, and calibrated Klatt flow-derivative output.
+//! (left/right lower mucosal cover, upper mucosal cover, and coupled vocalis body) and
+//! Titze–Hunter 2D 12-strip anterior-to-posterior elastic continuum ribbon solver with
+//! Ishizaka–Flanagan / Steinecke–Herzel aerodynamics, Strouhal vortex-shedding dipole jet,
+//! bidirectional subglottal–supraglottal impedance, ventricular false-fold collision, vocal
+//! fatigue, presbyphonic bowing, gas-density aerodynamics, pitch-synchronous aspiration,
+//! and calibrated Klatt flow-derivative output.
 
-use std::f32::consts::TAU;
+use std::f32::consts::{PI, TAU};
 
 use crate::profile::{Anatomy, SpeakingHabits};
 use crate::rng::{PinkNoise, Rng};
@@ -41,15 +43,20 @@ const DSM_ULTRASONIC_LPF_HZ: f64 = 10_200.0;
 /// One-pole spectral-tilt corner (Hz) shaping stochastic jet noise to match the `-6 dB/oct`
 /// upper-band slope of the glottal flow derivative across `0.8–11.8 kHz`.
 const DSM_JET_TILT_HZ: f64 = 1_950.0;
+/// Number of anterior-to-posterior elastic vocal-fold continuum strips in [`ContinuumGlottis`]
+/// (`0` = pinned anterior commissure, `RIBBON_STRIPS - 1` = posterior arytenoid vocal process).
+pub const RIBBON_STRIPS: usize = 12;
 /// Base center frequencies (Hz) of the 4 cascaded unity-magnitude glottal closure allpass stages.
 const DSM_ALLPASS_BASE_HZ: [f64; 4] = [850.0, 1_550.0, 2_400.0, 3_350.0];
 /// Gentle physiological mucosal-wave quality factors of the 4 cascaded unity-magnitude glottal
-/// closure allpass stages (`~0.20–0.35 ms` total group delay, zero metallic phaser coloration).
-const DSM_ALLPASS_BASE_Q: [f64; 4] = [0.38, 0.42, 0.44, 0.46];
-/// Cycle-to-cycle stochastic mucosal-wave phase-wander fractional depths for `phase_ap[1..4]`.
-const DSM_ALLPASS_JITTER_DEPTH: [f64; 3] = [0.09, 0.12, 0.14];
-/// Incommensurate 2-pole low-pass smoothing bandwidths (Hz) for `phase_ap[1..4]` phase wander.
-const DSM_ALLPASS_JITTER_BW_HZ: [f64; 3] = [28.0, 35.0, 42.0];
+/// closure allpass stages (`H1–H4` rock-steady at `850 Hz`, harmonic-order-progressive upper
+/// mucosal phase dispersion across `1.55 / 2.40 / 3.35 kHz`, zero metallic phaser coloration).
+const DSM_ALLPASS_BASE_Q: [f64; 4] = [0.38, 0.48, 0.54, 0.58];
+/// Harmonic-order-progressive stochastic mucosal-wave phase-wander depths for `phase_ap[1..4]`
+/// (`H5–H15` micro-wander from unsteady glottal-jet eddies while keeping `H1–H4` locked).
+const DSM_ALLPASS_JITTER_DEPTH: [f64; 3] = [0.16, 0.22, 0.27];
+/// Incommensurate 2-pole `C¹`-smooth low-pass wander bandwidths (Hz) for `phase_ap[1..4]`.
+const DSM_ALLPASS_JITTER_BW_HZ: [f64; 3] = [38.0, 52.0, 68.0];
 /// Relative lower crossover corner `f_c1 / F_m` for the continuous 4-band `D4C` split.
 const D4C_BAND1_RATIO: f64 = 0.28;
 /// Relative mid crossover corner `f_c2 / F_m` for the continuous 4-band `D4C` split.
@@ -383,6 +390,20 @@ impl Biquad64 {
         self.a2 = pole_r2;
     }
 
+    /// Configures this biquad as a 2nd-order constant-peak-gain bandpass resonator (exact zero
+    /// DC and zero Nyquist, unity gain at `center_hz`).
+    fn set_bandpass(&mut self, center_hz: f64, quality: f64, sample_rate_hz: f64) {
+        let omega = std::f64::consts::TAU * (center_hz / sample_rate_hz).clamp(1e-4, 0.44);
+        let (sin_w, cos_w) = omega.sin_cos();
+        let alpha = sin_w / (2.0 * quality.clamp(0.5, 8.0));
+        let inv_a0 = 1.0 / (1.0 + alpha);
+        self.b0 = alpha * inv_a0;
+        self.b1 = 0.0;
+        self.b2 = -self.b0;
+        self.a1 = -2.0 * cos_w * inv_a0;
+        self.a2 = (1.0 - alpha) * inv_a0;
+    }
+
     /// Filters one sample through Direct Form II Transposed state equations.
     #[inline]
     fn process(&mut self, input: f64) -> f64 {
@@ -390,6 +411,113 @@ impl Biquad64 {
         self.z1 = self.b1 * input - self.a1 * out + self.z2;
         self.z2 = self.b2 * input - self.a2 * out;
         out
+    }
+}
+
+/// Physical Strouhal vortex-shedding dipole jet (`St ≈ 0.20`, `f_st = 0.20 * v_jet / d_eff`)
+/// modeled as a band-limited (`400–4800 Hz`) damped bandpass resonator excited by turbulent
+/// glottal-exit Reynolds velocity above `Re_crit ≈ 1200`.
+#[derive(Debug, Clone, Copy)]
+struct StrouhalVortexJet {
+    bp_filter: Biquad64,
+    smoothed_st_hz: f64,
+    cached_st_hz: f64,
+    cached_sr_hz: f64,
+    last_strouhal_hz: f32,
+}
+
+impl StrouhalVortexJet {
+    /// Creates a quiet Strouhal vortex-shedding dipole resonator initialized at `1200 Hz`.
+    #[must_use]
+    const fn new() -> Self {
+        Self {
+            bp_filter: Biquad64::identity(),
+            smoothed_st_hz: 1_200.0,
+            cached_st_hz: 0.0,
+            cached_sr_hz: 0.0,
+            last_strouhal_hz: 1_200.0,
+        }
+    }
+
+    /// Returns the most recent band-limited Strouhal shedding center frequency in Hz.
+    #[must_use]
+    const fn last_strouhal_hz(&self) -> f32 {
+        self.last_strouhal_hz
+    }
+
+    /// Steps the Reynolds-excited Strouhal vortex-shedding dipole jet by one sample.
+    fn step(
+        &mut self,
+        flow_cm3_s: f32,
+        area_cm2: f32,
+        rho: f32,
+        gain: f32,
+        rng: &mut Rng,
+        dt: f32,
+    ) -> f32 {
+        if !dt.is_finite() || dt <= 1e-7 {
+            return 0.0;
+        }
+        let dt64 = f64::from(dt);
+        let sr_hz = (1.0 / dt64).clamp(8_000.0, 192_000.0);
+        let flow = if flow_cm3_s.is_finite() {
+            flow_cm3_s.max(0.0)
+        } else {
+            0.0
+        };
+        let area = if area_cm2.is_finite() {
+            area_cm2.max(0.0)
+        } else {
+            0.0
+        };
+
+        // Effective hydraulic exit jet diameter `d_eff = 2 * sqrt(A / pi)` in cm.
+        let d_eff = (2.0 * (area / PI).sqrt()).clamp(0.06, 0.45);
+        let v_jet = if area > 1e-4 {
+            (flow / area.max(0.008)).clamp(0.0, 5_500.0)
+        } else {
+            0.0
+        };
+
+        // Strouhal shedding frequency `St = 0.20`, band-limited `400..=4_800 Hz`.
+        let target_st_hz = if v_jet > 10.0 {
+            f64::from((0.20 * v_jet / d_eff).clamp(400.0, 4_800.0))
+        } else {
+            self.smoothed_st_hz
+        };
+        let st_alpha = (dt64 / (0.000_45 + dt64)).clamp(0.0, 1.0);
+        self.smoothed_st_hz = (self.smoothed_st_hz
+            + (target_st_hz - self.smoothed_st_hz) * st_alpha)
+            .clamp(400.0, 4_800.0);
+        self.last_strouhal_hz = self.smoothed_st_hz as f32;
+
+        let sr_changed = (sr_hz - self.cached_sr_hz).abs() > 1.0;
+        if sr_changed || (self.smoothed_st_hz - self.cached_st_hz).abs() > 12.0 {
+            self.bp_filter
+                .set_bandpass(self.smoothed_st_hz.min(sr_hz * 0.42), 2.2, sr_hz);
+            self.cached_st_hz = self.smoothed_st_hz;
+            self.cached_sr_hz = sr_hz;
+        }
+
+        // Glottal-exit Reynolds number excitation (`nu_air ≈ 0.16 cm²/s`, `Re_crit ≈ 1200`).
+        let rho_safe = if rho.is_finite() {
+            rho.clamp(MIN_GAS_DENSITY, MAX_GAS_DENSITY)
+        } else {
+            RHO_AIR
+        };
+        let kin_visc = 0.16 * (RHO_AIR / rho_safe).clamp(0.15, 6.0);
+        let reynolds = (v_jet * d_eff) / kin_visc.max(1e-3);
+        let re_excess = ((reynolds - 1_200.0).max(0.0) / 4_500.0).clamp(0.0, 1.5);
+        let sr_noise_scale = (sr_hz / 44_100.0).sqrt().clamp(0.5, 2.5);
+        let rho_scale = f64::from((rho_safe / RHO_AIR).sqrt().clamp(0.4, 2.0));
+        let white = f64::from(rng.next_bipolar()) * sr_noise_scale;
+        let drive = white * f64::from(re_excess) * f64::from(gain.clamp(0.0, 1.0)) * rho_scale;
+        let out = self.bp_filter.process(drive) as f32;
+        if out.is_finite() {
+            out.clamp(-0.6, 0.6)
+        } else {
+            0.0
+        }
     }
 }
 
@@ -810,7 +938,7 @@ impl DsmExcitationStage {
             for (idx, stage) in self.phase_ap.iter_mut().enumerate() {
                 let stage_hz =
                     (DSM_ALLPASS_BASE_HZ[idx] * f64::from(ap_freq_scale)).min(sr_hz * 0.42);
-                let quality = (DSM_ALLPASS_BASE_Q[idx] + f64::from(ap_q_offset)).clamp(0.32, 0.56);
+                let quality = (DSM_ALLPASS_BASE_Q[idx] + f64::from(ap_q_offset)).clamp(0.32, 0.66);
                 stage.set_allpass(stage_hz, quality, sr_hz);
                 self.cached_ap_hz[idx] = stage_hz;
             }
@@ -823,10 +951,10 @@ impl DsmExcitationStage {
         }
     }
 
-    /// Advances the 3 slow `C¹`-smooth stochastic mucosal-wave phase-wander states (`28–42 Hz`),
-    /// smoothly refreshes `phase_ap[1..4]` whenever center frequency drifts `> 8 Hz` (keeping
-    /// `phase_ap[0]` at `850 Hz` rock-steady), and filters `sample` through all 4 exact
-    /// unity-magnitude allpass stages.
+    /// Advances the 3 `C¹`-smooth harmonic-order-progressive stochastic mucosal-wave phase-wander
+    /// states (`38 / 52 / 68 Hz`), smoothly refreshes `phase_ap[1..4]` whenever center frequency
+    /// drifts `> 5 Hz` (keeping `phase_ap[0]` at `850 Hz` rock-steady for `H1–H4` phase lock),
+    /// and filters `sample` through all 4 exact unity-magnitude allpass stages.
     fn process_phase_dispersion(
         &mut self,
         sample: f64,
@@ -849,7 +977,7 @@ impl DsmExcitationStage {
         }
 
         self.ap_update_elapsed_s += dt64;
-        if self.ap_update_elapsed_s >= 0.000_5 {
+        if self.ap_update_elapsed_s >= 0.000_25 {
             self.ap_update_elapsed_s = 0.0;
             let jitter_scale = 0.5 + 0.5 * self.smoothed_a[1];
             let freq_scale = f64::from(self.cached_ap_freq_scale);
@@ -862,8 +990,8 @@ impl DsmExcitationStage {
                     * freq_scale
                     * (1.0 + depth * wander))
                     .clamp(400.0, sr_hz * 0.42);
-                if (target_hz - self.cached_ap_hz[stage_idx]).abs() > 8.0 {
-                    let quality = (DSM_ALLPASS_BASE_Q[stage_idx] + q_offset).clamp(0.32, 0.56);
+                if (target_hz - self.cached_ap_hz[stage_idx]).abs() > 5.0 {
+                    let quality = (DSM_ALLPASS_BASE_Q[stage_idx] + q_offset).clamp(0.32, 0.66);
                     stage.set_allpass(target_hz, quality, sr_hz);
                     self.cached_ap_hz[stage_idx] = target_hz;
                 }
@@ -1039,6 +1167,8 @@ pub struct TwoMassGlottis {
     tract_f1_hz: f32,
     /// Epilaryngeal acoustic inertance multiplier (`1.0` = neutral baseline).
     epilarynx_inertance: f32,
+    /// Backward-traveling subglottal tracheal acoustic pressure in Pascals (`-600..=600`).
+    subglottal_bwd_pa: f32,
     /// Inertance-skewed glottal volume velocity state (cm³/s) solving `I_e dU/dt + R_g U = ΔP`.
     inertive_flow: f32,
     /// Subharmonic `F0/2` phase accumulator active during `F0`–`F1` register crossing.
@@ -1063,6 +1193,8 @@ pub struct TwoMassGlottis {
     voice_quality: GlottalVoiceQuality,
     /// Drugman DSM / Stylianou HNM band-wise stochastic excitation & phase-dispersion stage.
     dsm: DsmExcitationStage,
+    /// Subtle Strouhal vortex-shedding dipole jet micro-turbulence resonator (`St ≈ 0.20`).
+    strouhal: StrouhalVortexJet,
     /// One-pole Klatt spectral-tilt low-pass filter state.
     tilt_lpf: f32,
     /// Persistent biomechanical cricothyroid spring-stiffness trim (`0.32..=2.10`) steering
@@ -1143,6 +1275,7 @@ impl TwoMassGlottis {
             fry_phase: 0.0,
             tract_f1_hz: DEFAULT_TRACT_F1_HZ,
             epilarynx_inertance: 1.0,
+            subglottal_bwd_pa: 0.0,
             inertive_flow: 0.0,
             register_phase: 0.0,
             cycle_phase_est: 0.0,
@@ -1160,6 +1293,7 @@ impl TwoMassGlottis {
                 glottalization: 0.0,
             },
             dsm: DsmExcitationStage::new(),
+            strouhal: StrouhalVortexJet::new(),
             tilt_lpf: 0.0,
             q_pitch_trim: 0.74,
             servo_x1_mean: 0.002,
@@ -1240,6 +1374,22 @@ impl TwoMassGlottis {
     #[must_use]
     pub const fn epilarynx_inertance(&self) -> f32 {
         self.epilarynx_inertance
+    }
+
+    /// Sets the backward-traveling subglottal tracheal acoustic pressure in Pascals
+    /// (`-600.0..=600.0`, default `0.0`) for bidirectional subglottal–supraglottal impedance.
+    pub fn set_subglottal_bwd_pa(&mut self, pressure_pa: f32) {
+        self.subglottal_bwd_pa = if pressure_pa.is_finite() {
+            pressure_pa.clamp(-600.0, 600.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Returns the currently configured backward-traveling subglottal acoustic pressure in Pascals.
+    #[must_use]
+    pub const fn subglottal_bwd_pa(&self) -> f32 {
+        self.subglottal_bwd_pa
     }
 
     /// Returns the accumulated dynamic vocal-fold fatigue level in `[0.0, 1.0]`.
@@ -1593,15 +1743,27 @@ impl TwoMassGlottis {
 
         // Canonical Ishizaka–Flanagan + Story–Titze (1995) body–cover parameters (CGS: cm, g, s, dyn/cm²).
         // 1 Pa = 10 dyn/cm².
-        let p_sub = (lung_pressure_pa.max(0.0) * 10.0 * shimmer).max(0.0);
+        let p_sub_base = (lung_pressure_pa.max(0.0) * 10.0 * shimmer).max(0.0);
+        let p_sub_bwd = self.subglottal_bwd_pa.clamp(-600.0, 600.0) * 10.0;
+        let p_sub = if p_sub_base > 1.0 {
+            (p_sub_base + 0.55 * p_sub_bwd).max(0.0)
+        } else {
+            0.0
+        };
         let p_supra_pa = if supraglottal_pressure_pa.is_finite() {
             supraglottal_pressure_pa.clamp(-2_000.0, 2_000.0)
         } else {
             0.0
         };
         let p_supra = p_supra_pa * 10.0;
-        let delta_p = (p_sub - p_supra).clamp(0.0, p_sub * 2.2 + 5_000.0);
+        let delta_p = if p_sub_base > 1.0 {
+            (p_sub - p_supra).clamp(0.0, p_sub_base * 2.4 + 5_000.0)
+        } else {
+            0.0
+        };
         let p_supra_eff = p_supra.clamp(-(0.6 * p_sub + 1_000.0), 0.6 * p_sub + 1_000.0);
+        let sub_inert_mod =
+            (1.0 - 0.14 * (p_sub_bwd / p_sub_base.max(4_000.0)).clamp(-0.6, 0.6)).clamp(0.75, 1.25);
 
         let fold_len = 1.4_f32; // cm
         let d1 = 0.25_f32; // lower thickness (cm)
@@ -1730,10 +1892,10 @@ impl TwoMassGlottis {
                 let open_weight = ((a_eff * a_eff) / (a_eff * a_eff + 0.0012)).clamp(0.0, 1.0);
                 let tau_l = if flow_raw >= self.inertive_flow {
                     // Modest opening lag shifts the flow peak rightward without starving peak amplitude.
-                    (0.000_22 * inert_pos * open_weight).clamp(0.0, 0.0012)
+                    (0.000_22 * inert_pos * open_weight * sub_inert_mod).clamp(0.0, 0.0012)
                 } else {
                     // Momentum carryover while open, collapsing abruptly to τ → 0 at glottal closure!
-                    (0.000_58 * inert_pos * open_weight).clamp(0.0, 0.0024)
+                    (0.000_58 * inert_pos * open_weight * sub_inert_mod).clamp(0.0, 0.0024)
                 };
                 let alpha = if sub_dt > 0.0 {
                     (sub_dt / (tau_l + sub_dt)).clamp(0.0, 1.0)
@@ -1915,11 +2077,18 @@ impl TwoMassGlottis {
             dt,
         );
 
+        let strouhal_jet =
+            self.strouhal
+                .step(flow, a_min, rho, 0.020 * voicing_clamped, rng, dt);
+        // Calibrate voiced derivative gain to match `LfGlottis`'s consonant-to-vowel loudness
+        // balance and apply Fant (1995) `Rd`-coupled mucosal return-phase spectral tilt.
+        let natural_tilt_db = (eff_rd * 7.2 - 2.2 * twang - 2.0 * tension).clamp(3.0, 13.5);
+        let total_tilt_db = (natural_tilt_db + self.voice_quality.tilt_db).clamp(0.0, 32.0);
         let raw_flow_deriv = aerodynamic_soft_bound(
-            voiced_dsm + voiced_aspiration * 0.72 + vent_rasp * 1.15,
+            voiced_dsm * 0.58 + voiced_aspiration * 0.72 + vent_rasp * 1.15 + strouhal_jet * 0.70,
         );
-        let flow_derivative = if self.voice_quality.tilt_db > 0.05 {
-            let tilt_a = klatt_tilt_pole(self.voice_quality.tilt_db, dt);
+        let flow_derivative = if total_tilt_db > 0.05 {
+            let tilt_a = klatt_tilt_pole(total_tilt_db, dt);
             self.tilt_lpf = (1.0 - tilt_a) * raw_flow_deriv + tilt_a * self.tilt_lpf;
             aerodynamic_soft_bound(self.tilt_lpf)
         } else {
@@ -1938,7 +2107,1146 @@ impl TwoMassGlottis {
 
         // Inject normalized glottal volume velocity plus pitch-synchronous aspiration directly;
         // the vocal tract's lip-radiation filter supplies the single +6 dB/octave differentiation.
-        let excitation = aerodynamic_soft_bound(flow_norm * 1.5 * voicing_clamped + aspiration + vent_rasp);
+        let excitation = aerodynamic_soft_bound(
+            flow_norm * 1.5 * voicing_clamped + aspiration + vent_rasp + strouhal_jet * 0.45,
+        );
+
+        GlottalOutput {
+            excitation,
+            volume_velocity_cm3_s: flow,
+            glottal_area_cm2: a_min,
+        }
+    }
+}
+
+/// Mechanical state of one anterior-to-posterior strip in the 2D continuum vocal-fold ribbon.
+#[derive(Debug, Clone, Copy)]
+struct RibbonStrip {
+    /// Lower mucosal-cover lateral displacement (cm).
+    x1: f32,
+    /// Upper mucosal-cover lateral displacement (cm).
+    x2: f32,
+    /// Lower mucosal-cover velocity (cm/s).
+    v1: f32,
+    /// Upper mucosal-cover velocity (cm/s).
+    v2: f32,
+}
+
+/// Creates the gently arched resting displacement profile across the 12 continuum strips
+/// (`0` = pinned anterior commissure, `11` = posterior arytenoid vocal process) to kickstart
+/// convergent mucosal-wave self-oscillation.
+#[must_use]
+const fn initial_ribbon() -> [RibbonStrip; RIBBON_STRIPS] {
+    [
+        RibbonStrip { x1: 0.0012, x2: 0.0006, v1: 0.0, v2: 0.0 },
+        RibbonStrip { x1: 0.0017, x2: 0.0008, v1: 0.0, v2: 0.0 },
+        RibbonStrip { x1: 0.0021, x2: 0.0010, v1: 0.0, v2: 0.0 },
+        RibbonStrip { x1: 0.0025, x2: 0.0012, v1: 0.0, v2: 0.0 },
+        RibbonStrip { x1: 0.0028, x2: 0.0014, v1: 0.0, v2: 0.0 },
+        RibbonStrip { x1: 0.0029, x2: 0.0014, v1: 0.0, v2: 0.0 },
+        RibbonStrip { x1: 0.0029, x2: 0.0014, v1: 0.0, v2: 0.0 },
+        RibbonStrip { x1: 0.0027, x2: 0.0013, v1: 0.0, v2: 0.0 },
+        RibbonStrip { x1: 0.0024, x2: 0.0012, v1: 0.0, v2: 0.0 },
+        RibbonStrip { x1: 0.0021, x2: 0.0010, v1: 0.0, v2: 0.0 },
+        RibbonStrip { x1: 0.0018, x2: 0.0009, v1: 0.0, v2: 0.0 },
+        RibbonStrip { x1: 0.0015, x2: 0.0007, v1: 0.0, v2: 0.0 },
+    ]
+}
+
+/// Packed biomechanical & aerodynamic constants for one sub-step of [`ContinuumGlottis`].
+#[derive(Debug, Clone, Copy)]
+struct RibbonSubstepParams {
+    fold_len: f32,
+    dz: f32,
+    d1: f32,
+    d2: f32,
+    m1_base: f32,
+    m2_base: f32,
+    k1_base: f32,
+    k2_base: f32,
+    kc_base: f32,
+    k_long1: f32,
+    k_long2: f32,
+    c_long1: f32,
+    c_long2: f32,
+    k_pin_ant1: f32,
+    k_pin_ant2: f32,
+    k_pin_post1: f32,
+    k_pin_post2: f32,
+    a01_arr: [f32; RIBBON_STRIPS],
+    a02_arr: [f32; RIBBON_STRIPS],
+    stiff_w: [f32; RIBBON_STRIPS],
+    mass_w: [f32; RIBBON_STRIPS],
+    p_sub_eff: f32,
+    p_supra_eff: f32,
+    delta_p: f32,
+    rho: f32,
+    energy_transfer: f32,
+    col_scale: f32,
+    visc_scale: f32,
+    inert_pos: f32,
+    above_f1: f32,
+    sub_inert_mod: f32,
+    voicing_clamped: f32,
+    vent_engage: f32,
+    vent_a0: f32,
+    vent_m: f32,
+    vent_k: f32,
+}
+
+/// Self-oscillating 2D continuum vocal-fold ribbon solver (Titze & Hunter continuum cover model):
+/// 12 anterior-to-posterior elastic strips (`i = 0` pinned anterior commissure to `i = 11`
+/// posterior arytenoid adduction boundary) × 2 mucosal cover layers coupled longitudinally by
+/// elastic shear springs (`k_long`), producing an authentic anterior-to-posterior zipper closure
+/// wave, driven by bidirectional subglottal–supraglottal Bernoulli impedance and paired with a
+/// physical Strouhal vortex-shedding dipole jet (`St ≈ 0.20`, `400–4800 Hz`) and closed-loop
+/// cricothyroid pitch-servo trim (`q_pitch_trim`).
+#[derive(Debug, Clone)]
+pub struct ContinuumGlottis {
+    /// 12-strip anterior-to-posterior × 2-layer vocal-fold mucosal cover ribbon.
+    strips: [RibbonStrip; RIBBON_STRIPS],
+    /// Normalized per-strip closure profile in `[0.0, 1.0]` (`1.0` = midline contact).
+    strip_closure: [f32; RIBBON_STRIPS],
+    /// Ventricular (false-fold) secondary resonator displacement (cm).
+    vent_x: f32,
+    /// Ventricular (false-fold) secondary resonator velocity (cm/s).
+    vent_v: f32,
+    /// One-pole low-pass state (~1.35 kHz) for ventricular collision rasp.
+    vent_rasp_lpf: f32,
+    /// One-pole high-pass state (~260 Hz) removing sub-bass rumble from ventricular rasp.
+    vent_rasp_hpf: f32,
+    /// First-stage aspiration low-pass filter state (`-6 dB/oct`).
+    asp_lpf: f32,
+    /// Second-stage aspiration low-pass filter state (`-12 dB/oct` combined).
+    asp_lpf2: f32,
+    /// Dynamic vocal-fold mucosal fatigue level (`0.0` = fresh, `1.0` = fatigued).
+    fatigue_level: f32,
+    /// Pink noise filter for biological tension jitter.
+    jitter_noise: PinkNoise,
+    /// Pink noise filter for subglottal pressure shimmer.
+    shimmer_noise: PinkNoise,
+    /// Low-frequency vocal-fry modulation phase.
+    fry_phase: f32,
+    /// Estimated vocal-tract first formant `F1` (Hz) for Titze (2008) source–filter coupling.
+    tract_f1_hz: f32,
+    /// Epilaryngeal acoustic inertance multiplier (`1.0` = neutral baseline).
+    epilarynx_inertance: f32,
+    /// Backward-traveling subglottal tracheal acoustic pressure in Pascals (`-600..=600`).
+    subglottal_bwd_pa: f32,
+    /// Inertance-skewed glottal volume velocity state (cm³/s).
+    inertive_flow: f32,
+    /// Subharmonic `F0/2` phase accumulator active during `F0`–`F1` register crossing.
+    register_phase: f32,
+    /// Pitch-cycle phase tracker updating register-break bifurcation state once per period.
+    cycle_phase_est: f32,
+    /// Deterministic logistic-map bifurcation state active near `F0 ≈ F1`.
+    register_chaos_state: f32,
+    /// Cached per-cycle register-break perturbation in `[-1.0, 1.0]`.
+    register_bif: f32,
+    /// Previous glottal volume velocity (cm³/s) for sample-rate-invariant flow derivative.
+    prev_flow_cm3_s: f32,
+    /// Whether `prev_flow_cm3_s` has been seeded (prevents startup click on sample 0).
+    has_prev_flow: bool,
+    /// Gentle 1-pole anti-aliasing low-pass filter state on `dU_g/dt`.
+    deriv_aa_lpf: f32,
+    /// Gentle 1-pole (25 Hz) DC-blocker low-pass state on `flow_derivative`.
+    deriv_dc_state: f32,
+    /// Smooth 1-pole (~1.8 kHz) intra-cycle open-phase envelope in `[0.0, 1.0]`.
+    smooth_open_phase: f32,
+    /// Fine-grained Klatt & Klatt (1990) glottal voice-quality controls.
+    voice_quality: GlottalVoiceQuality,
+    /// Drugman DSM / Stylianou HNM band-wise stochastic excitation & phase-dispersion stage.
+    dsm: DsmExcitationStage,
+    /// Physical Strouhal vortex-shedding dipole jet resonator (`St ≈ 0.20`, `400–4800 Hz`).
+    strouhal: StrouhalVortexJet,
+    /// Most recent Strouhal vortex-shedding jet acoustic sample.
+    last_strouhal_jet: f32,
+    /// One-pole Klatt spectral-tilt low-pass filter state.
+    tilt_lpf: f32,
+    /// Persistent biomechanical cricothyroid spring-stiffness trim (`0.25..=2.50`) steering
+    /// 2D ribbon self-oscillation onto `target_f0_hz` across `75–350 Hz`.
+    q_pitch_trim: f32,
+    /// Leaky mean mid-membranous lower vocal-fold cover displacement (cm).
+    servo_x1_mean: f32,
+    /// Leaky mean absolute AC mid-membranous cover displacement (cm).
+    servo_x1_amp: f32,
+    /// Previous sample's AC mid-membranous displacement for fractional crossing timing.
+    servo_prev_x1_ac: f32,
+    /// Hysteresis arming flag set on the closing trough prior to the next upward crossing.
+    servo_armed: bool,
+    /// Whether a prior valid upward opening crossing exists in the current voiced segment.
+    servo_has_prev_cross: bool,
+    /// Elapsed time (s) since the previous upward opening crossing.
+    servo_elapsed_s: f32,
+    /// First-stage rise-delay state shaping the physical post-GCI constriction jet envelope.
+    post_gci_rise: f32,
+    /// Second-stage decay state providing the smooth post-GCI turbulence gate.
+    post_gci_env: f32,
+    /// Leaky mean of `post_gci_env` normalizing the post-GCI gate to mean `0.50`.
+    post_gci_mean: f32,
+    /// Most recent pitch-synchronous intra-cycle glottal state.
+    last_cycle: GlottalCycleState,
+}
+
+impl Default for ContinuumGlottis {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ContinuumGlottis {
+    /// Creates a new 12-strip anterior-to-posterior continuum vocal-fold ribbon solver
+    /// initialized with a gentle convergent arch to initiate self-sustained zipper oscillation.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            strips: initial_ribbon(),
+            strip_closure: [0.0; RIBBON_STRIPS],
+            vent_x: 0.0,
+            vent_v: 0.0,
+            vent_rasp_lpf: 0.0,
+            vent_rasp_hpf: 0.0,
+            asp_lpf: 0.0,
+            asp_lpf2: 0.0,
+            fatigue_level: 0.0,
+            jitter_noise: PinkNoise::new(),
+            shimmer_noise: PinkNoise::new(),
+            fry_phase: 0.0,
+            tract_f1_hz: DEFAULT_TRACT_F1_HZ,
+            epilarynx_inertance: 1.0,
+            subglottal_bwd_pa: 0.0,
+            inertive_flow: 0.0,
+            register_phase: 0.0,
+            cycle_phase_est: 0.0,
+            register_chaos_state: 0.43,
+            register_bif: 0.0,
+            prev_flow_cm3_s: 0.0,
+            has_prev_flow: false,
+            deriv_aa_lpf: 0.0,
+            deriv_dc_state: 0.0,
+            smooth_open_phase: 0.0,
+            voice_quality: GlottalVoiceQuality {
+                oq_override: None,
+                sq_override: None,
+                tilt_db: 0.0,
+                glottalization: 0.0,
+            },
+            dsm: DsmExcitationStage::new(),
+            strouhal: StrouhalVortexJet::new(),
+            last_strouhal_jet: 0.0,
+            tilt_lpf: 0.0,
+            q_pitch_trim: 0.74,
+            servo_x1_mean: 0.002_5,
+            servo_x1_amp: 0.004,
+            servo_prev_x1_ac: 0.0,
+            servo_armed: true,
+            servo_has_prev_cross: false,
+            servo_elapsed_s: 0.0,
+            post_gci_rise: 0.0,
+            post_gci_env: 0.0,
+            post_gci_mean: 0.0,
+            last_cycle: GlottalCycleState {
+                flow_derivative: 0.0,
+                open_phase_norm: 0.0,
+                glottal_area_norm: 0.0,
+                aspiration_mod: 0.0,
+                stochastic_glottal: 0.0,
+                max_voiced_freq_hz: DEFAULT_MAX_VOICED_FREQ_HZ,
+            },
+        }
+    }
+
+    /// Sets fine-grained Klatt & Klatt (1990) glottal voice-quality controls (`OQ`/`SQ`
+    /// overrides, independent spectral tilt in dB at 3 kHz, and creaky-voice glottalization).
+    pub fn set_voice_quality(&mut self, quality: GlottalVoiceQuality) {
+        self.voice_quality = quality.sanitized();
+    }
+
+    /// Returns the currently configured [`GlottalVoiceQuality`] controls.
+    #[must_use]
+    pub const fn voice_quality(&self) -> GlottalVoiceQuality {
+        self.voice_quality
+    }
+
+    /// Returns the most recent pitch-synchronous intra-cycle [`GlottalCycleState`].
+    #[must_use]
+    pub const fn last_cycle_state(&self) -> GlottalCycleState {
+        self.last_cycle
+    }
+
+    /// Returns the most recent normalized voiced glottal flow derivative `dU_g/dt` (including
+    /// DSM upper stochastic jet, Strouhal vortex shedding, aspiration, and ventricular rasp).
+    #[must_use]
+    pub const fn last_flow_derivative(&self) -> f32 {
+        self.last_cycle.flow_derivative
+    }
+
+    /// Sets the estimated vocal-tract first formant frequency `F1` in Hz (`180.0..=1400.0`).
+    pub fn set_tract_f1_hz(&mut self, f1_hz: f32) {
+        self.tract_f1_hz = if f1_hz.is_finite() {
+            f1_hz.clamp(180.0, 1_400.0)
+        } else {
+            DEFAULT_TRACT_F1_HZ
+        };
+    }
+
+    /// Returns the currently configured vocal-tract first formant estimate `F1` in Hz.
+    #[must_use]
+    pub const fn tract_f1_hz(&self) -> f32 {
+        self.tract_f1_hz
+    }
+
+    /// Sets the epilarynx acoustic inertance multiplier (`0.1..=4.0`, default `1.0`).
+    pub fn set_epilarynx_inertance(&mut self, inertance_scale: f32) {
+        self.epilarynx_inertance = if inertance_scale.is_finite() {
+            inertance_scale.clamp(0.1, 4.0)
+        } else {
+            1.0
+        };
+    }
+
+    /// Returns the currently configured epilarynx acoustic inertance multiplier.
+    #[must_use]
+    pub const fn epilarynx_inertance(&self) -> f32 {
+        self.epilarynx_inertance
+    }
+
+    /// Sets the backward-traveling subglottal tracheal acoustic pressure in Pascals
+    /// (`-600.0..=600.0`, default `0.0`) for bidirectional subglottal–supraglottal impedance.
+    pub fn set_subglottal_bwd_pa(&mut self, pressure_pa: f32) {
+        self.subglottal_bwd_pa = if pressure_pa.is_finite() {
+            pressure_pa.clamp(-600.0, 600.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Returns the currently configured backward-traveling subglottal acoustic pressure in Pascals.
+    #[must_use]
+    pub const fn subglottal_bwd_pa(&self) -> f32 {
+        self.subglottal_bwd_pa
+    }
+
+    /// Returns the accumulated dynamic vocal-fold fatigue level in `[0.0, 1.0]`.
+    #[must_use]
+    pub const fn fatigue_level(&self) -> f32 {
+        self.fatigue_level
+    }
+
+    /// Returns the instantaneous 12-strip anterior-to-posterior glottal closure profile in
+    /// `[0.0, 1.0]` (`0` = anterior commissure, `11` = posterior arytenoid vocal process;
+    /// `1.0` = full midline contact, `0.0` = wide open).
+    #[must_use]
+    pub const fn ribbon_closure_profile(&self) -> [f32; RIBBON_STRIPS] {
+        self.strip_closure
+    }
+
+    /// Returns the instantaneous Strouhal vortex-shedding dipole center frequency in Hz
+    /// (`400.0..=4_800.0`).
+    #[must_use]
+    pub const fn last_strouhal_hz(&self) -> f32 {
+        self.strouhal.last_strouhal_hz()
+    }
+
+    /// Returns the most recent Strouhal vortex-shedding dipole jet acoustic sample.
+    #[must_use]
+    pub const fn last_strouhal_jet(&self) -> f32 {
+        self.last_strouhal_jet
+    }
+
+    /// Updates dynamic mucosal fatigue accumulation under loud phonation and silence recovery.
+    fn update_fatigue(
+        &mut self,
+        lung_pressure_pa: f32,
+        voicing: f32,
+        habits: &SpeakingHabits,
+        dt: f32,
+    ) {
+        let fatigue_rate = habits.fatigue_rate.clamp(0.0, 1.0);
+        let effort = habits.vocal_effort.clamp(0.0, 1.0);
+        let loud_drive = ((lung_pressure_pa - 600.0).max(0.0) / 800.0).clamp(0.0, 2.0)
+            * voicing
+            * (0.5 + 0.8 * effort);
+        if fatigue_rate > 0.0 && loud_drive > 0.05 {
+            let growth = 0.10 * fatigue_rate * loud_drive * (1.0 - self.fatigue_level) * dt;
+            self.fatigue_level = (self.fatigue_level + growth).clamp(0.0, 1.0);
+        } else if loud_drive <= 0.05 {
+            self.fatigue_level = (self.fatigue_level - 0.015 * dt).max(0.0);
+        }
+    }
+
+    /// Advances the 12-strip continuum vocal-fold ribbon and coupled ventricular resonator by
+    /// one sub-step `sub_dt`, returning `(total_min_area_cm2, flow_cm3_s, vent_area_cm2)`.
+    #[allow(clippy::too_many_lines)]
+    fn step_ribbon_substep(
+        &mut self,
+        params: &RibbonSubstepParams,
+        sub_dt: f32,
+    ) -> (f32, f32, f32) {
+        let prev_strips = self.strips;
+        let mut a1_arr = [0.0_f32; RIBBON_STRIPS];
+        let mut a2_arr = [0.0_f32; RIBBON_STRIPS];
+        let mut a_min_total = 0.0_f32;
+        for (idx, strip) in prev_strips.iter().enumerate() {
+            let area_lo = params.a01_arr[idx] + 2.0 * params.dz * strip.x1;
+            let area_hi = params.a02_arr[idx] + 2.0 * params.dz * strip.x2;
+            a1_arr[idx] = area_lo;
+            a2_arr[idx] = area_hi;
+            a_min_total += area_lo.min(area_hi).max(0.0);
+        }
+
+        let vent_a_pre = params.vent_a0 + 2.0 * params.fold_len * self.vent_x;
+        let a_eff = if params.vent_engage > 1e-4 {
+            let v_open = vent_a_pre.max(0.015);
+            let v_ratio = (a_min_total / v_open) * params.vent_engage;
+            a_min_total / (1.0 + 0.85 * v_ratio * v_ratio).sqrt()
+        } else {
+            a_min_total
+        };
+
+        let v_bern = if params.delta_p > 1.0 {
+            (2.0 * params.delta_p / (1.37 * params.rho)).sqrt()
+        } else {
+            0.0
+        };
+        let flow_raw = if a_eff > 1e-5 { a_eff * v_bern } else { 0.0 };
+
+        // Nonlinear Titze (2008) / Rothenberg (1981) open-phase acoustic inertance skewing
+        // incorporating bidirectional subglottal impedance (strictly passive when closed).
+        let flow = if params.inert_pos > 1e-4 && a_eff > 1e-5 && params.voicing_clamped > 0.05 {
+            let open_weight = ((a_eff * a_eff) / (a_eff * a_eff + 0.0012)).clamp(0.0, 1.0);
+            let tau_l = if flow_raw >= self.inertive_flow {
+                (0.000_22 * params.inert_pos * open_weight * params.sub_inert_mod).clamp(0.0, 0.0012)
+            } else {
+                (0.000_58 * params.inert_pos * open_weight * params.sub_inert_mod).clamp(0.0, 0.0024)
+            };
+            let alpha = if sub_dt > 0.0 {
+                (sub_dt / (tau_l + sub_dt)).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            self.inertive_flow += (flow_raw - self.inertive_flow) * alpha;
+            self.inertive_flow
+        } else if params.above_f1 > 1e-4 && params.voicing_clamped > 0.05 {
+            let tau_comp = 0.000_32 * params.above_f1;
+            let alpha = if sub_dt > 0.0 {
+                (sub_dt / (tau_comp + sub_dt)).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            self.inertive_flow += (flow_raw - self.inertive_flow) * alpha;
+            self.inertive_flow
+        } else {
+            self.inertive_flow = flow_raw;
+            flow_raw
+        };
+
+        // Update all 12 strips simultaneously from `prev_strips` for exact longitudinal symmetry.
+        let damp_lo_ratio = (0.056 * params.visc_scale).min(0.42);
+        let damp_hi_ratio = (0.130 * params.visc_scale).min(0.60);
+        for (idx, (dst_strip, dst_close)) in self
+            .strips
+            .iter_mut()
+            .zip(&mut self.strip_closure)
+            .enumerate()
+        {
+            let cur = prev_strips[idx];
+            let area_lo = a1_arr[idx];
+            let area_hi = a2_arr[idx];
+
+            let press_lo = if area_lo <= 1e-6 {
+                params.p_sub_eff
+            } else if area_lo > area_hi {
+                let vel_lo = (area_hi.max(0.0) / area_lo) * v_bern;
+                let bernoulli = 0.5 * params.rho * vel_lo * vel_lo;
+                ((params.p_sub_eff - bernoulli) * params.energy_transfer)
+                    .clamp(params.p_supra_eff.min(0.0), params.p_sub_eff * 1.35)
+            } else {
+                (params.p_supra_eff * 0.35).clamp(-0.4 * params.p_sub_eff, 0.4 * params.p_sub_eff)
+            };
+            let press_hi = if area_hi > 1e-6 {
+                params.p_supra_eff * 0.40
+            } else {
+                0.0
+            };
+
+            let force_lo = press_lo * params.dz * params.d1;
+            let force_hi = press_hi * params.dz * params.d2;
+
+            let mass_lo = params.m1_base * params.mass_w[idx];
+            let mass_hi = params.m2_base * params.mass_w[idx];
+            let stiff_lo = params.k1_base * params.stiff_w[idx];
+            let stiff_hi = params.k2_base * params.stiff_w[idx];
+            let stiff_couple = params.kc_base * params.stiff_w[idx];
+
+            // Longitudinal elastic + viscous shear forces with pinned anterior commissure (`0`)
+            // and posterior arytenoid vocal process (`RIBBON_STRIPS - 1`) boundaries.
+            let (left_lo, left_hi) = if idx == 0 {
+                (
+                    -params.k_pin_ant1 * cur.x1 - params.c_long1 * cur.v1,
+                    -params.k_pin_ant2 * cur.x2 - params.c_long2 * cur.v2,
+                )
+            } else {
+                let prev_nb = prev_strips[idx - 1];
+                (
+                    params.k_long1 * (prev_nb.x1 - cur.x1) + params.c_long1 * (prev_nb.v1 - cur.v1),
+                    params.k_long2 * (prev_nb.x2 - cur.x2) + params.c_long2 * (prev_nb.v2 - cur.v2),
+                )
+            };
+            let (right_lo, right_hi) = if idx + 1 == RIBBON_STRIPS {
+                (
+                    -params.k_pin_post1 * cur.x1 - params.c_long1 * cur.v1,
+                    -params.k_pin_post2 * cur.x2 - params.c_long2 * cur.v2,
+                )
+            } else {
+                let next_nb = prev_strips[idx + 1];
+                (
+                    params.k_long1 * (next_nb.x1 - cur.x1) + params.c_long1 * (next_nb.v1 - cur.v1),
+                    params.k_long2 * (next_nb.x2 - cur.x2) + params.c_long2 * (next_nb.v2 - cur.v2),
+                )
+            };
+
+            let closed_lo = area_lo <= 0.0;
+            let pen_lo = if closed_lo {
+                -area_lo / (2.0 * params.dz)
+            } else {
+                0.0
+            };
+            let col_lo = 3.0 * params.col_scale * stiff_lo * pen_lo;
+            let col_damp_lo = if closed_lo {
+                1.05 * (mass_lo * stiff_lo).sqrt()
+            } else {
+                0.0
+            };
+
+            let closed_hi = area_hi <= 0.0;
+            let pen_hi = if closed_hi {
+                -area_hi / (2.0 * params.dz)
+            } else {
+                0.0
+            };
+            let col_hi = 3.0 * params.col_scale * stiff_hi * pen_hi;
+            let col_damp_hi = if closed_hi {
+                1.00 * (mass_hi * stiff_hi).sqrt()
+            } else {
+                0.0
+            };
+
+            let damp_lo = damp_lo_ratio * (mass_lo * stiff_lo).sqrt();
+            let damp_hi = damp_hi_ratio * (mass_hi * stiff_hi).sqrt();
+            let vertical_couple = stiff_couple * (cur.x1 - cur.x2);
+
+            let acc_lo = (force_lo - stiff_lo * cur.x1 - (damp_lo + col_damp_lo) * cur.v1
+                - vertical_couple
+                + left_lo
+                + right_lo
+                + col_lo)
+                / mass_lo;
+            let acc_hi = (force_hi - stiff_hi * cur.x2 - (damp_hi + col_damp_hi) * cur.v2
+                + vertical_couple
+                + left_hi
+                + right_hi
+                + col_hi)
+                / mass_hi;
+
+            let vel_lo_next = (cur.v1 + acc_lo * sub_dt).clamp(-200.0, 200.0);
+            let vel_hi_next = (cur.v2 + acc_hi * sub_dt).clamp(-200.0, 200.0);
+            let pos_lo_next = (cur.x1 + vel_lo_next * sub_dt).clamp(-0.25, 0.35);
+            let pos_hi_next = (cur.x2 + vel_hi_next * sub_dt).clamp(-0.25, 0.35);
+
+            dst_strip.v1 = vel_lo_next;
+            dst_strip.v2 = vel_hi_next;
+            dst_strip.x1 = pos_lo_next;
+            dst_strip.x2 = pos_hi_next;
+
+            let post_a1 = params.a01_arr[idx] + 2.0 * params.dz * pos_lo_next;
+            let post_a2 = params.a02_arr[idx] + 2.0 * params.dz * pos_hi_next;
+            let post_min = post_a1.min(post_a2).max(0.0);
+            *dst_close = (1.0 - (post_min / 0.014).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        }
+
+        // Advance coupled ventricular false-fold resonator.
+        let vent_a = if params.vent_engage <= 1e-4 {
+            let relax = (-sub_dt * 120.0).exp();
+            self.vent_x *= relax;
+            self.vent_v *= relax;
+            params.vent_a0
+        } else {
+            let p_vent = if vent_a_pre > 0.008 {
+                let v_jet = flow / vent_a_pre.max(0.02);
+                (0.28 * params.delta_p - 0.5 * params.rho * v_jet * v_jet)
+                    .clamp(-0.5 * params.p_sub_eff, 0.5 * params.p_sub_eff)
+            } else {
+                0.45 * params.delta_p
+            };
+            let force_v = p_vent * params.fold_len * 0.22 * params.vent_engage;
+            let (col_v, damp_v) = if vent_a_pre <= 0.0 {
+                let pen = -vent_a_pre / (2.0 * params.fold_len);
+                (
+                    2.5 * params.vent_k * pen,
+                    1.05 * (params.vent_m * params.vent_k).sqrt(),
+                )
+            } else {
+                (0.0, 0.28 * (params.vent_m * params.vent_k).sqrt())
+            };
+            let acc_v = (force_v - damp_v * self.vent_v - params.vent_k * self.vent_x + col_v)
+                / params.vent_m;
+            self.vent_v = (self.vent_v + acc_v * sub_dt).clamp(-150.0, 150.0);
+            self.vent_x = (self.vent_x + self.vent_v * sub_dt).clamp(-0.20, 0.25);
+            params.vent_a0 + 2.0 * params.fold_len * self.vent_x
+        };
+
+        (a_min_total, flow, vent_a)
+    }
+
+    /// Computes bandpass-shaped ventricular false-fold collision rasp noise.
+    fn compute_ventricular_rasp(
+        &mut self,
+        vent_engage: f32,
+        vent_a: f32,
+        vent_a0: f32,
+        flow_norm: f32,
+        rng: &mut Rng,
+        dt: f32,
+    ) -> f32 {
+        if vent_engage <= 1e-4 {
+            let decay = (-dt * 180.0).exp();
+            self.vent_rasp_lpf *= decay;
+            self.vent_rasp_hpf *= decay;
+            return 0.0;
+        }
+        let squeeze = 1.0 - (vent_a / vent_a0.max(1e-3)).clamp(0.0, 1.0);
+        let impact = if vent_a <= 0.0 { 0.85 } else { 0.0 };
+        let sr_noise_scale = if dt > 1e-7 {
+            ((1.0 / dt) / 44_100.0).sqrt().clamp(0.5, 2.5)
+        } else {
+            1.0
+        };
+        let raw_rasp = rng.next_bipolar()
+            * sr_noise_scale
+            * vent_engage
+            * (0.30 + 0.70 * squeeze + impact)
+            * flow_norm
+            * 0.42;
+        let lpf_alpha = if dt > 0.0 {
+            let rc = 1.0 / (TAU * 1_350.0);
+            (dt / (rc + dt)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let hpf_alpha = if dt > 0.0 {
+            let rc = 1.0 / (TAU * 260.0);
+            (dt / (rc + dt)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.vent_rasp_lpf += (raw_rasp - self.vent_rasp_lpf) * lpf_alpha;
+        self.vent_rasp_hpf += (self.vent_rasp_lpf - self.vent_rasp_hpf) * hpf_alpha;
+        self.vent_rasp_lpf - self.vent_rasp_hpf
+    }
+
+    /// Closed-loop biomechanical cricothyroid pitch-servo trim steering the 2D continuum ribbon
+    /// onto `target_f0_hz` across `75–350 Hz` (`±5%`) using mid-membranous upward crossings.
+    fn update_pitch_servo(
+        &mut self,
+        target_f0_hz: f32,
+        voicing: f32,
+        freeze_servo: bool,
+        dt: f32,
+    ) {
+        if dt <= 1e-7 {
+            return;
+        }
+        let target_f0 = if target_f0_hz.is_finite() {
+            target_f0_hz.clamp(45.0, 750.0)
+        } else {
+            120.0
+        };
+        let x1_mid = 0.25
+            * (self.strips[4].x1 + self.strips[5].x1 + self.strips[6].x1 + self.strips[7].x1);
+        let track_alpha = (dt / (0.030 + dt)).clamp(0.0, 1.0);
+        self.servo_x1_mean += (x1_mid - self.servo_x1_mean) * track_alpha;
+        let x1_ac = x1_mid - self.servo_x1_mean;
+        self.servo_x1_amp += (x1_ac.abs() - self.servo_x1_amp) * track_alpha;
+
+        if voicing <= 0.25 {
+            self.servo_has_prev_cross = false;
+            self.servo_elapsed_s = 0.0;
+            self.servo_armed = true;
+            self.servo_prev_x1_ac = x1_ac;
+            return;
+        }
+
+        self.servo_elapsed_s += dt;
+        let amp_ref = self.servo_x1_amp.max(0.001_5);
+        let arm_thresh = -0.15 * amp_ref;
+        let trig_thresh = 0.20 * amp_ref;
+        let refractory_s = 0.40 / target_f0.max(50.0);
+        let max_period_s = 2.40 / target_f0.max(50.0);
+
+        if x1_ac < arm_thresh {
+            self.servo_armed = true;
+        } else if self.servo_armed
+            && self.servo_prev_x1_ac < trig_thresh
+            && x1_ac >= trig_thresh
+            && (!self.servo_has_prev_cross || self.servo_elapsed_s >= refractory_s)
+        {
+            let denom = (x1_ac - self.servo_prev_x1_ac).max(1e-7);
+            let frac = ((trig_thresh - self.servo_prev_x1_ac) / denom).clamp(0.0, 1.0);
+            let cross_offset = (1.0 - frac) * dt;
+            let measured_period_s = self.servo_elapsed_s - cross_offset;
+
+            if self.servo_has_prev_cross
+                && !freeze_servo
+                && (1e-4..=max_period_s).contains(&measured_period_s)
+            {
+                let measured_f0 = 1.0 / measured_period_s;
+                if (0.45 * target_f0..=2.20 * target_f0).contains(&measured_f0) {
+                    let ratio = (target_f0 / measured_f0).powi(2).clamp(0.45, 2.20);
+                    let desired_trim = (self.q_pitch_trim * ratio).clamp(0.25, 2.50);
+                    let servo_alpha =
+                        (measured_period_s / (0.024 + measured_period_s)).clamp(0.08, 0.55);
+                    self.q_pitch_trim += (desired_trim - self.q_pitch_trim) * servo_alpha;
+                }
+            }
+
+            self.servo_has_prev_cross = true;
+            self.servo_elapsed_s = cross_offset;
+            self.servo_armed = false;
+        } else if self.servo_elapsed_s > max_period_s {
+            self.servo_has_prev_cross = false;
+            self.servo_elapsed_s = 0.0;
+        }
+
+        self.servo_prev_x1_ac = x1_ac;
+    }
+
+    /// Computes a smooth, pitch-rate-adaptive post-GCI return-phase constriction jet envelope.
+    fn compute_post_gci_closure_gate(
+        &mut self,
+        det_dc_free: f32,
+        target_f0_hz: f32,
+        dt: f32,
+    ) -> f32 {
+        let f0_ref = if target_f0_hz.is_finite() {
+            target_f0_hz.clamp(45.0, 750.0)
+        } else {
+            120.0
+        };
+        let drive = (-det_dc_free).clamp(0.0, 1.5);
+        let tau_rise = (0.045 / f0_ref).clamp(0.000_18, 0.000_90);
+        let tau_decay = (0.110 / f0_ref).clamp(0.000_45, 0.002_20);
+        let rise_alpha = if dt > 0.0 {
+            (dt / (tau_rise + dt)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let decay_alpha = if dt > 0.0 {
+            (dt / (tau_decay + dt)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.post_gci_rise += (drive - self.post_gci_rise) * rise_alpha;
+        self.post_gci_env += (self.post_gci_rise - self.post_gci_env) * decay_alpha;
+
+        let mean_alpha = if dt > 0.0 {
+            (dt / (0.040 + dt)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.post_gci_mean += (self.post_gci_env - self.post_gci_mean) * mean_alpha;
+        if self.post_gci_mean > 1e-4 {
+            (0.50 * (self.post_gci_env / self.post_gci_mean)).clamp(0.0, 1.45)
+        } else {
+            0.50
+        }
+    }
+
+    /// Advances the 2D 12-strip continuum vocal-fold ribbon physics by one audio sample.
+    #[allow(clippy::too_many_lines)]
+    pub fn step(
+        &mut self,
+        control: GlottalControl,
+        anatomy: &Anatomy,
+        habits: &SpeakingHabits,
+        rng: &mut Rng,
+        dt: f32,
+    ) -> GlottalOutput {
+        let dt = dt.max(0.0);
+        let GlottalControl {
+            target_f0_hz,
+            lung_pressure_pa,
+            voicing,
+            phrase_end_factor,
+            supraglottal_pressure_pa,
+        } = control;
+        let voicing_clamped = voicing.clamp(0.0, 1.0);
+
+        let jitter = 1.0 + self.jitter_noise.next_sample(rng) * habits.jitter_amount;
+        let shimmer = 1.0 + self.shimmer_noise.next_sample(rng) * habits.shimmer_amount;
+
+        let fry_strength = if self.voice_quality.glottalization > 0.0 {
+            (habits.fry_tendency * phrase_end_factor.clamp(0.0, 1.0))
+                .max(self.voice_quality.glottalization)
+        } else {
+            habits.fry_tendency * phrase_end_factor.clamp(0.0, 1.0)
+        };
+        self.fry_phase = (self.fry_phase + (target_f0_hz.max(0.0) * 0.5) * dt).fract();
+        let fry_mod = if fry_strength > 0.01 {
+            1.0 - fry_strength * 0.35 * (self.fry_phase * TAU).sin().max(0.0)
+        } else {
+            1.0
+        };
+
+        self.update_fatigue(lung_pressure_pa, voicing_clamped, habits, dt);
+
+        let elder_bow = ((anatomy.age_years - 55.0).max(0.0) / 40.0).clamp(0.0, 1.0);
+        let bow_chink = elder_bow * 0.012;
+        let fatigue_chink = self.fatigue_level * 0.016;
+
+        let rho = if anatomy.gas_density_g_cm3.is_finite() {
+            anatomy
+                .gas_density_g_cm3
+                .clamp(MIN_GAS_DENSITY, MAX_GAS_DENSITY)
+        } else {
+            RHO_AIR
+        };
+
+        let base_f0 = (target_f0_hz * jitter * fry_mod).clamp(45.0, 750.0);
+        let twang = anatomy.epilarynx_twang.clamp(0.0, 1.0);
+        let rho_rel = (rho / RHO_AIR).clamp(0.15, 5.5);
+        let inertance = (self.epilarynx_inertance * rho_rel * (1.0 + 1.8 * twang)).clamp(0.05, 8.0);
+        let ratio_f1 = base_f0 / self.tract_f1_hz.max(180.0);
+        let reactance = supraglottal_reactance(ratio_f1);
+        let reg_break = register_break_intensity(
+            base_f0,
+            self.tract_f1_hz,
+            twang,
+            habits.vocal_effort,
+        );
+        let above_f1 = ((ratio_f1 - 1.05) / 0.25).clamp(0.0, 1.0);
+
+        if reg_break > 1e-4 {
+            self.register_phase = (self.register_phase + (base_f0 * 0.5) * dt).fract();
+            self.cycle_phase_est += base_f0 * dt;
+            if self.cycle_phase_est >= 1.0 {
+                self.cycle_phase_est -= self.cycle_phase_est.floor();
+                let bif_r = (3.55 + 0.38 * reg_break).clamp(3.55, 3.95);
+                self.register_chaos_state =
+                    (bif_r * self.register_chaos_state * (1.0 - self.register_chaos_state))
+                        .clamp(0.02, 0.98);
+                self.register_bif = ((self.register_chaos_state - 0.58) * 2.0).clamp(-1.0, 1.0);
+            }
+        } else {
+            self.register_bif = 0.0;
+        }
+
+        let reg_f0_mod = if reg_break > 1e-4 {
+            1.0 + reg_break
+                * (0.075 * (self.register_phase * TAU).sin() + 0.065 * self.register_bif)
+        } else {
+            1.0
+        };
+        let visc_scale = (1.0 + self.fatigue_level * 0.55)
+            * (1.0 + elder_bow * 0.18)
+            * (1.0 + 0.42 * above_f1);
+
+        let effective_f0 = (base_f0 * reg_f0_mod).clamp(45.0, 750.0);
+        let fold_stiff = if anatomy.fold_stiffness_scale.is_finite() {
+            anatomy.fold_stiffness_scale.clamp(0.35, 3.0)
+        } else {
+            1.0
+        };
+        let fold_mass = if anatomy.fold_mass_scale.is_finite() {
+            anatomy.fold_mass_scale.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        let q_scale = (effective_f0 / 120.0) * fold_stiff;
+
+        // Bidirectional transglottal pressure drop `ΔP_eff = P_lung + 0.55 * P_sub_bwd - 0.45 * P_supra`
+        // (strictly passive when subglottal lung pressure is zero or glottis is closed).
+        let p_sub_base = (lung_pressure_pa.max(0.0) * 10.0 * shimmer).max(0.0);
+        let p_sub_bwd = self.subglottal_bwd_pa.clamp(-600.0, 600.0) * 10.0;
+        let p_supra_pa = if supraglottal_pressure_pa.is_finite() {
+            supraglottal_pressure_pa.clamp(-2_000.0, 2_000.0)
+        } else {
+            0.0
+        };
+        let p_supra = p_supra_pa * 10.0;
+        let (p_sub_eff, delta_p) = if p_sub_base > 1.0 {
+            (
+                (p_sub_base + 0.55 * p_sub_bwd).max(0.0),
+                (p_sub_base + 0.55 * p_sub_bwd - 0.45 * p_supra)
+                    .clamp(0.0, p_sub_base * 2.4 + 5_000.0),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let p_supra_eff = p_supra.clamp(-(0.6 * p_sub_base + 1_000.0), 0.6 * p_sub_base + 1_000.0);
+        let sub_inert_mod =
+            (1.0 - 0.14 * (p_sub_bwd / p_sub_base.max(4_000.0)).clamp(-0.6, 0.6)).clamp(0.75, 1.25);
+
+        let tension = if habits.phonation_tension.is_finite() {
+            habits.phonation_tension.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let asym = anatomy.asymmetry.clamp(0.0, 0.5);
+
+        let fold_len = 1.4_f32;
+        let n_strips_f = RIBBON_STRIPS as f32;
+        let dz = fold_len / n_strips_f;
+        let stiff_trim = self.q_pitch_trim.clamp(0.25, 2.50);
+        let m1_base = ((0.125 * fold_mass) / q_scale.max(0.35)) / n_strips_f;
+        let m2_base = ((0.025 * fold_mass) / q_scale.max(0.35)) / n_strips_f;
+        let k1_base = (80_000.0 * q_scale * stiff_trim) / n_strips_f;
+        let k2_base = (8_000.0 * q_scale * stiff_trim) / n_strips_f;
+        let couple_base = (25_000.0 * q_scale * stiff_trim * (1.0 + 0.14 * tension)) / n_strips_f;
+        let k_long1 = 1.20 * k1_base;
+        let k_long2 = 1.20 * k2_base;
+        let c_long1 = 0.22 * (m1_base * k_long1).sqrt();
+        let c_long2 = 0.22 * (m2_base * k_long2).sqrt();
+
+        let abduction_area = (1.0 - voicing_clamped) * 0.28;
+        let tension_chink = if tension < 0.0 {
+            (-tension) * 0.045 * voicing_clamped
+        } else {
+            -tension * 0.024 * voicing_clamped
+        };
+        let base_voiced_a02 =
+            (anatomy.glottal_rest_area_cm2 + bow_chink + fatigue_chink + tension_chink)
+                .max(-0.014);
+        let voiced_a02 = if let Some(oq) = self.voice_quality.oq_override {
+            (base_voiced_a02 + (oq - 0.56) * 0.05 * voicing_clamped).max(-0.014)
+        } else {
+            base_voiced_a02
+        };
+        let conv_delta = (0.018 + 0.006 * tension.max(0.0)) * voicing_clamped;
+
+        // Anterior-to-posterior biomechanical gradients driving a phase-locked zipper closure
+        // wave: anterior commissure (`pos = 0`) is narrower, tauter, and thinner; posterior
+        // arytenoid (`pos = 1`) carries the cartilaginous abduction hinge and softer/heavier belly.
+        let mut a01_arr = [0.0_f32; RIBBON_STRIPS];
+        let mut a02_arr = [0.0_f32; RIBBON_STRIPS];
+        let mut stiff_w = [1.0_f32; RIBBON_STRIPS];
+        let mut mass_w = [1.0_f32; RIBBON_STRIPS];
+        let inv_span = 1.0 / ((RIBBON_STRIPS - 1) as f32);
+        for (idx, ((a01_slot, a02_slot), (stiff_slot, mass_slot))) in a01_arr
+            .iter_mut()
+            .zip(&mut a02_arr)
+            .zip(stiff_w.iter_mut().zip(&mut mass_w))
+            .enumerate()
+        {
+            let pos = (idx as f32) * inv_span;
+            let gap_w = 0.78 + 0.44 * pos;
+            let abd_w = 0.25 + 1.50 * pos;
+            let a02_loc =
+                ((voiced_a02 * gap_w + abduction_area * abd_w) / n_strips_f).max(-0.001_5);
+            *a02_slot = a02_loc;
+            *a01_slot = a02_loc + (conv_delta * gap_w) / n_strips_f;
+            let asym_ripple = if asym > 1e-4 {
+                let sign = if idx.is_multiple_of(2) { 1.0 } else { -1.0 };
+                sign * 0.16 * asym * (0.4 + 0.6 * pos)
+            } else {
+                0.0
+            };
+            *stiff_slot = (0.94 + 0.14 * pos + asym_ripple).clamp(0.70, 1.40);
+            *mass_slot = (0.93 + 0.14 * pos).clamp(0.85, 1.15);
+        }
+
+        let gravel_eng = ((habits.gravel - 0.15).max(0.0) / 0.85).clamp(0.0, 1.0);
+        let effort_eng = ((habits.vocal_effort - 0.70).max(0.0) / 0.30).clamp(0.0, 1.0);
+        let vent_engage = gravel_eng.max(effort_eng) * voicing_clamped;
+        let vent_a0 = (0.36 - 0.27 * vent_engage).max(0.04);
+        let vent_m = (0.32 * fold_mass) / q_scale.max(0.35);
+        let vent_k = 0.25 * (80_000.0 * q_scale * stiff_trim);
+
+        let inert_pos = (inertance * reactance.max(0.0)).clamp(0.0, 6.0);
+        let energy_transfer = if reactance > 0.0 {
+            (0.95 + 0.065 * inert_pos).clamp(0.92, 1.32)
+        } else {
+            (1.0 - 0.22 * above_f1).clamp(0.75, 1.0)
+        };
+        let col_scale = (1.0 - 0.42 * above_f1).clamp(0.55, 1.0);
+
+        let substep_params = RibbonSubstepParams {
+            fold_len,
+            dz,
+            d1: 0.25,
+            d2: 0.05,
+            m1_base,
+            m2_base,
+            k1_base,
+            k2_base,
+            kc_base: couple_base,
+            k_long1,
+            k_long2,
+            c_long1,
+            c_long2,
+            k_pin_ant1: 0.30 * k1_base,
+            k_pin_ant2: 0.30 * k2_base,
+            k_pin_post1: 0.30 * k1_base,
+            k_pin_post2: 0.30 * k2_base,
+            a01_arr,
+            a02_arr,
+            stiff_w,
+            mass_w,
+            p_sub_eff,
+            p_supra_eff,
+            delta_p,
+            rho,
+            energy_transfer,
+            col_scale,
+            visc_scale,
+            inert_pos,
+            above_f1,
+            sub_inert_mod,
+            voicing_clamped,
+            vent_engage,
+            vent_a0,
+            vent_m,
+            vent_k,
+        };
+
+        let sub_steps: u8 = 4;
+        let sub_dt = dt / f32::from(sub_steps);
+        let mut a_min = 0.0_f32;
+        let mut flow = 0.0_f32;
+        let mut vent_a = vent_a0;
+        for _ in 0..sub_steps {
+            (a_min, flow, vent_a) = self.step_ribbon_substep(&substep_params, sub_dt);
+        }
+
+        let freeze_servo = asym > 0.20 || reg_break > 0.15 || fry_strength > 0.20;
+        self.update_pitch_servo(target_f0_hz, voicing_clamped, freeze_servo, dt);
+
+        let flow_norm = (flow / 500.0).clamp(0.0, 2.5);
+        let slack_air = (-tension).max(0.0) * 0.075;
+        let voiced_asp_gain =
+            (habits.breathiness + self.fatigue_level * 0.08 + elder_bow * 0.05 + slack_air)
+                .clamp(0.0, 0.75);
+        let aspiration_gain = voiced_asp_gain + (1.0 - voicing_clamped) * 0.35;
+        let sr_noise_scale = if dt > 1e-7 {
+            ((1.0 / dt) / 44_100.0).sqrt().clamp(0.5, 2.5)
+        } else {
+            1.0
+        };
+        let raw_asp = rng.next_bipolar() * sr_noise_scale * aspiration_gain * flow_norm * 0.45;
+        let asp_cutoff_hz = 3_200.0 + (1.0 - voicing_clamped) * 1_000.0;
+        let asp_alpha = if dt > 0.0 {
+            let rc = 1.0 / (TAU * asp_cutoff_hz);
+            (dt / (rc + dt)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.asp_lpf += (raw_asp - self.asp_lpf) * asp_alpha;
+        self.asp_lpf2 += (self.asp_lpf - self.asp_lpf2) * asp_alpha;
+        let aspiration = self.asp_lpf2;
+        let voiced_aspiration = if aspiration_gain > 1e-6 {
+            aspiration * (voiced_asp_gain / aspiration_gain) * voicing_clamped
+        } else {
+            0.0
+        };
+        let vent_rasp =
+            self.compute_ventricular_rasp(vent_engage, vent_a, vent_a0, flow_norm, rng, dt);
+
+        // Strouhal vortex-shedding dipole jet excited by turbulent glottal exit Reynolds velocity.
+        let strouhal_jet =
+            self.strouhal
+                .step(flow, a_min, rho, 0.085 * voicing_clamped, rng, dt);
+        self.last_strouhal_jet = strouhal_jet;
+
+        let raw_du = if self.has_prev_flow && dt > 1e-6 {
+            (flow - self.prev_flow_cm3_s) / (dt * DERIV_NORM_CM3_S2)
+        } else {
+            0.0
+        };
+        self.prev_flow_cm3_s = flow;
+        self.has_prev_flow = true;
+
+        let deriv_lpf_alpha = if dt > 0.0 {
+            let rc = 1.0 / (TAU * DERIV_AA_CUTOFF_HZ);
+            (dt / (rc + dt)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.deriv_aa_lpf += (raw_du - self.deriv_aa_lpf) * deriv_lpf_alpha;
+
+        let raw_open_phase = (a_min / 0.14).clamp(0.0, 1.0) * voicing_clamped;
+        let open_alpha = if dt > 0.0 {
+            let rc = 1.0 / (TAU * OPEN_PHASE_SMOOTH_HZ);
+            (dt / (rc + dt)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.smooth_open_phase =
+            (self.smooth_open_phase + (raw_open_phase - self.smooth_open_phase) * open_alpha)
+                .clamp(0.0, 1.0);
+        let open_phase_norm = self.smooth_open_phase;
+        let glottal_area_norm = (a_min / 0.25).clamp(0.0, 1.0);
+        let aspiration_mod = (0.30 + 0.90 * open_phase_norm).clamp(0.25, 1.25);
+
+        let det_raw = aerodynamic_soft_bound(self.deriv_aa_lpf * voicing_clamped);
+        let deriv_dc_alpha = if dt > 0.0 {
+            let rc = 1.0 / (TAU * DERIV_DC_BLOCK_HZ);
+            (dt / (rc + dt)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.deriv_dc_state += (det_raw - self.deriv_dc_state) * deriv_dc_alpha;
+        let det_dc_free = det_raw - self.deriv_dc_state;
+
+        let eff_rd = (habits.glottal_rd + self.fatigue_level * 0.45 + elder_bow * 0.04)
+            .clamp(0.3, 2.7);
+        let closure_gate = self.compute_post_gci_closure_gate(det_dc_free, target_f0_hz, dt);
+        let (voiced_dsm, stochastic_glottal, max_voiced_freq_hz) = self.dsm.process(
+            det_dc_free,
+            DsmParams {
+                rd: eff_rd,
+                breathiness: voiced_asp_gain,
+                vocal_effort: habits.vocal_effort,
+                phonation_tension: tension,
+                epilarynx_twang: twang,
+                age_years: anatomy.age_years,
+                mucosal_ripple: anatomy.mucosal_ripple,
+                glottal_skew_bias: anatomy.glottal_skew_bias,
+                startup_breathy_env: 0.0,
+                voicing: voicing_clamped,
+                closure_gate,
+            },
+            rng,
+            dt,
+        );
+
+        // Calibrate voiced derivative gain to match `LfGlottis`'s consonant-to-vowel loudness
+        // balance and apply Fant (1995) `Rd`-coupled mucosal return-phase spectral tilt.
+        let natural_tilt_db = (eff_rd * 7.2 - 2.2 * twang - 2.0 * tension).clamp(3.0, 13.5);
+        let total_tilt_db = (natural_tilt_db + self.voice_quality.tilt_db).clamp(0.0, 32.0);
+        let raw_flow_deriv = aerodynamic_soft_bound(
+            voiced_dsm * 0.58 + voiced_aspiration * 0.72 + vent_rasp * 1.15 + strouhal_jet * 0.85,
+        );
+        let flow_derivative = if total_tilt_db > 0.05 {
+            let tilt_a = klatt_tilt_pole(total_tilt_db, dt);
+            self.tilt_lpf = (1.0 - tilt_a) * raw_flow_deriv + tilt_a * self.tilt_lpf;
+            aerodynamic_soft_bound(self.tilt_lpf)
+        } else {
+            self.tilt_lpf = raw_flow_deriv;
+            raw_flow_deriv
+        };
+
+        self.last_cycle = GlottalCycleState {
+            flow_derivative,
+            open_phase_norm,
+            glottal_area_norm,
+            aspiration_mod,
+            stochastic_glottal,
+            max_voiced_freq_hz,
+        };
+
+        let excitation = aerodynamic_soft_bound(
+            flow_norm * 1.5 * voicing_clamped + aspiration + vent_rasp + strouhal_jet * 0.65,
+        );
 
         GlottalOutput {
             excitation,
@@ -3364,5 +4672,256 @@ mod tests {
             (0.32..=2.10).contains(&male_trim) && (0.32..=2.10).contains(&female_trim),
             "pitch servo trim must remain within physical bounds: male={male_trim:.3}, female={female_trim:.3}"
         );
+    }
+
+    #[test]
+    fn continuum_glottis_self_oscillates_with_anterior_to_posterior_zipper_lag() {
+        let mut prof = SpeakerProfile::neutral_male();
+        prof.habits.jitter_amount = 0.0;
+        prof.habits.shimmer_amount = 0.0;
+        prof.habits.fry_tendency = 0.0;
+        prof.habits.breathiness = 0.03;
+
+        let dt = 1.0 / 44_100.0_f32;
+        let ctrl = GlottalControl {
+            target_f0_hz: 120.0,
+            lung_pressure_pa: 920.0,
+            voicing: 1.0,
+            phrase_end_factor: 0.0,
+            supraglottal_pressure_pa: 0.0,
+        };
+
+        let mut glottis = ContinuumGlottis::new();
+        let mut rng = Rng::new(2_030);
+        let warmup = 6_615_usize;
+        let count = 11_025_usize;
+
+        let mut max_flow = 0.0_f32;
+        let mut min_flow = f32::MAX;
+        let mut deriv_sum = 0.0_f64;
+        let mut ant_x1 = Vec::with_capacity(count);
+        let mut post_x1 = Vec::with_capacity(count);
+        let mut ant_close = Vec::with_capacity(count);
+        let mut post_close = Vec::with_capacity(count);
+
+        for idx in 0..(warmup + count) {
+            let out = glottis.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
+            let deriv = glottis.last_flow_derivative();
+            let closure = glottis.ribbon_closure_profile();
+            assert!(out.excitation.is_finite() && out.volume_velocity_cm3_s.is_finite());
+            assert!(deriv.is_finite() && deriv.abs() <= 2.5 + 1e-5);
+            for &c_val in &closure {
+                assert!((0.0..=1.0).contains(&c_val), "closure out of [0,1]: {c_val}");
+            }
+            if idx >= warmup {
+                max_flow = max_flow.max(out.volume_velocity_cm3_s);
+                min_flow = min_flow.min(out.volume_velocity_cm3_s);
+                deriv_sum += f64::from(deriv);
+                ant_x1.push(glottis.strips[2].x1);
+                post_x1.push(glottis.strips[9].x1);
+                ant_close.push(closure[2]);
+                post_close.push(closure[9]);
+            }
+        }
+
+        assert!(
+            max_flow > 50.0 && max_flow - min_flow > 25.0,
+            "ContinuumGlottis must self-oscillate strongly: min={min_flow:.1}, max={max_flow:.1}"
+        );
+        let dc_mean = (deriv_sum / (count as f64)).abs();
+        assert!(
+            dc_mean < 0.05,
+            "ContinuumGlottis flow_derivative must stay zero-DC: mean={dc_mean:.5}"
+        );
+
+        let (disp_lag, disp_corr) = cross_corr_lag_samples(&ant_x1, &post_x1, 120);
+        let (close_lag, close_corr) = cross_corr_lag_samples(&ant_close, &post_close, 120);
+        assert!(
+            disp_lag > 0 && disp_corr > 0.55,
+            "anterior strip must lead posterior strip in displacement (zipper wave): lag={disp_lag}, corr={disp_corr:.3}"
+        );
+        assert!(
+            close_lag > 0 && close_corr > 0.45,
+            "anterior strip must close before posterior strip (zipper closure): lag={close_lag}, corr={close_corr:.3}"
+        );
+    }
+
+    #[test]
+    fn continuum_glottis_pitch_servo_tracks_75_to_350hz_and_strouhal_jet_is_physical() {
+        let sample_rate = 44_100.0_f32;
+        let dt = 1.0 / sample_rate;
+
+        let measure = |mut prof: SpeakerProfile, target_f0_hz: f32| -> (f32, f32, f32) {
+            prof.habits.jitter_amount = 0.0;
+            prof.habits.shimmer_amount = 0.0;
+            prof.habits.fry_tendency = 0.0;
+            prof.habits.breathiness = 0.03;
+
+            let mut glottis = ContinuumGlottis::new();
+            let mut rng = Rng::new(3_031);
+            let ctrl = GlottalControl {
+                target_f0_hz,
+                lung_pressure_pa: 940.0,
+                voicing: 1.0,
+                phrase_end_factor: 0.0,
+                supraglottal_pressure_pa: 0.0,
+            };
+
+            let warmup = 13_230_usize; // ~300 ms servo convergence
+            let len = 15_435_usize; // ~350 ms measurement window
+            let mut flows = Vec::with_capacity(len);
+            let mut jet_sq_sum = 0.0_f64;
+            let mut st_hz_min = f32::INFINITY;
+            let mut st_hz_max = 0.0_f32;
+            for idx in 0..(warmup + len) {
+                let out = glottis.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
+                assert!(out.excitation.is_finite() && out.volume_velocity_cm3_s.is_finite());
+                let st_hz = glottis.last_strouhal_hz();
+                assert!(
+                    (400.0..=4_800.0).contains(&st_hz),
+                    "Strouhal frequency out of band 400..=4800 Hz: {st_hz}"
+                );
+                if idx >= warmup {
+                    flows.push(out.volume_velocity_cm3_s);
+                    let jet = f64::from(glottis.last_strouhal_jet());
+                    jet_sq_sum += jet * jet;
+                    st_hz_min = st_hz_min.min(st_hz);
+                    st_hz_max = st_hz_max.max(st_hz);
+                }
+            }
+
+            let min_f = flows.iter().copied().fold(f32::INFINITY, f32::min);
+            let max_f = flows.iter().copied().fold(0.0_f32, f32::max);
+            assert!(max_f - min_f > 20.0, "expected oscillation at {target_f0_hz} Hz");
+            let thresh = f32::midpoint(min_f, max_f);
+            let min_gap = (sample_rate * 0.45 / target_f0_hz).round() as usize;
+            let mut crossings = Vec::new();
+            let mut last_idx = 0_usize;
+            for i in 1..flows.len() {
+                if flows[i - 1] < thresh
+                    && flows[i] >= thresh
+                    && (crossings.is_empty() || i - last_idx >= min_gap)
+                {
+                    let frac = (thresh - flows[i - 1]) / (flows[i] - flows[i - 1]).max(1e-6);
+                    crossings.push((i as f32) - 1.0 + frac);
+                    last_idx = i;
+                }
+            }
+            assert!(crossings.len() >= 10, "too few cycles at {target_f0_hz} Hz");
+            let avg_period =
+                (crossings[crossings.len() - 1] - crossings[0]) / ((crossings.len() - 1) as f32);
+            let jet_rms = (jet_sq_sum / (len as f64)).sqrt() as f32;
+            (sample_rate / avg_period, jet_rms, st_hz_max - st_hz_min)
+        };
+
+        for (prof, target) in [
+            (SpeakerProfile::neutral_male(), 80.0_f32),
+            (SpeakerProfile::neutral_male(), 120.0_f32),
+            (SpeakerProfile::neutral_female(), 210.0_f32),
+            (SpeakerProfile::neutral_female(), 330.0_f32),
+        ] {
+            let (measured_f0, jet_rms, st_span) = measure(prof, target);
+            let rel_err = (measured_f0 - target).abs() / target;
+            assert!(
+                rel_err <= 0.05,
+                "ContinuumGlottis pitch servo must track {target} Hz within ±5%: got {measured_f0:.2} Hz (err={:.2}%)",
+                rel_err * 100.0
+            );
+            assert!(
+                jet_rms > 0.000_5 && st_span >= 20.0,
+                "Strouhal vortex-shedding jet must sweep and excite energy at {target} Hz: rms={jet_rms:.6}, span={st_span:.1} Hz"
+            );
+        }
+
+        // Verify Strouhal jet decays to silence when lungs are silent / glottis unvoiced.
+        let prof = SpeakerProfile::neutral_male();
+        let mut g_silent = ContinuumGlottis::new();
+        let mut rng = Rng::new(7);
+        let silent = GlottalControl {
+            target_f0_hz: 120.0,
+            lung_pressure_pa: 0.0,
+            voicing: 0.0,
+            phrase_end_factor: 0.0,
+            supraglottal_pressure_pa: 0.0,
+        };
+        for _ in 0..1_000 {
+            let _ = g_silent.step(silent, &prof.anatomy, &prof.habits, &mut rng, dt);
+        }
+        assert!(
+            g_silent.last_strouhal_jet().abs() < 1e-6,
+            "Strouhal jet must remain silent when lung pressure is zero"
+        );
+    }
+
+    #[test]
+    fn two_mass_and_continuum_bidirectional_subglottal_coupling_is_physical_and_passive_in_silence()
+    {
+        let mut prof = SpeakerProfile::neutral_male();
+        prof.habits.jitter_amount = 0.0;
+        prof.habits.shimmer_amount = 0.0;
+        prof.habits.fry_tendency = 0.0;
+
+        let dt = 1.0 / 44_100.0_f32;
+        let ctrl = GlottalControl {
+            target_f0_hz: 120.0,
+            lung_pressure_pa: 900.0,
+            voicing: 1.0,
+            phrase_end_factor: 0.0,
+            supraglottal_pressure_pa: 0.0,
+        };
+
+        let mean_two_mass = |sub_bwd_pa: f32| -> f64 {
+            let mut g = TwoMassGlottis::new();
+            g.set_subglottal_bwd_pa(sub_bwd_pa);
+            let mut rng = Rng::new(64);
+            let mut sum = 0.0_f64;
+            for _ in 0..4_410 {
+                let out = g.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
+                assert!(out.excitation.is_finite());
+                sum += f64::from(out.volume_velocity_cm3_s);
+            }
+            sum / 4_410.0
+        };
+        let tm_neg = mean_two_mass(-350.0);
+        let tm_zero = mean_two_mass(0.0);
+        let tm_pos = mean_two_mass(350.0);
+        assert!(
+            tm_pos > tm_zero * 1.04 && tm_neg < tm_zero * 0.96,
+            "TwoMassGlottis subglottal_bwd_pa must bidirectionally modulate flow: neg={tm_neg:.1}, zero={tm_zero:.1}, pos={tm_pos:.1}"
+        );
+
+        let mean_continuum = |sub_bwd_pa: f32| -> f64 {
+            let mut g = ContinuumGlottis::new();
+            g.set_subglottal_bwd_pa(sub_bwd_pa);
+            let mut rng = Rng::new(64);
+            let mut sum = 0.0_f64;
+            for _ in 0..4_410 {
+                let out = g.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
+                assert!(out.excitation.is_finite());
+                sum += f64::from(out.volume_velocity_cm3_s);
+            }
+            sum / 4_410.0
+        };
+        let cm_neg = mean_continuum(-350.0);
+        let cm_zero = mean_continuum(0.0);
+        let cm_pos = mean_continuum(350.0);
+        assert!(
+            cm_pos > cm_zero * 1.04 && cm_neg < cm_zero * 0.96,
+            "ContinuumGlottis subglottal_bwd_pa must bidirectionally modulate flow: neg={cm_neg:.1}, zero={cm_zero:.1}, pos={cm_pos:.1}"
+        );
+
+        // Strictly passive when lungs are silent (`lung_pressure_pa == 0.0`).
+        let mut g_passive = ContinuumGlottis::new();
+        g_passive.set_subglottal_bwd_pa(600.0);
+        let mut rng = Rng::new(11);
+        let silent = GlottalControl {
+            lung_pressure_pa: 0.0,
+            voicing: 0.0,
+            ..ctrl
+        };
+        for _ in 0..200 {
+            let out = g_passive.step(silent, &prof.anatomy, &prof.habits, &mut rng, dt);
+            assert!(out.volume_velocity_cm3_s.abs() < 1e-6);
+        }
     }
 }

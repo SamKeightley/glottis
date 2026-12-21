@@ -1,8 +1,10 @@
 //! Fant's (1995/1997) `Rd`-parameterized Liljencrants–Fant (LF) glottal source model
 //! with Rothenberg (1981) / Alku `NAQ` glottal skewing, Titze (1988) `C¹`-continuous vertical
-//! mucosal-wave ripple, two-way inertive source–tract coupling, multi-effort wavetable
-//! crossfading, left/right asymmetry bifurcations, emotional tremor, singing vibrato, vocal
-//! fatigue, gas-density aerodynamics, and dual-source avian syrinx synthesis.
+//! mucosal-wave ripple, bidirectional subglottal–supraglottal impedance, living multi-cycle QCP
+//! glottal residual manifold, arytenoid adduction with wet mucosal peel-off & glottal-stop `[ʔ]`
+//! constriction, multi-effort wavetable crossfading, left/right asymmetry bifurcations, emotional
+//! tremor, singing vibrato, vocal fatigue, gas-density aerodynamics, tri-source avian syrinx
+//! chords, and Tuvan Kargyraa period-2 ventricular subharmonics.
 
 use std::f32::consts::{PI, TAU};
 
@@ -22,6 +24,10 @@ const DEFAULT_TRACT_F1_HZ: f32 = 550.0;
 const GCI_PHASE: f32 = 0.60;
 /// Exact discrete bin phase (`77 / 128 ≈ 0.6015625`) anchoring the QCP GCI trough at bin `77`.
 const GCI_BIN_PHASE: f64 = 77.0 / 128.0;
+/// Maximum number of distinct glottal residual cycles stored in a [`GlottalManifold`].
+const MAX_MANIFOLD_CYCLES: usize = 32;
+/// Number of organically distinct cycles synthesized by [`GlottalManifold::for_profile`].
+const PROFILE_MANIFOLD_CYCLES: usize = 16;
 
 /// Normalized damped-resonator supraglottal acoustic reactance `X(F0/F1)` (Titze 2008 Fig. 2).
 ///
@@ -464,6 +470,189 @@ struct CycleModParams {
     eff_glot: f32,
 }
 
+/// Per-cycle glottalization / glottal-stop `[ʔ]` modulation offsets.
+#[derive(Debug, Clone, Copy)]
+struct GlotCycleDelta {
+    amp: f32,
+    f0: f32,
+    rd: f32,
+    skew: f32,
+    ra_mult: f32,
+}
+
+/// Per-cycle mucosal perturbation parameters for synthesizing distinct [`GlottalManifold`] cycles.
+#[derive(Debug, Clone, Copy)]
+struct QcpManifoldPerturb {
+    open_exp_delta: f64,
+    phi_zero_delta: f64,
+    phi_start_delta: f64,
+    knee_center_delta: f64,
+    knee_amp_scale: f64,
+    tau_ret_scale: f64,
+    rebound_center_delta: f64,
+    rebound_amp_scale: f64,
+    stoch_amp_delta: f64,
+    stoch_peak_delta: f64,
+}
+
+impl QcpManifoldPerturb {
+    /// Zero perturbation yielding the canonical baseline QCP cycle.
+    const ZERO: Self = Self {
+        open_exp_delta: 0.0,
+        phi_zero_delta: 0.0,
+        phi_start_delta: 0.0,
+        knee_center_delta: 0.0,
+        knee_amp_scale: 1.0,
+        tau_ret_scale: 1.0,
+        rebound_center_delta: 0.0,
+        rebound_amp_scale: 1.0,
+        stoch_amp_delta: 0.0,
+        stoch_peak_delta: 0.0,
+    };
+}
+
+/// Living multi-cycle QCP glottal residual manifold storing up to 32 organically distinct,
+/// zero-DC, peak-normalized (`min == -1.0`), GCI-at-`φ = 0.60` glottal flow-derivative
+/// templates and matched unit-mean post-GCI stochastic turbulence envelopes.
+///
+/// Stepped cycle-by-cycle on [`LfGlottis`] via a smooth local Markov-chain neighbor walk
+/// (`-2..=+2` modulo `cycles.len()`) with a click-free `0..0.12` cosine crossfade across
+/// glottal phase wrap.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlottalManifold {
+    /// Distinct zero-DC, `min == -1.0`, GCI-at-`φ = 0.60` flow-derivative templates (up to 32).
+    pub cycles: Vec<[f32; 128]>,
+    /// Matched unit-mean intra-cycle stochastic turbulence envelopes (same length as `cycles`).
+    pub stochastic_envs: Vec<[f32; 128]>,
+    /// Crossfade blend factor (`0.0` = pure parametric LF, `1.0` = pure manifold).
+    pub blend: f32,
+}
+
+impl GlottalManifold {
+    /// Validates and constructs a [`GlottalManifold`] from raw flow-derivative cycles and
+    /// optional matched stochastic envelopes, sanitizing every cycle to exact zero DC and
+    /// `min == -1.0`, normalizing stochastic envelopes to unit mean, and capping at 32 cycles.
+    ///
+    /// Returns `None` if `cycles` is empty, all cycles are degenerate/flat, or `blend <= 0.0`
+    /// (or non-finite).
+    #[must_use]
+    pub fn from_cycles(
+        cycles: &[[f32; 128]],
+        stochastic_envs: &[[f32; 128]],
+        blend: f32,
+    ) -> Option<Self> {
+        if cycles.is_empty() || !blend.is_finite() || blend <= 0.0 {
+            return None;
+        }
+        let count = cycles.len().min(MAX_MANIFOLD_CYCLES);
+        let mut clean_cycles = Vec::with_capacity(count);
+        let mut clean_envs = Vec::with_capacity(count);
+
+        for (idx, raw_cycle) in cycles.iter().take(count).enumerate() {
+            let mut buf = [0.0_f64; 128];
+            let mut sum = 0.0_f64;
+            for (dst, &val) in buf.iter_mut().zip(raw_cycle.iter()) {
+                let safe = if val.is_finite() { f64::from(val) } else { 0.0 };
+                *dst = safe;
+                sum += safe;
+            }
+            let mean = sum / 128.0;
+            let mut min_val = 0.0_f64;
+            for val in &mut buf {
+                *val -= mean;
+                min_val = min_val.min(*val);
+            }
+            if min_val >= -1e-6 {
+                continue;
+            }
+            let scale = 1.0 / (-min_val);
+            let sanitized_cycle: [f32; 128] = std::array::from_fn(|bin| (buf[bin] * scale) as f32);
+
+            let sanitized_env: [f32; 128] = if let Some(raw_env) = stochastic_envs.get(idx) {
+                let mut ebuf = [0.0_f64; 128];
+                let mut esum = 0.0_f64;
+                for (dst, &val) in ebuf.iter_mut().zip(raw_env.iter()) {
+                    let safe = if val.is_finite() {
+                        f64::from(val).clamp(0.05, 4.0)
+                    } else {
+                        1.0
+                    };
+                    *dst = safe;
+                    esum += safe;
+                }
+                let emean = (esum / 128.0).max(1e-6);
+                std::array::from_fn(|bin| (ebuf[bin] / emean) as f32)
+            } else {
+                [1.0; 128]
+            };
+
+            clean_cycles.push(sanitized_cycle);
+            clean_envs.push(sanitized_env);
+        }
+
+        if clean_cycles.is_empty() {
+            return None;
+        }
+        Some(Self {
+            cycles: clean_cycles,
+            stochastic_envs: clean_envs,
+            blend: blend.clamp(0.0, 1.0),
+        })
+    }
+
+    /// Synthesizes a 16-cycle living QCP glottal residual manifold around `profile`'s modal
+    /// human glottal shape using smooth deterministic mucosal perturbations (opening dome skew,
+    /// pre-closure `F1`/mucosal knee phase, return-phase width `±8%`, and post-GCI rebound).
+    ///
+    /// Returns `None` for non-`LivingMucosa` wall materials, avian syrinx voices
+    /// (`syrinx_ratio > 0.05`), or ultra-pressed presets (`glottal_rd < 0.45`).
+    #[must_use]
+    pub fn for_profile(profile: &SpeakerProfile) -> Option<Self> {
+        let shape = extract_qcp_speaker_shape(profile)?;
+        let mut cycles = Vec::with_capacity(PROFILE_MANIFOLD_CYCLES);
+        let mut stochastic_envs = Vec::with_capacity(PROFILE_MANIFOLD_CYCLES);
+
+        for idx in 0..PROFILE_MANIFOLD_CYCLES {
+            let theta = std::f64::consts::TAU * (idx as f64) / (PROFILE_MANIFOLD_CYCLES as f64);
+            let pert = QcpManifoldPerturb {
+                open_exp_delta: 0.10 * theta.sin() + 0.04 * (2.0 * theta + 0.6).cos(),
+                phi_zero_delta: 0.005 * (theta + 0.9).cos()
+                    + 0.002 * (3.0 * theta + 0.4).sin(),
+                phi_start_delta: 0.007 * (theta + 2.1).sin()
+                    - 0.003 * (2.0 * theta + 1.1).cos(),
+                knee_center_delta: 0.016 * (theta + 1.4).sin()
+                    + 0.006 * (3.0 * theta + 0.8).cos(),
+                knee_amp_scale: (1.0
+                    + 0.18 * (theta + 0.5).cos()
+                    + 0.08 * (2.0 * theta + 2.0).sin())
+                .clamp(0.75, 1.28),
+                tau_ret_scale: (1.0
+                    + 0.060 * (theta + 2.6).cos()
+                    + 0.020 * (3.0 * theta + 1.7).sin())
+                .clamp(0.92, 1.08),
+                rebound_center_delta: 0.010 * (theta + 3.1).sin()
+                    + 0.004 * (2.0 * theta + 0.3).cos(),
+                rebound_amp_scale: (1.0
+                    + 0.16 * (theta + 1.8).cos()
+                    + 0.07 * (3.0 * theta + 2.4).sin())
+                .clamp(0.78, 1.25),
+                stoch_amp_delta: 0.055 * (theta + 0.8).sin()
+                    + 0.025 * (2.0 * theta + 1.9).cos(),
+                stoch_peak_delta: 0.008 * (theta + 2.3).cos(),
+            };
+            let (smooth, env) = synthesize_qcp_cycle_with_perturb(shape, 0.0, pert);
+            cycles.push(std::array::from_fn(|bin| smooth[bin] as f32));
+            stochastic_envs.push(env);
+        }
+
+        Some(Self {
+            cycles,
+            stochastic_envs,
+            blend: 0.40,
+        })
+    }
+}
+
 /// Optional single-cycle inverse-filtered glottal flow wavetable blended with the LF pulse.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GlottalWavetable {
@@ -528,52 +717,7 @@ impl GlottalWavetableBank {
     /// so those voices remain purely parametric.
     #[must_use]
     pub fn for_profile(profile: &SpeakerProfile) -> Option<Self> {
-        if profile.anatomy.wall_material != WallMaterial::LivingMucosa {
-            return None;
-        }
-        if !profile.anatomy.syrinx_ratio.is_finite() || profile.anatomy.syrinx_ratio > 0.05 {
-            return None;
-        }
-        let rd = if profile.habits.glottal_rd.is_finite() {
-            profile.habits.glottal_rd
-        } else {
-            1.0
-        };
-        if rd < 0.45 {
-            return None;
-        }
-
-        let tract_len = if profile.anatomy.tract_length_cm.is_finite() {
-            f64::from(profile.anatomy.tract_length_cm.clamp(11.0, 26.0))
-        } else {
-            16.5
-        };
-        let base_f0 = if profile.habits.base_f0_hz.is_finite() {
-            f64::from(profile.habits.base_f0_hz.clamp(60.0, 450.0))
-        } else {
-            130.0
-        };
-        let skew_bias = if profile.anatomy.glottal_skew_bias.is_finite() {
-            f64::from(profile.anatomy.glottal_skew_bias.clamp(-0.25, 0.25))
-        } else {
-            0.0
-        };
-        let ripple = if profile.anatomy.mucosal_ripple.is_finite() {
-            f64::from(profile.anatomy.mucosal_ripple.clamp(0.0, 1.0))
-        } else {
-            0.18
-        };
-
-        let f0_fem = ((base_f0 - 115.0) / 95.0).clamp(0.0, 1.0);
-        let vtl_fem = ((17.4 - tract_len) / 3.0).clamp(0.0, 1.0);
-        let fem = (0.55 * f0_fem + 0.45 * vtl_fem).clamp(0.0, 1.0);
-        let shape = QcpSpeakerShape {
-            fem,
-            rd: f64::from(rd.clamp(0.45, 2.7)),
-            skew_bias,
-            ripple,
-        };
-
+        let shape = extract_qcp_speaker_shape(profile)?;
         Some(Self {
             soft: synthesize_qcp_wavetable(shape, -1.0, 0.34),
             modal: synthesize_qcp_wavetable(shape, 0.0, 0.40),
@@ -763,6 +907,12 @@ pub struct LfGlottis {
     phase: f32,
     /// Secondary avian syrinx phase accumulator in `[0.0, 1.0)`.
     syrinx_phase: f32,
+    /// Optional third harmonic vocal-source frequency ratio (`0.0` = disabled; `> 0.05` = tri-source chord).
+    syrinx_ratio_2: f32,
+    /// Third avian syrinx phase accumulator in `[0.0, 1.0)`.
+    syrinx_phase_2: f32,
+    /// Tuvan Kargyraa ventricular false-fold period-2 (`F0/2`) subharmonic depth (`0.0..=1.0`).
+    kargyraa_depth: f32,
     /// Alternating doublet parity for biological irregular pulse-train vocal fry.
     creak_odd: bool,
     /// Per-cycle amplitude multiplier for biological pulse-train vocal fry (`0.18..=1.12`).
@@ -785,6 +935,13 @@ pub struct LfGlottis {
     senescent_phase: f32,
     /// Smoothed voicing gain (`0.0` = abducted/unvoiced, `1.0` = modal voicing).
     smooth_voicing: f32,
+    /// Physiological arytenoid cartilage adduction state (`~14 ms` adduction / `~22 ms` abduction).
+    arytenoid_adduction: f32,
+    /// Remaining wet mucosal peel-off onset cycles (`2 -> 1 -> 0`) triggered when crossing from
+    /// abducted (`< 0.12`) to voiced (`> 0.45`).
+    peel_cycles_remaining: u8,
+    /// Hysteresis arming flag re-armed when arytenoids abduct below `0.12`.
+    arytenoid_peel_armed: bool,
     /// Dynamic vocal-fold fatigue accumulator (`0.0` = fresh, `1.0` = fatigued).
     fatigue_level: f32,
     /// Pink ($1/f$) noise filter for biological fundamental-frequency jitter.
@@ -849,6 +1006,8 @@ pub struct LfGlottis {
     tract_f1_hz: f32,
     /// Epilaryngeal acoustic inertance multiplier (`1.0` = neutral baseline).
     epilarynx_inertance: f32,
+    /// Backward-traveling subglottal tracheal acoustic pressure in Pascals (`-600.0..=600.0`).
+    subglottal_bwd_pa: f32,
     /// Deterministic logistic-map bifurcation state active during `F0`–`F1` register crossing.
     register_chaos_state: f32,
     /// Optional single inverse-filtered glottal pulse wavetable blended with the LF pulse.
@@ -856,6 +1015,16 @@ pub struct LfGlottis {
     wavetable: Option<Box<GlottalWavetable>>,
     /// Optional multi-effort wavetable bank (`soft`/`modal`/`pressed`) crossfaded by vocal effort.
     wavetable_bank: Option<Box<GlottalWavetableBank>>,
+    /// Optional living multi-cycle QCP glottal residual manifold traversed via Markov neighbor walk.
+    manifold: Option<Box<GlottalManifold>>,
+    /// Pre-integrated normalized `[0.0, 1.0]` volume-velocity pulses matching `manifold.cycles`.
+    manifold_pulses: Vec<[f32; 128]>,
+    /// Active cycle index in `manifold`.
+    manifold_idx: usize,
+    /// Previous cycle index in `manifold` crossfaded across `phase ∈ [0.0, 0.12]` for zero click.
+    prev_manifold_idx: usize,
+    /// Chaotic drift state driving the local Markov-chain neighbor walk on `manifold`.
+    manifold_walk_state: f32,
     /// Fine-grained Klatt & Klatt (1990) glottal voice-quality controls.
     voice_quality: GlottalVoiceQuality,
     /// Drugman DSM / Stylianou HNM band-wise stochastic excitation & phase-dispersion stage.
@@ -876,6 +1045,9 @@ pub struct LfGlottis {
     /// One-pole low-pass filter (`~140 Hz`) isolating slow supraglottal back-pressure for
     /// `inertive_beta` while separating instantaneous `F1` standing-wave AC pressure.
     supra_slow_lpf: f32,
+    /// One-pole low-pass filter (`~140 Hz`) isolating slow subglottal backward pressure while
+    /// separating instantaneous tracheal standing-wave AC pressure.
+    sub_slow_lpf: f32,
 }
 
 impl Default for LfGlottis {
@@ -891,6 +1063,9 @@ impl LfGlottis {
         Self {
             phase: 0.0,
             syrinx_phase: 0.0,
+            syrinx_ratio_2: 0.0,
+            syrinx_phase_2: 0.0,
+            kargyraa_depth: 0.0,
             creak_odd: false,
             creak_amp_scale: 1.0,
             creak_f0_scale: 1.0,
@@ -902,6 +1077,9 @@ impl LfGlottis {
             vibrato_phase: 0.0,
             senescent_phase: 0.0,
             smooth_voicing: 0.0,
+            arytenoid_adduction: 0.0,
+            peel_cycles_remaining: 0,
+            arytenoid_peel_armed: true,
             fatigue_level: 0.0,
             jitter_noise: PinkNoise::new(),
             shimmer_noise: PinkNoise::new(),
@@ -932,9 +1110,15 @@ impl LfGlottis {
             asym_chaos_state: 0.41,
             tract_f1_hz: DEFAULT_TRACT_F1_HZ,
             epilarynx_inertance: 1.0,
+            subglottal_bwd_pa: 0.0,
             register_chaos_state: 0.43,
             wavetable: None,
             wavetable_bank: None,
+            manifold: None,
+            manifold_pulses: Vec::new(),
+            manifold_idx: 0,
+            prev_manifold_idx: 0,
+            manifold_walk_state: 0.61,
             voice_quality: GlottalVoiceQuality {
                 oq_override: None,
                 sq_override: None,
@@ -955,6 +1139,7 @@ impl LfGlottis {
             prev_wt_pulse: 0.0,
             wt_deriv_lpf: 0.0,
             supra_slow_lpf: 0.0,
+            sub_slow_lpf: 0.0,
         }
     }
 
@@ -1018,6 +1203,74 @@ impl LfGlottis {
         self.epilarynx_inertance
     }
 
+    /// Sets the backward-traveling subglottal tracheal acoustic pressure in Pascals
+    /// (`-600.0..=600.0`, default `0.0`) for bidirectional subglottal–supraglottal impedance.
+    pub fn set_subglottal_bwd_pa(&mut self, pressure_pa: f32) {
+        self.subglottal_bwd_pa = if pressure_pa.is_finite() {
+            pressure_pa.clamp(-600.0, 600.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Returns the currently configured backward-traveling subglottal acoustic pressure in Pascals.
+    #[must_use]
+    pub const fn subglottal_bwd_pa(&self) -> f32 {
+        self.subglottal_bwd_pa
+    }
+
+    /// Sets a third independent harmonic vocal-source frequency ratio (`0.0` = disabled;
+    /// `> 0.05` runs a 3rd syrinx voice in 3-part polyphonic chord harmony `0.48 / 0.28 / 0.24`).
+    pub fn set_syrinx_second_ratio(&mut self, ratio: f32) {
+        if !ratio.is_finite() || ratio <= 0.05 {
+            self.syrinx_ratio_2 = 0.0;
+            self.syrinx_phase_2 = 0.0;
+        } else {
+            self.syrinx_ratio_2 = ratio.clamp(0.05, 4.0);
+        }
+    }
+
+    /// Returns the currently configured third syrinx frequency ratio (`0.0` when disabled).
+    #[must_use]
+    pub const fn syrinx_second_ratio(&self) -> f32 {
+        self.syrinx_ratio_2
+    }
+
+    /// Sets Tuvan Kargyraa ventricular false-fold period-2 (`F0/2`) subharmonic depth
+    /// (`0.0..=1.0`, default `0.0`), locking false folds into crisp bass throat-singing
+    /// subharmonics with sharp alternating closure harmonics.
+    pub fn set_kargyraa_depth(&mut self, depth: f32) {
+        self.kargyraa_depth = if depth.is_finite() {
+            depth.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Returns the currently configured Tuvan Kargyraa ventricular subharmonic depth in `[0.0, 1.0]`.
+    #[must_use]
+    pub const fn kargyraa_depth(&self) -> f32 {
+        self.kargyraa_depth
+    }
+
+    /// Returns the instantaneous physiological arytenoid cartilage adduction state in `[0.0, 1.0]`.
+    #[must_use]
+    pub const fn arytenoid_adduction(&self) -> f32 {
+        self.arytenoid_adduction
+    }
+
+    /// Returns the number of wet mucosal peel-off onset cycles remaining (`0..=2`).
+    #[must_use]
+    pub const fn peel_cycles_remaining(&self) -> u8 {
+        self.peel_cycles_remaining
+    }
+
+    /// Returns the active cycle index in the attached [`GlottalManifold`] (`0` when unset).
+    #[must_use]
+    pub const fn manifold_index(&self) -> usize {
+        self.manifold_idx
+    }
+
     /// Returns the current accumulated vocal-fold fatigue level in `[0.0, 1.0]`.
     #[must_use]
     pub const fn fatigue_level(&self) -> f32 {
@@ -1027,6 +1280,8 @@ impl LfGlottis {
     /// Sets the optional inverse-filtered glottal pulse wavetable (clamping `blend` to `[0.0, 1.0]`).
     pub fn set_wavetable(&mut self, mut table: GlottalWavetable) {
         self.wavetable_bank = None;
+        self.manifold = None;
+        self.manifold_pulses.clear();
         if table.blend <= 0.0 || !table.blend.is_finite() {
             self.wavetable = None;
             return;
@@ -1038,12 +1293,40 @@ impl LfGlottis {
     /// Sets a multi-effort [`GlottalWavetableBank`] crossfaded dynamically by vocal effort and
     /// subglottal pressure.
     pub fn set_wavetable_bank(&mut self, mut bank: GlottalWavetableBank) {
+        self.manifold = None;
+        self.manifold_pulses.clear();
         if !bank.sanitize() {
             self.wavetable_bank = None;
             return;
         }
         self.wavetable = None;
         self.wavetable_bank = Some(Box::new(bank));
+    }
+
+    /// Attaches a living multi-cycle [`GlottalManifold`], stepped on every glottal phase wrap
+    /// via a smooth local Markov-chain neighbor walk (`-2..=+2` modulo `len`) with a click-free
+    /// `0..0.12` cosine crossfade and `1.3 kHz` phase-locked analytical LF closure crossover.
+    pub fn set_wavetable_manifold(&mut self, manifold: &GlottalManifold) {
+        self.wavetable = None;
+        self.wavetable_bank = None;
+        let Some(sanitized) =
+            GlottalManifold::from_cycles(&manifold.cycles, &manifold.stochastic_envs, manifold.blend)
+        else {
+            self.manifold = None;
+            self.manifold_pulses.clear();
+            self.manifold_idx = 0;
+            self.prev_manifold_idx = 0;
+            return;
+        };
+        let mut pulses = Vec::with_capacity(sanitized.cycles.len());
+        for cyc in &sanitized.cycles {
+            let deriv64: [f64; 128] = std::array::from_fn(|bin| f64::from(cyc[bin]));
+            pulses.push(integrate_normalized_flow(&deriv64));
+        }
+        self.manifold_pulses = pulses;
+        self.manifold = Some(Box::new(sanitized));
+        self.manifold_idx = 0;
+        self.prev_manifold_idx = 0;
     }
 
     /// Updates dynamic mucosal fatigue under sustained loud phonation and recovers during silence.
@@ -1144,37 +1427,75 @@ impl LfGlottis {
         }
     }
 
-    /// Computes irregular glottal-fry / creaky-voice double-pulsing cycle offsets
-    /// `(amp, f0, rd, skew)` when `glot > 0.05`.
-    fn update_glottalization(&mut self, glot: f32) -> (f32, f32, f32, f32) {
+    /// Computes irregular glottal-fry / creaky-voice double-pulsing cycle offsets when
+    /// `glot > 0.05`, engaging authentic glottal-stop `[ʔ]` irregular double-pulse constriction
+    /// (tightened closure spike + suppressed alternating sub-pulse) when `glot > 0.65`.
+    fn update_glottalization(&mut self, glot: f32) -> GlotCycleDelta {
         if glot <= 0.05 {
-            return (0.0, 0.0, 0.0, 0.0);
+            return GlotCycleDelta {
+                amp: 0.0,
+                f0: 0.0,
+                rd: 0.0,
+                skew: 0.0,
+                ra_mult: 1.0,
+            };
         }
         self.glot_chaos_state =
             (3.79 * self.glot_chaos_state * (1.0 - self.glot_chaos_state)).clamp(0.02, 0.98);
         let ramp = ((glot - 0.05) / 0.20).clamp(0.0, 1.0);
         let depth = ((glot - 0.05) / 0.95).clamp(0.0, 1.0);
+        let stop_drive = ((glot - 0.65).max(0.0) / 0.35).clamp(0.0, 1.0);
         let irreg = 0.85 + 0.30 * self.glot_chaos_state;
         if self.cycle_index.is_multiple_of(2) {
-            // Strong glottalized impulse: crisper Rd, subtle timing jitter & prominence.
-            (
-                ramp * (0.02 + 0.04 * depth),
-                ramp * 0.01 * depth * (irreg - 0.95),
-                -ramp * (0.08 + 0.14 * depth),
-                -ramp * (0.015 + 0.025 * depth),
-            )
+            // Strong glottalized impulse / glottal-stop `[ʔ]` tightened closure spike.
+            GlotCycleDelta {
+                amp: ramp * (0.02 + 0.04 * depth) + 0.08 * stop_drive,
+                f0: ramp * 0.01 * depth * (irreg - 0.95),
+                rd: -ramp * (0.08 + 0.14 * depth) - 0.12 * stop_drive,
+                skew: -ramp * (0.015 + 0.025 * depth) - 0.03 * stop_drive,
+                ra_mult: (1.0 - 0.24 * stop_drive).clamp(0.72, 1.0),
+            }
         } else {
-            // Alternate weak stretched pulse: nonlinearly thresholded creak (`depth^1.5`) so gentle
-            // onset/fry (`glot <= 0.25`) stays smooth (`< 2.5%` F0 dip) while strong explicit
-            // glottalization (`glot >= 0.70`) stretches alternate cycles `-10..18%`.
+            // Alternate weak stretched pulse / glottal-stop `[ʔ]` suppressed alternating sub-pulse.
             let f0_curve = depth * depth.sqrt();
-            (
-                -ramp * (0.08 + 0.20 * depth) * irreg,
-                -ramp * (0.015 + 0.165 * f0_curve) * irreg,
-                ramp * (0.06 + 0.14 * depth),
-                0.0,
-            )
+            GlotCycleDelta {
+                amp: -ramp * (0.08 + 0.20 * depth) * irreg - 0.28 * stop_drive * irreg,
+                f0: -ramp * (0.015 + 0.165 * f0_curve) * irreg - 0.09 * stop_drive * irreg,
+                rd: ramp * (0.06 + 0.14 * depth) + 0.16 * stop_drive,
+                skew: 0.0,
+                ra_mult: (1.0 + 0.18 * stop_drive).clamp(1.0, 1.25),
+            }
         }
+    }
+
+    /// Steps the local Markov-chain neighbor walk (`-2..=+2` modulo `len`) across the attached
+    /// [`GlottalManifold`] on glottal phase wrap so consecutive cycles stay physically correlated.
+    fn step_manifold_walk(&mut self, rng: &mut Rng) {
+        let Some(manifold) = self.manifold.as_deref() else {
+            return;
+        };
+        let len = manifold.cycles.len();
+        if len <= 1 {
+            self.prev_manifold_idx = 0;
+            self.manifold_idx = 0;
+            return;
+        }
+        self.prev_manifold_idx = self.manifold_idx % len;
+        self.manifold_walk_state =
+            (3.86 * self.manifold_walk_state * (1.0 - self.manifold_walk_state)).clamp(0.02, 0.98);
+        let u_val = f32::midpoint(self.manifold_walk_state, 0.5 + 0.5 * rng.next_bipolar());
+        let step_offset: usize = if u_val < 0.14 {
+            len - (2 % len)
+        } else if u_val < 0.42 {
+            len - 1
+        } else if u_val < 0.58 {
+            0
+        } else if u_val < 0.86 {
+            1
+        } else {
+            2 % len
+        };
+        self.manifold_idx = (self.prev_manifold_idx + step_offset) % len;
     }
 
     /// Advances slow `1–3 Hz` neuromuscular motor-unit drift oscillators & low-passed pink-noise
@@ -1274,8 +1595,9 @@ impl LfGlottis {
 
     /// Updates cycle-level diplophonia (`F0/2`, `F0/3`), left/right vocal-fold asymmetry
     /// bifurcations, `F0`–`F1` register-crossing bifurcations, ventricular collision occlusion,
-    /// irregular creaky-voice double-pulsing, return-phase `Ta` micro-perturbation, and chaotic
-    /// gravel modulation on phase wrap.
+    /// Tuvan Kargyraa period-2 subharmonics, irregular creaky-voice / glottal-stop `[ʔ]`
+    /// double-pulsing, return-phase `Ta` micro-perturbation, and chaotic gravel modulation.
+    #[allow(clippy::too_many_lines)]
     fn update_cycle_modulation(
         &mut self,
         anatomy: &Anatomy,
@@ -1292,6 +1614,7 @@ impl LfGlottis {
         let vent_engage = params.vent_engage;
         let reg = params.reg_break.clamp(0.0, 1.0);
         let glot = params.eff_glot.clamp(0.0, 1.0);
+        let karg = self.kargyraa_depth.clamp(0.0, 1.0);
 
         if gravel <= 1e-6
             && sub <= 1e-6
@@ -1299,6 +1622,7 @@ impl LfGlottis {
             && vent_engage <= 1e-6
             && reg <= 1e-6
             && glot <= 0.05
+            && karg <= 1e-6
         {
             self.cycle_amp_mod = 1.0;
             self.cycle_rd_mod = 0.0;
@@ -1341,15 +1665,45 @@ impl LfGlottis {
             0.0
         };
 
+        // Tuvan Kargyraa period-2 (`F0/2`) ventricular subharmonic lock: deep alternating
+        // glottal+ventricular reinforcement on even cycles with crisp closure harmonics and
+        // ventricular occlusion on odd cycles, keeping F0 strictly phase-locked.
+        let (karg_amp, karg_rd, karg_skew, karg_ra_mult) = if karg > 1e-6 {
+            if self.cycle_index.is_multiple_of(2) {
+                (0.08 * karg, -0.18 * karg, -0.03 * karg, 1.0 - 0.22 * karg)
+            } else {
+                (-0.48 * karg, 0.16 * karg, 0.02 * karg, 1.0 + 0.14 * karg)
+            }
+        } else {
+            (0.0, 0.0, 0.0, 1.0)
+        };
+
         // Titze (2008) Fig. 6 F0–F1 register-crossing perturbation (voice crack / yodel transition).
         let (reg_amp, reg_f0, reg_rd, reg_skew) = self.update_register_break(reg, sub2);
 
-        // Irregular glottal-fry / creaky-voice double-pulsing: stretch alternate cycle F0 downward
-        // (-8..22%), drop alternate cycle amplitude (-12..32%), and sharpen `Rd` on the strong pulse.
-        let (glot_amp, glot_f0, glot_rd, glot_skew) = self.update_glottalization(glot);
+        // Irregular glottal-fry / creaky-voice / glottal-stop `[ʔ]` double-pulsing.
+        let glot_d = self.update_glottalization(glot);
 
-        let amp_min = if glot > 0.05 { 0.56 } else { 0.68 };
-        let f0_min = if glot > 0.05 { 0.76 } else { 0.93 };
+        let amp_min = if karg > 1e-6 || glot > 0.65 {
+            0.30
+        } else if glot > 0.05 {
+            0.56
+        } else {
+            0.68
+        };
+        let amp_max = if karg > 1e-6 { 1.32 } else { 1.24 };
+        let f0_min = if glot > 0.65 {
+            0.66
+        } else if glot > 0.05 {
+            0.76
+        } else {
+            0.93
+        };
+        let rd_min = if karg > 1e-6 || glot > 0.65 {
+            -0.42
+        } else {
+            -0.35
+        };
 
         // Phase-stable gravelly roughness: route most of `gravel`, `subharmonic`, and ventricular
         // false-fold grit into return-phase `Ra` spectral modulation (`cycle_ra_scale`) and cycle
@@ -1357,35 +1711,68 @@ impl LfGlottis {
         // preserving realistic actor clarity (HNR 8–14 dB) while keeping authentic cinema rasp!
         let ra_rough_offset =
             sub * 0.14 * (-sub_signal) + gravel * 0.22 * rough + vent_engage * 0.10 * (-sub2);
-        self.cycle_ra_scale = (self.cycle_ra_scale + ra_rough_offset).clamp(0.72, 1.45);
+        self.cycle_ra_scale = ((self.cycle_ra_scale + ra_rough_offset)
+            * glot_d.ra_mult
+            * karg_ra_mult)
+            .clamp(0.56, 1.45);
 
         self.cycle_amp_mod = (1.0
             + sub * 0.10 * sub_signal
             + gravel * 0.085 * rough
             + asym_amp
             + vent_occlude
+            + karg_amp
             + reg_amp
-            + glot_amp)
-            .clamp(amp_min, 1.24);
+            + glot_d.amp)
+            .clamp(amp_min, amp_max);
         self.cycle_f0_mod = (1.0
             + sub * 0.003 * sub_signal
             + gravel * 0.003 * rough
             + asym_f0
             + reg_f0
-            + glot_f0)
+            + glot_d.f0)
             .clamp(f0_min, 1.07);
-        self.cycle_rd_mod =
-            (sub * 0.025 * (-sub_signal) + gravel * 0.035 * rough + asym_rd + reg_rd + glot_rd)
-                .clamp(-0.35, 0.70);
-        self.cycle_skew_mod =
-            (sub * 0.012 * sub_signal + gravel * 0.015 * rough + asym_skew + reg_skew + glot_skew)
-                .clamp(-0.14, 0.14);
+        self.cycle_rd_mod = (sub * 0.025 * (-sub_signal)
+            + gravel * 0.035 * rough
+            + asym_rd
+            + karg_rd
+            + reg_rd
+            + glot_d.rd)
+            .clamp(rd_min, 0.75);
+        self.cycle_skew_mod = (sub * 0.012 * sub_signal
+            + gravel * 0.015 * rough
+            + asym_skew
+            + karg_skew
+            + reg_skew
+            + glot_d.skew)
+            .clamp(-0.14, 0.14);
     }
 
-    /// Evaluates the primary glottal pulse (exact LF blended with wavetable bank or single table)
-    /// at the inertively skewed phase `phase_eff`.
-    fn eval_primary_pulse(&self, phase_eff: f32, dynamic_effort: f32) -> f32 {
+    /// Evaluates the primary glottal pulse (exact LF blended with manifold, wavetable bank, or
+    /// single table) at the inertively skewed phase `phase_eff`.
+    fn eval_primary_pulse(&self, phase_now: f32, phase_eff: f32, dynamic_effort: f32) -> f32 {
         let lf_pulse = self.lf_coeffs.eval(phase_eff);
+        if let Some(manifold) = self.manifold.as_deref()
+            && !self.manifold_pulses.is_empty()
+            && manifold.blend > 0.0
+        {
+            let len = self.manifold_pulses.len();
+            let cur_idx = self.manifold_idx % len;
+            let prev_idx = self.prev_manifold_idx % len;
+            let phi_tpl = warp_phase_to_gci(phase_eff, self.lf_coeffs.te);
+            let cur_p = sample_wavetable_cubic(&self.manifold_pulses[cur_idx], phi_tpl)
+                .clamp(0.0, 1.0);
+            let wt = if phase_now < 0.12 && prev_idx != cur_idx {
+                let prev_p = sample_wavetable_cubic(&self.manifold_pulses[prev_idx], phi_tpl)
+                    .clamp(0.0, 1.0);
+                let xfade = 0.5 - 0.5 * (PI * (phase_now / 0.12)).cos();
+                (prev_p * (1.0 - xfade) + cur_p * xfade).clamp(0.0, 1.0)
+            } else {
+                cur_p
+            };
+            let blend = manifold.blend.clamp(0.0, 1.0);
+            return (lf_pulse * (1.0 - blend) + wt * blend).clamp(0.0, 1.0);
+        }
         if let Some(bank) = self.wavetable_bank.as_deref()
             && let Some((wt, blend)) =
                 bank.blend_pulse_warped(dynamic_effort, phase_eff, self.lf_coeffs.te)
@@ -1408,12 +1795,46 @@ impl LfGlottis {
     }
 
     /// Samples direct `te`-warped glottal derivative and post-GCI stochastic envelope from the
-    /// active wavetable bank or single table when `has_derivative == true`.
+    /// active [`GlottalManifold`], wavetable bank, or single table when `has_derivative == true`.
     fn eval_direct_wavetable_derivative(
         &self,
+        phase_now: f32,
         phase_eff: f32,
         dynamic_effort: f32,
     ) -> Option<(f32, f32, f32)> {
+        if let Some(manifold) = self.manifold.as_deref()
+            && !manifold.cycles.is_empty()
+            && manifold.blend > 0.0
+        {
+            let len = manifold.cycles.len();
+            let cur_idx = self.manifold_idx % len;
+            let prev_idx = self.prev_manifold_idx % len;
+            let phi_tpl = warp_phase_to_gci(phase_eff, self.lf_coeffs.te);
+            let cur_d = sample_wavetable_cubic(&manifold.cycles[cur_idx], phi_tpl);
+            let cur_s = manifold
+                .stochastic_envs
+                .get(cur_idx)
+                .map_or(1.0, |env| sample_wavetable_cubic(env, phi_tpl));
+            let (deriv, stoch) = if phase_now < 0.12 && prev_idx != cur_idx {
+                let prev_d = sample_wavetable_cubic(&manifold.cycles[prev_idx], phi_tpl);
+                let prev_s = manifold
+                    .stochastic_envs
+                    .get(prev_idx)
+                    .map_or(1.0, |env| sample_wavetable_cubic(env, phi_tpl));
+                let xfade = 0.5 - 0.5 * (PI * (phase_now / 0.12)).cos();
+                (
+                    prev_d * (1.0 - xfade) + cur_d * xfade,
+                    prev_s * (1.0 - xfade) + cur_s * xfade,
+                )
+            } else {
+                (cur_d, cur_s)
+            };
+            return Some((
+                deriv.clamp(-1.35, 1.35),
+                stoch.clamp(0.35, 2.20),
+                manifold.blend.clamp(0.0, 1.0),
+            ));
+        }
         if let Some(bank) = self.wavetable_bank.as_deref() {
             return bank.blend_derivative_for_effort(dynamic_effort, phase_eff, self.lf_coeffs.te);
         }
@@ -1469,6 +1890,37 @@ impl LfGlottis {
             0.0
         };
         self.smooth_voicing += (target_voicing - self.smooth_voicing) * voice_alpha;
+
+        // Physiological arytenoid cartilage adduction (`~14 ms` adduction / `~22 ms` abduction)
+        // and wet mucosal peel-off onset cycles (`2 -> 1 -> 0`) when crossing from abducted
+        // (`< 0.12`) into voiced phonation (`> 0.45`).
+        let was_abducted = self.arytenoid_adduction < 0.12;
+        let ary_tau_s = if target_voicing > self.arytenoid_adduction {
+            0.014
+        } else {
+            0.022
+        };
+        let ary_alpha = if dt > 0.0 {
+            (dt / (ary_tau_s + dt)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.arytenoid_adduction = (self.arytenoid_adduction
+            + (target_voicing - self.arytenoid_adduction) * ary_alpha)
+            .clamp(0.0, 1.0);
+        if self.arytenoid_adduction < 0.12 && target_voicing < 0.12 {
+            self.arytenoid_peel_armed = true;
+            self.peel_cycles_remaining = 0;
+        }
+        if self.arytenoid_peel_armed && was_abducted && target_voicing > 0.45 {
+            self.peel_cycles_remaining = 2;
+            self.arytenoid_peel_armed = false;
+        }
+        let (peel_rd_offset, peel_skew_offset) = match self.peel_cycles_remaining {
+            0 => (0.0, 0.0),
+            1 => (0.05 * onset_soft, 0.018 * onset_soft),
+            _ => (0.12 * onset_soft, 0.045 * onset_soft),
+        };
 
         // Breathy voicing-startup transient (first 2–3 glottal cycles): arm whenever voicing
         // falls below `0.15` and decay smoothly over `18–32 ms` (scaled by
@@ -1736,9 +2188,12 @@ impl LfGlottis {
             + tension_rd_offset
             + drift_rd_offset
             + elder_bow * 0.04
-            + phrase_end_rd_relax)
+            + phrase_end_rd_relax
+            + peel_rd_offset)
             .clamp(0.3, 2.7);
-        let total_skew = (self.cycle_skew_mod + epi_skew_mod + tension_skew_offset).clamp(-0.14, 0.14);
+        let total_skew =
+            (self.cycle_skew_mod + epi_skew_mod + tension_skew_offset + peel_skew_offset)
+                .clamp(-0.14, 0.14);
         // Stevens (1998) / Fant (1995) physiological mucosal return-time compensation:
         // absolute vocal-fold closure return time `T_a` (~0.08-0.15 ms) does not double linearly
         // with pitch period `T_0` as male `F0` drops below `165 Hz`, preventing `f_a = F0/(2*pi*Ra)`
@@ -1764,16 +2219,18 @@ impl LfGlottis {
             mucosal_ripple: anatomy.mucosal_ripple,
         });
 
-        // Two-way inertive source–tract coupling:
-        // Low-pass `p_supra` at ~140 Hz for slow back-pressure skewing (`inertive_beta`), preventing
-        // 600 Hz AC `F1` standing waves from inducing phase-FM wobble in `phase_eff`, while
-        // isolating the instantaneous `F1`-band AC component for passive open-phase flow coupling.
+        // Bidirectional 2-port subglottal–supraglottal source–tract coupling:
+        // Low-pass both `p_supra` and `p_sub_bwd` at ~140 Hz for slow inertive skewing
+        // (`inertive_beta`), preventing 600 Hz AC standing waves from inducing phase-FM wobble,
+        // while isolating instantaneous `F1` / tracheal AC components for passive open-phase
+        // flow coupling (exact unity `1.0` when closed).
         let pressure_pos = lung_pressure_pa.max(0.0);
         let p_supra = if supraglottal_pressure_pa.is_finite() {
             supraglottal_pressure_pa.clamp(-1_200.0, 1_200.0)
         } else {
             0.0
         };
+        let p_sub_bwd = self.subglottal_bwd_pa.clamp(-600.0, 600.0);
         let supra_lpf_alpha = if dt > 0.0 {
             let rc = 1.0 / (TAU * 140.0);
             (dt / (rc + dt)).clamp(0.0, 1.0)
@@ -1781,17 +2238,23 @@ impl LfGlottis {
             1.0
         };
         self.supra_slow_lpf += (p_supra - self.supra_slow_lpf) * supra_lpf_alpha;
+        self.sub_slow_lpf += (p_sub_bwd - self.sub_slow_lpf) * supra_lpf_alpha;
         let p_supra_ac = (p_supra - self.supra_slow_lpf).clamp(-600.0, 600.0);
+        let p_sub_bwd_ac = (p_sub_bwd - self.sub_slow_lpf).clamp(-600.0, 600.0);
         let supra_ratio = (self.supra_slow_lpf / pressure_pos.max(400.0)).clamp(-0.65, 0.65);
-        let inertive_beta = (supra_ratio * 0.35 + epi_beta + tension_beta_offset).clamp(-0.45, 0.62);
+        let sub_slow_ratio = (self.sub_slow_lpf / pressure_pos.max(400.0)).clamp(-0.65, 0.65);
+        let inertive_beta =
+            (supra_ratio * 0.35 - sub_slow_ratio * 0.22 + epi_beta + tension_beta_offset)
+                .clamp(-0.45, 0.62);
 
         let phase_now = self.phase;
+        let cycle_index_now = self.cycle_index;
         let phase_eff = (phase_now - inertive_beta * phase_now * (1.0 - phase_now)).clamp(0.0, 1.0);
 
         // Dynamic effort combining habitual effort and instantaneous lung pressure for wavetable bank.
         let pressure_effort = ((pressure_pos - 350.0) / 1_100.0).clamp(0.0, 1.0);
         let dynamic_effort = (0.65 * effort + 0.35 * pressure_effort).clamp(0.0, 1.0);
-        let raw_pulse = self.eval_primary_pulse(phase_eff, dynamic_effort);
+        let raw_pulse = self.eval_primary_pulse(phase_now, phase_eff, dynamic_effort);
         let pulse = if above_f1 > 1e-4 {
             // Compliant supraglottal reactance above F1 thins the pulse toward head/falsetto sinusoid.
             let sinus = 0.5 - 0.5 * (phase_eff * TAU).cos();
@@ -1800,14 +2263,17 @@ impl LfGlottis {
         } else {
             raw_pulse
         };
-        // Passive open-phase `F1` standing-wave glottal flow coupling (Rothenberg 1981 / Titze
-        // 2008): active strictly during the open phase (`open_env > 0`) and exact unity (`1.0`)
-        // when closed (`open_env == 0`).
+        // Passive open-phase bidirectional standing-wave glottal flow coupling (Rothenberg 1981 /
+        // Titze 2008): active strictly during the open phase (`open_env > 0`) and exact unity
+        // (`1.0`) when closed (`open_env == 0`).
         let open_env = pulse.clamp(0.0, 1.0);
         let supra_ac_ratio = (p_supra_ac / pressure_pos.max(450.0)).clamp(-0.55, 0.55);
-        let supra_f1_mod = (1.0 - 0.14 * supra_ac_ratio * open_env).clamp(0.82, 1.18);
+        let sub_ac_ratio = (p_sub_bwd_ac / pressure_pos.max(450.0)).clamp(-0.55, 0.55);
+        let supra_f1_mod =
+            (1.0 - 0.14 * supra_ac_ratio * open_env + 0.14 * sub_ac_ratio * open_env)
+                .clamp(0.80, 1.20);
 
-        // Dual-source avian syrinx: secondary phase accumulator at `effective_f0 * syrinx_ratio`.
+        // Dual- and tri-source avian syrinx polyphonic harmonic voices.
         let syrinx_active = anatomy.syrinx_ratio.is_finite() && anatomy.syrinx_ratio > 0.05;
         let syrinx_phase_now = if syrinx_active {
             self.syrinx_phase
@@ -1825,6 +2291,23 @@ impl LfGlottis {
         } else {
             0.0
         };
+        let third_active = self.syrinx_ratio_2 > 0.05;
+        let third_phase_now = if third_active {
+            self.syrinx_phase_2
+        } else {
+            0.0
+        };
+        let third_phase_eff = if third_active {
+            (third_phase_now - inertive_beta * third_phase_now * (1.0 - third_phase_now))
+                .clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let third_pulse = if third_active {
+            self.lf_coeffs.eval(third_phase_eff)
+        } else {
+            0.0
+        };
 
         // Advance exact phase accumulators after evaluating at current phase.
         let eff_glot = if fry_strength > 0.06 {
@@ -1837,6 +2320,8 @@ impl LfGlottis {
         self.phase += effective_f0 * dt;
         if self.phase >= 1.0 {
             self.phase -= self.phase.floor();
+            self.step_manifold_walk(rng);
+            self.peel_cycles_remaining = self.peel_cycles_remaining.saturating_sub(1);
             self.update_creak_cycle(fry_strength, rng);
             self.update_cycle_modulation(
                 anatomy,
@@ -1856,10 +2341,18 @@ impl LfGlottis {
         } else {
             self.syrinx_phase = 0.0;
         }
+        if third_active {
+            let third_f0 =
+                (effective_f0 * self.syrinx_ratio_2.clamp(0.05, 4.0)).clamp(35.0, 1_600.0);
+            self.syrinx_phase_2 = (self.syrinx_phase_2 + third_f0 * dt).fract();
+        } else {
+            self.syrinx_phase_2 = 0.0;
+        }
 
-        // Effective transglottal pressure modulated by supraglottal back-pressure / rarefaction.
-        let effective_delta_p =
-            (pressure_pos - p_supra * 0.45).clamp(pressure_pos * 0.25, pressure_pos * 1.45);
+        // Bidirectional transglottal pressure drop `ΔP_eff = P_lung + 0.55 * P_sub_bwd - 0.45 * P_supra`
+        // (strictly zero when lung pressure is zero).
+        let effective_delta_p = (pressure_pos + 0.55 * p_sub_bwd - 0.45 * p_supra)
+            .clamp(pressure_pos * 0.25, pressure_pos * 1.55);
         let pressure_norm = (effective_delta_p / 1_000.0).sqrt();
         let peak_flow = (420.0
             * pressure_norm
@@ -1876,11 +2369,21 @@ impl LfGlottis {
 
         let primary_voiced_flow =
             pulse * peak_flow * self.smooth_voicing * (0.5 + 0.5 * supra_f1_mod);
-        let voiced_flow = if syrinx_active {
-            let syrinx_voiced_flow = syrinx_pulse * peak_flow * self.smooth_voicing;
-            0.62 * primary_voiced_flow + 0.38 * syrinx_voiced_flow
-        } else {
-            primary_voiced_flow
+        let voiced_flow = match (syrinx_active, third_active) {
+            (true, true) => {
+                let s1_flow = syrinx_pulse * peak_flow * self.smooth_voicing;
+                let s2_flow = third_pulse * peak_flow * self.smooth_voicing;
+                0.48 * primary_voiced_flow + 0.28 * s1_flow + 0.24 * s2_flow
+            }
+            (true, false) => {
+                let s1_flow = syrinx_pulse * peak_flow * self.smooth_voicing;
+                0.62 * primary_voiced_flow + 0.38 * s1_flow
+            }
+            (false, true) => {
+                let s2_flow = third_pulse * peak_flow * self.smooth_voicing;
+                0.62 * primary_voiced_flow + 0.38 * s2_flow
+            }
+            (false, false) => primary_voiced_flow,
         };
         let unvoiced_flow =
             (1.0 - self.smooth_voicing) * 320.0 * pressure_norm * aero_flow_factor;
@@ -1939,7 +2442,8 @@ impl LfGlottis {
 
         // Band-shaped (360–2000 Hz) epilaryngeal / false-fold friction noise smoothly modulated
         // across the glottal cycle (no discontinuous hard step gating) for warm organic gravel.
-        let rasp_drive = (eff_gravel + vent_engage * 0.40).clamp(0.0, 1.40);
+        let karg = self.kargyraa_depth.clamp(0.0, 1.0);
+        let rasp_drive = (eff_gravel + vent_engage * 0.40 + 0.15 * karg).clamp(0.0, 1.40);
         let raw_rumble = rng.next_bipolar()
             * sr_noise_scale
             * rasp_drive
@@ -1973,7 +2477,8 @@ impl LfGlottis {
         // fry/diplophonia, pitch-synchronous voiced breathiness, and false-fold rasp) for Klatt
         // cascade synthesis. Strictly voiced so unvoiced closures and fricatives stay crystal clean.
         let lf_deriv = self.lf_coeffs.eval_derivative(phase_eff);
-        let wt_direct = self.eval_direct_wavetable_derivative(phase_eff, dynamic_effort);
+        let wt_direct =
+            self.eval_direct_wavetable_derivative(phase_now, phase_eff, dynamic_effort);
         let base_primary_deriv = if let Some((wt_deriv, _, wt_blend)) = wt_direct {
             // Preserve the real-human QCP opening dome, mucosal knee, and post-GCI rebound across
             // low/mid glottal harmonics while keeping exact continuous-time analytical Fant LF
@@ -1988,7 +2493,10 @@ impl LfGlottis {
             let wt_delta = wt_deriv - lf_deriv;
             self.wt_deriv_lpf += (wt_delta - self.wt_deriv_lpf) * wt_xover_alpha;
             lf_deriv + self.wt_deriv_lpf * wt_blend
-        } else if self.wavetable.is_some() || self.wavetable_bank.is_some() {
+        } else if self.wavetable.is_some()
+            || self.wavetable_bank.is_some()
+            || self.manifold.is_some()
+        {
             let raw_wt_diff = ((pulse - self.prev_wt_pulse) / (effective_f0 * dt).max(1e-4) * 0.14)
                 .clamp(-1.3, 1.3);
             let wt_lpf_alpha = if dt > 0.0 {
@@ -2025,14 +2533,45 @@ impl LfGlottis {
             (chink_term + rd_floor).clamp(0.0, 0.26)
         };
         let active_wt_blend = wt_direct.map_or(0.0, |(_, _, b)| b);
-        let primary_h1 = h1_warmth * (1.0 - 0.65 * active_wt_blend) * (phase_now * TAU).sin();
-        let combined_deriv = if syrinx_active {
-            let syrinx_h1 = h1_warmth * (1.0 - 0.65 * active_wt_blend) * (syrinx_phase_now * TAU).sin();
-            0.62 * (primary_deriv + primary_h1)
-                + 0.38 * (self.lf_coeffs.eval_derivative(syrinx_phase_eff) + syrinx_h1)
+        let h1_scale = h1_warmth * (1.0 - 0.65 * active_wt_blend);
+        let primary_h1 = h1_scale * (phase_now * TAU).sin();
+        let karg_sub_wave = if karg > 1e-6 {
+            let half_offset = if cycle_index_now.is_multiple_of(2) {
+                0.0_f32
+            } else {
+                1.0_f32
+            };
+            let sub2_phase = f32::midpoint(phase_now, half_offset);
+            0.22 * karg * (sub2_phase * TAU).sin()
         } else {
-            primary_deriv + primary_h1
+            0.0
         };
+        let chord_deriv = match (syrinx_active, third_active) {
+            (true, true) => {
+                let s1_d = self.lf_coeffs.eval_derivative(syrinx_phase_eff)
+                    + h1_scale * (syrinx_phase_now * TAU).sin();
+                let s2_d = self.lf_coeffs.eval_derivative(third_phase_eff)
+                    + h1_scale * (third_phase_now * TAU).sin();
+                0.48 * (primary_deriv + primary_h1) + 0.28 * s1_d + 0.24 * s2_d
+            }
+            (true, false) => {
+                let s1_d = self.lf_coeffs.eval_derivative(syrinx_phase_eff)
+                    + h1_scale * (syrinx_phase_now * TAU).sin();
+                0.62 * (primary_deriv + primary_h1) + 0.38 * s1_d
+            }
+            (false, true) => {
+                let s2_d = self.lf_coeffs.eval_derivative(third_phase_eff)
+                    + h1_scale * (third_phase_now * TAU).sin();
+                0.62 * (primary_deriv + primary_h1) + 0.38 * s2_d
+            }
+            (false, false) => primary_deriv + primary_h1,
+        };
+        let karg_gain = if karg > 1e-6 {
+            1.0 / (1.0 + 0.24 * karg)
+        } else {
+            1.0
+        };
+        let combined_deriv = (chord_deriv + karg_sub_wave) * karg_gain;
         let amp_scale = (peak_flow / 420.0).clamp(0.0, 1.6) * self.smooth_voicing;
         let voiced_asp = hp_asp * self.smooth_voicing;
         let param_gate = parametric_post_gci_gate(phase_eff, self.lf_coeffs.te);
@@ -2073,10 +2612,12 @@ impl LfGlottis {
         };
 
         let abduction_area = (1.0 - self.smooth_voicing) * 0.28;
+        let ary_chink = (1.0 - self.arytenoid_adduction) * 0.015 * self.smooth_voicing;
         let glottal_area_cm2 = anatomy.glottal_rest_area_cm2
             + elder_bow * 0.008
             + self.fatigue_level * 0.012
             + abduction_area
+            + ary_chink
             + pulse * self.smooth_voicing * 0.18;
 
         let open_phase_norm = (pulse * self.smooth_voicing).clamp(0.0, 1.0);
@@ -2215,18 +2756,79 @@ fn integrate_normalized_flow(deriv: &[f64; 128]) -> [f32; 128] {
     std::array::from_fn(|idx| ((flow[idx] - min_u) / span).clamp(0.0, 1.0) as f32)
 }
 
+/// Extracts sanitized physiological QCP glottal shape parameters from `profile`, returning
+/// `None` for non-`LivingMucosa` wall materials, avian syrinx voices (`syrinx_ratio > 0.05`),
+/// or ultra-pressed presets (`glottal_rd < 0.45`).
+fn extract_qcp_speaker_shape(profile: &SpeakerProfile) -> Option<QcpSpeakerShape> {
+    if profile.anatomy.wall_material != WallMaterial::LivingMucosa {
+        return None;
+    }
+    if !profile.anatomy.syrinx_ratio.is_finite() || profile.anatomy.syrinx_ratio > 0.05 {
+        return None;
+    }
+    let rd = if profile.habits.glottal_rd.is_finite() {
+        profile.habits.glottal_rd
+    } else {
+        1.0
+    };
+    if rd < 0.45 {
+        return None;
+    }
+
+    let tract_len = if profile.anatomy.tract_length_cm.is_finite() {
+        f64::from(profile.anatomy.tract_length_cm.clamp(11.0, 26.0))
+    } else {
+        16.5
+    };
+    let base_f0 = if profile.habits.base_f0_hz.is_finite() {
+        f64::from(profile.habits.base_f0_hz.clamp(60.0, 450.0))
+    } else {
+        130.0
+    };
+    let skew_bias = if profile.anatomy.glottal_skew_bias.is_finite() {
+        f64::from(profile.anatomy.glottal_skew_bias.clamp(-0.25, 0.25))
+    } else {
+        0.0
+    };
+    let ripple = if profile.anatomy.mucosal_ripple.is_finite() {
+        f64::from(profile.anatomy.mucosal_ripple.clamp(0.0, 1.0))
+    } else {
+        0.18
+    };
+
+    let f0_fem = ((base_f0 - 115.0) / 95.0).clamp(0.0, 1.0);
+    let vtl_fem = ((17.4 - tract_len) / 3.0).clamp(0.0, 1.0);
+    let fem = (0.55 * f0_fem + 0.45 * vtl_fem).clamp(0.0, 1.0);
+    Some(QcpSpeakerShape {
+        fem,
+        rd: f64::from(rd.clamp(0.45, 2.7)),
+        skew_bias,
+        ripple,
+    })
+}
+
 /// Synthesizes the physiological post-GCI return-phase constriction jet envelope `S_g(φ)`
-/// peaking at `φ ≈ 0.655` with exact unit mean `1.0`.
-fn synthesize_qcp_stochastic_env(fem: f64, effort_step: f64) -> [f32; 128] {
-    let jet_amp = (0.72 + 0.04 * fem + 0.10 * effort_step).clamp(0.55, 0.90);
+/// peaking near `φ ≈ 0.655 + peak_delta` with exact unit mean `1.0`.
+fn synthesize_qcp_stochastic_env_perturbed(
+    fem: f64,
+    effort_step: f64,
+    amp_delta: f64,
+    peak_delta: f64,
+) -> [f32; 128] {
+    let jet_amp = (0.72 + 0.04 * fem + 0.10 * effort_step + amp_delta).clamp(0.50, 0.96);
+    let peak_phi = (0.655 + peak_delta).clamp(0.635, 0.675);
+    let start_phi = (peak_phi - 0.075).clamp(0.56, 0.60);
+    let end_phi = (peak_phi + 0.165).clamp(0.80, 0.85);
+    let rise_span = (peak_phi - start_phi).max(0.04);
+    let fall_span = (end_phi - peak_phi).max(0.08);
     let mut raw = [0.0_f64; 128];
     for (idx, slot) in raw.iter_mut().enumerate() {
         let phi = (idx as f64) / 128.0;
-        let bump = if (0.58..0.655).contains(&phi) {
-            let u = (phi - 0.58) / 0.075;
+        let bump = if (start_phi..peak_phi).contains(&phi) {
+            let u = (phi - start_phi) / rise_span;
             0.5 - 0.5 * (std::f64::consts::PI * u).cos()
-        } else if (0.655..=0.82).contains(&phi) {
-            let u = (phi - 0.655) / 0.165;
+        } else if (peak_phi..=end_phi).contains(&phi) {
+            let u = (phi - peak_phi) / fall_span;
             0.5 + 0.5 * (std::f64::consts::PI * u).cos()
         } else {
             0.0
@@ -2246,7 +2848,7 @@ fn synthesize_qcp_stochastic_env(fem: f64, effort_step: f64) -> [f32; 128] {
 }
 
 /// Balances positive opening lobe area against negative closing/return area, applies a gentle
-/// 1-pass cyclic smoothing kernel `[0.12, 0.76, 0.12]`, and enforces exact zero DC and exact
+/// 1-pass cyclic smoothing kernel `[0.09, 0.82, 0.09]`, and enforces exact zero DC and exact
 /// negative peak `min == -1.0`.
 fn normalize_qcp_derivative(open_lobe: &[f64; 128], neg_and_detail: &[f64; 128]) -> [f64; 128] {
     let open_sum: f64 = open_lobe.iter().sum();
@@ -2278,23 +2880,28 @@ fn normalize_qcp_derivative(open_lobe: &[f64; 128], neg_and_detail: &[f64; 128])
     smooth
 }
 
-/// Synthesizes a single zero-DC, peak-normalized (`min == -1.0`) QCP-derived human glottal
-/// wavetable at a given `effort_step` (`-1.0` = soft, `0.0` = modal, `+1.0` = pressed).
-fn synthesize_qcp_wavetable(
+/// Synthesizes one zero-DC, peak-normalized (`min == -1.0`), GCI-at-`φ = 0.60` QCP glottal
+/// flow-derivative cycle and unit-mean post-GCI stochastic envelope with optional mucosal
+/// perturbations `pert`.
+#[allow(clippy::too_many_lines)]
+fn synthesize_qcp_cycle_with_perturb(
     shape: QcpSpeakerShape,
     effort_step: f64,
-    blend: f32,
-) -> GlottalWavetable {
+    pert: QcpManifoldPerturb,
+) -> ([f64; 128], [f32; 128]) {
     let rd_eff = (shape.rd - 0.16 * effort_step).clamp(0.45, 2.5);
     let rd_norm = ((rd_eff - 0.95) / 0.85).clamp(-0.6, 1.2);
 
-    let phi_start =
-        (0.245 - 0.165 * shape.fem + 0.015 * effort_step - 0.018 * rd_norm).clamp(0.02, 0.28);
+    let phi_start = (0.245 - 0.165 * shape.fem + 0.015 * effort_step - 0.018 * rd_norm
+        + pert.phi_start_delta)
+        .clamp(0.02, 0.28);
     let phi_zero = (0.488 - 0.024 * shape.fem + 0.030 * shape.skew_bias + 0.008 * effort_step
-        - 0.010 * rd_norm)
+        - 0.010 * rd_norm
+        + pert.phi_zero_delta)
         .clamp(0.42, 0.53);
     let open_exp = (2.00 - 0.60 * shape.fem + 0.40 * shape.skew_bias + 0.14 * effort_step
-        - 0.16 * rd_norm)
+        - 0.16 * rd_norm
+        + pert.open_exp_delta)
         .clamp(1.15, 2.55);
     let u_pk = open_exp / (open_exp + 1.0);
     let open_peak_norm = u_pk.powf(open_exp) * (1.0 - u_pk);
@@ -2304,21 +2911,24 @@ fn synthesize_qcp_wavetable(
 
     let effort_ret_scale = 1.0 - 0.16 * effort_step;
     let base_ra = 0.012 + 0.0135 * (rd_eff - 0.5).max(0.0);
-    let tau_ret = (base_ra * (1.10 + 0.22 * shape.fem) * effort_ret_scale).clamp(0.016, 0.052);
+    let tau_ret = (base_ra * (1.10 + 0.22 * shape.fem) * effort_ret_scale * pert.tau_ret_scale)
+        .clamp(0.015, 0.056);
     let ret_span = 1.0 - GCI_BIN_PHASE;
     let exp_end = (-ret_span / tau_ret).exp();
     let inv_ret_span_norm = 1.0 / (1.0 - exp_end).max(1e-9);
 
-    let rebound_center = 0.085 + 0.020 * shape.fem;
+    let rebound_center = (0.085 + 0.020 * shape.fem + pert.rebound_center_delta).clamp(0.055, 0.14);
     let rebound_half_w = 0.072;
-    let rebound_amp = (0.032
+    let rebound_amp = ((0.032
         + 0.028 * (1.0 - shape.fem)
         + 0.024 * shape.ripple
         + 0.010 * effort_step.max(0.0))
-    .clamp(0.015, 0.090);
-    let knee_center = 0.425 - 0.015 * shape.fem;
+        * pert.rebound_amp_scale)
+        .clamp(0.012, 0.105);
+    let knee_center = (0.425 - 0.015 * shape.fem + pert.knee_center_delta).clamp(0.36, 0.48);
     let knee_half_w = 0.075;
-    let knee_amp = (0.024 + 0.048 * (1.0 - shape.fem)) * (0.30 + 0.70 * shape.ripple);
+    let knee_amp =
+        (0.024 + 0.048 * (1.0 - shape.fem)) * (0.30 + 0.70 * shape.ripple) * pert.knee_amp_scale;
 
     let mut open_lobe = [0.0_f64; 128];
     let mut neg_and_detail = [0.0_f64; 128];
@@ -2362,9 +2972,26 @@ fn synthesize_qcp_wavetable(
     }
 
     let smooth = normalize_qcp_derivative(&open_lobe, &neg_and_detail);
+    let stochastic_env = synthesize_qcp_stochastic_env_perturbed(
+        shape.fem,
+        effort_step,
+        pert.stoch_amp_delta,
+        pert.stoch_peak_delta,
+    );
+    (smooth, stochastic_env)
+}
+
+/// Synthesizes a single zero-DC, peak-normalized (`min == -1.0`) QCP-derived human glottal
+/// wavetable at a given `effort_step` (`-1.0` = soft, `0.0` = modal, `+1.0` = pressed).
+fn synthesize_qcp_wavetable(
+    shape: QcpSpeakerShape,
+    effort_step: f64,
+    blend: f32,
+) -> GlottalWavetable {
+    let (smooth, stochastic_env) =
+        synthesize_qcp_cycle_with_perturb(shape, effort_step, QcpManifoldPerturb::ZERO);
     let samples = integrate_normalized_flow(&smooth);
     let derivative: [f32; 128] = std::array::from_fn(|idx| smooth[idx] as f32);
-    let stochastic_env = synthesize_qcp_stochastic_env(shape.fem, effort_step);
 
     GlottalWavetable {
         samples,
@@ -4975,6 +5602,459 @@ mod tests {
         assert!(
             open_diff_max > 0.015,
             "open-phase 600 Hz AC F1 pressure should imprint onto glottal derivative: diff={open_diff_max:.4}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn glottal_manifold_for_profile_generates_16_distinct_zero_dc_cycles_and_markov_walks() {
+        // Guards: non-LivingMucosa, syrinx, and ultra-pressed voices must return None.
+        let mut brass = SpeakerProfile::neutral_male();
+        brass.anatomy.wall_material = WallMaterial::BrassHorn;
+        assert!(GlottalManifold::for_profile(&brass).is_none());
+        assert!(GlottalManifold::for_profile(&SpeakerProfile::syrinx_chorus()).is_none());
+        let mut pressed = SpeakerProfile::neutral_male();
+        pressed.habits.glottal_rd = 0.40;
+        assert!(GlottalManifold::for_profile(&pressed).is_none());
+
+        // `from_cycles` validation, sanitization, and 32-cycle cap.
+        assert!(GlottalManifold::from_cycles(&[], &[], 0.4).is_none());
+        assert!(GlottalManifold::from_cycles(&[[0.0; 128]], &[], 0.4).is_none());
+        assert!(GlottalManifold::from_cycles(&[[1.0; 128]], &[], 0.0).is_none());
+
+        let raw_many: Vec<[f32; 128]> = (0..40_usize)
+            .map(|k| {
+                std::array::from_fn(|bin| {
+                    let phi = (bin as f32) / 128.0;
+                    2.5 + (TAU * phi + (k as f32) * 0.05).sin()
+                })
+            })
+            .collect();
+        let capped = GlottalManifold::from_cycles(&raw_many, &[], 0.5).expect("capped manifold");
+        assert_eq!(capped.cycles.len(), 32);
+        assert_eq!(capped.stochastic_envs.len(), 32);
+        for (cyc, env) in capped.cycles.iter().zip(&capped.stochastic_envs) {
+            let dc = cyc.iter().map(|&v| f64::from(v)).sum::<f64>() / 128.0;
+            let min_v = cyc.iter().copied().fold(f32::INFINITY, f32::min);
+            let env_m = env.iter().map(|&v| f64::from(v)).sum::<f64>() / 128.0;
+            assert!(dc.abs() < 1e-4 && (min_v + 1.0).abs() < 1e-4 && (env_m - 1.0).abs() < 1e-4);
+        }
+
+        // `for_profile`: 16 pairwise-distinct zero-DC min==-1.0 GCI-at-77 cycles.
+        let male = SpeakerProfile::neutral_male();
+        let female = SpeakerProfile::neutral_female();
+        for prof in [&male, &female] {
+            let manifold = GlottalManifold::for_profile(prof).expect("profile manifold");
+            assert_eq!(manifold.cycles.len(), 16);
+            assert_eq!(manifold.stochastic_envs.len(), 16);
+            for (cyc, env) in manifold.cycles.iter().zip(&manifold.stochastic_envs) {
+                let dc = cyc.iter().map(|&v| f64::from(v)).sum::<f64>() / 128.0;
+                assert!(dc.abs() < 1e-4, "manifold cycle must be zero-DC: {dc:.6}");
+                let (min_idx, min_val) = cyc
+                    .iter()
+                    .enumerate()
+                    .fold((0_usize, f32::INFINITY), |(bi, bv), (i, &v)| {
+                        if v < bv { (i, v) } else { (bi, bv) }
+                    });
+                assert!(
+                    (min_val + 1.0).abs() < 1e-4 && (76..=78).contains(&min_idx),
+                    "manifold GCI trough must be -1.0 near bin 77: idx={min_idx}, val={min_val:.4}"
+                );
+                let env_mean = env.iter().map(|&v| f64::from(v)).sum::<f64>() / 128.0;
+                assert!(
+                    (env_mean - 1.0).abs() < 1e-4,
+                    "manifold stochastic_env must have unit mean: {env_mean:.6}"
+                );
+            }
+            for (i, cyc_a) in manifold.cycles.iter().enumerate() {
+                for (j, cyc_b) in manifold.cycles.iter().enumerate().skip(i + 1) {
+                    let l2: f32 = cyc_a
+                        .iter()
+                        .zip(cyc_b.iter())
+                        .map(|(&a, &b)| (a - b) * (a - b))
+                        .sum::<f32>()
+                        .sqrt();
+                    assert!(
+                        l2 > 1e-3,
+                        "manifold cycles {i} and {j} must be organically distinct: l2={l2:.6}"
+                    );
+                }
+            }
+        }
+
+        // Markov-chain local neighbor walk (-2..=+2 mod 16) + zero-DC click-free playback.
+        let mut prof = male;
+        prof.habits.jitter_amount = 0.0;
+        prof.habits.shimmer_amount = 0.0;
+        prof.habits.neuromuscular_drift = 0.0;
+        let manifold = GlottalManifold::for_profile(&prof).expect("male manifold");
+        let mut g = LfGlottis::new();
+        g.set_wavetable_manifold(&manifold);
+        let mut rng = Rng::new(909);
+        let dt = 1.0 / 48_000.0_f32;
+        let ctrl = GlottalControl {
+            target_f0_hz: 120.0,
+            lung_pressure_pa: 950.0,
+            voicing: 1.0,
+            phrase_end_factor: 0.0,
+            supraglottal_pressure_pa: 0.0,
+        };
+
+        let mut visited = [false; 16];
+        let mut last_cyc = g.cycle_index;
+        let mut prev_idx = g.manifold_index();
+        visited[prev_idx] = true;
+        let mut deriv_sum = 0.0_f64;
+        let mut steady_count = 0_usize;
+        for sample_idx in 0..19_200_usize {
+            let out = g.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
+            let deriv = g.last_flow_derivative();
+            assert!(out.excitation.is_finite() && deriv.is_finite());
+            if sample_idx >= 4_800 {
+                deriv_sum += f64::from(deriv);
+                steady_count += 1;
+            }
+            if g.cycle_index != last_cyc {
+                last_cyc = g.cycle_index;
+                let cur_idx = g.manifold_index();
+                let diff = cur_idx.abs_diff(prev_idx);
+                let circ_dist = diff.min(16 - diff);
+                assert!(
+                    circ_dist <= 2,
+                    "Markov walk step must stay within ±2 neighbors: prev={prev_idx}, cur={cur_idx}"
+                );
+                visited[cur_idx] = true;
+                prev_idx = cur_idx;
+            }
+        }
+        let distinct_visited = visited.iter().filter(|&&v| v).count();
+        assert!(
+            distinct_visited >= 5,
+            "Markov walk should traverse multiple manifold cycles over 40 periods, visited {distinct_visited}"
+        );
+        let dc_mean = (deriv_sum / (steady_count.max(1) as f64)).abs();
+        assert!(
+            dc_mean < 0.03,
+            "manifold LfGlottis flow_derivative must stay zero-DC: mean={dc_mean:.5}"
+        );
+    }
+
+    #[test]
+    fn lf_glottis_subglottal_bidirectional_impedance_modulates_open_phase_only() {
+        let mut prof = SpeakerProfile::neutral_male();
+        prof.habits.jitter_amount = 0.0;
+        prof.habits.shimmer_amount = 0.0;
+        prof.habits.neuromuscular_drift = 0.0;
+
+        let sr = 48_000.0_f32;
+        let dt = 1.0 / sr;
+        let ctrl = GlottalControl {
+            target_f0_hz: 120.0,
+            lung_pressure_pa: 900.0,
+            voicing: 1.0,
+            phrase_end_factor: 0.0,
+            supraglottal_pressure_pa: 0.0,
+        };
+
+        let mean_flow = |sub_pa: f32| -> f64 {
+            let mut g = LfGlottis::new();
+            g.set_subglottal_bwd_pa(sub_pa);
+            let mut rng = Rng::new(71);
+            let mut sum = 0.0_f64;
+            for idx in 0..9_600_usize {
+                let out = g.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
+                assert!(out.excitation.is_finite());
+                if idx >= 2_400 {
+                    sum += f64::from(out.volume_velocity_cm3_s);
+                }
+            }
+            sum / 7_200.0
+        };
+
+        let f_neg = mean_flow(-350.0);
+        let f_zero = mean_flow(0.0);
+        let f_pos = mean_flow(350.0);
+        assert!(
+            f_pos > f_zero * 1.07 && f_neg < f_zero * 0.93,
+            "subglottal_bwd_pa must bidirectionally shift transglottal flow: neg={f_neg:.1}, zero={f_zero:.1}, pos={f_pos:.1}"
+        );
+
+        // AC subglottal wave imprints during open phase while staying strictly passive at P_lung = 0.
+        let mut g_base = LfGlottis::new();
+        let mut g_sub_ac = LfGlottis::new();
+        let mut rng_a = Rng::new(72);
+        let mut rng_b = Rng::new(72);
+        let mut max_open_diff = 0.0_f32;
+        for idx in 0..7_200_usize {
+            let sub_wave = 320.0 * (TAU * 580.0 * (idx as f32) * dt).sin();
+            g_sub_ac.set_subglottal_bwd_pa(sub_wave);
+            let _ = g_base.step(ctrl, &prof.anatomy, &prof.habits, &mut rng_a, dt);
+            let _ = g_sub_ac.step(ctrl, &prof.anatomy, &prof.habits, &mut rng_b, dt);
+            if idx >= 2_400 && g_base.last_cycle_state().open_phase_norm > 0.45 {
+                max_open_diff = max_open_diff
+                    .max((g_base.last_flow_derivative() - g_sub_ac.last_flow_derivative()).abs());
+            }
+        }
+        assert!(
+            max_open_diff > 0.02,
+            "AC subglottal wave should couple during open phase: diff={max_open_diff:.4}"
+        );
+
+        let mut g_silent = LfGlottis::new();
+        g_silent.set_subglottal_bwd_pa(600.0);
+        let mut rng_s = Rng::new(73);
+        let silent = GlottalControl {
+            lung_pressure_pa: 0.0,
+            voicing: 0.0,
+            ..ctrl
+        };
+        for _ in 0..200 {
+            let out = g_silent.step(silent, &prof.anatomy, &prof.habits, &mut rng_s, dt);
+            assert!(out.volume_velocity_cm3_s.abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn arytenoid_adduction_peel_off_and_glottal_stop_constriction() {
+        let mut prof = SpeakerProfile::neutral_male();
+        prof.habits.jitter_amount = 0.0;
+        prof.habits.shimmer_amount = 0.0;
+        prof.habits.gravel = 0.0;
+        prof.habits.subharmonic = 0.0;
+        prof.habits.fry_tendency = 0.0;
+        prof.habits.neuromuscular_drift = 0.0;
+        prof.habits.voicing_onset_softness = 0.85;
+
+        let sr = 48_000.0_f32;
+        let dt = 1.0 / sr;
+        let mut g = LfGlottis::new();
+        let mut rng = Rng::new(141);
+        let silent = GlottalControl {
+            target_f0_hz: 120.0,
+            lung_pressure_pa: 900.0,
+            voicing: 0.0,
+            phrase_end_factor: 0.0,
+            supraglottal_pressure_pa: 0.0,
+        };
+        let voiced = GlottalControl {
+            voicing: 1.0,
+            ..silent
+        };
+
+        for _ in 0..480 {
+            let _ = g.step(silent, &prof.anatomy, &prof.habits, &mut rng, dt);
+        }
+        assert!(g.arytenoid_adduction() < 0.01 && g.peel_cycles_remaining() == 0);
+
+        // Crossing abducted (< 0.12) -> voiced (> 0.45) triggers 2 wet mucosal peel-off cycles.
+        let mut rd_cyc1 = 0.0_f32;
+        let mut rd_cyc2 = 0.0_f32;
+        let mut rd_steady = 0.0_f32;
+        let mut adduction_at_14ms = 0.0_f32;
+        let mut triggered_peel = false;
+        for sample_idx in 0..4_800_usize {
+            let _ = g.step(voiced, &prof.anatomy, &prof.habits, &mut rng, dt);
+            if sample_idx == 2 {
+                triggered_peel = g.peel_cycles_remaining() == 2;
+                rd_cyc1 = g.lf_coeffs.cached_rd;
+            } else if g.peel_cycles_remaining() == 1 {
+                rd_cyc2 = g.lf_coeffs.cached_rd;
+            }
+            if sample_idx == 672 {
+                adduction_at_14ms = g.arytenoid_adduction();
+            }
+            if sample_idx == 4_799 {
+                rd_steady = g.lf_coeffs.cached_rd;
+            }
+        }
+        assert!(triggered_peel, "expected 2 wet peel-off onset cycles on voicing start");
+        assert!(
+            (0.55..=0.72).contains(&adduction_at_14ms),
+            "arytenoid adduction at 14 ms should approach 1 - 1/e (~0.632), got {adduction_at_14ms:.3}"
+        );
+        assert!(
+            rd_cyc1 > rd_cyc2 + 0.04 && rd_cyc2 > rd_steady + 0.02,
+            "peel-off cycles must soften Rd progressively (cyc1 > cyc2 > steady): c1={rd_cyc1:.4}, c2={rd_cyc2:.4}, steady={rd_steady:.4}"
+        );
+
+        // Abduction (~22 ms) decays slower than adduction (~14 ms).
+        for _ in 0..672 {
+            let _ = g.step(silent, &prof.anatomy, &prof.habits, &mut rng, dt);
+        }
+        let abduc_rem_14ms = g.arytenoid_adduction();
+        assert!(
+            abduc_rem_14ms > 0.45,
+            "22 ms arytenoid abduction should retain > 45% after 14 ms, got {abduc_rem_14ms:.3}"
+        );
+
+        // Glottal-stop `[ʔ]` constriction (`glottalization = 0.90 > 0.65`).
+        let mut g_stop = LfGlottis::new();
+        g_stop.set_voice_quality(GlottalVoiceQuality {
+            glottalization: 0.90,
+            ..GlottalVoiceQuality::default()
+        });
+        let mut rng_stop = Rng::new(142);
+        let mut even_amps = Vec::new();
+        let mut odd_amps = Vec::new();
+        let mut even_rds = Vec::new();
+        let mut last_cyc = 0_u64;
+        for _ in 0..24_000_usize {
+            let out = g_stop.step(voiced, &prof.anatomy, &prof.habits, &mut rng_stop, dt);
+            assert!(out.excitation.is_finite());
+            if g_stop.cycle_index != last_cyc {
+                last_cyc = g_stop.cycle_index;
+                if last_cyc.is_multiple_of(2) {
+                    even_amps.push(g_stop.cycle_amp_mod);
+                    even_rds.push(g_stop.cycle_rd_mod);
+                } else {
+                    odd_amps.push(g_stop.cycle_amp_mod);
+                }
+            }
+        }
+        let mean = |xs: &[f32]| xs.iter().sum::<f32>() / (xs.len().max(1) as f32);
+        let even_a = mean(&even_amps);
+        let odd_a = mean(&odd_amps);
+        let even_rd = mean(&even_rds);
+        assert!(
+            even_a > 1.05 && odd_a < 0.62 && even_a - odd_a > 0.45 && even_rd < -0.22,
+            "glottal-stop [ʔ] (glot=0.90) must tighten closure spike and suppress odd sub-pulse: even_a={even_a:.3}, odd_a={odd_a:.3}, even_rd={even_rd:.3}"
+        );
+    }
+
+    #[test]
+    fn tri_source_syrinx_produces_three_part_harmonic_chord() {
+        let mut prof = SpeakerProfile::syrinx_chorus();
+        prof.habits.jitter_amount = 0.0;
+        prof.habits.shimmer_amount = 0.0;
+        prof.habits.vibrato_depth = 0.0;
+        prof.habits.tremor_amount = 0.0;
+        prof.habits.breathiness = 0.0;
+        prof.habits.gravel = 0.0;
+        prof.habits.subharmonic = 0.0;
+        prof.habits.neuromuscular_drift = 0.0;
+        prof.anatomy.syrinx_ratio = 1.5; // Perfect fifth
+
+        let sr = 44_100.0_f32;
+        let dt = 1.0 / sr;
+        let f0 = 160.0_f32;
+        let mut glottis = LfGlottis::new();
+        glottis.set_syrinx_second_ratio(1.25); // Major third -> 3-part major triad!
+        assert!((glottis.syrinx_second_ratio() - 1.25).abs() < 1e-6);
+
+        let mut rng = Rng::new(311);
+        let warmup = 2_205_usize;
+        let len = 22_050_usize;
+        let mut flows = Vec::with_capacity(len);
+        let mut derivs = Vec::with_capacity(len);
+        let ctrl = GlottalControl {
+            target_f0_hz: f0,
+            lung_pressure_pa: 950.0,
+            voicing: 1.0,
+            phrase_end_factor: 0.0,
+            supraglottal_pressure_pa: 0.0,
+        };
+        for idx in 0..(warmup + len) {
+            let out = glottis.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
+            assert!(out.excitation.is_finite() && glottis.last_flow_derivative().is_finite());
+            if idx >= warmup {
+                flows.push(out.volume_velocity_cm3_s);
+                derivs.push(glottis.last_flow_derivative());
+            }
+        }
+
+        let mag_root = dft_magnitude(&flows, f0, sr);
+        let mag_third = dft_magnitude(&flows, f0 * 1.25, sr);
+        let mag_fifth = dft_magnitude(&flows, f0 * 1.5, sr);
+        let mag_off = dft_magnitude(&flows, f0 * 1.13, sr).max(1e-5);
+        assert!(
+            mag_root > mag_off * 10.0
+                && mag_third > mag_off * 8.0
+                && mag_fifth > mag_off * 8.0,
+            "tri-source syrinx must radiate 3-part chord peaks (root/3rd/5th): root={mag_root:.2}, third={mag_third:.2}, fifth={mag_fifth:.2}, off={mag_off:.2}"
+        );
+
+        let d_third = dft_magnitude(&derivs, f0 * 1.25, sr);
+        let d_fifth = dft_magnitude(&derivs, f0 * 1.5, sr);
+        let d_off = dft_magnitude(&derivs, f0 * 1.13, sr).max(1e-5);
+        assert!(
+            d_third > d_off * 6.0 && d_fifth > d_off * 6.0,
+            "tri-source syrinx flow_derivative must carry all 3 chord tones: third={d_third:.4}, fifth={d_fifth:.4}, off={d_off:.4}"
+        );
+    }
+
+    #[test]
+    fn kargyraa_ventricular_subharmonics_produce_crisp_f0_half_power_and_zero_dc() {
+        let mut prof = SpeakerProfile::neutral_male();
+        prof.habits.jitter_amount = 0.0;
+        prof.habits.shimmer_amount = 0.0;
+        prof.habits.gravel = 0.0;
+        prof.habits.subharmonic = 0.0;
+        prof.habits.breathiness = 0.0;
+        prof.habits.fry_tendency = 0.0;
+        prof.habits.neuromuscular_drift = 0.0;
+
+        let sr = 48_000.0_f32;
+        let dt = 1.0 / sr;
+        let f0 = 120.0_f32;
+        let ctrl = GlottalControl {
+            target_f0_hz: f0,
+            lung_pressure_pa: 950.0,
+            voicing: 1.0,
+            phrase_end_factor: 0.0,
+            supraglottal_pressure_pa: 0.0,
+        };
+
+        let capture = |depth: f32| -> (Vec<f32>, Vec<f32>) {
+            let mut g = LfGlottis::new();
+            g.set_kargyraa_depth(depth);
+            assert!((g.kargyraa_depth() - depth).abs() < 1e-6);
+            let mut rng = Rng::new(505);
+            let warmup = 4_800_usize;
+            let len = 24_000_usize;
+            let mut flows = Vec::with_capacity(len);
+            let mut derivs = Vec::with_capacity(len);
+            for idx in 0..(warmup + len) {
+                let out = g.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
+                assert!(out.excitation.is_finite() && g.last_flow_derivative().is_finite());
+                if idx >= warmup {
+                    flows.push(out.volume_velocity_cm3_s);
+                    derivs.push(g.last_flow_derivative());
+                }
+            }
+            (flows, derivs)
+        };
+
+        let (_, clean_derivs) = capture(0.0);
+        let (karg_flows, karg_derivs) = capture(0.95);
+
+        let clean_half = dft_magnitude(&clean_derivs, f0 * 0.5, sr).max(1e-6);
+        let karg_half = dft_magnitude(&karg_derivs, f0 * 0.5, sr);
+        let karg_f0 = dft_magnitude(&karg_derivs, f0, sr).max(1e-6);
+        let karg_odd_sub = dft_magnitude(&karg_derivs, f0 * 1.5, sr);
+        let karg_off = dft_magnitude(&karg_derivs, f0 * 0.73, sr).max(1e-6);
+        let lift_db = 20.0 * (karg_half / clean_half).log10();
+        assert!(
+            lift_db > 20.0 && karg_half > karg_off * 12.0 && karg_half > karg_f0 * 0.35,
+            "Kargyraa must generate powerful F0/2 subharmonic energy: lift={lift_db:+.1} dB, half={karg_half:.4}, f0={karg_f0:.4}, off={karg_off:.4}"
+        );
+        assert!(
+            karg_odd_sub > karg_off * 8.0,
+            "Kargyraa must generate crisp 1.5*F0 odd subharmonics: 1.5*f0={karg_odd_sub:.4}, off={karg_off:.4}"
+        );
+
+        let flow_half = dft_magnitude(&karg_flows, f0 * 0.5, sr);
+        let flow_off = dft_magnitude(&karg_flows, f0 * 0.73, sr).max(1e-5);
+        assert!(
+            flow_half > flow_off * 10.0,
+            "Kargyraa alternating ventricular occlusion must imprint F0/2 onto glottal flow: half={flow_half:.2}, off={flow_off:.2}"
+        );
+
+        let dc_mean = (karg_derivs.iter().map(|&v| f64::from(v)).sum::<f64>()
+            / (karg_derivs.len() as f64))
+            .abs();
+        assert!(
+            dc_mean < 0.03,
+            "Kargyraa flow_derivative must remain zero-DC: mean={dc_mean:.5}"
         );
     }
 }

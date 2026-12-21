@@ -47,6 +47,13 @@ const RE_CRIT: f32 = 1200.0;
 /// Strouhal number governing jet-edge / incisor-impingement dipole peak scaling
 /// (Howe & `McGowan` 2005).
 const STROUHAL_INCISOR: f32 = 0.22;
+/// Physical muscular/aerodynamic ceiling on constriction opening rate (`cm²/s`) used to bound
+/// Howe–`McGowan` (2005) compressible Strouhal vortex-shedding transient pressure.
+const MAX_OPENING_RATE_CM2_S: f32 = 600.0;
+/// Dimensionless vortex-shedding pressure transfer coefficient (`p_burst ∝ ρ v_jet² sqrt(dA/dt)`).
+const VORTEX_BURST_GAIN: f32 = 0.045;
+/// Nominal alveolar front-cavity length (`cm`) used as reference for moving-obstacle centroid shifts.
+const DEFAULT_FRONT_CAVITY_CM: f32 = 1.6;
 
 /// Instantaneous aerodynamic state behind an oral constriction from [`OralPressureChamber`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -59,10 +66,15 @@ pub struct OralAeroOutput {
     pub reynolds_number: f32,
     /// Physical stop-plosive release transient impulse (`>= 0.0`, positive during rapid release).
     pub burst_impulse: f32,
+    /// Instantaneous positive constriction opening rate `dA/dt` in `cm²/s`.
+    pub opening_rate_cm2_s: f32,
+    /// Howe–`McGowan` (2005) compressible Strouhal vortex-shedding burst pressure in Pascals (`Pa`).
+    pub vortex_burst_pa: f32,
 }
 
 /// Physical lumped-compliance oral pressure chamber modeling stop-plosive air-pressure buildup,
-/// velopharyngeal nasal bleed, orifice Bernoulli jet velocity, and self-timed release transients.
+/// velopharyngeal nasal bleed, orifice Bernoulli jet velocity, and Howe–`McGowan` (2005)
+/// compressible vortex-shedding release transients.
 #[derive(Debug, Clone, Copy)]
 pub struct OralPressureChamber {
     /// Effective oral cavity compliance `C_oral` in `cm³/Pa`.
@@ -75,6 +87,10 @@ pub struct OralPressureChamber {
     sealed_pressure_pa: f32,
     /// Damped release-burst transient envelope state.
     burst_state: f32,
+    /// Most recent positive constriction opening rate `dA/dt` in `cm²/s`.
+    last_opening_rate_cm2_s: f32,
+    /// Damped compressible Strouhal vortex-shedding burst pressure state in `Pa`.
+    vortex_burst_pa: f32,
 }
 
 impl Default for OralPressureChamber {
@@ -94,6 +110,8 @@ impl OralPressureChamber {
             prev_min_area_cm2: 1.0,
             sealed_pressure_pa: 0.0,
             burst_state: 0.0,
+            last_opening_rate_cm2_s: 0.0,
+            vortex_burst_pa: 0.0,
         }
     }
 
@@ -103,12 +121,26 @@ impl OralPressureChamber {
         self.prev_min_area_cm2 = 1.0;
         self.sealed_pressure_pa = 0.0;
         self.burst_state = 0.0;
+        self.last_opening_rate_cm2_s = 0.0;
+        self.vortex_burst_pa = 0.0;
     }
 
     /// Returns the current intraoral gauge pressure in Pascals (`Pa`).
     #[must_use]
     pub const fn oral_pressure_pa(&self) -> f32 {
         self.oral_pressure_pa
+    }
+
+    /// Returns the most recent positive constriction opening rate `dA/dt` in `cm²/s`.
+    #[must_use]
+    pub const fn opening_rate_cm2_s(&self) -> f32 {
+        self.last_opening_rate_cm2_s
+    }
+
+    /// Returns the current compressible Strouhal vortex-shedding burst pressure in Pascals (`Pa`).
+    #[must_use]
+    pub const fn vortex_burst_pa(&self) -> f32 {
+        self.vortex_burst_pa
     }
 
     /// Advances the oral pressure chamber by `dt` seconds.
@@ -209,29 +241,54 @@ impl OralPressureChamber {
         }
 
         // Detect rapid articulatory release from a pressurized sealed closure (supports both
-        // discrete step openings and smooth spring-articulator ramps).
+        // discrete step openings and smooth spring-articulator ramps) and compute Howe–McGowan
+        // (2005) compressible Strouhal vortex-shedding burst pressure `p_burst ∝ ρ v_jet² √(dA/dt)`.
         let area_delta = (a_min - self.prev_min_area_cm2).max(0.0);
-        let area_rate = area_delta / dt_safe;
+        let area_rate = (area_delta / dt_safe).clamp(0.0, MAX_OPENING_RATE_CM2_S);
+        self.last_opening_rate_cm2_s = area_rate;
         let p_release = p_prev.max(p_clamped).max(self.sealed_pressure_pa);
+
+        let burst_decay = (-dt_safe / BURST_DECAY_TAU_S).exp();
+        let vortex_inst_pa = if p_release > BURST_PRESSURE_THRESHOLD_PA
+            && area_rate > 1.0
+            && a_min >= SEALED_AREA_THRESHOLD_CM2
+        {
+            let p_rel_dyn = PA_TO_DYN_CM2 * p_release;
+            let v_rel = (2.0 * p_rel_dyn)
+                / (2.0 * rho * p_rel_dyn + VISCOUS_REG_EPS * VISCOUS_REG_EPS).sqrt();
+            let dyn_pressure_pa = (0.5 * rho * v_rel * v_rel) / PA_TO_DYN_CM2;
+            (VORTEX_BURST_GAIN * dyn_pressure_pa * area_rate.sqrt()).clamp(0.0, 1_200.0)
+        } else {
+            0.0
+        };
+        self.vortex_burst_pa = (self.vortex_burst_pa * burst_decay).max(vortex_inst_pa);
+        if self.vortex_burst_pa < 1e-4 {
+            self.vortex_burst_pa = 0.0;
+        }
 
         let crossed_seal =
             self.prev_min_area_cm2 < SEALED_AREA_THRESHOLD_CM2 && a_min >= SEALED_AREA_THRESHOLD_CM2;
-        let fast_ramp_open = a_min < 0.35 && area_rate > 12.0 && self.sealed_pressure_pa > BURST_PRESSURE_THRESHOLD_PA;
+        let fast_ramp_open = a_min < 0.35
+            && area_rate > 8.0
+            && self.sealed_pressure_pa > BURST_PRESSURE_THRESHOLD_PA;
 
         if p_release > BURST_PRESSURE_THRESHOLD_PA && (crossed_seal || fast_ramp_open) {
             let pressure_norm = ((p_release - BURST_PRESSURE_THRESHOLD_PA) / 720.0).clamp(0.0, 2.5);
+            let rate_factor = (area_rate / 70.0).sqrt().clamp(0.30, 1.85);
             let kick = if crossed_seal {
                 self.sealed_pressure_pa *= 0.25;
-                pressure_norm * (area_delta / 0.12).clamp(0.35, 1.5)
+                pressure_norm
+                    * (area_delta / 0.12).clamp(0.35, 1.5)
+                    * rate_factor.clamp(0.65, 1.35)
             } else {
-                pressure_norm * (area_delta / 0.12).clamp(0.0, 1.2)
+                pressure_norm * (area_delta / 0.12).clamp(0.0, 1.2) * rate_factor
             };
             self.burst_state = (self.burst_state + kick).clamp(0.0, 2.0);
         }
 
         // Decay the plosive release transient envelope (~3.5 ms).
         let burst_impulse = self.burst_state.clamp(0.0, 2.0);
-        self.burst_state *= (-dt_safe / BURST_DECAY_TAU_S).exp();
+        self.burst_state *= burst_decay;
         if self.burst_state < 1e-6 {
             self.burst_state = 0.0;
         }
@@ -253,7 +310,166 @@ impl OralPressureChamber {
             jet_velocity_cm_s,
             reynolds_number,
             burst_impulse,
+            opening_rate_cm2_s: area_rate,
+            vortex_burst_pa: self.vortex_burst_pa,
         }
+    }
+}
+
+/// Articulatory constriction phase driving [`PlosiveChamberState::step_stop`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlosivePhase {
+    /// Open oral tract (vowels, sonorants, fricatives, silence): zero plosive pressure charging.
+    #[default]
+    Open,
+    /// Complete oral stop closure (`/p, b, t, d, k, g/`): builds intraoral pressure toward
+    /// subglottal pressure unless vented through an open velum.
+    Closure,
+    /// Stop release burst: rapidly opens the constriction, shedding a bounded compressible
+    /// Strouhal vortex transient while the front-cavity obstacle lengthens smoothly.
+    Burst,
+}
+
+/// Compact compressible oral-chamber stop-plosive state tracking intraoral pressure buildup
+/// during stop closures and emitting smooth, bounded Howe–`McGowan` (2005) front-cavity release
+/// transient envelopes and moving-obstacle centroid shifts onto stop bursts.
+#[derive(Debug, Clone, Copy)]
+pub struct PlosiveChamberState {
+    chamber: OralPressureChamber,
+    smooth_area_cm2: f32,
+    smooth_burst_env: f32,
+    front_cavity_cm: f32,
+}
+
+impl Default for PlosiveChamberState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PlosiveChamberState {
+    /// Creates a new equilibrium [`PlosiveChamberState`] with zero stored intraoral pressure.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            chamber: OralPressureChamber::new(),
+            smooth_area_cm2: 1.8,
+            smooth_burst_env: 0.0,
+            front_cavity_cm: DEFAULT_FRONT_CAVITY_CM,
+        }
+    }
+
+    /// Resets stored oral pressure, constriction area, front-cavity sweep, and burst envelope.
+    pub fn reset(&mut self) {
+        self.chamber.reset();
+        self.smooth_area_cm2 = 1.8;
+        self.smooth_burst_env = 0.0;
+        self.front_cavity_cm = DEFAULT_FRONT_CAVITY_CM;
+    }
+
+    /// Returns the instantaneous intraoral gauge pressure in Pascals (`Pa`).
+    #[must_use]
+    pub const fn oral_pressure_pa(&self) -> f32 {
+        self.chamber.oral_pressure_pa()
+    }
+
+    /// Returns the current bounded smooth plosive release burst envelope in `0.0..=0.55`.
+    #[must_use]
+    pub const fn burst_envelope(&self) -> f32 {
+        self.smooth_burst_env
+    }
+
+    /// Returns the instantaneous compressible Strouhal vortex-shedding burst pressure (`Pa`).
+    #[must_use]
+    pub const fn vortex_burst_pa(&self) -> f32 {
+        self.chamber.vortex_burst_pa()
+    }
+
+    /// Returns the current instantaneous front-cavity length in centimeters (`cm`).
+    #[must_use]
+    pub const fn front_cavity_cm(&self) -> f32 {
+        self.front_cavity_cm
+    }
+
+    /// Advances the compressible plosive chamber by `dt` seconds.
+    ///
+    /// - [`PlosivePhase::Closure`]: seals constriction smoothly to `0.012 cm²` and charges oral
+    ///   pressure toward subglottal pressure (`~820 Pa` voiceless, `~520 Pa` voiced).
+    /// - [`PlosivePhase::Burst`]: opens rapidly toward `0.38 cm²`, releasing a smooth bounded
+    ///   compressible Strouhal vortex-shedding transient (`tau_rise = 1.0 ms`, `tau_fall = 3.8 ms`)
+    ///   while lengthening `front_cavity_cm` slightly as the articulator retracts from the obstacle.
+    /// - [`PlosivePhase::Open`]: relaxes open to `1.8 cm²` with zero charging so vowels and
+    ///   silence stay completely unaffected.
+    ///
+    /// Returns `(burst_envelope, obstacle_centroid_scale)`.
+    pub fn step_stop(
+        &mut self,
+        phase: PlosivePhase,
+        is_voiceless: bool,
+        velum_open: f32,
+        base_front_cavity_cm: f32,
+        gas_density_g_cm3: f32,
+        dt: f32,
+    ) -> (f32, f32) {
+        let dt_safe = if dt.is_finite() {
+            dt.clamp(1e-6, 0.02)
+        } else {
+            1.0 / 44_100.0
+        };
+        let base_cav = if base_front_cavity_cm.is_finite() {
+            base_front_cavity_cm.clamp(0.6, 6.5)
+        } else {
+            DEFAULT_FRONT_CAVITY_CM
+        };
+
+        let (target_area, area_tau, lung_p, target_cav) = match phase {
+            PlosivePhase::Closure => (
+                0.012_f32,
+                0.0025_f32,
+                if is_voiceless { 820.0 } else { 520.0 },
+                base_cav,
+            ),
+            PlosivePhase::Burst => (
+                0.38_f32,
+                0.0018_f32,
+                if is_voiceless { 820.0 } else { 520.0 },
+                (base_cav + 0.35).clamp(0.6, 7.0),
+            ),
+            PlosivePhase::Open => (1.8_f32, 0.006_f32, 0.0_f32, base_cav),
+        };
+
+        let area_alpha = (1.0 - (-dt_safe / area_tau).exp()).clamp(1e-4, 1.0);
+        self.smooth_area_cm2 += (target_area - self.smooth_area_cm2) * area_alpha;
+        let cav_alpha = (1.0 - (-dt_safe / 0.0055).exp()).clamp(1e-4, 1.0);
+        self.front_cavity_cm += (target_cav - self.front_cavity_cm) * cav_alpha;
+
+        let aero = self.chamber.step(
+            lung_p,
+            0.0,
+            self.smooth_area_cm2,
+            velum_open,
+            gas_density_g_cm3,
+            dt_safe,
+        );
+
+        let raw_burst = if phase == PlosivePhase::Burst {
+            (0.26 * aero.burst_impulse + 0.000_52 * aero.vortex_burst_pa).clamp(0.0, 0.55)
+        } else {
+            0.0
+        };
+        let env_tau = if raw_burst > self.smooth_burst_env {
+            0.0010_f32
+        } else {
+            0.0038_f32
+        };
+        let env_alpha = (1.0 - (-dt_safe / env_tau).exp()).clamp(1e-4, 1.0);
+        self.smooth_burst_env += (raw_burst - self.smooth_burst_env) * env_alpha;
+        if self.smooth_burst_env < 1e-5 && raw_burst < 1e-5 {
+            self.smooth_burst_env = 0.0;
+        }
+
+        let centroid_scale = (base_cav / self.front_cavity_cm.max(0.5)).clamp(0.84, 1.16);
+        (self.smooth_burst_env, centroid_scale)
     }
 }
 
@@ -391,6 +607,71 @@ impl JetIncisorAero {
         let quad_out = self.quadrupole_filter.process(rng.next_bipolar()) * quad_amp;
 
         (dipole_out + quad_out).clamp(-2.5, 2.5)
+    }
+
+    /// Generates one sample of dual-band turbulent frication/burst noise with Howe–`McGowan`
+    /// (2005) moving-obstacle front-cavity centroid shifting and constriction opening-rate
+    /// vortex-shedding gain scaling.
+    ///
+    /// As `front_cavity_len_cm` lengthens (e.g., tongue pulling back from the incisors/alveolar
+    /// ridge), the quarter-wave obstacle-jet peak shifts smoothly downward; higher positive
+    /// `opening_rate_cm2_s` (`dA/dt`) transiently strengthens vortex-shedding dipole radiation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_moving_obstacle(
+        &mut self,
+        reynolds_number: f32,
+        jet_velocity_cm_s: f32,
+        constriction_place_norm: f32,
+        front_cavity_len_cm: f32,
+        opening_rate_cm2_s: f32,
+        center_hz: f32,
+        q: f32,
+        gas_sound_speed_cm_s: f32,
+        sample_rate_hz: f32,
+        rng: &mut Rng,
+    ) -> f32 {
+        let sr = if sample_rate_hz.is_finite() {
+            sample_rate_hz.max(8_000.0)
+        } else {
+            44_100.0
+        };
+        let c_gas = if gas_sound_speed_cm_s.is_finite() {
+            gas_sound_speed_cm_s.clamp(8_000.0, 150_000.0)
+        } else {
+            DEFAULT_AIR_SOUND_SPEED_CM_S
+        };
+        let cav_len = if front_cavity_len_cm.is_finite() {
+            front_cavity_len_cm.clamp(0.6, 6.5)
+        } else {
+            DEFAULT_FRONT_CAVITY_CM
+        };
+        let rate = if opening_rate_cm2_s.is_finite() {
+            opening_rate_cm2_s.clamp(0.0, MAX_OPENING_RATE_CM2_S)
+        } else {
+            0.0
+        };
+        let gas_ratio = (c_gas / DEFAULT_AIR_SOUND_SPEED_CM_S).clamp(0.35, 3.0);
+        // Quarter-wave front-cavity resonance normalized back to terrestrial air coordinates
+        // (since `step` applies `gas_ratio` internally).
+        let f_front_air = (DEFAULT_AIR_SOUND_SPEED_CM_S / (4.0 * cav_len)).clamp(900.0, 9_000.0);
+        let base_fc = if center_hz.is_finite() {
+            center_hz.clamp(250.0, sr * 0.44)
+        } else {
+            4500.0
+        };
+        let shifted_fc = (0.55 * base_fc + 0.45 * f_front_air).clamp(250.0, (sr * 0.44) / gas_ratio);
+        let rate_boost = (1.0 + 0.035 * rate.sqrt()).clamp(1.0, 1.85);
+        let sample = self.step(
+            reynolds_number,
+            jet_velocity_cm_s,
+            constriction_place_norm,
+            shifted_fc,
+            q,
+            c_gas,
+            sr,
+            rng,
+        );
+        (sample * rate_boost).clamp(-2.5, 2.5)
     }
 }
 
@@ -610,5 +891,143 @@ mod tests {
                 assert!(st.oral_pressure_pa.is_finite() && n.is_finite());
             }
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn compressible_release_burst_scales_with_opening_rate_and_stays_bounded() {
+        let dt = 1.0 / 44_100.0_f32;
+        let lung_p = 840.0_f32;
+
+        let measure_ramp_release = |ramp_ms: f32| -> (f32, f32, f32) {
+            let mut chamber = OralPressureChamber::new();
+            // 45 ms sealed stop closure buildup.
+            for _ in 0..1_985 {
+                let st = chamber.step(lung_p, 0.0, 0.01, 0.0, DEFAULT_AIR_DENSITY_G_CM3, dt);
+                assert!(st.burst_impulse.abs() < 1e-6 && st.vortex_burst_pa.abs() < 1e-6);
+            }
+            let steps = ((ramp_ms * 0.001) / dt).round().max(1.0) as usize;
+            let mut peak_burst = 0.0_f32;
+            let mut peak_vortex = 0.0_f32;
+            let mut peak_rate = 0.0_f32;
+            for idx in 1..=steps {
+                let frac = (idx as f32) / (steps as f32);
+                let area = 0.01 + 0.34 * frac;
+                let st = chamber.step(lung_p, 0.0, area, 0.0, DEFAULT_AIR_DENSITY_G_CM3, dt);
+                assert!(
+                    st.burst_impulse.is_finite()
+                        && st.burst_impulse <= 2.0
+                        && st.vortex_burst_pa.is_finite()
+                        && st.vortex_burst_pa <= 1_200.0
+                );
+                peak_burst = peak_burst.max(st.burst_impulse);
+                peak_vortex = peak_vortex.max(st.vortex_burst_pa);
+                peak_rate = peak_rate.max(st.opening_rate_cm2_s);
+            }
+            (peak_burst, peak_vortex, peak_rate)
+        };
+
+        let (fast_burst, fast_vortex, fast_rate) = measure_ramp_release(2.5);
+        let (slow_burst, slow_vortex, slow_rate) = measure_ramp_release(20.0);
+
+        assert!(
+            fast_rate > slow_rate * 5.0,
+            "fast release must have higher dA/dt: fast={fast_rate:.1}, slow={slow_rate:.1}"
+        );
+        assert!(
+            fast_vortex > slow_vortex * 1.8 && fast_vortex > 120.0,
+            "Howe-McGowan vortex burst pressure must scale with sqrt(dA/dt): fast={fast_vortex:.1} Pa, slow={slow_vortex:.1} Pa"
+        );
+        assert!(
+            fast_burst > slow_burst * 1.4 && fast_burst <= 2.0,
+            "faster constriction opening must emit stronger bounded burst impulse: fast={fast_burst:.3}, slow={slow_burst:.3}"
+        );
+
+        // PlosiveChamberState builds pressure cleanly on Closure and releases a bounded burst.
+        let mut plosive = PlosiveChamberState::new();
+        for _ in 0..2_000 {
+            let (env, _) = plosive.step_stop(
+                PlosivePhase::Closure,
+                true,
+                0.0,
+                1.4,
+                DEFAULT_AIR_DENSITY_G_CM3,
+                dt,
+            );
+            assert!(env < 1e-4);
+        }
+        assert!(
+            plosive.oral_pressure_pa() > 550.0,
+            "expected stop closure pressure buildup > 550 Pa, got {:.1}",
+            plosive.oral_pressure_pa()
+        );
+        let mut peak_env = 0.0_f32;
+        let mut max_step_delta = 0.0_f32;
+        let mut prev_env = 0.0_f32;
+        let mut final_scale = 1.0_f32;
+        for _ in 0..441 {
+            let (env, scale) = plosive.step_stop(
+                PlosivePhase::Burst,
+                true,
+                0.0,
+                1.4,
+                DEFAULT_AIR_DENSITY_G_CM3,
+                dt,
+            );
+            max_step_delta = max_step_delta.max((env - prev_env).abs());
+            prev_env = env;
+            peak_env = peak_env.max(env);
+            final_scale = scale;
+        }
+        assert!(
+            peak_env > 0.10 && peak_env <= 0.55 && max_step_delta < 0.02,
+            "plosive release envelope must be audible, bounded, and click-free: peak={peak_env:.3}, max_delta={max_step_delta:.4}"
+        );
+        assert!(
+            final_scale < 0.96,
+            "retracting obstacle should lengthen front cavity and shift centroid downward: scale={final_scale:.3}"
+        );
+
+        // Moving-obstacle jet shifts centroid downward as front-cavity length increases.
+        let measure_moving_ratio = |front_cav_cm: f32| -> f32 {
+            let mut src = JetIncisorAero::new();
+            let mut rng = Rng::new(909);
+            let sr = 44_100.0_f32;
+            let mut buf = Vec::with_capacity(2048);
+            for _ in 0..2048 {
+                let y = src.step_moving_obstacle(
+                    4_500.0,
+                    3_400.0,
+                    0.83,
+                    front_cav_cm,
+                    120.0,
+                    5_500.0,
+                    2.8,
+                    DEFAULT_AIR_SOUND_SPEED_CM_S,
+                    sr,
+                    &mut rng,
+                );
+                assert!(y.is_finite() && y.abs() <= 2.5);
+                buf.push(y);
+            }
+            let goertzel = |freq_hz: f32| -> f32 {
+                let omega = f64::from(TAU * freq_hz / sr);
+                let coeff = 2.0 * omega.cos();
+                let (mut s1, mut s2) = (0.0_f64, 0.0_f64);
+                for &x in &buf {
+                    let s0 = f64::from(x) + coeff * s1 - s2;
+                    s2 = s1;
+                    s1 = s0;
+                }
+                (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0).sqrt() as f32
+            };
+            goertzel(6_400.0) / goertzel(5_200.0).max(1e-6)
+        };
+        let short_cav_ratio = measure_moving_ratio(1.2);
+        let long_cav_ratio = measure_moving_ratio(2.4);
+        assert!(
+            short_cav_ratio > long_cav_ratio * 1.15,
+            "short front cavity must emphasize higher frequencies than retracted obstacle: short={short_cav_ratio:.3}, long={long_cav_ratio:.3}"
+        );
     }
 }

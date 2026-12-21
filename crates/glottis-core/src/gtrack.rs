@@ -800,6 +800,41 @@ fn apply_lindblom_hh(
     }
 }
 
+/// Co-modulates dynamic vowel-space expansion (`F1` slight jaw opening and `F2` subtle fronting
+/// on front vowels) on high-prominence or high-arousal vowel frames in connected speech,
+/// leaving neutral single-vowel probes and non-elevated vowels untouched.
+fn apply_arousal_vowel_expansion(
+    formant: &mut FormantFrame,
+    active: &ScheduledPhoneme,
+    u: f32,
+    arousal_drive: f32,
+    connected_speech: bool,
+    conv_reduction: f32,
+) {
+    if !connected_speech
+        || conv_reduction > 1e-4
+        || active.director.discourse_melody == DiscourseMelody::Parenthetical
+    {
+        return;
+    }
+    let prominence = sanitize(active.director.prominence, 0.0, 1.5, 0.75);
+    let hi_prom_drive = ((prominence - 0.92) / 0.50).clamp(0.0, 1.0);
+    let aro = arousal_drive.clamp(0.0, 1.0);
+    if aro <= 1e-4 && hi_prom_drive <= 1e-4 {
+        return;
+    }
+    let nuc_w = 0.40 + 0.60 * (PI * u.clamp(0.0, 1.0)).sin();
+    let f1_open_hz = (26.0 * aro + 14.0 * hi_prom_drive) * nuc_w;
+    formant.f[0] = (formant.f[0] + f1_open_hz).clamp(210.0, 920.0);
+    if matches!(
+        active.phoneme,
+        Phoneme::Ee | Phoneme::Ih | Phoneme::Eh | Phoneme::Ae
+    ) {
+        let f2_front_hz = (48.0 * aro + 26.0 * hi_prom_drive) * nuc_w;
+        formant.f[1] = (formant.f[1] + f2_front_hz).clamp(620.0, 2650.0);
+    }
+}
+
 /// Computes Lindblom (1990) H&H conversational hypo-articulation depth (`0.0..=1.0`) for unforced
 /// function words and deeply unstressed low-prominence syllables in connected multi-word speech
 /// (`scheduled.len() > 2`). Returns `0.0` on isolated probes, singing, non-speech vocalizations,
@@ -907,21 +942,24 @@ fn syllable_dynamic_contrast_av_scale(
     clause_progress: f32,
     prosodic_dynamics: f32,
     conv_reduction: f32,
+    arousal_drive: f32,
     adjacent_voiced: (bool, bool),
 ) -> f32 {
     let u_c = u.clamp(0.0, 1.0);
     let dyn_w = sanitize(prosodic_dynamics, 0.5, 1.5, 1.0).clamp(0.75, 1.15);
     let stress = active.stress.clamp(0.0, 1.0);
     let prominence = sanitize(active.director.prominence, 0.0, 1.5, 0.75);
+    let aro = arousal_drive.clamp(0.0, 1.0);
     let is_parenthetical = active.director.discourse_melody == DiscourseMelody::Parenthetical;
     let (prev_voiced, next_voiced) = adjacent_voiced;
 
     let onset_w =
         smooth_cos(((0.25 - clause_progress.clamp(0.0, 1.0)) / 0.25).clamp(0.0, 1.0));
+    let onset_aro = if conv_reduction > 0.25 { 0.0 } else { 0.03 * aro };
     let phrase_onset_scale = if is_parenthetical {
         1.0
     } else {
-        1.0 + 0.04 * onset_w * dyn_w
+        1.0 + (0.04 + onset_aro) * onset_w * dyn_w
     };
 
     let contrast_scale = if active.phoneme.is_vowel() {
@@ -930,17 +968,22 @@ fn syllable_dynamic_contrast_av_scale(
             && (active.is_nuclear_accent
                 || stress > 0.72
                 || prominence > 0.95
-                || active.director.focus_boost > 0.15)
+                || active.director.focus_boost > 0.15
+                || (aro > 0.15 && stress >= 0.55))
         {
             let s_drive = ((stress - 0.72) / 0.28).clamp(0.0, 1.0);
             let p_drive = ((prominence - 0.85) / 0.45).clamp(0.0, 1.0);
             let f_drive = active.director.focus_boost.clamp(0.0, 1.0);
             let nuc_bonus = if active.is_nuclear_accent { 0.35 } else { 0.0 };
-            let drive =
-                (0.55 * s_drive + 0.35 * p_drive + 0.25 * f_drive + nuc_bonus).clamp(0.0, 1.0);
+            let drive = (0.55 * s_drive
+                + 0.35 * p_drive
+                + 0.25 * f_drive
+                + 0.30 * aro
+                + nuc_bonus)
+                .clamp(0.0, 1.0);
             let engage = smooth_cos((drive / 0.15).clamp(0.0, 1.0));
             let nuc_peak = 0.45 + 0.55 * (PI * u_c.powf(0.85)).sin();
-            1.0 + (0.06 + 0.04 * drive) * engage * nuc_peak * dyn_w
+            1.0 + (0.06 + 0.04 * drive + 0.03 * aro) * engage * nuc_peak * dyn_w
         } else if !active.is_nuclear_accent
             && active.director.focus_boost <= 0.10
             && stress < 0.30
@@ -984,7 +1027,7 @@ fn syllable_dynamic_contrast_av_scale(
         1.0
     };
 
-    (phrase_onset_scale * contrast_scale * syllable_env).clamp(0.72, 1.14)
+    (phrase_onset_scale * contrast_scale * syllable_env).clamp(0.72, 1.18)
 }
 
 /// Shapes a phrase-final voiceless stop release (`Burst` -> `Aspiration` immediately preceding
@@ -1476,6 +1519,14 @@ impl GlottisTrack {
             } else {
                 0.0
             };
+            let dir_track_state = director.map(|track| track.evaluate(t_s));
+            let raw_effort = sanitize(active.director.effort, 0.0, 1.0, 0.50);
+            let dir_effort = if let Some(d_state) = dir_track_state {
+                (raw_effort + (d_state.effort - 0.50)).clamp(0.0, 1.0)
+            } else {
+                raw_effort
+            };
+            let arousal_drive = ((dir_effort - 0.54) / 0.46).clamp(0.0, 1.0);
 
             // Shape scheduled studio breath intakes into a soft, warm (`-28..-34 dB`) open-pharynx
             // inhalation (`[650, 1250, 2500]`, wide damping `[280, 340, 420]`, smooth `sin²(π u)`
@@ -1530,6 +1581,14 @@ impl GlottisTrack {
                     active,
                     dur,
                     profile.habits.prosodic_dynamics,
+                    multi_word_speech,
+                    conv_reduction,
+                );
+                apply_arousal_vowel_expansion(
+                    &mut formant,
+                    active,
+                    u,
+                    arousal_drive,
                     multi_word_speech,
                     conv_reduction,
                 );
@@ -1802,6 +1861,7 @@ impl GlottisTrack {
                     clause_progress,
                     profile.habits.prosodic_dynamics,
                     conv_reduction,
+                    arousal_drive,
                     (prev_voiced, next_voiced),
                 );
                 formant.av = (formant.av * dyn_av_scale).clamp(0.0, 1.42);
@@ -2000,7 +2060,6 @@ impl GlottisTrack {
             // Unified physiological prominence, discourse-melody, effort, and phonation-tension
             // coupling (strictly neutral when `prominence == 0.75`, `effort == 0.50`,
             // `register_tension == 0.0`, and `discourse_melody == DiscourseMelody::Normal`).
-            let dir_effort = sanitize(active.director.effort, 0.0, 1.0, 0.50);
             let dir_tension = sanitize(active.director.register_tension, -1.0, 1.0, 0.0);
             let melody = active.director.discourse_melody;
 
@@ -2103,8 +2162,7 @@ impl GlottisTrack {
             let mut twang_offset =
                 (sanitize(active.director.twang, -0.5, 1.0, 0.0) + prom_twang_delta)
                     .clamp(-0.5, 1.0);
-            if let Some(track) = director {
-                let d_state = track.evaluate(t_s);
+            if let Some(d_state) = dir_track_state {
                 larynx_offset = (larynx_offset + d_state.larynx_height_offset).clamp(-1.0, 1.0);
                 twang_offset = (twang_offset + d_state.epilarynx_twang_offset).clamp(-0.5, 1.0);
             }
@@ -4266,5 +4324,70 @@ mod tests {
             verified >= 4,
             "expected >= 4 clause-final voiceless stop releases (`bright,`, `sharp,`, `back.`, `speak.`), verified {verified}"
         );
+    }
+
+    #[test]
+    fn high_arousal_and_prominence_comodulate_vowel_space_and_diaphragm_dynamics_without_clipping() {
+        use crate::director::NeuromuscularSynergy;
+
+        let base = SpeakerProfile::neutral_male();
+        let utt = text_to_utterance("The clear voice speaks bright and alive.");
+        let sched = schedule_utterance(&utt, &base.habits);
+        let qta = build_qta_targets_from_scheduled(&sched, &base.habits);
+
+        let neutral_track = GlottisTrack::compile(&sched, &qta, &base, None, DEFAULT_TRACK_HOP_S);
+        let urgent = NeuromuscularSynergy {
+            arousal: 0.90,
+            warmth: 0.25,
+            dominance: 0.65,
+            vocal_grit: 0.20,
+        };
+        let urgent_dir = DirectorTrack::constant(urgent.to_director_state());
+        let urgent_track =
+            GlottisTrack::compile(&sched, &qta, &base, Some(&urgent_dir), DEFAULT_TRACK_HOP_S);
+
+        // Locate front vowel `/i/` in "speaks" (`Ee`) and verify slight F1 jaw opening + F2 fronting.
+        let ee_seg = sched
+            .iter()
+            .find(|s| s.phoneme == Phoneme::Ee && s.stress >= 0.70)
+            .expect("stressed /i/ in speaks");
+        let ee_mid = f32::midpoint(ee_seg.start_s, ee_seg.end_s);
+        let neut_ee = neutral_track.sample_at(ee_mid);
+        let urg_ee = urgent_track.sample_at(ee_mid);
+
+        assert!(
+            urg_ee.formant.f[0] > neut_ee.formant.f[0] + 10.0,
+            "high arousal must slightly open F1 jaw posture: urg={:.1}, neut={:.1}",
+            urg_ee.formant.f[0],
+            neut_ee.formant.f[0]
+        );
+        assert!(
+            urg_ee.formant.f[1] > neut_ee.formant.f[1] + 20.0,
+            "high arousal must subtly front front-vowel F2: urg={:.1}, neut={:.1}",
+            urg_ee.formant.f[1],
+            neut_ee.formant.f[1]
+        );
+
+        // Verify stronger phrase-arc diaphragm dynamics (peak-to-unstressed contrast) with zero clipping.
+        let unstr_seg = sched
+            .iter()
+            .rfind(|s| s.phoneme.is_vowel() && s.director.is_function_word && s.stress < 0.35)
+            .expect("unstressed function vowel");
+        let unstr_mid = f32::midpoint(unstr_seg.start_s, unstr_seg.end_s);
+        let neut_span = neut_ee.formant.av - neutral_track.sample_at(unstr_mid).formant.av;
+        let urg_span = urg_ee.formant.av - urgent_track.sample_at(unstr_mid).formant.av;
+        assert!(
+            urg_span > neut_span + 0.02,
+            "high-arousal phrase-arc diaphragm contrast ({urg_span:.3}) must exceed neutral ({neut_span:.3})"
+        );
+        for fr in &urgent_track.frames {
+            assert!(
+                fr.formant.av <= 1.42 + 1e-5
+                    && fr.lung_pressure_pa <= 2200.0 + 1e-3
+                    && fr.formant.f[0].is_finite()
+                    && fr.formant.f[1].is_finite(),
+                "arousal co-modulation must never clip or produce non-finite frames"
+            );
+        }
     }
 }

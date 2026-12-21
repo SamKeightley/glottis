@@ -130,6 +130,8 @@ struct WallMaterialParams {
     throat_wall_mix: f32,
     secondary_ratio: f32,
     secondary_mix: f32,
+    tertiary_ratio: f32,
+    tertiary_mix: f32,
     damping_scale: f32,
 }
 
@@ -144,6 +146,8 @@ const fn wall_material_params(material: WallMaterial) -> WallMaterialParams {
             throat_wall_mix: 0.0035,
             secondary_ratio: 0.0,
             secondary_mix: 0.0,
+            tertiary_ratio: 0.0,
+            tertiary_mix: 0.0,
             damping_scale: 1.0,
         },
         WallMaterial::SpruceCello => WallMaterialParams {
@@ -155,6 +159,8 @@ const fn wall_material_params(material: WallMaterial) -> WallMaterialParams {
             throat_wall_mix: 0.30,
             secondary_ratio: 2.0,
             secondary_mix: 0.035,
+            tertiary_ratio: 5.20,
+            tertiary_mix: 0.022,
             damping_scale: 0.82,
         },
         WallMaterial::BrassHorn => WallMaterialParams {
@@ -166,6 +172,8 @@ const fn wall_material_params(material: WallMaterial) -> WallMaterialParams {
             throat_wall_mix: 0.22,
             secondary_ratio: 2.15,
             secondary_mix: 0.045,
+            tertiary_ratio: 3.68,
+            tertiary_mix: 0.028,
             damping_scale: 0.65,
         },
         WallMaterial::WetStone => WallMaterialParams {
@@ -177,6 +185,8 @@ const fn wall_material_params(material: WallMaterial) -> WallMaterialParams {
             throat_wall_mix: 0.34,
             secondary_ratio: 2.55,
             secondary_mix: 0.040,
+            tertiary_ratio: 5.10,
+            tertiary_mix: 0.024,
             damping_scale: 0.68,
         },
         WallMaterial::CrystalGlass => WallMaterialParams {
@@ -188,6 +198,8 @@ const fn wall_material_params(material: WallMaterial) -> WallMaterialParams {
             throat_wall_mix: 0.26,
             secondary_ratio: 2.32,
             secondary_mix: 0.050,
+            tertiary_ratio: 3.18,
+            tertiary_mix: 0.032,
             damping_scale: 0.60,
         },
         WallMaterial::InsectChitin => WallMaterialParams {
@@ -199,6 +211,8 @@ const fn wall_material_params(material: WallMaterial) -> WallMaterialParams {
             throat_wall_mix: 0.24,
             secondary_ratio: 2.25,
             secondary_mix: 0.042,
+            tertiary_ratio: 4.45,
+            tertiary_mix: 0.026,
             damping_scale: 0.78,
         },
     }
@@ -856,8 +870,18 @@ pub struct VocalTract {
     wall_disp: Vec<f32>,
     /// Secondary harmonic body modal filter for resonant acoustic metamaterial walls.
     wall_secondary_modal: BiquadBandpass,
+    /// Tertiary dispersive upper-body modal filter for non-`LivingMucosa` metamaterial walls.
+    wall_tertiary_modal: BiquadBandpass,
     /// Active acoustic wall material lining the vocal tract.
     wall_material: WallMaterial,
+    /// Cached formant targets `[F1, F2, F3]` (Hz) for [`Self::step_sensitivity_locked`].
+    locked_target_f: [f32; 3],
+    /// Whether [`Self::locked_target_f`] has been initialized.
+    locked_has_target: bool,
+    /// Control-hop sample countdown before refreshing sensitivity locking.
+    locked_countdown: u16,
+    /// Target sensitivity-locked area profile (`cm²`) smoothly slewed into `areas` to avoid pops.
+    locked_target_areas: Vec<f32>,
     /// Nasal mucosal congestion amount in `0.0..=1.0` (`0.0` = clear, `1.0` = severe head cold).
     nasal_congestion: f32,
     /// Instantaneous glottal open area in cm² (`0.0..=1.2`) for dynamic subglottal coupling.
@@ -941,7 +965,12 @@ impl VocalTract {
             wall_vel: vec![0.0; tract_len],
             wall_disp: vec![0.0; tract_len],
             wall_secondary_modal: BiquadBandpass::new(),
+            wall_tertiary_modal: BiquadBandpass::new(),
             wall_material: WallMaterial::LivingMucosa,
+            locked_target_f: [500.0, 1_500.0, 2_500.0],
+            locked_has_target: false,
+            locked_countdown: 0,
+            locked_target_areas: vec![2.0; tract_len],
             nasal_congestion: 0.0,
             glottal_area_cm2: DEFAULT_GLOTTAL_AREA_CM2,
             sub_fwd: [0.0; SUBGLOTTAL_SEGMENTS],
@@ -959,9 +988,34 @@ impl VocalTract {
         self.areas.len()
     }
 
+    /// Returns a read-only slice of the main tract cross-sectional areas (cm²).
+    #[must_use]
+    pub fn areas(&self) -> &[f32] {
+        &self.areas
+    }
+
     /// Returns a mutable slice of the main tract cross-sectional areas (cm²).
     pub fn areas_mut(&mut self) -> &mut [f32] {
         &mut self.areas
+    }
+
+    /// Tunes the current vocal-tract cross-sectional areas toward Peterson–Barney target
+    /// formants `target_f` (`[F1, F2, F3]` in Hz) using Story & Titze (1998/2006) acoustic
+    /// sensitivity perturbation ([`crate::area_tables::lock_area_to_formants`]), returning the
+    /// converged lossless Webster horn `[F1, F2, F3]` frequencies (Hz).
+    pub fn lock_areas_to_formants(
+        &mut self,
+        target_f: [f32; 3],
+        tract_len_cm: f32,
+        max_iters: usize,
+    ) -> [f32; 3] {
+        crate::area_tables::lock_area_to_formants(
+            &mut self.areas,
+            target_f,
+            tract_len_cm,
+            self.gas_sound_speed_cm_s,
+            max_iters,
+        )
     }
 
     /// Returns the instantaneous backward-traveling supraglottal acoustic pressure wave (`bwd[0]`)
@@ -1695,6 +1749,16 @@ impl VocalTract {
             self.wall_secondary_modal.reset();
             0.0
         };
+        let wall_tertiary = if wall_params.tertiary_mix > 0.0 {
+            let tert_hz = (wall_params.wall_freq_hz * wall_params.tertiary_ratio)
+                .clamp(80.0, sr * 0.44);
+            self.wall_tertiary_modal
+                .configure(tert_hz, (wall_params.wall_q * 0.95).clamp(1.2, 20.0), sr);
+            self.wall_tertiary_modal.process(tract_p_avg) * wall_params.tertiary_mix
+        } else {
+            self.wall_tertiary_modal.reset();
+            0.0
+        };
 
         // 1. Oral lip path: piriform fossa notch -> optional `/l/` lateral side-branch notch ->
         // 4-pole soft-tissue yielding-wall LPF (4.6 kHz) -> harmonic phase dispersion ->
@@ -1719,7 +1783,8 @@ impl VocalTract {
         let warm_2 = self.tract_lpf_2.process(warm_1, tract_lpf_hz, sr);
         let disp_1 = self.allpass_1.process(warm_2, 0.45);
         let lip_voiced = self.allpass_2.process(disp_1, -0.22);
-        let wall_lip_color = wall_body_vel * wall_params.resonance_mix + wall_secondary;
+        let wall_lip_color =
+            wall_body_vel * wall_params.resonance_mix + wall_secondary + wall_tertiary;
         let lip_signal = self
             .out_lpf
             .process(lip_voiced + wall_lip_color + direct_noise, out_lpf_hz, sr);
@@ -1738,7 +1803,8 @@ impl VocalTract {
         );
         let throat_raw = wall_raw * WALL_RAD_MIX
             + wall_body_vel * wall_params.throat_wall_mix
-            + wall_secondary * 0.35;
+            + wall_secondary * 0.35
+            + wall_tertiary * 0.25;
         let throat_signal = self.throat_dc_block.process(throat_raw, sr);
 
         // 4. Omnidirectional low-frequency subglottal chest & tracheal radiation component:
@@ -1786,6 +1852,87 @@ impl VocalTract {
             chest: chest_signal,
             supraglottal_bwd: self.supraglottal_pressure(),
         }
+    }
+
+    /// Advances the waveguide by one audio sample in Story–Titze sensitivity-locked hybrid mode.
+    ///
+    /// When `target_formants_hz` is `Some([F1, F2, F3])`, smoothly tunes `self.areas` via
+    /// [`Self::lock_areas_to_formants`] whenever targets shift or every `~2 ms` control hop, then
+    /// delegates wave propagation to [`Self::step_audio_coupled`]. Passing `None` preserves the
+    /// current area profile verbatim (e.g., during consonant stop closures).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_sensitivity_locked(
+        &mut self,
+        glottal_excitation: f32,
+        volume_velocity_cm3_s: f32,
+        velum_open: f32,
+        wall_damping: f32,
+        noise: Option<TractNoiseInjection>,
+        target_formants_hz: Option<[f32; 3]>,
+        tract_len_cm: f32,
+        sample_rate_hz: f32,
+        rng: &mut Rng,
+    ) -> TractRadiation {
+        if let Some(target_f) = target_formants_hz {
+            if !self.locked_has_target {
+                self.locked_target_areas.copy_from_slice(&self.areas);
+            }
+            let moved = !self.locked_has_target
+                || (target_f[0] - self.locked_target_f[0]).abs() > 6.0
+                || (target_f[1] - self.locked_target_f[1]).abs() > 12.0
+                || (target_f[2] - self.locked_target_f[2]).abs() > 18.0;
+            if moved || self.locked_countdown == 0 {
+                // Gently anchor the sensitivity solver toward the live physiological MRI profile
+                // so multi-second utterances never drift into non-physiological pinch modes.
+                if self.locked_has_target {
+                    for (targ, &cur) in self.locked_target_areas.iter_mut().zip(&self.areas) {
+                        let t_log = targ.max(0.08).ln();
+                        let c_log = cur.max(0.08).ln();
+                        *targ = (t_log * 0.80 + c_log * 0.20).exp().clamp(0.18, 12.0);
+                    }
+                }
+                let iters = if self.locked_has_target { 4 } else { 12 };
+                let _ = crate::area_tables::lock_area_to_formants(
+                    &mut self.locked_target_areas,
+                    target_f,
+                    tract_len_cm,
+                    self.gas_sound_speed_cm_s,
+                    iters,
+                );
+                for targ in &mut self.locked_target_areas {
+                    *targ = targ.clamp(0.18, 12.0);
+                }
+                self.locked_target_f = target_f;
+                self.locked_has_target = true;
+                let hop = ((sample_rate_hz.max(8_000.0) * 0.002).round() as u16).clamp(16, 400);
+                self.locked_countdown = hop;
+            } else {
+                self.locked_countdown = self.locked_countdown.saturating_sub(1);
+            }
+
+            // Smoothly slew live waveguide areas toward the sensitivity-locked target in log-area
+            // space (~4 ms time constant) so reflection coefficients evolve click-free.
+            let dt = 1.0 / sample_rate_hz.max(8_000.0);
+            let slew_alpha = (dt / (0.0040 + dt)).clamp(0.0, 1.0);
+            for (cur, &targ) in self.areas.iter_mut().zip(&self.locked_target_areas) {
+                let cur_log = cur.max(0.01).ln();
+                let targ_log = targ.max(0.18).ln();
+                *cur = (cur_log + (targ_log - cur_log) * slew_alpha)
+                    .exp()
+                    .clamp(0.18, 12.0);
+            }
+        } else {
+            self.locked_has_target = false;
+        }
+        self.step_audio_coupled(
+            glottal_excitation,
+            volume_velocity_cm3_s,
+            velum_open,
+            wall_damping,
+            noise,
+            sample_rate_hz,
+            rng,
+        )
     }
 }
 
@@ -2454,5 +2601,51 @@ mod tests {
             let rad = tract.step_audio_coupled(exc, 350.0, 0.0, 0.012, None, sr, &mut rng);
             assert!(rad.mono.is_finite() && rad.mono.abs() < 10.0);
         }
+    }
+
+    #[test]
+    fn step_sensitivity_locked_converges_areas_and_preserves_subglottal_feedback() {
+        let sr = NOMINAL_SAMPLE_RATE_HZ;
+        let mut tract = VocalTract::new(DEFAULT_TRACT_SEGMENTS, DEFAULT_NASAL_SEGMENTS);
+        tract.set_acoustic_env(2.1, 0.40, 0.0);
+        tract.set_glottal_area_cm2(0.25);
+        let mut rng = Rng::new(808);
+
+        let target_ah = [730.0_f32, 1_090.0, 2_440.0];
+        let mut max_sub_bwd = 0.0_f32;
+        let mut energy = 0.0_f32;
+        for n in 0..1_024 {
+            let exc = if n % 368 < 18 { 0.85 } else { 0.0 };
+            let rad = tract.step_sensitivity_locked(
+                exc,
+                160.0,
+                0.0,
+                0.013,
+                None,
+                Some(target_ah),
+                17.5,
+                sr,
+                &mut rng,
+            );
+            assert!(rad.mono.is_finite() && rad.mono.abs() < 10.0);
+            max_sub_bwd = max_sub_bwd.max(tract.last_subglottal_bwd().abs());
+            energy += rad.mono * rad.mono;
+        }
+        assert!(energy > 1e-4, "expected audible sensitivity-locked waveguide output");
+        assert!(
+            max_sub_bwd > 1e-3,
+            "expected non-zero subglottal feedback tap: {max_sub_bwd}"
+        );
+        let (achieved, _) =
+            crate::area_tables::compute_formant_sensitivities(tract.areas(), 17.5, 35_000.0);
+        let total_err: f32 = (0..3).map(|k| (achieved[k] - target_ah[k]).abs()).sum();
+        assert!(
+            total_err < 70.0,
+            "sensitivity-locked waveguide areas should converge onto /a/: achieved={achieved:?}, target={target_ah:?}, err={total_err:.1}"
+        );
+        assert!(
+            tract.areas().iter().all(|&a| a.is_finite() && a >= 0.08),
+            "sensitivity-locked areas must stay physically positive (>= 0.08 cm²)"
+        );
     }
 }

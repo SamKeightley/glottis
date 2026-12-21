@@ -15,12 +15,13 @@ use crate::biometrics::{
     apply_articulatory_setting, apply_jaw_clench, cardiac_modulation, hydration_effects,
 };
 use crate::director::{DirectorState, DirectorTrack};
-use crate::formant::{FormantTract, IntraCycleCoupling, OversampleDecimator};
+use crate::formant::{FormantFrame, FormantTract, IntraCycleCoupling, OversampleDecimator};
 use crate::glottis::{
-    GlottalControl, GlottalCycleState, GlottalOutput, GlottalVoiceQuality, TwoMassGlottis,
+    ContinuumGlottis, GlottalControl, GlottalCycleState, GlottalOutput, GlottalVoiceQuality,
+    TwoMassGlottis,
 };
 use crate::gtrack::{DEFAULT_TRACK_HOP_S, GlottisTrack};
-use crate::lf_glottis::{GlottalWavetable, GlottalWavetableBank, LfGlottis};
+use crate::lf_glottis::{GlottalManifold, GlottalWavetable, GlottalWavetableBank, LfGlottis};
 use crate::lungs::{LungModel, NonSpeechKind, evaluate_non_speech};
 use crate::profile::{Anatomy, SpeakerProfile, SpeakingHabits};
 use crate::prosody::{
@@ -41,13 +42,17 @@ use crate::tract::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TractModel {
     /// Klatt (1980 / KLSYN88) + Holmes–Mattingly–Shearme cascade–parallel physical formant
-    /// synthesizer driven by exact analytical Fant LF / two-mass glottal flow derivatives
-    /// (default for maximum human speech clarity and zero waveguide burst ringing).
+    /// synthesizer driven by exact analytical Fant LF / two-mass / continuum glottal flow
+    /// derivatives (default for maximum human speech clarity and zero waveguide burst ringing).
     #[default]
     Formant,
     /// 1D branched Kelly–Lochbaum transmission-line waveguide with Sondhi–Schroeter yielding
     /// metamaterial walls and 42-segment subglottal trachea (exact parity with `glottis-gpu`).
     Waveguide,
+    /// Story–Titze sensitivity-locked physical 44-segment Kelly–Lochbaum waveguide continuously
+    /// locking cross-sectional areas onto exact `F1/F2/F3` formant targets with bidirectional
+    /// subglottal–supraglottal acoustic feedback.
+    HybridWaveguide,
 }
 
 /// Selects which vocal-fold excitation model drives the vocal tract.
@@ -56,23 +61,29 @@ pub enum GlottisKind {
     /// Fant's `Rd`-parameterized Liljencrants–Fant glottal pulse (exact `F0`, crisp upper harmonics).
     #[default]
     Lf,
-    /// Self-oscillating Ishizaka–Flanagan asymmetric coupled vocal-fold solver.
+    /// Self-oscillating Ishizaka–Flanagan / Story–Titze 3-mass asymmetric coupled vocal-fold solver.
     TwoMass,
+    /// 2D 12-strip anterior-to-posterior Titze–Hunter elastic vocal-fold continuum ribbon solver
+    /// with longitudinal mucosal-wave zippering and Strouhal vortex-shedding dipole jet.
+    Continuum,
 }
 
-/// Internal runtime glottal source dispatching to [`LfGlottis`] or [`TwoMassGlottis`].
+/// Internal runtime glottal source dispatching to [`LfGlottis`], [`TwoMassGlottis`], or
+/// [`ContinuumGlottis`].
 #[derive(Debug, Clone)]
 pub(crate) enum GlottisSource {
     Lf(LfGlottis),
     TwoMass(TwoMassGlottis),
+    Continuum(Box<ContinuumGlottis>),
 }
 
 impl GlottisSource {
     #[must_use]
-    pub(crate) const fn new(kind: GlottisKind) -> Self {
+    pub(crate) fn new(kind: GlottisKind) -> Self {
         match kind {
             GlottisKind::Lf => Self::Lf(LfGlottis::new()),
             GlottisKind::TwoMass => Self::TwoMass(TwoMassGlottis::new()),
+            GlottisKind::Continuum => Self::Continuum(Box::default()),
         }
     }
 
@@ -81,6 +92,7 @@ impl GlottisSource {
         match self {
             Self::Lf(g) => g.set_tract_f1_hz(f1_hz),
             Self::TwoMass(g) => g.set_tract_f1_hz(f1_hz),
+            Self::Continuum(g) => g.set_tract_f1_hz(f1_hz),
         }
     }
 
@@ -89,6 +101,7 @@ impl GlottisSource {
         match self {
             Self::Lf(g) => g.set_epilarynx_inertance(inertance_scale),
             Self::TwoMass(g) => g.set_epilarynx_inertance(inertance_scale),
+            Self::Continuum(g) => g.set_epilarynx_inertance(inertance_scale),
         }
     }
 
@@ -97,6 +110,37 @@ impl GlottisSource {
         match self {
             Self::Lf(g) => g.set_voice_quality(quality),
             Self::TwoMass(g) => g.set_voice_quality(quality),
+            Self::Continuum(g) => g.set_voice_quality(quality),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_subglottal_bwd_pa(&mut self, pressure_pa: f32) {
+        match self {
+            Self::Lf(g) => g.set_subglottal_bwd_pa(pressure_pa),
+            Self::TwoMass(g) => g.set_subglottal_bwd_pa(pressure_pa),
+            Self::Continuum(g) => g.set_subglottal_bwd_pa(pressure_pa),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_kargyraa_depth(&mut self, depth: f32) {
+        if let Self::Lf(g) = self {
+            g.set_kargyraa_depth(depth);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_syrinx_second_ratio(&mut self, ratio: f32) {
+        if let Self::Lf(g) = self {
+            g.set_syrinx_second_ratio(ratio);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_wavetable_manifold(&mut self, manifold: &GlottalManifold) {
+        if let Self::Lf(g) = self {
+            g.set_wavetable_manifold(manifold);
         }
     }
 
@@ -105,6 +149,7 @@ impl GlottisSource {
         match self {
             Self::Lf(g) => g.last_cycle_state(),
             Self::TwoMass(g) => g.last_cycle_state(),
+            Self::Continuum(g) => g.last_cycle_state(),
         }
     }
 
@@ -120,6 +165,7 @@ impl GlottisSource {
         match self {
             Self::Lf(g) => g.step(control, anatomy, habits, rng, dt),
             Self::TwoMass(g) => g.step(control, anatomy, habits, rng, dt),
+            Self::Continuum(g) => g.step(control, anatomy, habits, rng, dt),
         }
     }
 }
@@ -163,13 +209,119 @@ impl Default for SynthConfig {
 pub struct Synthesizer {
     config: SynthConfig,
     profile: SpeakerProfile,
+    head_motion_depth: f32,
+    kargyraa_depth: f32,
+    overtone_lock_hz: Option<f32>,
+    overtone_lock_strength: f32,
+    syrinx_ratio_2: f32,
+    morph_target: Option<SpeakerProfile>,
+    glottal_manifold: Option<GlottalManifold>,
 }
 
 impl Synthesizer {
     /// Creates a new synthesizer for the given [`SpeakerProfile`] and [`SynthConfig`].
     #[must_use]
     pub const fn new(profile: SpeakerProfile, config: SynthConfig) -> Self {
-        Self { config, profile }
+        Self {
+            config,
+            profile,
+            head_motion_depth: 0.0,
+            kargyraa_depth: 0.0,
+            overtone_lock_hz: None,
+            overtone_lock_strength: 0.0,
+            syrinx_ratio_2: 0.0,
+            morph_target: None,
+            glottal_manifold: None,
+        }
+    }
+
+    /// Enables opt-in 6-DOF dynamic studio head-motion sway, emphasis nods, and moving near-field
+    /// micro-reflection physics (`depth` clamped to `0.0..=1.0`, default `0.0`).
+    #[must_use]
+    pub fn with_head_motion_depth(mut self, depth: f32) -> Self {
+        self.head_motion_depth = if depth.is_finite() {
+            depth.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Sets Tuvan `Kargyraa` ventricular false-fold period-2 (`F0/2`) subharmonic throat-singing
+    /// depth (`depth` clamped to `0.0..=1.0`, default `0.0`).
+    #[must_use]
+    pub fn with_kargyraa_depth(mut self, depth: f32) -> Self {
+        self.kargyraa_depth = if depth.is_finite() {
+            depth.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Configures Tuvan `Sygit` / `Khoomei` whistle-overtone locking (`target_hz` in
+    /// `400.0..=6_000.0`, `strength` in `0.0..=1.0`; `None` or `0.0` disables).
+    #[must_use]
+    pub fn with_overtone_lock(mut self, target_hz: Option<f32>, strength: f32) -> Self {
+        self.overtone_lock_hz = target_hz
+            .filter(|hz| hz.is_finite() && *hz >= 400.0)
+            .map(|hz| hz.clamp(400.0, 6_000.0));
+        self.overtone_lock_strength = if self.overtone_lock_hz.is_some() && strength.is_finite() {
+            strength.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Configures a third independent avian syrinx harmonic ratio (`> 0.05` runs a 3-voice
+    /// polyphonic vocal chord; `<= 0.05` disables).
+    #[must_use]
+    pub fn with_syrinx_second_ratio(mut self, ratio: f32) -> Self {
+        self.syrinx_ratio_2 = if ratio.is_finite() && ratio > 0.05 {
+            ratio.clamp(0.05, 4.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Enables continuous perceptually uniform voice metamorphosis from [`Self::profile`] into
+    /// `target` across the full utterance duration via [`SpeakerProfile::morph_perceptual`].
+    #[must_use]
+    pub fn with_morph_target(mut self, target: SpeakerProfile) -> Self {
+        self.morph_target = Some(target);
+        self
+    }
+
+    /// Attaches an explicit living multi-cycle [`GlottalManifold`] overriding both wavetable
+    /// banks and the default profile manifold.
+    #[must_use]
+    pub fn with_glottal_manifold(mut self, manifold: GlottalManifold) -> Self {
+        self.glottal_manifold = Some(manifold);
+        self
+    }
+
+    /// Configures living multi-cycle glottal manifold / wavetable bank precedence, `Kargyraa`
+    /// subharmonic depth, and third avian syrinx chord ratio on `glottis`.
+    fn configure_glottis(
+        &self,
+        glottis: &mut GlottisSource,
+        wavetable_bank: Option<&GlottalWavetableBank>,
+    ) {
+        if matches!(glottis, GlottisSource::Lf(_)) {
+            if let Some(ref manifold) = self.glottal_manifold {
+                glottis.set_wavetable_manifold(manifold);
+            } else if let Some(bank) = wavetable_bank
+                && let GlottisSource::Lf(lf) = glottis
+            {
+                lf.set_wavetable_bank(*bank);
+            } else if let Some(manifold) = GlottalManifold::for_profile(&self.profile) {
+                glottis.set_wavetable_manifold(&manifold);
+            }
+        }
+        glottis.set_kargyraa_depth(self.kargyraa_depth);
+        glottis.set_syrinx_second_ratio(self.syrinx_ratio_2);
     }
 
     /// Returns the active [`SpeakerProfile`].
@@ -432,25 +584,29 @@ impl Synthesizer {
 
         let mut rng = Rng::new(self.config.seed);
         let mut glottis = GlottisSource::new(self.config.glottis);
-        if let GlottisSource::Lf(lf) = &mut glottis {
-            if let Some(bank) = wavetable_bank {
-                lf.set_wavetable_bank(*bank);
-            } else if let Some(default_bank) = GlottalWavetableBank::for_profile(&self.profile) {
-                lf.set_wavetable_bank(default_bank);
-            }
-        }
+        self.configure_glottis(&mut glottis, wavetable_bank);
         let mut lungs = LungModel::new();
         let mut formant_engine = FormantTract::new();
+        formant_engine.set_overtone_lock(self.overtone_lock_hz, self.overtone_lock_strength);
         let mut dec_lip = OversampleDecimator::new(sample_rate_hz, oversample);
         let mut dec_nostril = OversampleDecimator::new(sample_rate_hz, oversample);
         let mut dec_throat = OversampleDecimator::new(sample_rate_hz, oversample);
         let mut dec_chest = OversampleDecimator::new(sample_rate_hz, oversample);
         let mut spatial_radiator = SpatialRadiator::new();
+        spatial_radiator.set_head_motion_depth(self.head_motion_depth);
         let mut binaural_spatializer = BinauralSpatializer::new();
         let mut timbre_eq_l =
             TimbreEq::from_gains_db(self.profile.anatomy.timbre_eq_db, sample_rate_hz);
         let mut timbre_eq_r =
             TimbreEq::from_gains_db(self.profile.anatomy.timbre_eq_db, sample_rate_hz);
+        let mut timbre_eq_target_l = self
+            .morph_target
+            .as_ref()
+            .map(|t| TimbreEq::from_gains_db(t.anatomy.timbre_eq_db, sample_rate_hz));
+        let mut timbre_eq_target_r = self
+            .morph_target
+            .as_ref()
+            .map(|t| TimbreEq::from_gains_db(t.anatomy.timbre_eq_db, sample_rate_hz));
         let mut mic_filter_l = MicProfileFilter::new();
         let mut mic_filter_r = MicProfileFilter::new();
 
@@ -467,7 +623,12 @@ impl Synthesizer {
                 base_bio.adrenaline,
                 base_bio.shiver,
             );
-            let mut sample_profile = self.profile.clone();
+            let morph_u = (t_s / track.duration_s.max(1e-4)).clamp(0.0, 1.0);
+            let mut sample_profile = if let Some(ref target) = self.morph_target {
+                self.profile.morph_perceptual(target, morph_u)
+            } else {
+                self.profile.clone()
+            };
             sample_profile.anatomy.larynx_height =
                 (sample_profile.anatomy.larynx_height + tf.larynx_offset + base_accent.larynx_bias * 0.45)
                     .clamp(-1.0, 1.0);
@@ -541,7 +702,13 @@ impl Synthesizer {
             } else {
                 0.0
             };
-            let target_f0 = (tf.f0_hz * cardiac_fx.f0_ratio).clamp(28.0, 1100.0);
+            let f0_morph_ratio = if self.morph_target.is_some() {
+                (sample_profile.habits.base_f0_hz / self.profile.habits.base_f0_hz.max(30.0))
+                    .clamp(0.25, 4.0)
+            } else {
+                1.0
+            };
+            let target_f0 = (tf.f0_hz * f0_morph_ratio * cardiac_fx.f0_ratio).clamp(28.0, 1100.0);
 
             let mut lip_out = 0.0_f32;
             let mut nostril_out = 0.0_f32;
@@ -596,8 +763,18 @@ impl Synthesizer {
 
             if let (Some(buf), Some(b_cfg)) = (stereo_out.as_deref_mut(), binaural_cfg) {
                 let [l, r] = binaural_spatializer.process(rad, b_cfg, sample_rate_hz);
-                let eq_l = timbre_eq_l.process_sample(l);
-                let eq_r = timbre_eq_r.process_sample(r);
+                let eq_l = process_morphed_timbre(
+                    &mut timbre_eq_l,
+                    timbre_eq_target_l.as_mut(),
+                    l,
+                    morph_u,
+                );
+                let eq_r = process_morphed_timbre(
+                    &mut timbre_eq_r,
+                    timbre_eq_target_r.as_mut(),
+                    r,
+                    morph_u,
+                );
                 buf.push([
                     mic_filter_l.process(eq_l, sample_profile.anatomy.mic_profile, sample_rate_hz),
                     mic_filter_r.process(eq_r, sample_profile.anatomy.mic_profile, sample_rate_hz),
@@ -609,7 +786,12 @@ impl Synthesizer {
                     active_self_voice,
                     sample_rate_hz,
                 );
-                let eq_mono = timbre_eq_l.process_sample(spatial_sample);
+                let eq_mono = process_morphed_timbre(
+                    &mut timbre_eq_l,
+                    timbre_eq_target_l.as_mut(),
+                    spatial_sample,
+                    morph_u,
+                );
                 buf.push(mic_filter_l.process(
                     eq_mono,
                     sample_profile.anatomy.mic_profile,
@@ -687,25 +869,21 @@ impl Synthesizer {
         let mut rng = Rng::new(self.config.seed);
         let mut articulators = ArticulatorBank::new(ArticulatorTarget::neutral());
         let mut glottis = GlottisSource::new(self.config.glottis);
-        if let GlottisSource::Lf(lf) = &mut glottis {
-            if let Some(bank) = wavetable_bank {
-                lf.set_wavetable_bank(*bank);
-            } else if let Some(default_bank) = GlottalWavetableBank::for_profile(&self.profile) {
-                lf.set_wavetable_bank(default_bank);
-            }
-        }
+        self.configure_glottis(&mut glottis, wavetable_bank);
         let mut lungs = LungModel::new();
         let mut oral_chamber = OralPressureChamber::new();
         let mut jet_incisor = JetIncisorAero::new();
         let mut spatial_radiator = SpatialRadiator::new();
+        spatial_radiator.set_head_motion_depth(self.head_motion_depth);
         let mut binaural_spatializer = BinauralSpatializer::new();
         let mut oral_micro = OralMicroAcoustics::new();
         let mut tract = VocalTract::new(tract_segments, nasal_segments);
         let use_formant_tract = self.config.tract_model == TractModel::Formant;
+        let use_hybrid_waveguide = self.config.tract_model == TractModel::HybridWaveguide;
         let oversample = resolve_oversample(self.config.oversample);
         let sub_sr = sample_rate_hz * (oversample as f32);
         let sub_dt = 1.0 / sub_sr;
-        let dense_track = if use_formant_tract {
+        let dense_track = if use_formant_tract || use_hybrid_waveguide {
             Some(GlottisTrack::compile(
                 &scheduled,
                 &qta_contour,
@@ -717,6 +895,7 @@ impl Synthesizer {
             None
         };
         let mut formant_engine = FormantTract::new();
+        formant_engine.set_overtone_lock(self.overtone_lock_hz, self.overtone_lock_strength);
         let mut dec_lip = OversampleDecimator::new(sample_rate_hz, oversample);
         let mut dec_nostril = OversampleDecimator::new(sample_rate_hz, oversample);
         let mut dec_throat = OversampleDecimator::new(sample_rate_hz, oversample);
@@ -734,12 +913,23 @@ impl Synthesizer {
             TimbreEq::from_gains_db(self.profile.anatomy.timbre_eq_db, sample_rate_hz);
         let mut timbre_eq_r =
             TimbreEq::from_gains_db(self.profile.anatomy.timbre_eq_db, sample_rate_hz);
+        let mut timbre_eq_target_l = self
+            .morph_target
+            .as_ref()
+            .map(|t| TimbreEq::from_gains_db(t.anatomy.timbre_eq_db, sample_rate_hz));
+        let mut timbre_eq_target_r = self
+            .morph_target
+            .as_ref()
+            .map(|t| TimbreEq::from_gains_db(t.anatomy.timbre_eq_db, sample_rate_hz));
         let mut mic_filter_l = MicProfileFilter::new();
         let mut mic_filter_r = MicProfileFilter::new();
 
         let mut event_idx = 0usize;
         let mut prev_event_idx = usize::MAX;
         let mut target_areas = vec![2.0_f32; tract_segments];
+        let mut spring_areas = vec![2.0_f32; tract_segments];
+        let mut hybrid_unlock_samples = 0u32;
+        let mut was_hybrid_locked = false;
         let mut closure_areas = vec![2.0_f32; tract_segments];
         let mut vowel_preview_areas = vec![2.0_f32; tract_segments];
         let mut vowel_substrate = VowelSubstrate::new(*mri_area_table(Phoneme::Schwa));
@@ -780,6 +970,10 @@ impl Synthesizer {
                     || active.director.vocal_kind == VocalEventKind::Gasp
                 {
                     lungs.inhale(0.95);
+                    if active.phoneme == Phoneme::Breath {
+                        let breath_dur = (active.end_s - active.start_s).max(1e-4);
+                        oral_micro.trigger_inhalation(breath_dur);
+                    }
                 } else if spatial_cfg.oral_micro_transients {
                     let trigger_lip = (prev_silent && active.phoneme != Phoneme::Silence)
                         || (active.phase == ArticulationPhase::Burst
@@ -815,6 +1009,7 @@ impl Synthesizer {
             }
             .clamped();
             let hyd_fx = hydration_effects(active_bio.hydration);
+            oral_micro.set_hydration(active_bio.hydration);
             let cardiac_fx = cardiac_modulation(
                 t_s,
                 active_bio.heart_rate_bpm,
@@ -899,12 +1094,20 @@ impl Synthesizer {
             dir_state.epilarynx_twang_offset =
                 (dir_state.epilarynx_twang_offset + lombard_twang).clamp(-0.5, 1.0);
 
-            let mut sample_profile = dir_state.apply_to_profile(&self.profile);
+            let morph_u = (t_s / total_dur_s.max(1e-4)).clamp(0.0, 1.0);
+            let mut sample_profile = if let Some(ref target) = self.morph_target {
+                let base_profile = self.profile.morph_perceptual(target, morph_u);
+                dir_state.apply_to_profile(&base_profile)
+            } else {
+                dir_state.apply_to_profile(&self.profile)
+            };
             if let Some(gas) = active.director.gas_override {
                 let (c, rho) = gas.physical_constants();
                 sample_profile.anatomy.gas_sound_speed_cm_s = c;
                 sample_profile.anatomy.gas_density_g_cm3 = rho;
                 tract.set_gas_sound_speed(c);
+            } else if self.morph_target.is_some() {
+                tract.set_gas_sound_speed(sample_profile.anatomy.gas_sound_speed_cm_s);
             }
             let active_wall = active
                 .director
@@ -1245,7 +1448,49 @@ impl Synthesizer {
 
             // Multi-speed biomechanical gestural coarticulation (fast lips/tip, medium tongue, slow jaw).
             let current_state = articulators.step(target, stiffness, dt);
-            area_springs.step_toward_gestural(&target_areas, stiffness, dt, tract.areas_mut());
+            let hybrid_lock_active = use_hybrid_waveguide
+                && non_speech_frame.is_none()
+                && active.phase == ArticulationPhase::Normal
+                && (active.phoneme.is_vowel()
+                    || matches!(
+                        active.phoneme,
+                        Phoneme::L | Phoneme::R | Phoneme::W | Phoneme::Y
+                    ));
+            if use_hybrid_waveguide {
+                area_springs.step_toward_gestural(&target_areas, stiffness, dt, &mut spring_areas);
+                if hybrid_lock_active {
+                    let anchor_alpha = (dt / (0.060 + dt)).clamp(0.0, 0.05);
+                    for (dst, &src) in tract.areas_mut().iter_mut().zip(&spring_areas) {
+                        let cur_log = dst.max(1e-4).ln();
+                        let ref_log = src.max(1e-4).ln();
+                        *dst = (cur_log + (ref_log - cur_log) * anchor_alpha)
+                            .exp()
+                            .clamp(0.01, 14.0);
+                    }
+                    was_hybrid_locked = true;
+                } else {
+                    if was_hybrid_locked {
+                        hybrid_unlock_samples =
+                            ((sample_rate_hz * 0.012).round() as u32).max(16);
+                        was_hybrid_locked = false;
+                    }
+                    if hybrid_unlock_samples > 0 {
+                        let slew_alpha = (dt / (0.0025 + dt)).clamp(0.0, 1.0);
+                        for (dst, &src) in tract.areas_mut().iter_mut().zip(&spring_areas) {
+                            let cur_log = dst.max(1e-4).ln();
+                            let ref_log = src.max(1e-4).ln();
+                            *dst = (cur_log + (ref_log - cur_log) * slew_alpha)
+                                .exp()
+                                .clamp(0.01, 14.0);
+                        }
+                        hybrid_unlock_samples -= 1;
+                    } else {
+                        tract.areas_mut().copy_from_slice(&spring_areas);
+                    }
+                }
+            } else {
+                area_springs.step_toward_gestural(&target_areas, stiffness, dt, tract.areas_mut());
+            }
 
             // Evaluate exact C²-continuous Xu (2009/2022) 3rd-order QTA pitch contour (or singing/
             // non-speech pitch) + Lombard projection + intrinsic onset micro-prosody + cardiac pulse.
@@ -1307,7 +1552,9 @@ impl Synthesizer {
                     .clamp(0.0, 1.0);
             }
 
-            let rad = if let Some(ref g_track) = dense_track {
+            let rad = if use_formant_tract
+                && let Some(ref g_track) = dense_track
+            {
                 // High-resolution dense 2 ms GlottisTrack + 8-formant oversampled Klatt–Fant
                 // cascade–parallel vocal tract with intra-cycle ΔB1/ΔB2 & subglottal coupling.
                 let tf = g_track.sample_at(t_s);
@@ -1418,16 +1665,42 @@ impl Synthesizer {
                     supraglottal_bwd: last_supraglottal_bwd,
                 }
             } else {
+                // Compute Story–Titze sensitivity-locked `[F1, F2, F3]` formant targets when
+                // running `TractModel::HybridWaveguide`.
+                let hybrid_target_f = if hybrid_lock_active {
+                    let f_frame = dense_track.as_ref().map_or_else(
+                        || FormantFrame::canonical_for_phoneme(area_phoneme, dark_l),
+                        |g_track| g_track.sample_at(t_s).formant,
+                    );
+                    let (resolved_f, _, _) = FormantTract::resolve_formants(
+                        &f_frame,
+                        &sample_profile.anatomy,
+                        &active_bio,
+                        &active_accent,
+                        sample_rate_hz,
+                    );
+                    Some([resolved_f[0], resolved_f[1], resolved_f[2]])
+                } else {
+                    None
+                };
+
                 // Titze (2008) epilarynx acoustic inertance & dynamic F0-F1 crossing register physics.
-                let est_f1 = estimate_phoneme_f1_hz(
-                    area_phoneme,
-                    sample_profile.anatomy.tract_length_cm,
-                    sample_profile.anatomy.gas_sound_speed_cm_s,
+                let est_f1 = hybrid_target_f.map_or_else(
+                    || {
+                        estimate_phoneme_f1_hz(
+                            area_phoneme,
+                            sample_profile.anatomy.tract_length_cm,
+                            sample_profile.anatomy.gas_sound_speed_cm_s,
+                        )
+                    },
+                    |f| f[0],
                 );
                 glottis.set_tract_f1_hz(est_f1);
                 glottis.set_epilarynx_inertance(
                     (1.0 + 1.4 * sample_profile.anatomy.epilarynx_twang).clamp(0.5, 3.0),
                 );
+                glottis.set_voice_quality(self.config.voice_quality);
+                glottis.set_subglottal_bwd_pa(tract.last_subglottal_bwd() * 240.0);
 
                 // Physical oral air-pressure buildup chamber (stop-closure pressure + self-timed burst).
                 let oral_start = tract_segments / 2;
@@ -1588,15 +1861,29 @@ impl Synthesizer {
                         })
                 };
 
-                let mut rad_out = tract.step_audio_coupled(
-                    glottal.excitation,
-                    glottal.volume_velocity_cm3_s,
-                    current_state.velum_open,
-                    sample_profile.anatomy.wall_damping,
-                    noise,
-                    sample_rate_hz,
-                    &mut rng,
-                );
+                let mut rad_out = if use_hybrid_waveguide {
+                    tract.step_sensitivity_locked(
+                        glottal.excitation,
+                        glottal.volume_velocity_cm3_s,
+                        current_state.velum_open,
+                        sample_profile.anatomy.wall_damping,
+                        noise,
+                        hybrid_target_f,
+                        sample_profile.anatomy.tract_length_cm,
+                        sample_rate_hz,
+                        &mut rng,
+                    )
+                } else {
+                    tract.step_audio_coupled(
+                        glottal.excitation,
+                        glottal.volume_velocity_cm3_s,
+                        current_state.velum_open,
+                        sample_profile.anatomy.wall_damping,
+                        noise,
+                        sample_rate_hz,
+                        &mut rng,
+                    )
+                };
                 last_supraglottal_bwd = rad_out.supraglottal_bwd;
                 rad_out.lip += jet_sibilance;
                 rad_out
@@ -1626,13 +1913,25 @@ impl Synthesizer {
                     proximity_enable: b_cfg.proximity_enable,
                 };
                 let [l, r] = binaural_spatializer.process(rad, eff_binaural, sample_rate_hz);
+                let eq_l = process_morphed_timbre(
+                    &mut timbre_eq_l,
+                    timbre_eq_target_l.as_mut(),
+                    l + micro_sample,
+                    morph_u,
+                );
+                let eq_r = process_morphed_timbre(
+                    &mut timbre_eq_r,
+                    timbre_eq_target_r.as_mut(),
+                    r + micro_sample,
+                    morph_u,
+                );
                 let out_l = mic_filter_l.process(
-                    timbre_eq_l.process_sample(l + micro_sample),
+                    eq_l,
                     sample_profile.anatomy.mic_profile,
                     sample_rate_hz,
                 );
                 let out_r = mic_filter_r.process(
-                    timbre_eq_r.process_sample(r + micro_sample),
+                    eq_r,
                     sample_profile.anatomy.mic_profile,
                     sample_rate_hz,
                 );
@@ -1644,7 +1943,12 @@ impl Synthesizer {
                     active_self_voice,
                     sample_rate_hz,
                 );
-                let eq_mono = timbre_eq_l.process_sample(spatial_sample + micro_sample);
+                let eq_mono = process_morphed_timbre(
+                    &mut timbre_eq_l,
+                    timbre_eq_target_l.as_mut(),
+                    spatial_sample + micro_sample,
+                    morph_u,
+                );
                 buf.push(mic_filter_l.process(
                     eq_mono,
                     sample_profile.anatomy.mic_profile,
@@ -1652,6 +1956,24 @@ impl Synthesizer {
                 ));
             }
         }
+    }
+}
+
+/// Processes a sample through `eq_base`, crossfading smoothly into `eq_target` by `morph_u`
+/// when continuous perceptual voice metamorphosis is active.
+#[inline]
+fn process_morphed_timbre(
+    eq_base: &mut TimbreEq,
+    eq_target: Option<&mut TimbreEq>,
+    input: f32,
+    morph_u: f32,
+) -> f32 {
+    if let Some(target_eq) = eq_target {
+        let a = eq_base.process_sample(input);
+        let b = target_eq.process_sample(input);
+        a + (b - a) * morph_u
+    } else {
+        eq_base.process_sample(input)
     }
 }
 
@@ -2452,5 +2774,179 @@ mod tests {
             let rms = (sig.iter().map(|s| s * s).sum::<f32>() / (sig.len() as f32)).sqrt();
             assert!(rms > 0.05, "{label} audio unexpectedly quiet: rms={rms:.4}");
         }
+    }
+
+    #[test]
+    fn continuum_glottis_and_hybrid_waveguide_render_clean_pop_free_speech() {
+        use crate::prosody::{Phoneme, PhonemeEvent};
+
+        let utt = crate::text::text_to_utterance("Hello world! Physical speech sings.");
+        let vowel_utt = Utterance {
+            events: vec![
+                PhonemeEvent::with_duration(Phoneme::Ah, 0.8, 0.22),
+                PhonemeEvent::with_duration(Phoneme::Ee, 0.8, 0.22),
+                PhonemeEvent::with_duration(Phoneme::Oo, 0.8, 0.22),
+            ],
+            is_question: false,
+        };
+        let male = SpeakerProfile::neutral_male();
+
+        let continuum_formant = Synthesizer::new(
+            male.clone(),
+            SynthConfig {
+                glottis: GlottisKind::Continuum,
+                tract_model: TractModel::Formant,
+                ..SynthConfig::default()
+            },
+        )
+        .synthesize(&utt);
+
+        let hybrid_lf = Synthesizer::new(
+            male.clone(),
+            SynthConfig {
+                glottis: GlottisKind::Lf,
+                tract_model: TractModel::HybridWaveguide,
+                ..SynthConfig::default()
+            },
+        )
+        .synthesize(&utt);
+
+        let hybrid_vowels = Synthesizer::new(
+            male.clone(),
+            SynthConfig {
+                glottis: GlottisKind::Lf,
+                tract_model: TractModel::HybridWaveguide,
+                ..SynthConfig::default()
+            },
+        )
+        .synthesize(&vowel_utt);
+
+        let continuum_hybrid = Synthesizer::new(
+            male,
+            SynthConfig {
+                glottis: GlottisKind::Continuum,
+                tract_model: TractModel::HybridWaveguide,
+                ..SynthConfig::default()
+            },
+        )
+        .synthesize(&utt);
+
+        for (label, audio, max_allowed_step) in [
+            ("continuum+formant", &continuum_formant, 0.78_f32),
+            ("lf+hybrid_vowels", &hybrid_vowels, 0.78_f32),
+            ("lf+hybrid_waveguide", &hybrid_lf, 1.25_f32),
+            ("continuum+hybrid_waveguide", &continuum_hybrid, 1.25_f32),
+        ] {
+            assert!(audio.len() > 15_000, "{label} unexpectedly short");
+            assert!(
+                audio.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+                "{label} produced non-finite or unbounded audio"
+            );
+            let rms = (audio.iter().map(|s| s * s).sum::<f32>() / (audio.len() as f32)).sqrt();
+            assert!(rms > 0.04, "{label} produced unexpectedly quiet RMS={rms:.4}");
+            let max_step = audio
+                .windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_step < max_allowed_step,
+                "{label} produced unexpected transient click: max_step={max_step:.4}"
+            );
+        }
+    }
+
+    #[test]
+    fn frontier_kargyraa_overtone_lock_tri_syrinx_morph_and_head_motion_render_cleanly() {
+        use crate::prosody::{Phoneme, PhonemeEvent};
+
+        let vowel_utt = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::Breath, 0.0),
+                PhonemeEvent::with_duration(Phoneme::Ah, 0.85, 0.35),
+                PhonemeEvent::with_duration(Phoneme::Ee, 0.75, 0.30),
+            ],
+            is_question: false,
+        };
+        let config = SynthConfig::default();
+
+        let base_male = Synthesizer::new(SpeakerProfile::neutral_male(), config);
+        let baseline = base_male.synthesize(&vowel_utt);
+
+        // 1. Tuvan Kargyraa subharmonics + Sygit overtone locking.
+        let throat_song = Synthesizer::new(SpeakerProfile::neutral_male(), config)
+            .with_kargyraa_depth(0.85)
+            .with_overtone_lock(Some(1_440.0), 0.90)
+            .synthesize(&vowel_utt);
+
+        // 2. Tri-syrinx harmonic chord (1.0 + 1.498 + 1.25 major triad).
+        let tri_syrinx = Synthesizer::new(SpeakerProfile::syrinx_chorus(), config)
+            .with_syrinx_second_ratio(1.25)
+            .synthesize(&vowel_utt);
+
+        // 3. Continuous perceptual voice metamorphosis (male -> female) across both pipelines.
+        let morph_synth = Synthesizer::new(SpeakerProfile::neutral_male(), config)
+            .with_morph_target(SpeakerProfile::neutral_female());
+        let morphed = morph_synth.synthesize(&vowel_utt);
+        let morph_track = morph_synth.compile_track(&vowel_utt, None);
+        let morphed_track = morph_synth.synthesize_from_track(
+            &morph_track,
+            SpatialConfig::default(),
+            BiometricState::healthy(),
+            ArticulatorySetting::neutral(),
+            0.0,
+            None,
+        );
+
+        // 4. 6-DOF dynamic studio head motion (at default and close-mic studio geometry).
+        let head_motion = Synthesizer::new(SpeakerProfile::neutral_male(), config)
+            .with_head_motion_depth(0.80)
+            .synthesize(&vowel_utt);
+
+        // 5. Explicit living GlottalManifold attachment.
+        let custom_manifold = GlottalManifold::for_profile(&SpeakerProfile::neutral_female())
+            .expect("female manifold");
+        let with_manifold = Synthesizer::new(SpeakerProfile::neutral_male(), config)
+            .with_glottal_manifold(custom_manifold)
+            .synthesize(&vowel_utt);
+
+        for (label, sig) in [
+            ("kargyraa+overtone", &throat_song),
+            ("tri_syrinx", &tri_syrinx),
+            ("morph_target", &morphed),
+            ("morph_target_track", &morphed_track),
+            ("head_motion", &head_motion),
+            ("custom_manifold", &with_manifold),
+        ] {
+            assert!(sig.len() > 15_000, "{label} unexpectedly short");
+            assert!(
+                sig.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+                "{label} produced non-finite or unbounded audio"
+            );
+            let rms = (sig.iter().map(|s| s * s).sum::<f32>() / (sig.len() as f32)).sqrt();
+            assert!(rms > 0.04, "{label} produced unexpectedly quiet RMS={rms:.4}");
+            let max_step = sig
+                .windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_step < 0.78,
+                "{label} produced unexpected click: max_step={max_step:.4}"
+            );
+        }
+
+        // Verify each modulation audibly alters the output relative to static baseline.
+        let rms_diff = |a: &[f32], b: &[f32]| -> f32 {
+            let n = a.len().min(b.len()).max(1);
+            (a[..n]
+                .iter()
+                .zip(&b[..n])
+                .map(|(x, y)| (x - y) * (x - y))
+                .sum::<f32>()
+                / (n as f32))
+                .sqrt()
+        };
+        assert!(rms_diff(&baseline, &throat_song) > 0.02);
+        assert!(rms_diff(&baseline, &morphed) > 0.02);
+        assert!(rms_diff(&baseline, &head_motion) > 0.0005);
     }
 }

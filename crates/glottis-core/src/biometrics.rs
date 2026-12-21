@@ -144,6 +144,28 @@ impl BiometricState {
         }
     }
 
+    /// Live running / physical exertion / panting preset scaled continuously by `level`
+    /// (`0.0` = healthy resting baseline at `72 BPM`, `1.0` = peak sprinting/panting exertion at
+    /// `168 BPM` with sympathetic adrenaline surge, mouth-breathing dryness, mandibular effort
+    /// tension, and breathless clonic quiver).
+    #[must_use]
+    pub fn exertion_preset(level: f32) -> Self {
+        let lvl = sanitize(level, 0.0, 1.0, 0.0);
+        if lvl <= 0.0 {
+            return Self::healthy();
+        }
+        let lvl_sq = lvl * lvl;
+        let exhaust = ((lvl - 0.55) / 0.45).clamp(0.0, 1.0);
+        Self {
+            sinus_congestion: 0.0,
+            jaw_clench: (0.22 * lvl_sq).clamp(0.0, 1.0),
+            hydration: (0.80 - 0.42 * lvl - 0.10 * lvl_sq).clamp(0.0, 1.0),
+            heart_rate_bpm: (72.0 + 96.0 * lvl).clamp(50.0, 190.0),
+            adrenaline: (0.65 * lvl + 0.25 * lvl_sq).clamp(0.0, 1.0),
+            shiver: (0.18 * exhaust).clamp(0.0, 1.0),
+        }
+    }
+
     /// Clamps every physiological field to its valid physical range, replacing non-finite values
     /// with healthy defaults.
     #[must_use]
@@ -173,6 +195,110 @@ impl BiometricState {
             adrenaline: mix(a.adrenaline, b.adrenaline),
             shiver: mix(a.shiver, b.shiver),
         }
+    }
+}
+
+/// Default exponential physiological slew time constant in seconds (`35 ms`), eliminating
+/// step clicks during real-time [`BiometricState`] transitions.
+pub const DEFAULT_BIOMETRIC_SLEW_S: f32 = 0.035;
+
+/// Returns `true` when two [`BiometricState`] snapshots are effectively converged.
+#[inline]
+fn biometric_states_close(a: BiometricState, b: BiometricState) -> bool {
+    (a.sinus_congestion - b.sinus_congestion).abs() < 1e-4
+        && (a.jaw_clench - b.jaw_clench).abs() < 1e-4
+        && (a.hydration - b.hydration).abs() < 1e-4
+        && (a.heart_rate_bpm - b.heart_rate_bpm).abs() < 0.025
+        && (a.adrenaline - b.adrenaline).abs() < 1e-4
+        && (a.shiver - b.shiver).abs() < 1e-4
+}
+
+/// Lightweight zero-allocation real-time physiological envelope follower that smoothly slews a
+/// live [`BiometricState`] toward a changing target state sample-by-sample without step artifacts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BiometricEnvelope {
+    current: BiometricState,
+    target: BiometricState,
+    tau_s: f32,
+}
+
+impl Default for BiometricEnvelope {
+    fn default() -> Self {
+        Self::new(BiometricState::healthy())
+    }
+}
+
+impl BiometricEnvelope {
+    /// Creates a [`BiometricEnvelope`] resting at `initial` with the default `35 ms` slew time
+    /// constant ([`DEFAULT_BIOMETRIC_SLEW_S`]).
+    #[must_use]
+    pub fn new(initial: BiometricState) -> Self {
+        Self::with_tau(initial, DEFAULT_BIOMETRIC_SLEW_S)
+    }
+
+    /// Creates a [`BiometricEnvelope`] resting at `initial` with an explicit exponential slew time
+    /// constant `tau_s` in seconds (clamped to `0.001..=5.0`).
+    #[must_use]
+    pub fn with_tau(initial: BiometricState, tau_s: f32) -> Self {
+        let clean = initial.clamped();
+        Self {
+            current: clean,
+            target: clean,
+            tau_s: sanitize(tau_s, 0.001, 5.0, DEFAULT_BIOMETRIC_SLEW_S),
+        }
+    }
+
+    /// Schedules a smooth transition toward `target` over subsequent [`Self::step`] calls.
+    pub fn set_target(&mut self, target: BiometricState) {
+        self.target = target.clamped();
+    }
+
+    /// Immediately sets both the current and target physiological state without slewing.
+    pub fn set_immediate(&mut self, state: BiometricState) {
+        let clean = state.clamped();
+        self.current = clean;
+        self.target = clean;
+    }
+
+    /// Updates the exponential slew time constant `tau_s` in seconds (`0.001..=5.0`).
+    pub fn set_tau(&mut self, tau_s: f32) {
+        self.tau_s = sanitize(tau_s, 0.001, 5.0, DEFAULT_BIOMETRIC_SLEW_S);
+    }
+
+    /// Returns the current slewed [`BiometricState`].
+    #[must_use]
+    pub const fn current(&self) -> BiometricState {
+        self.current
+    }
+
+    /// Returns the target [`BiometricState`].
+    #[must_use]
+    pub const fn target(&self) -> BiometricState {
+        self.target
+    }
+
+    /// Returns the active exponential slew time constant in seconds.
+    #[must_use]
+    pub const fn tau_s(&self) -> f32 {
+        self.tau_s
+    }
+
+    /// Advances the physiological state toward [`Self::target`] over timestep `dt_s` (seconds)
+    /// and returns the updated instantaneous [`BiometricState`].
+    #[inline]
+    pub fn step(&mut self, dt_s: f32) -> BiometricState {
+        let dt = sanitize(dt_s, 0.0, 10.0, 0.0);
+        if dt <= 0.0 || self.current == self.target {
+            return self.current;
+        }
+        let alpha = (1.0 - (-dt / self.tau_s).exp()).clamp(0.0, 1.0);
+        let next = self.current.lerp(&self.target, alpha);
+        self.current = if biometric_states_close(next, self.target) {
+            self.target
+        } else {
+            next
+        };
+        self.current
     }
 }
 
@@ -1044,5 +1170,82 @@ mod tests {
         assert!((0.26..=0.5).contains(&twang_velum));
         assert!((accent_velum_bias(0.95, &AccentPreset::NasalTwang.setting()) - 1.0).abs() < 1e-6);
         assert!(accent_velum_bias(0.0, &AccentPreset::GrittedTough.setting()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn exertion_preset_scales_heart_rate_adrenaline_dryness_and_shiver() {
+        let rest = BiometricState::exertion_preset(0.0);
+        assert_eq!(rest, BiometricState::healthy());
+        assert_eq!(BiometricState::exertion_preset(-0.5), BiometricState::healthy());
+        assert_eq!(BiometricState::exertion_preset(f32::NAN), BiometricState::healthy());
+
+        let jog = BiometricState::exertion_preset(0.5);
+        let sprint = BiometricState::exertion_preset(1.0);
+        assert_eq!(jog, jog.clamped());
+        assert_eq!(sprint, sprint.clamped());
+        assert_eq!(BiometricState::exertion_preset(2.5), sprint);
+
+        // Heart rate elevates smoothly from 72 BPM -> 120 BPM -> 168 BPM.
+        assert!((rest.heart_rate_bpm - 72.0).abs() < 1e-5);
+        assert!((jog.heart_rate_bpm - 120.0).abs() < 1e-4);
+        assert!((sprint.heart_rate_bpm - 168.0).abs() < 1e-4);
+
+        // Adrenaline surges, hydration drops (dryness), and exhausted shiver engages at high level.
+        assert!(sprint.adrenaline > jog.adrenaline && jog.adrenaline > rest.adrenaline);
+        assert!(sprint.hydration < jog.hydration && jog.hydration < rest.hydration);
+        assert!(sprint.shiver > 0.10 && rest.shiver.abs() < 1e-6);
+        assert!(sprint.jaw_clench > jog.jaw_clench);
+
+        // Lerp between resting and sprinting stays monotonic and exact at endpoints.
+        assert_eq!(rest.lerp(&sprint, 0.0), rest);
+        assert_eq!(rest.lerp(&sprint, 1.0), sprint);
+        let quarter = rest.lerp(&sprint, 0.25);
+        assert!((quarter.heart_rate_bpm - 96.0).abs() < 1e-4);
+        assert!(quarter.adrenaline > rest.adrenaline && quarter.adrenaline < sprint.adrenaline);
+    }
+
+    #[test]
+    fn biometric_envelope_slews_smoothly_without_step_discontinuities() {
+        let mut env = BiometricEnvelope::default();
+        assert_eq!(env.current(), BiometricState::healthy());
+        assert!((env.tau_s() - DEFAULT_BIOMETRIC_SLEW_S).abs() < 1e-6);
+
+        let target = BiometricState::exertion_preset(1.0);
+        env.set_target(target);
+        assert_eq!(env.target(), target);
+
+        let dt = 1.0 / 44_100.0;
+        let mut prev_hr = env.current().heart_rate_bpm;
+        let mut max_step_hr = 0.0_f32;
+        // Step for 35 ms (one tau = 1543 samples): should cross ~63% smoothly without spikes.
+        for _ in 0..1_543 {
+            let cur = env.step(dt);
+            let delta = (cur.heart_rate_bpm - prev_hr).abs();
+            assert!(cur.heart_rate_bpm >= prev_hr - 1e-5);
+            max_step_hr = max_step_hr.max(delta);
+            prev_hr = cur.heart_rate_bpm;
+        }
+        assert!(
+            max_step_hr < 0.15,
+            "excessive per-sample heart-rate step: {max_step_hr}"
+        );
+        let expected_1tau = 72.0 + (168.0 - 72.0) * (1.0 - (-1.0_f32).exp());
+        assert!(
+            (env.current().heart_rate_bpm - expected_1tau).abs() < 0.5,
+            "expected ~{expected_1tau:.2} BPM at 1 tau, got {:.2}",
+            env.current().heart_rate_bpm
+        );
+
+        // Stepping another 350 ms (~10 tau) converges cleanly to exact target.
+        for _ in 0..15_435 {
+            let _ = env.step(dt);
+        }
+        assert_eq!(env.current(), target);
+
+        // Immediate update snaps both current and target without waiting.
+        let cold = BiometricState::head_cold();
+        env.set_immediate(cold);
+        assert_eq!(env.current(), cold);
+        assert_eq!(env.target(), cold);
     }
 }

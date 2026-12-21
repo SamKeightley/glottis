@@ -148,6 +148,52 @@ impl DirectorState {
         }
     }
 
+    /// Returns a specialized Tuvan *Kargyraa* subharmonic throat-singing [`DirectorState`]
+    /// locked to `drone_f0_hz` (deeply lowered larynx, strong ventricular false-fold engagement,
+    /// and firm subglottal effort).
+    #[must_use]
+    pub const fn tuvan_kargyraa(drone_f0_hz: f32) -> Self {
+        Self {
+            larynx_height_offset: -0.75,
+            epilarynx_twang_offset: 0.25,
+            false_fold_engagement: 0.90,
+            effort: 0.78,
+            smile: -0.35,
+            tremor: 0.0,
+            vibrato_depth: 0.0,
+            precision: 1.10,
+            mic_distance_m: NEUTRAL_MIC_DISTANCE_M,
+            head_angle_deg: 0.0,
+            exertion: 0.0,
+            sing_f0_hz: Some(drone_f0_hz.clamp(45.0, 1200.0)),
+            register_tension: 0.45,
+            nasality: 0.0,
+        }
+    }
+
+    /// Returns a specialized Tuvan *Sygyt* whistle-overtone throat-singing [`DirectorState`]
+    /// locked to `drone_f0_hz` (strong epilaryngeal twang narrowing, bright smiling front cavity,
+    /// and high articulatory precision for resonant upper-harmonic focus).
+    #[must_use]
+    pub const fn tuvan_sygit(drone_f0_hz: f32) -> Self {
+        Self {
+            larynx_height_offset: 0.15,
+            epilarynx_twang_offset: 0.85,
+            false_fold_engagement: 0.0,
+            effort: 0.72,
+            smile: 0.45,
+            tremor: 0.0,
+            vibrato_depth: 0.0,
+            precision: 1.45,
+            mic_distance_m: NEUTRAL_MIC_DISTANCE_M,
+            head_angle_deg: 0.0,
+            exertion: 0.0,
+            sing_f0_hz: Some(drone_f0_hz.clamp(45.0, 1200.0)),
+            register_tension: 0.50,
+            nasality: 0.0,
+        }
+    }
+
     /// Clamps every parameter to its documented physical bounds.
     #[must_use]
     pub fn clamped(self) -> Self {
@@ -363,6 +409,121 @@ impl DirectorState {
             (out.habits.phonation_tension + s.register_tension).clamp(-1.0, 1.0);
         out.anatomy.nasal_coupling_bias =
             (out.anatomy.nasal_coupling_bias + s.nasality).clamp(-0.5, 0.5);
+
+        out
+    }
+}
+
+/// Coupled four-axis neuromuscular acting synergy mapping continuous affective and
+/// interpersonal drives onto coordinated laryngeal, supraglottal, articulatory, and
+/// respiratory motor commands.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NeuromuscularSynergy {
+    /// Physiological activation (`-1.0` = calm/weary, `0.0` = neutral, `+1.0` = urgent/electrified).
+    pub arousal: f32,
+    /// Facial/affective warmth (`-1.0` = cold/stern, `0.0` = neutral, `+1.0` = smiling/warm).
+    pub warmth: f32,
+    /// Interpersonal stance (`-1.0` = hesitant/intimate, `0.0` = neutral, `+1.0` = commanding/resonant).
+    pub dominance: f32,
+    /// Ventricular false-fold constriction and vocal grit drive (`0.0..=1.0`).
+    pub vocal_grit: f32,
+}
+
+impl Default for NeuromuscularSynergy {
+    fn default() -> Self {
+        Self::neutral()
+    }
+}
+
+impl NeuromuscularSynergy {
+    /// Returns the strictly neutral synergy vector (`0.0, 0.0, 0.0, 0.0`).
+    #[must_use]
+    pub const fn neutral() -> Self {
+        Self {
+            arousal: 0.0,
+            warmth: 0.0,
+            dominance: 0.0,
+            vocal_grit: 0.0,
+        }
+    }
+
+    /// Sanitizes non-finite inputs to `0.0` and clamps every axis to its valid physical range.
+    #[must_use]
+    pub fn clamped(self) -> Self {
+        let clamp_signed = |v: f32| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
+        let clamp_unit = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        Self {
+            arousal: clamp_signed(self.arousal),
+            warmth: clamp_signed(self.warmth),
+            dominance: clamp_signed(self.dominance),
+            vocal_grit: clamp_unit(self.vocal_grit),
+        }
+    }
+
+    /// Maps these four coupled physiological axes cohesively onto a physical [`DirectorState`].
+    ///
+    /// [`NeuromuscularSynergy::neutral`] maps identically to [`DirectorState::neutral`].
+    #[must_use]
+    pub fn to_director_state(self) -> DirectorState {
+        let syn = self.clamped();
+        let arousal = syn.arousal;
+        let warmth = syn.warmth;
+        let dom = syn.dominance;
+        let grit = syn.vocal_grit;
+
+        let larynx_height_offset =
+            (0.34 * arousal + 0.14 * warmth - 0.36 * dom - 0.16 * grit).clamp(-1.0, 1.0);
+        let epilarynx_twang_offset =
+            (0.42 * arousal + 0.24 * dom + 0.10 * warmth.max(0.0) + 0.14 * grit).clamp(-0.5, 1.0);
+        let drive_grit = 0.18 * (arousal - 0.35).max(0.0) * (0.5 + 0.5 * dom.max(0.0));
+        let false_fold_engagement = (grit + drive_grit).clamp(0.0, 1.0);
+        let effort = (0.5 + 0.36 * arousal + 0.16 * dom + 0.06 * grit).clamp(0.0, 1.0);
+        let smile = (0.80 * warmth - 0.12 * dom).clamp(-1.0, 1.0);
+        let anxious_tremor = (arousal - 0.25).max(0.0) * (-dom).max(0.0) * 0.72;
+        let weary_tremor = (-arousal - 0.55).max(0.0) * 0.28;
+        let tremor = (anxious_tremor + weary_tremor).clamp(0.0, 1.0);
+        let precision =
+            (1.0 + 0.28 * arousal + 0.20 * dom - 0.08 * grit * (-arousal).max(0.0)).clamp(0.4, 1.6);
+        let register_tension =
+            (0.42 * arousal - 0.18 * warmth + 0.22 * dom + 0.26 * grit).clamp(-1.0, 1.0);
+        let mic_distance_m =
+            (NEUTRAL_MIC_DISTANCE_M * 2.0_f32.powf(0.55 * arousal + 0.75 * dom)).clamp(0.08, 2.5);
+        let exertion =
+            (0.55 * (-arousal - 0.40).max(0.0) + 0.45 * (arousal - 0.60).max(0.0)).clamp(0.0, 1.0);
+
+        DirectorState {
+            larynx_height_offset,
+            epilarynx_twang_offset,
+            false_fold_engagement,
+            effort,
+            smile,
+            tremor,
+            vibrato_depth: 0.0,
+            precision,
+            mic_distance_m,
+            head_angle_deg: 0.0,
+            exertion,
+            sing_f0_hz: None,
+            register_tension,
+            nasality: 0.0,
+        }
+    }
+
+    /// Applies this neuromuscular synergy onto `profile`, coupling laryngeal/tract acting controls
+    /// together with `vowel_space_expansion` and `prosodic_dynamics`.
+    #[must_use]
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    pub fn apply_synergy_to_profile(&self, profile: &SpeakerProfile) -> SpeakerProfile {
+        let s = self.clamped();
+        let mut out = s.to_director_state().apply_to_profile(profile);
+
+        let vspace_delta = 0.16 * s.arousal + 0.06 * s.dominance + 0.04 * s.warmth;
+        out.anatomy.vowel_space_expansion =
+            (profile.anatomy.vowel_space_expansion + vspace_delta).clamp(0.75, 1.25);
+
+        let dyn_delta = 0.30 * s.arousal + 0.14 * s.warmth + 0.10 * s.dominance;
+        out.habits.prosodic_dynamics =
+            (profile.habits.prosodic_dynamics + dyn_delta).clamp(0.4, 1.8);
 
         out
     }
@@ -706,5 +867,106 @@ mod tests {
         let mid = track.evaluate(0.5);
         assert!((mid.register_tension - 0.2).abs() < 1e-5);
         assert!((mid.nasality - 0.1).abs() < 1e-5);
+    }
+
+    #[test]
+    fn neuromuscular_synergy_maps_axes_and_couples_vowel_space_and_prosodic_dynamics() {
+        let base = SpeakerProfile::neutral_male();
+
+        // Neutral synergy is an exact identity on DirectorState and SpeakerProfile.
+        let neutral = NeuromuscularSynergy::neutral();
+        assert_eq!(neutral.to_director_state(), DirectorState::neutral());
+        assert_eq!(neutral.apply_synergy_to_profile(&base), base);
+
+        // Urgent commanding synergy expands vowel space, prosodic dynamics, effort, twang, and precision.
+        let urgent = NeuromuscularSynergy {
+            arousal: 0.85,
+            warmth: 0.20,
+            dominance: 0.70,
+            vocal_grit: 0.45,
+        };
+        let urgent_state = urgent.to_director_state();
+        assert_eq!(urgent_state.clamped(), urgent_state);
+        assert!(urgent_state.effort > 0.85);
+        assert!(urgent_state.epilarynx_twang_offset > 0.50);
+        assert!(urgent_state.false_fold_engagement > 0.45);
+        assert!(urgent_state.precision > 1.30);
+        assert!(urgent_state.register_tension > 0.50);
+        assert!(urgent_state.mic_distance_m > NEUTRAL_MIC_DISTANCE_M);
+
+        let urgent_prof = urgent.apply_synergy_to_profile(&base);
+        assert!(urgent_prof.anatomy.vowel_space_expansion > base.anatomy.vowel_space_expansion + 0.12);
+        assert!(urgent_prof.habits.prosodic_dynamics > base.habits.prosodic_dynamics + 0.25);
+        assert!(urgent_prof.habits.gravel > base.habits.gravel + 0.20);
+
+        // Exhausted intimate synergy compresses vowel space, softens precision/effort, and pulls mic closer.
+        let weary = NeuromuscularSynergy {
+            arousal: -0.85,
+            warmth: 0.40,
+            dominance: -0.75,
+            vocal_grit: 0.0,
+        };
+        let weary_state = weary.to_director_state();
+        assert!(weary_state.effort < 0.20);
+        assert!(weary_state.precision < 0.70);
+        assert!(weary_state.smile > 0.30);
+        assert!(weary_state.mic_distance_m < 0.20);
+        assert!(weary_state.register_tension < -0.45);
+
+        let weary_prof = weary.apply_synergy_to_profile(&base);
+        assert!(weary_prof.anatomy.vowel_space_expansion < base.anatomy.vowel_space_expansion - 0.10);
+        assert!(weary_prof.habits.prosodic_dynamics < base.habits.prosodic_dynamics - 0.20);
+
+        // High arousal + low dominance induces physiological 4-8 Hz voice tremor.
+        let fearful = NeuromuscularSynergy {
+            arousal: 0.90,
+            warmth: -0.30,
+            dominance: -0.85,
+            vocal_grit: 0.0,
+        };
+        assert!(fearful.to_director_state().tremor > 0.35);
+
+        // Non-finite and out-of-bounds inputs clamp safely without NaN propagation.
+        let wild = NeuromuscularSynergy {
+            arousal: f32::NAN,
+            warmth: 5.0,
+            dominance: -3.0,
+            vocal_grit: 2.0,
+        }
+        .clamped();
+        assert!(wild.arousal.abs() < 1e-6);
+        assert!((wild.warmth - 1.0).abs() < 1e-6);
+        assert!((wild.dominance - (-1.0)).abs() < 1e-6);
+        assert!((wild.vocal_grit - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tuvan_kargyraa_and_sygit_presets_configure_physical_throat_singing_states() {
+        let base = SpeakerProfile::neutral_male();
+
+        let karg = DirectorState::tuvan_kargyraa(65.0);
+        assert_eq!(karg.clamped(), karg);
+        assert!((karg.larynx_height_offset - (-0.75)).abs() < 1e-6);
+        assert!((karg.false_fold_engagement - 0.90).abs() < 1e-6);
+        assert!((karg.effort - 0.78).abs() < 1e-6);
+        assert!((karg.sing_f0_hz.expect("karg f0") - 65.0).abs() < 1e-6);
+
+        let karg_prof = karg.apply_to_profile(&base);
+        assert!(karg_prof.anatomy.larynx_height < base.anatomy.larynx_height - 0.70);
+        assert!(karg_prof.habits.gravel > base.habits.gravel + 0.45);
+        assert!(karg_prof.habits.subharmonic > base.habits.subharmonic + 0.30);
+        assert!((karg_prof.habits.base_f0_hz - 65.0).abs() < 1e-4);
+
+        let sygit = DirectorState::tuvan_sygit(130.0);
+        assert_eq!(sygit.clamped(), sygit);
+        assert!((sygit.epilarynx_twang_offset - 0.85).abs() < 1e-6);
+        assert!((sygit.smile - 0.45).abs() < 1e-6);
+        assert!((sygit.precision - 1.45).abs() < 1e-6);
+        assert!((sygit.sing_f0_hz.expect("sygit f0") - 130.0).abs() < 1e-6);
+
+        let sygit_prof = sygit.apply_to_profile(&base);
+        assert!(sygit_prof.anatomy.epilarynx_twang > 0.95);
+        assert!(sygit_prof.habits.articulator_stiffness_hz > base.habits.articulator_stiffness_hz * 1.40);
+        assert!((sygit_prof.habits.base_f0_hz - 130.0).abs() < 1e-4);
     }
 }

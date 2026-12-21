@@ -1954,6 +1954,123 @@ fn apply_syllabic_consonant_reduction(word_events: &mut Vec<PhonemeEvent>) {
     }
 }
 
+fn is_palatal_coalesce_word(word: &str) -> bool {
+    matches!(
+        word,
+        "you"
+            | "your"
+            | "yours"
+            | "yourself"
+            | "yourselves"
+            | "you're"
+            | "you'd"
+            | "you'll"
+            | "you've"
+    )
+}
+
+/// Post-lexicon cross-word motor assimilation pass operating strictly across adjacent non-pause
+/// words within the same clause (never modifying isolated single-word probes):
+/// - Palatal coalescence: `/d/ + "you"/"your"` -> `/dʒ/`, `/t/ + "you"/"your"` -> `/tʃ/`,
+///   and `/s, z/ + "you"/"your"` -> `/ʃ, ʒ/`.
+/// - Unstressed function/preposition word-final nasal place assimilation: `/n/ -> /m/` before
+///   bilabial `/p, b, m/` and `/n/ -> /ŋ/` before velar `/k, g/`.
+fn apply_cross_word_motor_assimilation(
+    phonemes: &mut Vec<Phoneme>,
+    is_unforced_function: bool,
+    adj_next_clean: Option<&str>,
+    adj_next_initial: Option<Phoneme>,
+    pending_coalesce_y: &mut Option<Phoneme>,
+) {
+    if let Some(replacement) = pending_coalesce_y.take()
+        && phonemes.first() == Some(&Phoneme::Y)
+    {
+        phonemes[0] = replacement;
+    }
+
+    let Some(next_ph) = adj_next_initial else {
+        return;
+    };
+
+    if next_ph == Phoneme::Y && adj_next_clean.is_some_and(is_palatal_coalesce_word) {
+        match phonemes.last().copied() {
+            Some(Phoneme::T) => {
+                *pending_coalesce_y = Some(Phoneme::Sh);
+            }
+            Some(Phoneme::D) => {
+                *pending_coalesce_y = Some(Phoneme::Zh);
+            }
+            Some(Phoneme::S) if phonemes.len() >= 2 => {
+                phonemes.pop();
+                *pending_coalesce_y = Some(Phoneme::Sh);
+            }
+            Some(Phoneme::Z) if phonemes.len() >= 2 => {
+                phonemes.pop();
+                *pending_coalesce_y = Some(Phoneme::Zh);
+            }
+            _ => {}
+        }
+    } else if is_unforced_function && phonemes.last() == Some(&Phoneme::N) {
+        match next_ph {
+            Phoneme::P | Phoneme::B | Phoneme::M => {
+                if let Some(last) = phonemes.last_mut() {
+                    *last = Phoneme::M;
+                }
+            }
+            Phoneme::K | Phoneme::G => {
+                if let Some(last) = phonemes.last_mut() {
+                    *last = Phoneme::Ng;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Inserts a cross-word intrusive linking glide (`/j/` after tense front vowels & `/aɪ, eɪ, ɔɪ/`,
+/// `/w/` after rounded vowels & `/oʊ, aʊ/`) or brief `20 ms` hiatus silence across adjacent
+/// non-pause vowel-to-vowel (`V#V`) word boundaries within the same clause.
+fn push_cross_word_linking_glide(
+    events: &mut Vec<PhonemeEvent>,
+    word_events: &[PhonemeEvent],
+    speech_director: EventDirectorMod,
+    effective_whisper: bool,
+) {
+    if !word_events.first().is_some_and(|ev| ev.phoneme.is_vowel()) {
+        return;
+    }
+    let Some(prev_ev) = events.last().copied() else {
+        return;
+    };
+    if prev_ev.director.vocal_kind != VocalEventKind::Speech || !prev_ev.phoneme.is_vowel() {
+        return;
+    }
+
+    let mut glide_dir = speech_director;
+    glide_dir.word_initial = false;
+    glide_dir.is_function_word = false;
+    glide_dir.diphthong = DiphthongKind::None;
+    glide_dir.is_syllabic = false;
+
+    let glide_ph = match prev_ev.director.diphthong {
+        DiphthongKind::Ou | DiphthongKind::Au => Some(Phoneme::W),
+        DiphthongKind::Ai | DiphthongKind::Ei | DiphthongKind::Oi => Some(Phoneme::Y),
+        DiphthongKind::None => match prev_ev.phoneme {
+            Phoneme::Oo | Phoneme::Uu | Phoneme::Oh | Phoneme::Aw => Some(Phoneme::W),
+            Phoneme::Ee | Phoneme::Ih | Phoneme::Eh => Some(Phoneme::Y),
+            _ => None,
+        },
+    };
+
+    if let Some(ph) = glide_ph {
+        let mut glide = PhonemeEvent::with_duration(ph, 0.20, 0.032).with_director(glide_dir);
+        glide.whisper = effective_whisper;
+        events.push(glide);
+    } else {
+        events.push(PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.020));
+    }
+}
+
 /// Converts arbitrary English text into a timed, prosodically stressed [`Utterance`].
 ///
 /// Supports inline SSML-lite Director, Voice-Quality, Focus, Biometric, Material, Non-Speech &
@@ -2081,7 +2198,7 @@ pub fn text_to_utterance(text: &str) -> Utterance {
                         .last()
                         .is_none_or(|ev| !matches!(ev.phoneme, Phoneme::Silence | Phoneme::Breath))
                 {
-                    let pause_s = (tok.pre_pause_ms / 1000.0).clamp(0.025, 0.085);
+                    let pause_s = (tok.pre_pause_ms / 1000.0).clamp(0.025, 0.095);
                     events.push(PhonemeEvent::with_duration(Phoneme::Silence, 0.0, pause_s));
                     pending_coalesce_y = None;
                 }
@@ -2116,7 +2233,9 @@ pub fn text_to_utterance(text: &str) -> Utterance {
                     adj_next_clean.is_some_and(|nc| !FUNCTION_WORDS.contains(&nc));
 
                 let is_function = FUNCTION_WORDS.contains(&clean.as_str());
-                let is_repeated = !is_function && !seen_content_words.insert(clean.clone());
+                let seen_before = !is_function && !seen_content_words.insert(clean.clone());
+                let is_repeated = !is_function
+                    && (nlp_tok.is_some_and(|tok| tok.is_given_info) || seen_before);
                 let forced_stress = tag_state.force_stress_next;
                 let focus_active = tag_state.director.focus_boost > 0.05;
                 let mut alpha_chars = raw.chars().filter(char::is_ascii_alphabetic);
@@ -2168,49 +2287,15 @@ pub fn text_to_utterance(text: &str) -> Utterance {
                     }
                 }
 
-                // Apply pending coalescent palatalization (`T+Y->T+Sh`, `D+Y->D+Zh`, `S+Y->Sh`, `Z+Y->Zh`).
-                if let Some(replacement) = pending_coalesce_y.take()
-                    && phonemes.first() == Some(&Phoneme::Y)
-                {
-                    phonemes[0] = replacement;
-                }
-
-                // Cross-word coalescent palatalization & nasal place assimilation lookahead.
-                if let Some(next_ph) = adj_next_initial {
-                    if next_ph == Phoneme::Y {
-                        match phonemes.last().copied() {
-                            Some(Phoneme::T) => {
-                                pending_coalesce_y = Some(Phoneme::Sh);
-                            }
-                            Some(Phoneme::D) => {
-                                pending_coalesce_y = Some(Phoneme::Zh);
-                            }
-                            Some(Phoneme::S) if phonemes.len() >= 2 => {
-                                phonemes.pop();
-                                pending_coalesce_y = Some(Phoneme::Sh);
-                            }
-                            Some(Phoneme::Z) if phonemes.len() >= 2 => {
-                                phonemes.pop();
-                                pending_coalesce_y = Some(Phoneme::Zh);
-                            }
-                            _ => {}
-                        }
-                    } else if phonemes.last() == Some(&Phoneme::N) {
-                        match next_ph {
-                            Phoneme::P | Phoneme::B | Phoneme::M => {
-                                if let Some(last) = phonemes.last_mut() {
-                                    *last = Phoneme::M;
-                                }
-                            }
-                            Phoneme::K | Phoneme::G => {
-                                if let Some(last) = phonemes.last_mut() {
-                                    *last = Phoneme::Ng;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+                // Cross-word connected-speech motor pass (palatal coalescence & unstressed nasal
+                // place assimilation across adjacent non-pause clause neighbors).
+                apply_cross_word_motor_assimilation(
+                    &mut phonemes,
+                    is_unforced_function,
+                    adj_next_clean,
+                    adj_next_initial,
+                    &mut pending_coalesce_y,
+                );
 
                 let effective_whisper = tag_state.whisper_mode || tag_state.emotion_whisper;
                 let mut speech_director = tag_state.director;
@@ -2248,43 +2333,15 @@ pub fn text_to_utterance(text: &str) -> Utterance {
                 );
                 apply_syllabic_consonant_reduction(&mut word_events);
 
-                // Connected-speech vowel-to-vowel transitions (V#V): linking `/w/` after rounded
-                // vowels & `/oʊ, aʊ/` diphthongs ("hello again", "now and", "to ask"), linking
-                // `/j/` after front high/mid vowels & `/aɪ, eɪ, ɔɪ/` diphthongs ("the only",
-                // "be able", "my own"), and brief 20 ms hiatus after open/central vowels
-                // ("extra effort"). Consonant-to-vowel boundaries resyllabify with zero gap.
-                if emitted_word
-                    && word_events.first().is_some_and(|ev| ev.phoneme.is_vowel())
-                    && let Some(prev_ev) = events.last().copied()
-                    && prev_ev.director.vocal_kind == VocalEventKind::Speech
-                    && prev_ev.phoneme.is_vowel()
-                {
-                    let mut glide_dir = speech_director;
-                    glide_dir.word_initial = false;
-                    glide_dir.is_function_word = false;
-                    glide_dir.diphthong = DiphthongKind::None;
-                    glide_dir.is_syllabic = false;
-                    let glide_ph = match prev_ev.director.diphthong {
-                        DiphthongKind::Ou | DiphthongKind::Au => Some(Phoneme::W),
-                        DiphthongKind::Ai | DiphthongKind::Ei | DiphthongKind::Oi => {
-                            Some(Phoneme::Y)
-                        }
-                        DiphthongKind::None => match prev_ev.phoneme {
-                            Phoneme::Oo | Phoneme::Uu | Phoneme::Oh | Phoneme::Aw => {
-                                Some(Phoneme::W)
-                            }
-                            Phoneme::Ee | Phoneme::Ih | Phoneme::Eh => Some(Phoneme::Y),
-                            _ => None,
-                        },
-                    };
-                    if let Some(ph) = glide_ph {
-                        let mut glide = PhonemeEvent::with_duration(ph, 0.20, 0.032)
-                            .with_director(glide_dir);
-                        glide.whisper = effective_whisper;
-                        events.push(glide);
-                    } else {
-                        events.push(PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.020));
-                    }
+                // Connected-speech vowel-to-vowel linking glides (`/j, w/`) or hiatus across
+                // adjacent non-pause words within the same clause.
+                if emitted_word {
+                    push_cross_word_linking_glide(
+                        &mut events,
+                        &word_events,
+                        speech_director,
+                        effective_whisper,
+                    );
                 }
 
                 events.extend(word_events);
@@ -12770,5 +12827,98 @@ mod tests {
         };
         assert!(speech_of("the quiet").starts_with(&[Dh, Schwa, K, W]));
         assert!(speech_of("The air").starts_with(&[Dh, Ee, Y, Eh, R]));
+    }
+
+    #[test]
+    fn connected_speech_motor_pass_handles_coalescence_glides_and_nasal_assimilation_cleanly() {
+        use crate::profile::SpeakerProfile;
+        use crate::prosody::{Allophone, schedule_utterance};
+        use Phoneme::{B, D, G, K, M, N, Ng, P, Sh, T, W, Y, Zh};
+
+        let habits = SpeakerProfile::neutral_male().habits;
+
+        // 1. Cross-word palatal coalescence: /d/ + "you"/"your" -> /dʒ/, /t/ + "you"/"your" -> /tʃ/.
+        for phrase in ["would you", "did you", "could you", "would your"] {
+            let sc = schedule_utterance(&text_to_utterance(phrase), &habits);
+            assert!(
+                sc.iter().any(|s| s.phoneme == D && s.allophone == Allophone::AffricateStop)
+                    && sc.iter().any(|s| s.phoneme == Zh && s.allophone == Allophone::AffricateFric),
+                "expected smooth /dʒ/ coalescence in `{phrase}`"
+            );
+        }
+        for phrase in ["let you", "get you", "that you", "get your"] {
+            let sc = schedule_utterance(&text_to_utterance(phrase), &habits);
+            assert!(
+                sc.iter().any(|s| s.phoneme == T && s.allophone == Allophone::AffricateStop)
+                    && sc.iter().any(|s| s.phoneme == Sh && s.allophone == Allophone::AffricateFric),
+                "expected smooth /tʃ/ coalescence in `{phrase}`"
+            );
+        }
+        // Clause pause blocks palatal coalescence across boundaries.
+        let paused = text_to_utterance("would, you");
+        assert!(!paused.events.iter().any(|e| e.phoneme == Zh));
+
+        // 2. Cross-word intrusive /j, w/ glides schedule at ~24 ms without touching paused or isolated words.
+        for phrase in ["the air", "every afternoon"] {
+            let utt = text_to_utterance(phrase);
+            assert!(
+                utt.events.iter().any(|e| e.phoneme == Y && !e.director.word_initial),
+                "expected intrusive /j/ linking glide in `{phrase}`"
+            );
+            let sc = schedule_utterance(&utt, &habits);
+            let glide = sc
+                .iter()
+                .find(|s| s.phoneme == Y && !s.director.word_initial)
+                .expect("scheduled /j/ glide");
+            let dur = glide.end_s - glide.start_s;
+            assert!(
+                (0.019..=0.029).contains(&dur),
+                "intrusive /j/ in `{phrase}` should schedule near ~24 ms, got {dur:.4} s"
+            );
+        }
+        for phrase in ["you actually", "through every"] {
+            let utt = text_to_utterance(phrase);
+            assert!(
+                utt.events.iter().any(|e| e.phoneme == W && !e.director.word_initial),
+                "expected intrusive /w/ linking glide in `{phrase}`"
+            );
+            let sc = schedule_utterance(&utt, &habits);
+            let glide = sc
+                .iter()
+                .find(|s| s.phoneme == W && !s.director.word_initial)
+                .expect("scheduled /w/ glide");
+            let dur = glide.end_s - glide.start_s;
+            assert!(
+                (0.019..=0.029).contains(&dur),
+                "intrusive /w/ in `{phrase}` should schedule near ~24 ms, got {dur:.4} s"
+            );
+        }
+        assert!(
+            !text_to_utterance("the, air")
+                .events
+                .iter()
+                .any(|e| e.phoneme == Y && !e.director.word_initial)
+        );
+
+        // 3. Unstressed function/preposition /n/ assimilates place before bilabials and velars,
+        //    while isolated words and stressed content words preserve crisp alveolar /n/.
+        let phs_of = |text: &str| -> Vec<Phoneme> {
+            text_to_utterance(text)
+                .events
+                .into_iter()
+                .map(|e| e.phoneme)
+                .collect()
+        };
+        assert!(phs_of("in place").windows(2).any(|w| w == [M, P]));
+        assert!(phs_of("on board").windows(2).any(|w| w == [M, B]));
+        assert!(phs_of("can make").windows(2).any(|w| w == [M, M]));
+        assert!(phs_of("in case").windows(2).any(|w| w == [Ng, K]));
+        assert!(phs_of("can go").windows(2).any(|w| w == [Ng, G]));
+
+        assert!(phs_of("in").contains(&N));
+        assert!(phs_of("on").contains(&N));
+        assert!(phs_of("can").contains(&N));
+        assert!(phs_of("[stress] can go").windows(2).any(|w| w == [N, G]));
+        assert!(phs_of("green park").windows(2).any(|w| w == [N, P]));
     }
 }
