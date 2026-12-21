@@ -2612,12 +2612,17 @@ pub(crate) fn downsample_linear(samples: &[f32], src_sr: f32, target_sr: f32) ->
     if src_sr <= target_sr * 1.05 {
         return (samples.to_vec(), src_sr);
     }
-    let ratio = src_sr / target_sr;
+    // f32 cannot represent every sample index past 2^24, so a long 48 kHz
+    // reference can round the window start past the end of the buffer.
+    let ratio = f64::from(src_sr) / f64::from(target_sr);
     let window = (ratio.ceil() as usize).max(1);
-    let out_len = ((samples.len() as f32) / ratio).floor() as usize;
+    let out_len = ((samples.len() as f64) / ratio).floor() as usize;
     let mut out = Vec::with_capacity(out_len);
     for i in 0..out_len {
-        let start = ((i as f32) * ratio) as usize;
+        let start = ((i as f64) * ratio) as usize;
+        if start >= samples.len() {
+            break;
+        }
         let end = (start + window).min(samples.len());
         let avg = samples[start..end].iter().sum::<f32>() / ((end - start).max(1) as f32);
         out.push(avg);
@@ -2662,6 +2667,17 @@ mod tests {
     use super::*;
     use crate::prosody::Utterance;
     use crate::synth::{SynthConfig, Synthesizer};
+
+    #[test]
+    fn downsample_linear_indexes_past_f32_sample_precision() {
+        // 33,564,198 samples at 48 kHz is long enough that f32 index math
+        // used to start a window two samples past the end of the buffer.
+        let samples = vec![0.25_f32; 33_564_198];
+        let (down, sr) = downsample_linear(&samples, 48_000.0, 16_000.0);
+        assert_eq!(sr, 16_000.0);
+        assert_eq!(down.len(), 11_188_066);
+        assert!(down.iter().all(|sample| sample.is_finite()));
+    }
 
     #[test]
     fn clones_distinct_male_and_female_anatomies() {

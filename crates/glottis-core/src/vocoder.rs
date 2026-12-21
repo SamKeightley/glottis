@@ -1,24 +1,28 @@
 //! Pure-DSP WORLD-style `CheapTrick` + D4C physical spectral vocoder and non-uniform Fant VTLN sculpter.
 //!
 //! Strictly zero external dependencies and zero neural networks:
-//! - Exact `f64` radix-2 Cooley–Tukey FFT/IFFT ([`fft_in_place`], [`ifft_in_place`]).
+//! - Exact `f64` radix-2 Cooley–Tukey FFT/IFFT ([`fft_in_place`], [`ifft_in_place`]) with
+//!   precomputed twiddle lookup tables for both `512`-point (`16 kHz`) and `1024`-point (`32 kHz`).
 //! - Zwicker/Traunmüller Bark-warped orthonormal DCT-II spectral envelope representation
-//!   ([`log_spectrum_to_mcep`], [`mcep_to_log_spectrum_at_hz`]).
-//! - WORLD-style speech analysis ([`analyze_wav_world`]): YIN `CMNDF` pitch tracking with
-//!   median-smoothed voiced islands, Morise `CheapTrick` pitch-synchronous `F0`-width envelope
-//!   estimation, calibrated 4-band D4C harmonic-vs-trough aperiodicity, and Hann RMS energy.
+//!   ([`log_spectrum_to_mcep`], [`log_spectrum_to_mcep_for_sr`], [`mcep_to_log_spectrum_at_hz`]).
+//! - Dual-rate WORLD-style speech analysis ([`analyze_wav_world`], [`analyze_wav_world_for_sr`]):
+//!   YIN `CMNDF` pitch tracking on `16 kHz` low-passed audio with median-smoothed voiced islands,
+//!   Morise `CheapTrick` pitch-synchronous `F0`-width envelope estimation, calibrated 5-band D4C
+//!   harmonic-vs-trough aperiodicity (`0..16 kHz`), and `20 ms` Hann RMS energy.
 //! - Non-uniform Fant vocal-tract length normalization ([`warp_fant_vtln_hz`]) mapping any
 //!   target [`SpeakerProfile`], [`BiometricState`], and [`ArticulatorySetting`] smoothly onto
 //!   the recorded source corpus speaker ([`BankSpeakerMeta`]).
 //! - Pitch-synchronous minimum-phase periodic + phase-randomized aperiodic resynthesis
-//!   ([`synthesize_world_frames`]) with exact Parseval energy calibration, sub-sample GCI
-//!   placement, Blackman-Harris windowed-sinc studio upsampling, and silky unvoiced HF extension.
+//!   ([`synthesize_world_frames`]) supporting both `16 kHz` wideband and fullband studio `32 kHz`
+//!   cores with exact Parseval energy calibration, dynamic per-frame prosodic spectral tilt,
+//!   sub-sample GCI placement, Blackman-Harris windowed-sinc studio upsampling, and silky HF air.
 
 use std::f64::consts::{PI, TAU};
 use std::sync::OnceLock;
 
 use crate::acoustic_frame::{
-    ANALYSIS_SR_HZ, AP_BANDS, AcousticFrame, BankSpeakerMeta, FRAME_HOP_SAMPLES_16K, MCEP_ORDER,
+    ANALYSIS_SR_HZ, AP_BANDS, AcousticFrame, BankSpeakerMeta, FRAME_HOP_SAMPLES_16K,
+    FRAME_HOP_SAMPLES_32K, FULLBAND_ANALYSIS_SR_HZ, MCEP_ORDER,
 };
 use crate::biometrics::{ArticulatorySetting, BiometricState};
 use crate::profile::SpeakerProfile;
@@ -30,100 +34,154 @@ pub const VOCODER_FFT_SIZE: usize = 512;
 /// Number of non-negative frequency bins (`DC..=Nyquist`) for [`VOCODER_FFT_SIZE`].
 pub const VOCODER_SPEC_BINS: usize = VOCODER_FFT_SIZE / 2 + 1;
 
+/// Fullband studio vocoder FFT length at `32_000 Hz` (`32.0 ms` minimum-phase impulse response).
+pub const FULLBAND_FFT_SIZE: usize = 1024;
+
+/// Number of non-negative frequency bins (`DC..=Nyquist`) for [`FULLBAND_FFT_SIZE`].
+pub const FULLBAND_SPEC_BINS: usize = FULLBAND_FFT_SIZE / 2 + 1;
+
 /// Number of uniformly spaced Bark-scale spectral envelope grid points across `0..=8_000 Hz`.
 pub const BARK_BINS: usize = 128;
 
-/// Canonical analysis sample rate in `f64`.
+/// Number of uniformly spaced Bark-scale spectral envelope grid points across `0..=16_000 Hz`.
+pub const FULLBAND_BARK_BINS: usize = 160;
+
+/// Canonical `16 kHz` analysis sample rate in `f64`.
 const ANALYSIS_SR_F64: f64 = ANALYSIS_SR_HZ as f64;
+
+/// Fullband studio `32 kHz` analysis sample rate in `f64`.
+const FULLBAND_SR_F64: f64 = FULLBAND_ANALYSIS_SR_HZ as f64;
 
 /// Nyquist frequency of the `16 kHz` analysis core in Hz.
 const NYQUIST_HZ: f64 = ANALYSIS_SR_F64 * 0.5;
 
-/// Linear FFT bin spacing at `16 kHz` with `512`-point FFT (`31.25 Hz`).
+/// Nyquist frequency of the fullband `32 kHz` analysis core in Hz.
+const FULLBAND_NYQUIST_HZ: f64 = FULLBAND_SR_F64 * 0.5;
+
+/// Linear FFT bin spacing at `16 kHz` (`512`-pt) and `32 kHz` (`1024`-pt): `31.25 Hz`.
 const BIN_HZ: f64 = ANALYSIS_SR_F64 / (VOCODER_FFT_SIZE as f64);
 
-/// Pre-cursor sample offset used for sub-sample frequency-domain GCI placement (`1.0 ms` at 16 kHz).
-const PULSE_PRE_PAD: usize = 16;
+/// Pre-cursor sample offset for sub-sample frequency-domain GCI placement (`1.0 ms` at `16 kHz`).
+const PULSE_PRE_PAD_16K: usize = 16;
+
+/// Pre-cursor sample offset for sub-sample frequency-domain GCI placement (`1.0 ms` at `32 kHz`).
+const PULSE_PRE_PAD_32K: usize = 32;
 
 /// `sqrt(3)` scaling factor turning uniform `[-1, 1]` PRNG samples into exact unit-RMS white noise.
 const SQRT_3: f64 = 1.732_050_807_568_877_2;
 
-/// Maximum positive FFT spectrum bin index (`256`) as `i32` for reflection arithmetic.
-const MAX_SPEC_BIN_I32: i32 = 256;
+/// Band centers in Hz for smooth interpolation of the 5-band D4C aperiodicity profile.
+const AP_BAND_CENTERS_HZ: [f64; AP_BANDS] = [500.0, 1750.0, 3500.0, 6250.0, 11_500.0];
 
-/// Band centers in Hz for smooth interpolation of the 4-band D4C aperiodicity profile.
-const AP_BAND_CENTERS_HZ: [f64; AP_BANDS] = [500.0, 1750.0, 3500.0, 6250.0];
-
-/// Band edges in Hz for 4-band D4C aperiodicity analysis.
+/// Band edges in Hz for 5-band D4C aperiodicity analysis (`0..16 kHz`).
 const AP_BAND_EDGES_HZ: [(f64, f64); AP_BANDS] = [
     (0.0, 1000.0),
     (1000.0, 2500.0),
     (2500.0, 4500.0),
     (4500.0, 8000.0),
+    (8000.0, 16_000.0),
 ];
 
 /// Reference 8-band LTAS timbre EQ center frequencies in Hz.
 const TIMBRE_EQ_CENTERS_HZ: [f64; 8] = [125.0, 250.0, 500.0, 1000.0, 2000.0, 3200.0, 4800.0, 6800.0];
 
-/// Precomputed twiddle factors for [`VOCODER_FFT_SIZE`] (`512`-point exact radix-2 FFT).
-struct Fft512Tables {
-    cos_lut: [f64; VOCODER_FFT_SIZE / 2],
-    sin_lut: [f64; VOCODER_FFT_SIZE / 2],
+/// Precomputed radix-2 FFT twiddle lookup table for size `2 * HALF`.
+struct FftTables<const HALF: usize> {
+    cos_lut: [f64; HALF],
+    sin_lut: [f64; HALF],
 }
 
-/// Precomputed Bark frequency grid and orthonormal DCT-II / IDCT-II basis matrices.
+/// Precomputed Bark frequency grid and orthonormal DCT-II / IDCT-II basis matrix.
 struct BarkDctTables {
+    nyquist_hz: f64,
     bark_max: f64,
-    /// Normalized frequency fraction in `0.0..=1.0` (`freq_hz / 8000.0`) for each Bark bin.
-    norm_freq: [f64; BARK_BINS],
-    /// Orthonormal DCT-II basis `alpha(m) * cos(pi * m * (b + 0.5) / BARK_BINS)`.
-    basis: Box<[[f64; BARK_BINS]]>,
+    bins: usize,
+    /// Normalized frequency fraction in `0.0..=1.0` (`freq_hz / nyquist_hz`) for each Bark bin.
+    norm_freq: Box<[f64]>,
+    /// Row-major orthonormal DCT-II basis (`MCEP_ORDER x bins`):
+    /// `alpha(m) * cos(pi * m * (b + 0.5) / bins)`.
+    basis: Box<[f64]>,
 }
 
-fn fft512_tables() -> &'static Fft512Tables {
-    static TABLES: OnceLock<Fft512Tables> = OnceLock::new();
-    TABLES.get_or_init(|| {
-        let mut cos_lut = [0.0_f64; VOCODER_FFT_SIZE / 2];
-        let mut sin_lut = [0.0_f64; VOCODER_FFT_SIZE / 2];
-        for k in 0..(VOCODER_FFT_SIZE / 2) {
-            let theta = TAU * (k as f64) / (VOCODER_FFT_SIZE as f64);
-            let (s, c) = theta.sin_cos();
-            cos_lut[k] = c;
-            sin_lut[k] = s;
+impl BarkDctTables {
+    #[inline]
+    fn basis_row(&self, m: usize) -> &[f64] {
+        let start = m * self.bins;
+        &self.basis[start..(start + self.bins)]
+    }
+}
+
+fn build_fft_tables<const HALF: usize>() -> FftTables<HALF> {
+    let n_f = (HALF * 2) as f64;
+    let mut cos_lut = [0.0_f64; HALF];
+    let mut sin_lut = [0.0_f64; HALF];
+    for k in 0..HALF {
+        let theta = TAU * (k as f64) / n_f;
+        let (s, c) = theta.sin_cos();
+        cos_lut[k] = c;
+        sin_lut[k] = s;
+    }
+    FftTables { cos_lut, sin_lut }
+}
+
+fn fft512_tables() -> &'static FftTables<{ VOCODER_FFT_SIZE / 2 }> {
+    static TABLES: OnceLock<FftTables<{ VOCODER_FFT_SIZE / 2 }>> = OnceLock::new();
+    TABLES.get_or_init(build_fft_tables)
+}
+
+fn fft1024_tables() -> &'static FftTables<{ FULLBAND_FFT_SIZE / 2 }> {
+    static TABLES: OnceLock<FftTables<{ FULLBAND_FFT_SIZE / 2 }>> = OnceLock::new();
+    TABLES.get_or_init(build_fft_tables)
+}
+
+fn build_bark_dct_tables(nyquist_hz: f64, bins: usize) -> BarkDctTables {
+    let bark_max = hz_to_bark(nyquist_hz);
+    let mut norm_freq = vec![0.0_f64; bins].into_boxed_slice();
+    for (b, slot) in norm_freq.iter_mut().enumerate() {
+        let bark_val = (b as f64) * bark_max / ((bins - 1) as f64);
+        let hz = bark_to_hz(bark_val).clamp(0.0, nyquist_hz);
+        *slot = hz / nyquist_hz;
+    }
+
+    let n_f = bins as f64;
+    let dc_norm = (1.0 / n_f).sqrt();
+    let ac_norm = (2.0 / n_f).sqrt();
+    let mut basis = vec![0.0_f64; MCEP_ORDER * bins].into_boxed_slice();
+    for m in 0..MCEP_ORDER {
+        let alpha = if m == 0 { dc_norm } else { ac_norm };
+        let row_start = m * bins;
+        for (b, slot) in basis[row_start..(row_start + bins)].iter_mut().enumerate() {
+            let angle = PI * (m as f64) * ((b as f64) + 0.5) / n_f;
+            *slot = alpha * angle.cos();
         }
-        Fft512Tables { cos_lut, sin_lut }
-    })
+    }
+
+    BarkDctTables {
+        nyquist_hz,
+        bark_max,
+        bins,
+        norm_freq,
+        basis,
+    }
 }
 
-fn bark_dct_tables() -> &'static BarkDctTables {
+fn bark_dct_tables_16k() -> &'static BarkDctTables {
     static TABLES: OnceLock<BarkDctTables> = OnceLock::new();
-    TABLES.get_or_init(|| {
-        let bark_max = hz_to_bark(NYQUIST_HZ);
-        let mut norm_freq = [0.0_f64; BARK_BINS];
-        for (b, slot) in norm_freq.iter_mut().enumerate() {
-            let bark_val = (b as f64) * bark_max / ((BARK_BINS - 1) as f64);
-            let hz = bark_to_hz(bark_val).clamp(0.0, NYQUIST_HZ);
-            *slot = hz / NYQUIST_HZ;
-        }
+    TABLES.get_or_init(|| build_bark_dct_tables(NYQUIST_HZ, BARK_BINS))
+}
 
-        let n_f = BARK_BINS as f64;
-        let dc_norm = (1.0 / n_f).sqrt();
-        let ac_norm = (2.0 / n_f).sqrt();
-        let mut basis = vec![[0.0_f64; BARK_BINS]; MCEP_ORDER].into_boxed_slice();
-        for (m, row) in basis.iter_mut().enumerate() {
-            let alpha = if m == 0 { dc_norm } else { ac_norm };
-            for (b, cell) in row.iter_mut().enumerate() {
-                let angle = PI * (m as f64) * ((b as f64) + 0.5) / n_f;
-                *cell = alpha * angle.cos();
-            }
-        }
+fn bark_dct_tables_32k() -> &'static BarkDctTables {
+    static TABLES: OnceLock<BarkDctTables> = OnceLock::new();
+    TABLES.get_or_init(|| build_bark_dct_tables(FULLBAND_NYQUIST_HZ, FULLBAND_BARK_BINS))
+}
 
-        BarkDctTables {
-            bark_max,
-            norm_freq,
-            basis,
-        }
-    })
+#[inline]
+fn bark_dct_tables_for_sr(analysis_sr: u32) -> &'static BarkDctTables {
+    if analysis_sr >= 24_000 {
+        bark_dct_tables_32k()
+    } else {
+        bark_dct_tables_16k()
+    }
 }
 
 /// Core in-place radix-2 Cooley–Tukey FFT engine (`inverse = false` for forward, `true` for inverse).
@@ -152,22 +210,28 @@ fn fft_core(re: &mut [f64], im: &mut [f64], inverse: bool) {
     }
 
     let sign = if inverse { 1.0_f64 } else { -1.0_f64 };
-    let lut_512 = (n == VOCODER_FFT_SIZE).then(fft512_tables);
+    let lut: Option<(&[f64], &[f64])> = match n {
+        VOCODER_FFT_SIZE => {
+            let t = fft512_tables();
+            Some((&t.cos_lut, &t.sin_lut))
+        }
+        FULLBAND_FFT_SIZE => {
+            let t = fft1024_tables();
+            Some((&t.cos_lut, &t.sin_lut))
+        }
+        _ => None,
+    };
 
     let mut len = 2usize;
     while len <= n {
         let half = len >> 1;
-        let step_512 = if n == VOCODER_FFT_SIZE {
-            VOCODER_FFT_SIZE / len
-        } else {
-            0
-        };
+        let step = n / len;
         let ang_step = sign * TAU / (len as f64);
 
         for k in 0..half {
-            let (w_re, w_im) = if let Some(lut) = lut_512 {
-                let idx = k * step_512;
-                (lut.cos_lut[idx], sign * lut.sin_lut[idx])
+            let (w_re, w_im) = if let Some((cos_lut, sin_lut)) = lut {
+                let idx = k * step;
+                (cos_lut[idx], sign * sin_lut[idx])
             } else {
                 let (s, c) = (ang_step * (k as f64)).sin_cos();
                 (c, s)
@@ -206,7 +270,7 @@ fn fft_core(re: &mut [f64], im: &mut [f64], inverse: bool) {
 
 /// Performs an in-place radix-2 Cooley–Tukey forward FFT (`X[k] = sum_n x[n] exp(-i 2pi k n / N)`).
 ///
-/// Supports any power-of-two size (with precomputed exact lookup tables for `512`).
+/// Supports any power-of-two size (with precomputed exact lookup tables for `512` and `1024`).
 ///
 /// # Panics
 /// Panics if `re.len() != im.len()`, if the slices are empty, or if the length is not a power of two.
@@ -216,7 +280,7 @@ pub fn fft_in_place(re: &mut [f64], im: &mut [f64]) {
 
 /// Performs an in-place radix-2 inverse FFT (`x[n] = (1/N) sum_k X[k] exp(+i 2pi k n / N)`).
 ///
-/// Supports any power-of-two size (with precomputed exact lookup tables for `512`).
+/// Supports any power-of-two size (with precomputed exact lookup tables for `512` and `1024`).
 ///
 /// # Panics
 /// Panics if `re.len() != im.len()`, if the slices are empty, or if the length is not a power of two.
@@ -258,24 +322,29 @@ pub fn bark_to_hz(bark: f64) -> f64 {
     f64::midpoint(lo, hi)
 }
 
-/// Projects a linear-frequency log-magnitude spectrum (`0..=8_000 Hz`, typically `257` bins for
-/// a `512`-point FFT at `16 kHz`) onto [`MCEP_ORDER`] (`32`) Bark-warped orthonormal DCT-II
-/// cepstral coefficients.
+/// Projects a linear-frequency log-magnitude spectrum (`0..=nyquist`) onto [`MCEP_ORDER`] (`40`)
+/// Bark-warped orthonormal DCT-II cepstral coefficients for the specified `analysis_sr`.
+///
+/// - When `analysis_sr >= 24_000`, uses the fullband `16 kHz` Nyquist Bark grid (`160` bins,
+///   typically from a `1024`-point FFT at `32 kHz` with `513` bins).
+/// - Otherwise uses the classic `8 kHz` Nyquist Bark grid (`128` bins, typically from a
+///   `512`-point FFT at `16 kHz` with `257` bins).
 ///
 /// # Panics
 /// Panics if `log_mag.len() < 2`.
 #[must_use]
-pub fn log_spectrum_to_mcep(log_mag: &[f64]) -> [f32; MCEP_ORDER] {
+pub fn log_spectrum_to_mcep_for_sr(log_mag: &[f64], analysis_sr: u32) -> [f32; MCEP_ORDER] {
     assert!(
         log_mag.len() >= 2,
-        "log_spectrum_to_mcep requires at least 2 frequency bins (got {})",
+        "log_spectrum_to_mcep_for_sr requires at least 2 frequency bins (got {})",
         log_mag.len()
     );
-    let tables = bark_dct_tables();
+    let tables = bark_dct_tables_for_sr(analysis_sr);
     let max_bin = (log_mag.len() - 1) as f64;
     let last_idx = log_mag.len() - 1;
 
-    let mut bark_log = [0.0_f64; BARK_BINS];
+    let mut bark_buf = [0.0_f64; FULLBAND_BARK_BINS];
+    let bark_log = &mut bark_buf[..tables.bins];
     for (b, slot) in bark_log.iter_mut().enumerate() {
         let pos = (tables.norm_freq[b] * max_bin).clamp(0.0, max_bin);
         let idx0 = (pos.floor() as usize).min(last_idx);
@@ -286,7 +355,7 @@ pub fn log_spectrum_to_mcep(log_mag: &[f64]) -> [f32; MCEP_ORDER] {
 
     let mut mcep = [0.0_f32; MCEP_ORDER];
     for (m, out) in mcep.iter_mut().enumerate() {
-        let row = &tables.basis[m];
+        let row = tables.basis_row(m);
         let mut sum = 0.0_f64;
         for (x, w) in bark_log.iter().zip(row.iter()) {
             sum += x * w;
@@ -296,12 +365,20 @@ pub fn log_spectrum_to_mcep(log_mag: &[f64]) -> [f32; MCEP_ORDER] {
     mcep
 }
 
-/// Reconstructs the `128`-point Bark-scale log-magnitude spectral table from `mcep` via
-/// orthonormal IDCT-II.
+/// Projects a linear-frequency log-magnitude spectrum (`0..=8_000 Hz`, typically `257` bins for
+/// a `512`-point FFT at `16 kHz`) onto [`MCEP_ORDER`] (`40`) Bark-warped orthonormal DCT-II
+/// cepstral coefficients.
+///
+/// # Panics
+/// Panics if `log_mag.len() < 2`.
 #[must_use]
-pub fn mcep_to_bark_log_spectrum(mcep: &[f32; MCEP_ORDER]) -> [f64; BARK_BINS] {
-    let tables = bark_dct_tables();
-    let mut bark_log = [0.0_f64; BARK_BINS];
+pub fn log_spectrum_to_mcep(log_mag: &[f64]) -> [f32; MCEP_ORDER] {
+    log_spectrum_to_mcep_for_sr(log_mag, ANALYSIS_SR_HZ)
+}
+
+/// Internal IDCT-II reconstruction into `out` (`tables.bins` entries) for an arbitrary rate table.
+fn mcep_to_bark_log_into(mcep: &[f32; MCEP_ORDER], tables: &BarkDctTables, out: &mut [f64]) {
+    out.fill(0.0);
     for (m, &coeff) in mcep.iter().enumerate() {
         let c = if coeff.is_finite() {
             f64::from(coeff)
@@ -311,51 +388,78 @@ pub fn mcep_to_bark_log_spectrum(mcep: &[f32; MCEP_ORDER]) -> [f64; BARK_BINS] {
         if c == 0.0 {
             continue;
         }
-        let row = &tables.basis[m];
-        for (slot, &w) in bark_log.iter_mut().zip(row.iter()) {
+        let row = tables.basis_row(m);
+        for (slot, &w) in out.iter_mut().zip(row.iter()) {
             *slot += c * w;
         }
     }
+}
+
+/// Reconstructs the `128`-point Bark-scale log-magnitude spectral table (`0..=8_000 Hz`) from
+/// `mcep` via orthonormal IDCT-II.
+#[must_use]
+pub fn mcep_to_bark_log_spectrum(mcep: &[f32; MCEP_ORDER]) -> [f64; BARK_BINS] {
+    let tables = bark_dct_tables_16k();
+    let mut bark_log = [0.0_f64; BARK_BINS];
+    mcep_to_bark_log_into(mcep, tables, &mut bark_log);
     bark_log
 }
 
-/// Evaluates a precomputed `128`-point Bark log-magnitude table at an arbitrary frequency in Hz
-/// via exact Bark coordinate lookup and linear interpolation.
+/// Reconstructs the Bark-scale log-magnitude spectral table (`128` bins for `16 kHz` or `160` bins
+/// for fullband `32 kHz`) into a zero-allocation stack buffer and returns `(buffer, active_bins)`.
 #[inline]
 #[must_use]
-fn sample_bark_log_table(bark_log: &[f64; BARK_BINS], freq_hz: f32) -> f64 {
-    let tables = bark_dct_tables();
+fn mcep_to_bark_log_spectrum_for_sr(
+    mcep: &[f32; MCEP_ORDER],
+    analysis_sr: u32,
+) -> ([f64; FULLBAND_BARK_BINS], usize) {
+    let tables = bark_dct_tables_for_sr(analysis_sr);
+    let mut bark_log = [0.0_f64; FULLBAND_BARK_BINS];
+    mcep_to_bark_log_into(mcep, tables, &mut bark_log[..tables.bins]);
+    (bark_log, tables.bins)
+}
+
+/// Evaluates a precomputed Bark log-magnitude table (`128` or `160` bins) at an arbitrary
+/// frequency in Hz via exact Bark coordinate lookup and linear interpolation.
+#[inline]
+#[must_use]
+fn sample_bark_log_table_for_sr(bark_log: &[f64], freq_hz: f32, analysis_sr: u32) -> f64 {
+    let tables = bark_dct_tables_for_sr(analysis_sr);
+    let bins = tables.bins.min(bark_log.len());
     let f = if freq_hz.is_finite() {
-        f64::from(freq_hz).clamp(0.0, NYQUIST_HZ)
+        f64::from(freq_hz).clamp(0.0, tables.nyquist_hz)
     } else {
         0.0
     };
-    let u = (hz_to_bark(f) / tables.bark_max) * ((BARK_BINS - 1) as f64);
-    let u_clamped = u.clamp(0.0, (BARK_BINS - 1) as f64);
-    let idx0 = (u_clamped.floor() as usize).min(BARK_BINS - 1);
-    let idx1 = (idx0 + 1).min(BARK_BINS - 1);
-    let frac = u_clamped - (idx0 as f64);
+    let last_f = (bins - 1) as f64;
+    let u = ((hz_to_bark(f) / tables.bark_max) * last_f).clamp(0.0, last_f);
+    let idx0 = (u.floor() as usize).min(bins - 1);
+    let idx1 = (idx0 + 1).min(bins - 1);
+    let frac = u - (idx0 as f64);
     bark_log[idx0] + (bark_log[idx1] - bark_log[idx0]) * frac
 }
 
 /// Reconstructs the smooth log-magnitude spectral envelope `ln|H(f)|` from [`MCEP_ORDER`]
-/// Bark-cepstral coefficients at any query frequency `freq_hz` (`0..=8_000 Hz`).
-///
-/// Uses the exact `128`-point Bark IDCT-II grid with linear interpolation in Bark space, matching
-/// [`mcep_to_bark_log_spectrum`] to machine precision.
+/// Bark-cepstral coefficients at any query frequency `freq_hz` for the given `analysis_sr`
+/// (`0..=8_000 Hz` for `16 kHz` or `0..=16_000 Hz` for `32 kHz`).
 #[must_use]
-pub fn mcep_to_log_spectrum_at_hz(mcep: &[f32; MCEP_ORDER], freq_hz: f32) -> f64 {
-    let tables = bark_dct_tables();
+pub fn mcep_to_log_spectrum_at_hz_for_sr(
+    mcep: &[f32; MCEP_ORDER],
+    freq_hz: f32,
+    analysis_sr: u32,
+) -> f64 {
+    let tables = bark_dct_tables_for_sr(analysis_sr);
+    let bins = tables.bins;
     let f = if freq_hz.is_finite() {
-        f64::from(freq_hz).clamp(0.0, NYQUIST_HZ)
+        f64::from(freq_hz).clamp(0.0, tables.nyquist_hz)
     } else {
         0.0
     };
-    let u = (hz_to_bark(f) / tables.bark_max) * ((BARK_BINS - 1) as f64);
-    let u_clamped = u.clamp(0.0, (BARK_BINS - 1) as f64);
-    let idx0 = (u_clamped.floor() as usize).min(BARK_BINS - 1);
-    let idx1 = (idx0 + 1).min(BARK_BINS - 1);
-    let frac = u_clamped - (idx0 as f64);
+    let last_f = (bins - 1) as f64;
+    let u = ((hz_to_bark(f) / tables.bark_max) * last_f).clamp(0.0, last_f);
+    let idx0 = (u.floor() as usize).min(bins - 1);
+    let idx1 = (idx0 + 1).min(bins - 1);
+    let frac = u - (idx0 as f64);
 
     let mut v0 = 0.0_f64;
     let mut v1 = 0.0_f64;
@@ -368,11 +472,21 @@ pub fn mcep_to_log_spectrum_at_hz(mcep: &[f32; MCEP_ORDER], freq_hz: f32) -> f64
         if c == 0.0 {
             continue;
         }
-        let row = &tables.basis[m];
+        let row = tables.basis_row(m);
         v0 += c * row[idx0];
         v1 += c * row[idx1];
     }
     v0 + (v1 - v0) * frac
+}
+
+/// Reconstructs the smooth log-magnitude spectral envelope `ln|H(f)|` from [`MCEP_ORDER`]
+/// Bark-cepstral coefficients at any query frequency `freq_hz` (`0..=8_000 Hz`).
+///
+/// Uses the exact `128`-point Bark IDCT-II grid with linear interpolation in Bark space, matching
+/// [`mcep_to_bark_log_spectrum`] to machine precision.
+#[must_use]
+pub fn mcep_to_log_spectrum_at_hz(mcep: &[f32; MCEP_ORDER], freq_hz: f32) -> f64 {
+    mcep_to_log_spectrum_at_hz_for_sr(mcep, freq_hz, ANALYSIS_SR_HZ)
 }
 
 /// Normalized sinc function `sin(pi * x) / (pi * x)`.
@@ -398,10 +512,191 @@ fn blackman_harris_sym(u: f64) -> f64 {
         + 0.011_68 * (3.0 * PI * u).cos()
 }
 
+/// Fast exact 3-phase polyphase windowed-sinc upsampler for `16_000 -> 48_000 Hz`.
+fn resample_3x_16k_to_48k(input: &[f64]) -> Vec<f64> {
+    const HALF: usize = 16;
+    const TAPS: usize = HALF * 2;
+    let cutoff = 0.94_f64;
+    let mut phases = [[0.0_f64; TAPS]; 3];
+    for (phase, coeffs) in phases.iter_mut().enumerate() {
+        let frac = (phase as f64) / 3.0;
+        let mut w_sum = 0.0_f64;
+        for (t, slot) in coeffs.iter_mut().enumerate() {
+            let d = ((t + 1) as f64 - (HALF as f64)) - frac;
+            let u = d / (HALF as f64);
+            let c = blackman_harris_sym(u) * sinc(cutoff * d) * cutoff;
+            *slot = c;
+            w_sum += c;
+        }
+        if w_sum.abs() > 1e-12 {
+            for c in coeffs.iter_mut() {
+                *c /= w_sum;
+            }
+        }
+    }
+
+    let in_len = input.len();
+    let mut out = vec![0.0_f64; in_len * 3];
+    for i in 0..in_len {
+        let out_base = i * 3;
+        for (phase, coeffs) in phases.iter().enumerate() {
+            let mut acc = 0.0_f64;
+            for (t, &c) in coeffs.iter().enumerate() {
+                let pos = i + t + 1;
+                if pos >= HALF {
+                    let idx = pos - HALF;
+                    if idx < in_len {
+                        acc += input[idx] * c;
+                    }
+                }
+            }
+            out[out_base + phase] = acc;
+        }
+    }
+    out
+}
+
+/// Fast exact 3-phase rational `3/2` polyphase windowed-sinc upsampler for `32_000 -> 48_000 Hz`.
+///
+/// Uses a `48`-tap Blackman–Harris kernel (`cutoff = 0.96 * 16 kHz = 15.36 kHz`) keeping the
+/// `0..14.3 kHz` fullband studio passband flat (`< 0.1 dB`) with `-92 dB` image rejection.
+fn resample_3_over_2_32k_to_48k(input: &[f64]) -> Vec<f64> {
+    const HALF: usize = 24;
+    const TAPS: usize = HALF * 2;
+    let cutoff = 0.96_f64;
+    let fracs = [0.0_f64, 2.0 / 3.0, 1.0 / 3.0];
+    let mut phases = [[0.0_f64; TAPS]; 3];
+    for (phase, coeffs) in phases.iter_mut().enumerate() {
+        let frac = fracs[phase];
+        let mut w_sum = 0.0_f64;
+        for (t, slot) in coeffs.iter_mut().enumerate() {
+            let d = ((t + 1) as f64 - (HALF as f64)) - frac;
+            let u = d / (HALF as f64);
+            let c = blackman_harris_sym(u) * sinc(cutoff * d) * cutoff;
+            *slot = c;
+            w_sum += c;
+        }
+        if w_sum.abs() > 1e-12 {
+            for c in coeffs.iter_mut() {
+                *c /= w_sum;
+            }
+        }
+    }
+
+    let in_len = input.len();
+    let out_len = ((in_len as f64) * 1.5).round().max(1.0) as usize;
+    let mut out = vec![0.0_f64; out_len];
+    for (n, slot) in out.iter_mut().enumerate() {
+        let q = n / 3;
+        let r = n % 3;
+        let center = 2 * q + usize::from(r == 2);
+        let coeffs = &phases[r];
+        let mut acc = 0.0_f64;
+        for (t, &c) in coeffs.iter().enumerate() {
+            let pos = center + t + 1;
+            if pos >= HALF {
+                let idx = pos - HALF;
+                if idx < in_len {
+                    acc += input[idx] * c;
+                }
+            }
+        }
+        *slot = acc;
+    }
+    out
+}
+
+/// Fast exact 2-phase rational `2/3` polyphase windowed-sinc downsampler for `48_000 -> 32_000 Hz`.
+fn resample_2_over_3_48k_to_32k(input: &[f64]) -> Vec<f64> {
+    const HALF: usize = 36;
+    const TAPS: usize = HALF * 2;
+    let cutoff = 0.96_f64 * (2.0 / 3.0);
+    let fracs = [0.0_f64, 0.5_f64];
+    let mut phases = [[0.0_f64; TAPS]; 2];
+    for (phase, coeffs) in phases.iter_mut().enumerate() {
+        let frac = fracs[phase];
+        let mut w_sum = 0.0_f64;
+        for (t, slot) in coeffs.iter_mut().enumerate() {
+            let d = ((t + 1) as f64 - (HALF as f64)) - frac;
+            let u = d / (HALF as f64);
+            let c = blackman_harris_sym(u) * sinc(cutoff * d) * cutoff;
+            *slot = c;
+            w_sum += c;
+        }
+        if w_sum.abs() > 1e-12 {
+            for c in coeffs.iter_mut() {
+                *c /= w_sum;
+            }
+        }
+    }
+
+    let in_len = input.len();
+    let out_len = ((in_len as f64) * (2.0 / 3.0)).round().max(1.0) as usize;
+    let mut out = vec![0.0_f64; out_len];
+    for (n, slot) in out.iter_mut().enumerate() {
+        let q = n / 2;
+        let r = n & 1;
+        let center = 3 * q + r;
+        let coeffs = &phases[r];
+        let mut acc = 0.0_f64;
+        for (t, &c) in coeffs.iter().enumerate() {
+            let pos = center + t + 1;
+            if pos >= HALF {
+                let idx = pos - HALF;
+                if idx < in_len {
+                    acc += input[idx] * c;
+                }
+            }
+        }
+        *slot = acc;
+    }
+    out
+}
+
+/// Fast zero-phase `2:1` Blackman–Harris decimation filter for `32_000 -> 16_000 Hz`.
+fn resample_half_32k_to_16k(input: &[f64]) -> Vec<f64> {
+    const HALF: usize = 24;
+    const TAPS: usize = HALF * 2;
+    let cutoff = 0.94_f64 * 0.5;
+    let mut coeffs = [0.0_f64; TAPS];
+    let mut w_sum = 0.0_f64;
+    for (t, slot) in coeffs.iter_mut().enumerate() {
+        let d = (t + 1) as f64 - (HALF as f64);
+        let u = d / (HALF as f64);
+        let c = blackman_harris_sym(u) * sinc(cutoff * d) * cutoff;
+        *slot = c;
+        w_sum += c;
+    }
+    if w_sum.abs() > 1e-12 {
+        for c in &mut coeffs {
+            *c /= w_sum;
+        }
+    }
+
+    let in_len = input.len();
+    let out_len = ((in_len as f64) * 0.5).round().max(1.0) as usize;
+    let mut out = vec![0.0_f64; out_len];
+    for (n, slot) in out.iter_mut().enumerate() {
+        let center = n * 2;
+        let mut acc = 0.0_f64;
+        for (t, &c) in coeffs.iter().enumerate() {
+            let pos = center + t + 1;
+            if pos >= HALF {
+                let idx = pos - HALF;
+                if idx < in_len {
+                    acc += input[idx] * c;
+                }
+            }
+        }
+        *slot = acc;
+    }
+    out
+}
+
 /// Anti-aliased Blackman–Harris windowed-sinc resampler (`f64` precision).
 ///
-/// Includes a fast exact 3-phase polyphase path for canonical `16_000 -> 48_000 Hz` studio
-/// upsampling and a general high-precision path for arbitrary sample-rate ratios.
+/// Includes fast exact polyphase paths for canonical studio ratios (`16k -> 48k`, `32k -> 48k`,
+/// `48k -> 32k`, and `32k -> 16k`) plus a general high-precision path for arbitrary ratios.
 fn resample_windowed_sinc_f64(input: &[f64], in_sr: u32, out_sr: u32) -> Vec<f64> {
     if input.is_empty() || in_sr == 0 || out_sr == 0 {
         return Vec::new();
@@ -409,50 +704,17 @@ fn resample_windowed_sinc_f64(input: &[f64], in_sr: u32, out_sr: u32) -> Vec<f64
     if in_sr == out_sr {
         return input.to_vec();
     }
-
-    // Fast exact 3x polyphase path for 16 kHz -> 48 kHz studio upsampling.
     if in_sr == ANALYSIS_SR_HZ && out_sr == 48_000 {
-        const HALF: usize = 16;
-        const TAPS: usize = HALF * 2;
-        let cutoff = 0.94_f64;
-        let mut phases = [[0.0_f64; TAPS]; 3];
-        for (phase, coeffs) in phases.iter_mut().enumerate() {
-            let frac = (phase as f64) / 3.0;
-            let mut w_sum = 0.0_f64;
-            for (t, slot) in coeffs.iter_mut().enumerate() {
-                // Tap t corresponds to sample offset (t + 1) - HALF relative to floor(src_pos).
-                let d = ((t + 1) as f64 - (HALF as f64)) - frac;
-                let u = d / (HALF as f64);
-                let c = blackman_harris_sym(u) * sinc(cutoff * d) * cutoff;
-                *slot = c;
-                w_sum += c;
-            }
-            if w_sum.abs() > 1e-12 {
-                for c in coeffs.iter_mut() {
-                    *c /= w_sum;
-                }
-            }
-        }
-
-        let in_len = input.len();
-        let mut out = vec![0.0_f64; in_len * 3];
-        for i in 0..in_len {
-            let out_base = i * 3;
-            for (phase, coeffs) in phases.iter().enumerate() {
-                let mut acc = 0.0_f64;
-                for (t, &c) in coeffs.iter().enumerate() {
-                    let pos = i + t + 1;
-                    if pos >= HALF {
-                        let idx = pos - HALF;
-                        if idx < in_len {
-                            acc += input[idx] * c;
-                        }
-                    }
-                }
-                out[out_base + phase] = acc;
-            }
-        }
-        return out;
+        return resample_3x_16k_to_48k(input);
+    }
+    if in_sr == FULLBAND_ANALYSIS_SR_HZ && out_sr == 48_000 {
+        return resample_3_over_2_32k_to_48k(input);
+    }
+    if in_sr == 48_000 && out_sr == FULLBAND_ANALYSIS_SR_HZ {
+        return resample_2_over_3_48k_to_32k(input);
+    }
+    if in_sr == FULLBAND_ANALYSIS_SR_HZ && out_sr == ANALYSIS_SR_HZ {
+        return resample_half_32k_to_16k(input);
     }
 
     let ratio = f64::from(out_sr) / f64::from(in_sr);
@@ -549,16 +811,16 @@ fn zero_phase_lowpass_16k(x: &[f64], cutoff_hz: f64) -> Vec<f64> {
     out
 }
 
-/// Computes `20 ms` (`320`-sample) centered Hann-weighted RMS for a `16 kHz` frame.
-fn frame_hann_rms_16k(x: &[f64], center: usize) -> f64 {
-    const WIN_LEN: usize = 320;
-    const HALF: usize = WIN_LEN / 2;
+/// Computes a centered `20 ms` Hann-weighted RMS (`320` samples at `16 kHz` or `640` at `32 kHz`).
+fn frame_hann_rms(x: &[f64], center: usize, win_len: usize) -> f64 {
+    let half = win_len / 2;
+    let win_f = win_len as f64;
     let mut num = 0.0_f64;
     let mut den = 0.0_f64;
-    for n in 0..WIN_LEN {
-        let w = 0.5 * (1.0 - (TAU * ((n as f64) + 0.5) / (WIN_LEN as f64)).cos());
+    for n in 0..win_len {
+        let w = 0.5 * (1.0 - (TAU * ((n as f64) + 0.5) / win_f).cos());
         let w2 = w * w;
-        let s = sample_zero_padded(x, center, n, HALF);
+        let s = sample_zero_padded(x, center, n, half);
         num += w2 * s * s;
         den += w2;
     }
@@ -720,31 +982,33 @@ fn smooth_f0_track(voiced: &mut [bool], f0: &mut [f64]) {
     }
 }
 
-/// Reflects an out-of-range bin index cleanly across `[0, VOCODER_SPEC_BINS - 1]`.
+/// Reflects an out-of-range bin index cleanly across `[0, max_bin]`.
 #[inline]
-fn mirror_spec_bin(idx: i32) -> usize {
+fn mirror_spec_bin(idx: i32, max_bin: i32) -> usize {
     let mut m = idx;
-    while !(0..=MAX_SPEC_BIN_I32).contains(&m) {
+    while !(0..=max_bin).contains(&m) {
         if m < 0 {
             m = -m;
         }
-        if m > MAX_SPEC_BIN_I32 {
-            m = 2 * MAX_SPEC_BIN_I32 - m;
+        if m > max_bin {
+            m = 2 * max_bin - m;
         }
     }
     m as usize
 }
 
-/// Exact fractional-bin rectangular moving average of `power[0..=256]` over width `2 * half_bins`.
+/// Exact fractional-bin rectangular moving average of `power[0..spec_bins]` over width
+/// `2 * half_bins`, written into `out`.
 ///
-/// Used by Morise's `CheapTrick` algorithm (`half_bins = f0 / (2 * 31.25)`) to annihilate periodic
-/// harmonic comb ripples with zero rounding bias.
-fn boxcar_smooth_spectrum(power: &[f64; VOCODER_SPEC_BINS], half_bins: f64) -> [f64; VOCODER_SPEC_BINS] {
+/// Used by Morise's `CheapTrick` algorithm (`half_bins = f0 / (2 * bin_hz)`) to annihilate
+/// periodic harmonic comb ripples with zero rounding bias across both `257`-bin (`16 kHz`)
+/// and `513`-bin (`32 kHz`) spectra.
+fn boxcar_smooth_spectrum(power: &[f64], half_bins: f64, out: &mut [f64]) {
+    let max_bin = i32::try_from(power.len() - 1).unwrap_or(i32::MAX);
     let hb = half_bins.max(0.5);
     let inv_width = 1.0 / (2.0 * hb);
-    let mut out = [0.0_f64; VOCODER_SPEC_BINS];
 
-    for (k, slot) in out.iter_mut().enumerate() {
+    for (k, slot) in out.iter_mut().enumerate().take(power.len()) {
         let kf = k as f64;
         let lo = kf - hb;
         let hi = kf + hb;
@@ -756,33 +1020,48 @@ fn boxcar_smooth_spectrum(power: &[f64; VOCODER_SPEC_BINS], half_bins: f64) -> [
             let a = lo.max(mf - 0.5);
             let b = hi.min(mf + 0.5);
             if b > a {
-                sum += (b - a) * power[mirror_spec_bin(m)];
+                sum += (b - a) * power[mirror_spec_bin(m, max_bin)];
             }
         }
         *slot = (sum * inv_width).max(0.0);
     }
-
-    out
 }
 
-/// Linearly interpolates a `257`-bin magnitude spectrum at fractional bin coordinate `pos`.
+/// Linearly interpolates a magnitude spectrum slice (`257` or `513` bins) at fractional bin `pos`.
 #[inline]
-fn interp_spec_bin(spec: &[f64; VOCODER_SPEC_BINS], pos: f64) -> f64 {
-    let p = pos.clamp(0.0, (VOCODER_SPEC_BINS - 1) as f64);
-    let i0 = (p.floor() as usize).min(VOCODER_SPEC_BINS - 1);
-    let i1 = (i0 + 1).min(VOCODER_SPEC_BINS - 1);
+fn interp_spec_bin(spec: &[f64], pos: f64) -> f64 {
+    let last = spec.len() - 1;
+    let p = pos.clamp(0.0, last as f64);
+    let i0 = (p.floor() as usize).min(last);
+    let i1 = (i0 + 1).min(last);
     let frac = p - (i0 as f64);
     spec[i0] + (spec[i1] - spec[i0]) * frac
 }
 
-/// Estimates calibrated 4-band D4C aperiodicity from a `3*T0` Hann-windowed magnitude spectrum.
+/// Estimates calibrated 5-band D4C aperiodicity from a `3*T0` Hann-windowed magnitude spectrum.
+///
+/// - At `16 kHz` analysis (`8 kHz` Nyquist): directly measures bands `0..4` (`0..8 kHz`) and
+///   extrapolates band 4 (`8–16 kHz`) cleanly via `(ap[3] * 1.15).clamp(0.18, 0.96)`.
+/// - At `32 kHz` fullband analysis (`16 kHz` Nyquist): directly measures all 5 bands `0..5`
+///   including real recorded `8–16 kHz` vocal-fold air aperiodicity.
 fn estimate_d4c_ap_bands(
-    mag: &[f64; VOCODER_SPEC_BINS],
+    mag: &[f64],
     f0_hz: f64,
     win_len: usize,
+    analysis_sr: u32,
 ) -> [f32; AP_BANDS] {
+    let is_fullband = analysis_sr >= 24_000;
+    let sr_f = if is_fullband {
+        FULLBAND_SR_F64
+    } else {
+        ANALYSIS_SR_F64
+    };
+    let nyquist_hz = sr_f * 0.5;
+    let fft_len_f = ((mag.len() - 1) * 2) as f64;
+    let bin_hz = sr_f / fft_len_f;
+
     // Exact Hann sidelobe magnitude at Δf = 0.5 * F0 for window length `win_len`.
-    let u = 0.5 * (f0_hz / ANALYSIS_SR_F64) * (win_len as f64);
+    let u = 0.5 * (f0_hz / sr_f) * (win_len as f64);
     let hann_leakage = if (u - 1.0).abs() < 1e-6 {
         0.5
     } else {
@@ -790,13 +1069,14 @@ fn estimate_d4c_ap_bands(
     };
     let sidelobe_floor = (0.75 * hann_leakage).min(0.45);
 
-    let scales = [0.45_f64, 0.65, 0.85, 0.95];
-    let floors = [0.01_f64, 0.02, 0.05, 0.12];
-    let ceils = [0.22_f64, 0.45, 0.72, 0.92];
-    let fallbacks = [0.02_f32, 0.05, 0.12, 0.25];
+    let scales = [0.45_f64, 0.65, 0.85, 0.95, 0.98];
+    let floors = [0.01_f64, 0.02, 0.05, 0.12, 0.15];
+    let ceils = [0.22_f64, 0.45, 0.72, 0.92, 0.96];
+    let fallbacks = [0.02_f32, 0.05, 0.12, 0.25, 0.45];
 
+    let measured_bands = if is_fullband { AP_BANDS } else { 4 };
     let mut ap = [1.0_f32; AP_BANDS];
-    for band in 0..AP_BANDS {
+    for band in 0..measured_bands {
         let (f_lo, f_hi) = AP_BAND_EDGES_HZ[band];
         let h_start = ((f_lo / f0_hz).ceil() as usize).max(1);
         let h_end = ((f_hi / f0_hz).floor() as usize).max(h_start);
@@ -807,20 +1087,20 @@ fn estimate_d4c_ap_bands(
         for h in h_start..=h_end {
             let f_peak = (h as f64) * f0_hz;
             let f_trough = ((h as f64) + 0.5) * f0_hz;
-            if f_peak > NYQUIST_HZ - BIN_HZ {
+            if f_peak > nyquist_hz - bin_hz {
                 break;
             }
-            let p_bin = f_peak / BIN_HZ;
+            let p_bin = f_peak / bin_hz;
             let peak = interp_spec_bin(mag, p_bin)
                 .max(interp_spec_bin(mag, p_bin - 0.35))
                 .max(interp_spec_bin(mag, p_bin + 0.35));
 
-            let trough_freq = if f_trough <= NYQUIST_HZ {
+            let trough_freq = if f_trough <= nyquist_hz {
                 f_trough
             } else {
                 ((h as f64) - 0.5) * f0_hz
             };
-            let t_bin = trough_freq / BIN_HZ;
+            let t_bin = trough_freq / bin_hz;
             let trough = interp_spec_bin(mag, t_bin)
                 .min(interp_spec_bin(mag, t_bin - 0.35))
                 .min(interp_spec_bin(mag, t_bin + 0.35));
@@ -838,41 +1118,65 @@ fn estimate_d4c_ap_bands(
         }
     }
 
+    if !is_fullband {
+        ap[4] = (ap[3] * 1.15).clamp(0.18, 0.96);
+    }
+
     ap
 }
 
-/// Reusable scratch buffers for zero-allocation frame analysis.
+/// Reusable scratch buffers for zero-allocation frame analysis (`512`-pt or `1024`-pt).
 struct AnalysisScratch {
-    fft_re: [f64; VOCODER_FFT_SIZE],
-    fft_im: [f64; VOCODER_FFT_SIZE],
-    power: [f64; VOCODER_SPEC_BINS],
-    mag: [f64; VOCODER_SPEC_BINS],
-    log_mag: [f64; VOCODER_SPEC_BINS],
+    fft_re: Vec<f64>,
+    fft_im: Vec<f64>,
+    power: Vec<f64>,
+    p_smooth: Vec<f64>,
+    mag: Vec<f64>,
+    log_mag: Vec<f64>,
 }
 
 impl AnalysisScratch {
-    fn new() -> Self {
+    fn new(fft_size: usize) -> Self {
+        let spec_bins = fft_size / 2 + 1;
         Self {
-            fft_re: [0.0; VOCODER_FFT_SIZE],
-            fft_im: [0.0; VOCODER_FFT_SIZE],
-            power: [0.0; VOCODER_SPEC_BINS],
-            mag: [0.0; VOCODER_SPEC_BINS],
-            log_mag: [0.0; VOCODER_SPEC_BINS],
+            fft_re: vec![0.0; fft_size],
+            fft_im: vec![0.0; fft_size],
+            power: vec![0.0; spec_bins],
+            p_smooth: vec![0.0; spec_bins],
+            mag: vec![0.0; spec_bins],
+            log_mag: vec![0.0; spec_bins],
         }
     }
 }
 
-/// Extracts `CheapTrick` `mcep` and calibrated 4-band D4C `ap` for a single `16 kHz` frame.
+/// Extracts `CheapTrick` `mcep` and calibrated 5-band D4C `ap` for a single `16 kHz` or `32 kHz` frame.
 fn analyze_single_frame_world(
     x: &[f64],
     center: usize,
     voiced: bool,
     f0: f64,
     rms: f64,
+    analysis_sr: u32,
     scratch: &mut AnalysisScratch,
 ) -> AcousticFrame {
-    let win_len = if voiced {
-        (3.0 * ANALYSIS_SR_F64 / f0).round().clamp(128.0, 512.0) as usize
+    let is_fullband = analysis_sr >= 24_000;
+    let sr_f = if is_fullband {
+        FULLBAND_SR_F64
+    } else {
+        ANALYSIS_SR_F64
+    };
+    let fft_size = scratch.fft_re.len();
+    let spec_bins = scratch.power.len();
+    let bin_hz = sr_f / (fft_size as f64);
+
+    let win_len = if is_fullband {
+        if voiced {
+            (3.0 * sr_f / f0).round().clamp(256.0, 1024.0) as usize
+        } else {
+            512usize
+        }
+    } else if voiced {
+        (3.0 * sr_f / f0).round().clamp(128.0, 512.0) as usize
     } else {
         256usize
     };
@@ -890,21 +1194,21 @@ fn analyze_single_frame_world(
 
     fft_in_place(&mut scratch.fft_re, &mut scratch.fft_im);
 
-    for k in 0..VOCODER_SPEC_BINS {
+    for k in 0..spec_bins {
         let p_raw = scratch.fft_re[k] * scratch.fft_re[k] + scratch.fft_im[k] * scratch.fft_im[k];
         scratch.power[k] = p_raw * inv_w_energy;
         scratch.mag[k] = p_raw.sqrt();
     }
 
-    let half_bins = if voiced { f0 / (2.0 * BIN_HZ) } else { 2.0 };
-    let p_smooth = boxcar_smooth_spectrum(&scratch.power, half_bins);
-    for k in 0..VOCODER_SPEC_BINS {
-        scratch.log_mag[k] = 0.5 * (p_smooth[k] + 1e-12).ln();
+    let half_bins = if voiced { f0 / (2.0 * bin_hz) } else { 2.0 };
+    boxcar_smooth_spectrum(&scratch.power, half_bins, &mut scratch.p_smooth);
+    for k in 0..spec_bins {
+        scratch.log_mag[k] = 0.5 * (scratch.p_smooth[k] + 1e-12).ln();
     }
 
-    let mcep = log_spectrum_to_mcep(&scratch.log_mag);
+    let mcep = log_spectrum_to_mcep_for_sr(&scratch.log_mag, analysis_sr);
     let ap = if voiced {
-        estimate_d4c_ap_bands(&scratch.mag, f0, win_len)
+        estimate_d4c_ap_bands(&scratch.mag, f0, win_len, analysis_sr)
     } else {
         [1.0_f32; AP_BANDS]
     };
@@ -915,12 +1219,183 @@ fn analyze_single_frame_world(
         f0_hz: if voiced { f0 as f32 } else { 0.0 },
         log_energy: rms.max(1e-6).ln() as f32,
         voiced,
+        tilt_db: 0.0,
     }
 }
 
-/// Analyzes a mono waveform into 5 ms (`80`-sample at `16 kHz`) physical [`AcousticFrame`]s using
+/// Internal sample-rate geometry for the dual `16 kHz` (`512`-pt) / `32 kHz` (`1024`-pt) core.
+#[derive(Clone, Copy)]
+struct CoreConfig {
+    sr: u32,
+    sr_f64: f64,
+    nyquist_hz: f64,
+    fft_size: usize,
+    spec_bins: usize,
+    hop_samples: usize,
+    pre_pad: usize,
+    bin_hz: f64,
+    is_fullband: bool,
+}
+
+impl CoreConfig {
+    #[inline]
+    fn from_sr(sample_rate: u32) -> Self {
+        if sample_rate >= 24_000 {
+            Self {
+                sr: FULLBAND_ANALYSIS_SR_HZ,
+                sr_f64: FULLBAND_SR_F64,
+                nyquist_hz: FULLBAND_NYQUIST_HZ,
+                fft_size: FULLBAND_FFT_SIZE,
+                spec_bins: FULLBAND_SPEC_BINS,
+                hop_samples: FRAME_HOP_SAMPLES_32K,
+                pre_pad: PULSE_PRE_PAD_32K,
+                bin_hz: BIN_HZ,
+                is_fullband: true,
+            }
+        } else {
+            Self {
+                sr: ANALYSIS_SR_HZ,
+                sr_f64: ANALYSIS_SR_F64,
+                nyquist_hz: NYQUIST_HZ,
+                fft_size: VOCODER_FFT_SIZE,
+                spec_bins: VOCODER_SPEC_BINS,
+                hop_samples: FRAME_HOP_SAMPLES_16K,
+                pre_pad: PULSE_PRE_PAD_16K,
+                bin_hz: BIN_HZ,
+                is_fullband: false,
+            }
+        }
+    }
+}
+
+/// Applies gentle 3-frame smoothing of voiced aperiodicity within contiguous voiced islands.
+fn smooth_voiced_ap_track(frames: &mut [AcousticFrame]) {
+    if frames.len() < 3 {
+        return;
+    }
+    let orig_ap: Vec<[f32; AP_BANDS]> = frames.iter().map(|f| f.ap).collect();
+    for i in 1..(frames.len() - 1) {
+        if frames[i].voiced && frames[i - 1].voiced && frames[i + 1].voiced {
+            for b in 0..AP_BANDS {
+                frames[i].ap[b] =
+                    0.25 * orig_ap[i - 1][b] + 0.50 * orig_ap[i][b] + 0.25 * orig_ap[i + 1][b];
+            }
+        }
+    }
+}
+
+/// Analyzes a mono waveform into `5 ms` physical [`AcousticFrame`]s at `target_analysis_sr`
+/// (`16_000 Hz` wideband `512`-pt FFT / `80`-sample hop, OR `32_000 Hz` fullband studio
+/// `1024`-pt FFT / `160`-sample hop).
+///
+/// Always runs YIN `CMNDF` pitch tracking on the `16 kHz` low-passed stream for accuracy and speed,
+/// then runs Morise `CheapTrick`, 5-band D4C aperiodicity, and `20 ms` Hann RMS at the target
+/// analysis rate.
+#[must_use]
+pub fn analyze_wav_world_for_sr(
+    samples: &[f32],
+    sample_rate: u32,
+    f0_min_hz: f32,
+    f0_max_hz: f32,
+    target_analysis_sr: u32,
+) -> Vec<AcousticFrame> {
+    if samples.is_empty() || sample_rate == 0 {
+        return Vec::new();
+    }
+
+    let core = CoreConfig::from_sr(target_analysis_sr);
+    let rms_win_len = if core.is_fullband { 640usize } else { 320usize };
+
+    let f0_min = f64::from(f0_min_hz.clamp(40.0, 500.0));
+    let f0_max = f64::from(f0_max_hz).clamp(f0_min + 10.0, 800.0);
+
+    let raw_f64: Vec<f64> = samples
+        .iter()
+        .map(|&s| if s.is_finite() { f64::from(s) } else { 0.0 })
+        .collect();
+    let x_core = if sample_rate == core.sr {
+        raw_f64
+    } else {
+        resample_windowed_sinc_f64(&raw_f64, sample_rate, core.sr)
+    };
+    if x_core.is_empty() {
+        return Vec::new();
+    }
+
+    // YIN pitch tracking always runs on the 16 kHz low-passed stream (exact 2:1 alignment with 32 kHz).
+    let x_16k_owned = core.is_fullband.then(|| {
+        resample_windowed_sinc_f64(&x_core, FULLBAND_ANALYSIS_SR_HZ, ANALYSIS_SR_HZ)
+    });
+    let x_16k: &[f64] = x_16k_owned.as_deref().unwrap_or(&x_core);
+
+    let num_frames = ((x_core.len() + core.hop_samples / 2) / core.hop_samples).max(1);
+    let x_lp = zero_phase_lowpass_16k(x_16k, 1200.0);
+
+    // Step D (pre-pass): per-frame 20 ms Hann RMS at target analysis rate and peak threshold (-46 dB).
+    let mut rms_track = vec![0.0_f64; num_frames];
+    let mut peak_rms = 0.0_f64;
+    for (i, rms_slot) in rms_track.iter_mut().enumerate() {
+        let center_core = i * core.hop_samples + core.hop_samples / 2;
+        let rms = frame_hann_rms(&x_core, center_core, rms_win_len);
+        *rms_slot = rms;
+        if rms > peak_rms {
+            peak_rms = rms;
+        }
+    }
+    let rms_floor = (peak_rms * 10.0_f64.powf(-46.0 / 20.0)).max(1e-5);
+
+    // Step A: YIN pitch and voicing detection across all frames on 16 kHz stream.
+    let mut voiced_track = vec![false; num_frames];
+    let mut f0_track = vec![0.0_f64; num_frames];
+    let mut diff_buf = Vec::with_capacity(512);
+    let mut cmndf_buf = Vec::with_capacity(512);
+
+    for i in 0..num_frames {
+        let center_16k = i * FRAME_HOP_SAMPLES_16K + FRAME_HOP_SAMPLES_16K / 2;
+        if rms_track[i] <= rms_floor || frame_zcr_16k(x_16k, center_16k) >= 0.28 {
+            continue;
+        }
+        let (f0_est, ap_yin) = yin_estimate_frame(
+            &x_lp,
+            center_16k,
+            f0_min,
+            f0_max,
+            &mut diff_buf,
+            &mut cmndf_buf,
+        );
+        if ap_yin < 0.28 && f0_est >= f0_min && f0_est <= f0_max {
+            voiced_track[i] = true;
+            f0_track[i] = f0_est;
+        }
+    }
+
+    smooth_f0_track(&mut voiced_track, &mut f0_track);
+
+    // Steps B & C: CheapTrick spectral envelope + 5-band D4C aperiodicity at target analysis rate.
+    let mut frames = Vec::with_capacity(num_frames);
+    let mut scratch = AnalysisScratch::new(core.fft_size);
+    for i in 0..num_frames {
+        let center_core = i * core.hop_samples + core.hop_samples / 2;
+        let voiced = voiced_track[i] && f0_track[i] >= 40.0;
+        let f0 = if voiced { f0_track[i] } else { 0.0 };
+        frames.push(analyze_single_frame_world(
+            &x_core,
+            center_core,
+            voiced,
+            f0,
+            rms_track[i],
+            core.sr,
+            &mut scratch,
+        ));
+    }
+
+    smooth_voiced_ap_track(&mut frames);
+    frames
+}
+
+/// Analyzes a mono waveform into `5 ms` (`80`-sample at `16 kHz`) physical [`AcousticFrame`]s using
 /// YIN `CMNDF` pitch tracking, Morise `CheapTrick` pitch-synchronous spectral envelope extraction,
-/// and calibrated 4-band D4C aperiodicity estimation.
+/// and calibrated 5-band D4C aperiodicity estimation.
 ///
 /// Automatically resamples `samples` to `16_000 Hz` via anti-aliased windowed-sinc resampling if
 /// `sample_rate != 16_000`.
@@ -931,104 +1406,18 @@ pub fn analyze_wav_world(
     f0_min_hz: f32,
     f0_max_hz: f32,
 ) -> Vec<AcousticFrame> {
-    if samples.is_empty() || sample_rate == 0 {
-        return Vec::new();
-    }
-
-    let f0_min = f64::from(f0_min_hz.clamp(40.0, 500.0));
-    let f0_max = f64::from(f0_max_hz).clamp(f0_min + 10.0, 800.0);
-
-    let raw_f64: Vec<f64> = samples
-        .iter()
-        .map(|&s| if s.is_finite() { f64::from(s) } else { 0.0 })
-        .collect();
-    let x = if sample_rate == ANALYSIS_SR_HZ {
-        raw_f64
-    } else {
-        resample_windowed_sinc_f64(&raw_f64, sample_rate, ANALYSIS_SR_HZ)
-    };
-    if x.is_empty() {
-        return Vec::new();
-    }
-
-    let num_frames = ((x.len() + FRAME_HOP_SAMPLES_16K / 2) / FRAME_HOP_SAMPLES_16K).max(1);
-    let x_lp = zero_phase_lowpass_16k(&x, 1200.0);
-
-    // Step D (pre-pass): per-frame 20 ms Hann RMS and utterance peak threshold (-46 dB).
-    let mut rms_track = vec![0.0_f64; num_frames];
-    let mut peak_rms = 0.0_f64;
-    for (i, rms_slot) in rms_track.iter_mut().enumerate() {
-        let center = i * FRAME_HOP_SAMPLES_16K + FRAME_HOP_SAMPLES_16K / 2;
-        let rms = frame_hann_rms_16k(&x, center);
-        *rms_slot = rms;
-        if rms > peak_rms {
-            peak_rms = rms;
-        }
-    }
-    let rms_floor = (peak_rms * 10.0_f64.powf(-46.0 / 20.0)).max(1e-5);
-
-    // Step A: YIN pitch and voicing detection across all frames.
-    let mut voiced_track = vec![false; num_frames];
-    let mut f0_track = vec![0.0_f64; num_frames];
-    let mut diff_buf = Vec::with_capacity(512);
-    let mut cmndf_buf = Vec::with_capacity(512);
-
-    for i in 0..num_frames {
-        let center = i * FRAME_HOP_SAMPLES_16K + FRAME_HOP_SAMPLES_16K / 2;
-        if rms_track[i] <= rms_floor || frame_zcr_16k(&x, center) >= 0.28 {
-            continue;
-        }
-        let (f0_est, ap_yin) =
-            yin_estimate_frame(&x_lp, center, f0_min, f0_max, &mut diff_buf, &mut cmndf_buf);
-        if ap_yin < 0.28 && f0_est >= f0_min && f0_est <= f0_max {
-            voiced_track[i] = true;
-            f0_track[i] = f0_est;
-        }
-    }
-
-    smooth_f0_track(&mut voiced_track, &mut f0_track);
-
-    // Steps B & C: CheapTrick spectral envelope + 4-band D4C aperiodicity.
-    let mut frames = Vec::with_capacity(num_frames);
-    let mut scratch = AnalysisScratch::new();
-    for i in 0..num_frames {
-        let center = i * FRAME_HOP_SAMPLES_16K + FRAME_HOP_SAMPLES_16K / 2;
-        let voiced = voiced_track[i] && f0_track[i] >= 40.0;
-        let f0 = if voiced { f0_track[i] } else { 0.0 };
-        frames.push(analyze_single_frame_world(
-            &x,
-            center,
-            voiced,
-            f0,
-            rms_track[i],
-            &mut scratch,
-        ));
-    }
-
-    // Gentle 3-frame smoothing of voiced aperiodicity within contiguous voiced islands.
-    if frames.len() >= 3 {
-        let orig_ap: Vec<[f32; AP_BANDS]> = frames.iter().map(|f| f.ap).collect();
-        for i in 1..(frames.len() - 1) {
-            if frames[i].voiced && frames[i - 1].voiced && frames[i + 1].voiced {
-                for b in 0..AP_BANDS {
-                    frames[i].ap[b] =
-                        0.25 * orig_ap[i - 1][b] + 0.50 * orig_ap[i][b] + 0.25 * orig_ap[i + 1][b];
-                }
-            }
-        }
-    }
-
-    frames
+    analyze_wav_world_for_sr(samples, sample_rate, f0_min_hz, f0_max_hz, ANALYSIS_SR_HZ)
 }
 
 /// Computes physical speaker metadata (median voiced `F0` and mean voiced Bark-cepstrum) from
-/// analyzed [`AcousticFrame`]s.
+/// analyzed [`AcousticFrame`]s for an explicit `analysis_sr` (`16_000` or `32_000 Hz`).
 #[must_use]
-pub fn compute_speaker_meta(
+pub fn compute_speaker_meta_for_sr(
     frames: &[AcousticFrame],
     name: &str,
     is_female: bool,
     tract_length_cm: f32,
+    analysis_sr: u32,
 ) -> BankSpeakerMeta {
     let mut voiced_f0 = Vec::new();
     let mut mcep_sum = [0.0_f64; MCEP_ORDER];
@@ -1061,14 +1450,32 @@ pub fn compute_speaker_meta(
         }
     }
 
+    let sample_rate = if analysis_sr >= 24_000 {
+        FULLBAND_ANALYSIS_SR_HZ
+    } else {
+        ANALYSIS_SR_HZ
+    };
+
     BankSpeakerMeta {
         name: String::from(name),
         is_female,
         base_f0_hz,
         tract_length_cm: tract_length_cm.clamp(8.0, 40.0),
-        sample_rate: ANALYSIS_SR_HZ,
+        sample_rate,
         mean_mcep,
     }
+}
+
+/// Computes physical speaker metadata (median voiced `F0` and mean voiced Bark-cepstrum) from
+/// `16 kHz`-analyzed [`AcousticFrame`]s.
+#[must_use]
+pub fn compute_speaker_meta(
+    frames: &[AcousticFrame],
+    name: &str,
+    is_female: bool,
+    tract_length_cm: f32,
+) -> BankSpeakerMeta {
+    compute_speaker_meta_for_sr(frames, name, is_female, tract_length_cm, ANALYSIS_SR_HZ)
 }
 
 /// Smooth cubic Hermite step in `[0.0, 1.0]` with bounded derivative `<= 1.5`.
@@ -1093,20 +1500,11 @@ fn fant_base_scale(
     ((src_len / tgt_len) * (gas_c / 35_000.0) * (1.0 + 0.085 * larynx_eff)).clamp(0.25, 3.5)
 }
 
-/// Non-uniform Fant vocal-tract length normalization (VTLN) frequency warp.
-///
-/// Maps an output frequency `out_freq_hz` (`0..=8_000 Hz`) smoothly and monotonically back to the
-/// corresponding source corpus frequency (`0..=8_000 Hz`).
-///
-/// - Exact identity (`f_src == out_freq_hz`) when `target` matches `source` anatomy and
-///   `bio`/`accent` are neutral.
-/// - Longer vocal tract or denser gas (e.g. `SF₆`) yields `effective_scale < 1.0` -> `f_src > f_out`
-///   -> formants shift **downward**.
-/// - Shorter vocal tract or lighter gas (e.g. `Helium`) yields `effective_scale > 1.0` -> `f_src < f_out`
-///   -> formants shift **upward**.
-#[must_use]
-pub fn warp_fant_vtln_hz(
+/// Internal non-uniform Fant VTLN frequency warp supporting arbitrary `nyquist_hz`
+/// (`8_000 Hz` for `16 kHz` wideband and `16_000 Hz` for `32 kHz` fullband).
+fn warp_fant_vtln_hz_nyquist(
     out_freq_hz: f32,
+    nyquist_hz: f64,
     source: &BankSpeakerMeta,
     target: &SpeakerProfile,
     bio: BiometricState,
@@ -1115,7 +1513,7 @@ pub fn warp_fant_vtln_hz(
     if !out_freq_hz.is_finite() || out_freq_hz <= 0.0 {
         return 0.0;
     }
-    let f = f64::from(out_freq_hz).clamp(0.0, NYQUIST_HZ);
+    let f = f64::from(out_freq_hz).clamp(0.0, nyquist_hz);
     let bio_c = bio.clamped();
     let acc = accent.clamped();
 
@@ -1154,13 +1552,35 @@ pub fn warp_fant_vtln_hz(
         + 0.05 * f64::from(e[3]))
     .clamp(-0.22, 0.22);
 
-    // High 3.8-8.0 kHz sibilant region: smoothly anchors to base_scale + dentition sharpness.
+    // High 3.8+ kHz sibilant/air region: smoothly anchors to base_scale + dentition sharpness.
     let d_high = (0.07 * f64::from(target.anatomy.sibilant_sharpness)).clamp(-0.20, 0.20);
 
     let log_delta = w_low * d_low + w_mid * d_mid + w_high * d_high;
     let effective_scale = base_scale * log_delta.exp();
 
-    (f / effective_scale).clamp(0.0, NYQUIST_HZ) as f32
+    (f / effective_scale).clamp(0.0, nyquist_hz) as f32
+}
+
+/// Non-uniform Fant vocal-tract length normalization (VTLN) frequency warp.
+///
+/// Maps an output frequency `out_freq_hz` (`0..=8_000 Hz`) smoothly and monotonically back to the
+/// corresponding source corpus frequency (`0..=8_000 Hz`).
+///
+/// - Exact identity (`f_src == out_freq_hz`) when `target` matches `source` anatomy and
+///   `bio`/`accent` are neutral.
+/// - Longer vocal tract or denser gas (e.g. `SF₆`) yields `effective_scale < 1.0` -> `f_src > f_out`
+///   -> formants shift **downward**.
+/// - Shorter vocal tract or lighter gas (e.g. `Helium`) yields `effective_scale > 1.0` -> `f_src < f_out`
+///   -> formants shift **upward**.
+#[must_use]
+pub fn warp_fant_vtln_hz(
+    out_freq_hz: f32,
+    source: &BankSpeakerMeta,
+    target: &SpeakerProfile,
+    bio: BiometricState,
+    accent: ArticulatorySetting,
+) -> f32 {
+    warp_fant_vtln_hz_nyquist(out_freq_hz, NYQUIST_HZ, source, target, bio, accent)
 }
 
 /// Configuration options for WORLD-style pitch-synchronous spectral resynthesis.
@@ -1196,13 +1616,18 @@ impl Default for VocoderSynthOptions {
     }
 }
 
-/// Samples a slice of `5 ms` [`AcousticFrame`]s cleanly at continuous `16 kHz` sample position.
+/// Samples a slice of `5 ms` [`AcousticFrame`]s cleanly at a continuous core sample position.
 #[inline]
-fn sample_frame_at_16k(frames: &[AcousticFrame], sample_pos: f64) -> AcousticFrame {
+fn sample_frame_at_core(
+    frames: &[AcousticFrame],
+    sample_pos: f64,
+    hop_samples: usize,
+) -> AcousticFrame {
     if frames.len() == 1 {
         return frames[0];
     }
-    let u = (sample_pos - (FRAME_HOP_SAMPLES_16K as f64) * 0.5) / (FRAME_HOP_SAMPLES_16K as f64);
+    let hop_f = hop_samples as f64;
+    let u = (sample_pos - hop_f * 0.5) / hop_f;
     if u <= 0.0 {
         return frames[0];
     }
@@ -1215,7 +1640,7 @@ fn sample_frame_at_16k(frames: &[AcousticFrame], sample_pos: f64) -> AcousticFra
     frames[i0].lerp(&frames[i0 + 1], frac)
 }
 
-/// Evaluates smoothly interpolated continuous aperiodicity at `freq_hz` from the 4 D4C bands.
+/// Evaluates smoothly interpolated continuous aperiodicity at `freq_hz` from the 5 D4C bands.
 #[inline]
 fn eval_smooth_ap(ap: &[f32; AP_BANDS], freq_hz: f64, breath_delta: f64) -> f64 {
     let raw = if freq_hz <= AP_BAND_CENTERS_HZ[0] {
@@ -1239,15 +1664,125 @@ fn eval_smooth_ap(ap: &[f32; AP_BANDS], freq_hz: f64, breath_delta: f64) -> f64 
     (raw + breath_delta * 0.45 * hf_weight).clamp(0.005, 0.98)
 }
 
-/// Precomputed per-utterance VTLN warp map and spectral sculpting contour across the `257` FFT bins.
+/// Per-utterance spectral sculpting scalar parameters used to build [`VocoderSculptLut`].
+#[derive(Clone, Copy)]
+struct SculptParams {
+    base_scale: f64,
+    eff_delta_rd: f64,
+    delta_twang: f64,
+    delta_chest: f64,
+    cong: f64,
+    nasal_bias: f64,
+    has_eq: bool,
+    lock_hz: Option<f64>,
+    lock_strength: f64,
+    is_identity_copy: bool,
+    hp_knee_hz: f64,
+}
+
+impl SculptParams {
+    fn eval_bin(&self, f_out: f64, core: CoreConfig, timbre_eq_db: &[f32; 8]) -> f64 {
+        let mut delta = 0.0_f64;
+
+        if !self.is_identity_copy {
+            if core.is_fullband {
+                // Fullband 32 kHz studio banks already contain genuine 8-16 kHz air, but close-mic
+                // audiobook recordings still carry mild <140 Hz proximity boom and a ~2.5 dB
+                // broadcast-presence dip relative to Neumann U87 studio speech.
+                if f_out < self.hp_knee_hz {
+                    let t_hp = smoothstep(1.0 - f_out / self.hp_knee_hz);
+                    delta -= 0.62 * t_hp;
+                }
+                let clarity_bell = (-0.5 * ((f_out - 2650.0) / 1150.0).powi(2)).exp();
+                delta += 0.26 * clarity_bell;
+            } else {
+                // Studio de-boom + presence contour for 16 kHz close-mic corpus banks.
+                if f_out < self.hp_knee_hz {
+                    let t_hp = smoothstep(1.0 - f_out / self.hp_knee_hz);
+                    delta -= 0.72 * t_hp;
+                }
+                let clarity_bell = (-0.5 * ((f_out - 2550.0) / 1100.0).powi(2)).exp();
+                delta += 0.30 * clarity_bell;
+            }
+        }
+
+        // Gentle HF attenuation past warped Nyquist when lengthening tract / using dense gas.
+        if self.base_scale < 0.98 && f_out > core.nyquist_hz * self.base_scale {
+            delta -= 1.2 * (f_out / (core.nyquist_hz * self.base_scale)).ln();
+        }
+
+        // Fant Rd spectral tilt delta above 400 Hz.
+        if self.eff_delta_rd != 0.0 {
+            let oct = (f_out.max(400.0) / 400.0).log2();
+            delta += (-0.28 * self.eff_delta_rd) * oct;
+        }
+
+        // Epilarynx twang cluster (2.6-3.4 kHz).
+        if self.delta_twang.abs() > 1e-4 {
+            let bell = (-0.5 * ((f_out - 3000.0) / 420.0).powi(2)).exp();
+            delta += (0.75 * self.delta_twang) * bell;
+        }
+
+        // Chest / subglottal warmth shelf (120-240 Hz).
+        if self.delta_chest.abs() > 1e-4 {
+            let bell = (-0.5 * ((f_out - 175.0) / 70.0).powi(2)).exp();
+            delta += (0.60 * self.delta_chest) * bell;
+        }
+
+        // Sinus congestion hyponasal damping.
+        if self.cong > 1e-4 {
+            let low_damp = (-0.5 * ((f_out - 340.0) / 140.0).powi(2)).exp();
+            let mid_notch = (-0.5 * ((f_out - 1200.0) / 280.0).powi(2)).exp();
+            delta -= (0.45 * low_damp + 0.55 * mid_notch) * self.cong;
+        }
+
+        // Mild permanent nasal mask coupling coloration when biased away from zero.
+        if self.nasal_bias.abs() > 0.05 {
+            let mask_bell = (-0.5 * ((f_out - 280.0) / 110.0).powi(2)).exp();
+            let antires = (-0.5 * ((f_out - 950.0) / 190.0).powi(2)).exp();
+            delta += (0.30 * mask_bell - 0.25 * antires) * self.nasal_bias;
+        }
+
+        // Optional 8-band LTAS timbre EQ profile.
+        if self.has_eq {
+            let db_to_neper = 10.0_f64.ln() / 20.0;
+            for (band, &db) in timbre_eq_db.iter().enumerate() {
+                if db.abs() <= 1e-4 {
+                    continue;
+                }
+                let center = TIMBRE_EQ_CENTERS_HZ[band];
+                let sigma = (center * 0.42).max(80.0);
+                let bell = (-0.5 * ((f_out - center) / sigma).powi(2)).exp();
+                delta += f64::from(db) * db_to_neper * bell;
+            }
+        }
+
+        // Optional Tuvan Sygyt overtone-lock resonant narrowband peak.
+        if let Some(lhz) = self.lock_hz
+            && self.lock_strength > 1e-4
+        {
+            let bell = (-0.5 * ((f_out - lhz) / 65.0).powi(2)).exp();
+            delta += (1.8 * self.lock_strength) * bell;
+        }
+
+        delta
+    }
+}
+
+/// Precomputed per-utterance VTLN warp map, sculpting contour, and tilt curve across all FFT bins.
 struct VocoderSculptLut {
-    warped_src_hz: [f32; VOCODER_SPEC_BINS],
-    sculpt_log_delta: [f64; VOCODER_SPEC_BINS],
+    core: CoreConfig,
+    warped_src_hz: Vec<f32>,
+    sculpt_log_delta: Vec<f64>,
+    unvoiced_hf_tame: Vec<f64>,
+    tilt_curve: Vec<f64>,
     breath_delta: f64,
+    is_identity_copy: bool,
 }
 
 impl VocoderSculptLut {
     fn new(
+        core: CoreConfig,
         source: &BankSpeakerMeta,
         target: &SpeakerProfile,
         bio: BiometricState,
@@ -1256,7 +1791,6 @@ impl VocoderSculptLut {
     ) -> Self {
         let bio_c = bio.clamped();
         let acc = accent.clamped();
-        let base_scale = fant_base_scale(source, target, acc);
 
         let ref_rd = if source.is_female { 0.98 } else { 0.72 };
         let delta_rd = f64::from((target.habits.glottal_rd - ref_rd).clamp(-1.5, 1.8));
@@ -1264,20 +1798,7 @@ impl VocoderSculptLut {
         let eff_delta_rd = if delta_rd.abs() < 0.04 { 0.0 } else { delta_rd };
 
         let ref_twang = if source.is_female { 0.20 } else { 0.24 };
-        let delta_twang = f64::from((target.anatomy.epilarynx_twang - ref_twang).clamp(-0.5, 1.0));
-
         let ref_chest = if source.is_female { 0.24 } else { 0.28 };
-        let delta_chest = f64::from((target.anatomy.chest_resonance - ref_chest).clamp(-0.5, 0.8));
-
-        let cong = f64::from(bio_c.sinus_congestion);
-        let nasal_bias = f64::from(target.anatomy.nasal_coupling_bias + acc.nasal_bias);
-
-        let has_eq = target.anatomy.timbre_eq_db.iter().any(|&db| db.abs() > 1e-4);
-        let db_to_neper = 10.0_f64.ln() / 20.0;
-
-        let lock_hz = options.overtone_lock_hz.map(f64::from);
-        let lock_strength = f64::from(options.overtone_lock_strength.clamp(0.0, 1.0));
-
         let ref_breath = if source.is_female { 0.085 } else { 0.05 };
         let raw_breath_delta = f64::from((target.habits.breathiness - ref_breath).clamp(-0.15, 0.6));
         let breath_delta = if raw_breath_delta.abs() < 0.015 {
@@ -1288,216 +1809,228 @@ impl VocoderSculptLut {
 
         let is_identity_copy =
             target.name.starts_with("copy:") || target.name == "copy-ref";
-        let studio_upscale = source.sample_rate <= ANALYSIS_SR_HZ && !is_identity_copy;
-        let hp_knee_hz = f64::from(source.base_f0_hz * 0.82).clamp(68.0, 145.0);
+        let params = SculptParams {
+            base_scale: fant_base_scale(source, target, acc),
+            eff_delta_rd,
+            delta_twang: f64::from((target.anatomy.epilarynx_twang - ref_twang).clamp(-0.5, 1.0)),
+            delta_chest: f64::from((target.anatomy.chest_resonance - ref_chest).clamp(-0.5, 0.8)),
+            cong: f64::from(bio_c.sinus_congestion),
+            nasal_bias: f64::from(target.anatomy.nasal_coupling_bias + acc.nasal_bias),
+            has_eq: target.anatomy.timbre_eq_db.iter().any(|&db| db.abs() > 1e-4),
+            lock_hz: options.overtone_lock_hz.map(f64::from),
+            lock_strength: f64::from(options.overtone_lock_strength.clamp(0.0, 1.0)),
+            is_identity_copy,
+            hp_knee_hz: f64::from(source.base_f0_hz * 0.82).clamp(68.0, 145.0),
+        };
 
-        let mut warped_src_hz = [0.0_f32; VOCODER_SPEC_BINS];
-        let mut sculpt_log_delta = [0.0_f64; VOCODER_SPEC_BINS];
+        let mut warped_src_hz = vec![0.0_f32; core.spec_bins];
+        let mut sculpt_log_delta = vec![0.0_f64; core.spec_bins];
+        let mut unvoiced_hf_tame = vec![0.0_f64; core.spec_bins];
+        let mut tilt_curve = vec![0.0_f64; core.spec_bins];
+        let sib_sharp = f64::from(target.anatomy.sibilant_sharpness.clamp(-1.0, 1.0));
 
-        for k in 0..VOCODER_SPEC_BINS {
-            let f_out = (k as f64) * BIN_HZ;
-            warped_src_hz[k] = warp_fant_vtln_hz(f_out as f32, source, target, bio_c, acc);
+        for k in 0..core.spec_bins {
+            let f_out = (k as f64) * core.bin_hz;
+            warped_src_hz[k] =
+                warp_fant_vtln_hz_nyquist(f_out as f32, core.nyquist_hz, source, target, bio_c, acc);
+            sculpt_log_delta[k] = params.eval_bin(f_out, core, &target.anatomy.timbre_eq_db);
+            tilt_curve[k] = (f_out.max(400.0) / 400.0).log2() / 2.9;
 
-            let mut delta = 0.0_f64;
-
-            // Studio de-boom + presence contour for 16 kHz close-mic corpus banks (leaves
-            // identity copy-synthesis 100% transparent).
-            if studio_upscale {
-                if f_out < hp_knee_hz {
-                    let t_hp = smoothstep(1.0 - f_out / hp_knee_hz);
-                    delta -= 0.72 * t_hp;
+            // Fullband 32 kHz studio de-harshing shelf on unvoiced sibilants/fricatives ONLY:
+            // tames bright 24 kHz enhancer overshoot above 6.2 kHz while leaving voiced studio
+            // air (`0–16 kHz`) and identity copy-synthesis strictly untouched.
+            if core.is_fullband && !is_identity_copy {
+                let mut uv_delta = 0.0_f64;
+                if f_out > 6200.0 {
+                    let oct = (f_out / 6200.0).log2();
+                    uv_delta -= 1.05 * oct.powf(1.15);
                 }
-                let clarity_bell = (-0.5 * ((f_out - 2550.0) / 1100.0).powi(2)).exp();
-                delta += 0.30 * clarity_bell;
-            }
-
-            // Gentle HF attenuation past warped Nyquist when lengthening tract / using dense gas.
-            if base_scale < 0.98 && f_out > NYQUIST_HZ * base_scale {
-                delta -= 1.2 * (f_out / (NYQUIST_HZ * base_scale)).ln();
-            }
-
-            // Fant Rd spectral tilt delta above 400 Hz.
-            if eff_delta_rd != 0.0 {
-                let oct = (f_out.max(400.0) / 400.0).log2();
-                delta += (-0.28 * eff_delta_rd) * oct;
-            }
-
-            // Epilarynx twang cluster (2.6-3.4 kHz).
-            if delta_twang.abs() > 1e-4 {
-                let bell = (-0.5 * ((f_out - 3000.0) / 420.0).powi(2)).exp();
-                delta += (0.75 * delta_twang) * bell;
-            }
-
-            // Chest / subglottal warmth shelf (120-240 Hz).
-            if delta_chest.abs() > 1e-4 {
-                let bell = (-0.5 * ((f_out - 175.0) / 70.0).powi(2)).exp();
-                delta += (0.60 * delta_chest) * bell;
-            }
-
-            // Sinus congestion hyponasal damping.
-            if cong > 1e-4 {
-                let low_damp = (-0.5 * ((f_out - 340.0) / 140.0).powi(2)).exp();
-                let mid_notch = (-0.5 * ((f_out - 1200.0) / 280.0).powi(2)).exp();
-                delta -= (0.45 * low_damp + 0.55 * mid_notch) * cong;
-            }
-
-            // Mild permanent nasal mask coupling coloration when biased away from zero.
-            if nasal_bias.abs() > 0.05 {
-                let mask_bell = (-0.5 * ((f_out - 280.0) / 110.0).powi(2)).exp();
-                let antires = (-0.5 * ((f_out - 950.0) / 190.0).powi(2)).exp();
-                delta += (0.30 * mask_bell - 0.25 * antires) * nasal_bias;
-            }
-
-            // Optional 8-band LTAS timbre EQ profile.
-            if has_eq {
-                for (band, &db) in target.anatomy.timbre_eq_db.iter().enumerate() {
-                    if db.abs() <= 1e-4 {
-                        continue;
-                    }
-                    let center = TIMBRE_EQ_CENTERS_HZ[band];
-                    let sigma = (center * 0.42).max(80.0);
-                    let bell = (-0.5 * ((f_out - center) / sigma).powi(2)).exp();
-                    delta += f64::from(db) * db_to_neper * bell;
+                if sib_sharp.abs() > 1e-4 && f_out > 4800.0 {
+                    uv_delta += 0.25 * sib_sharp * smoothstep((f_out - 4800.0) / 3000.0);
                 }
+                unvoiced_hf_tame[k] = uv_delta;
             }
-
-            // Optional Tuvan Sygyt overtone-lock resonant narrowband peak.
-            if let Some(lhz) = lock_hz
-                && lock_strength > 1e-4
-            {
-                let bell = (-0.5 * ((f_out - lhz) / 65.0).powi(2)).exp();
-                delta += (1.8 * lock_strength) * bell;
-            }
-
-            sculpt_log_delta[k] = delta;
         }
 
         Self {
+            core,
             warped_src_hz,
             sculpt_log_delta,
+            unvoiced_hf_tame,
+            tilt_curve,
             breath_delta,
+            is_identity_copy,
         }
     }
 }
 
-/// Reconstructs the VTLN-warped, sculpted, Parseval-energy-calibrated log-magnitude spectrum for a frame.
+/// Reconstructs the VTLN-warped, formant-liftered, sculpted, dynamically tilted,
+/// Parseval-energy-calibrated log-magnitude spectrum for a frame (`257` or `513` bins).
 fn build_calibrated_log_spectrum(
     frame: &AcousticFrame,
     lut: &VocoderSculptLut,
-    out_log_h: &mut [f64; VOCODER_SPEC_BINS],
+    out_log_h: &mut [f64],
 ) {
-    let bark_log = mcep_to_bark_log_spectrum(&frame.mcep);
+    // Subtle formant-clarity liftering (`mcep[3..15]` boosted 1.05x) strictly on sculpted VOICED
+    // frames to compensate for Bark-DCT smoothing so `/i, r, l/` F2/F3 formants remain crisp
+    // without sharpening unvoiced sibilant/fricative hiss.
+    let liftered_mcep;
+    let mcep_ref: &[f32; MCEP_ORDER] = if lut.is_identity_copy || !frame.voiced {
+        &frame.mcep
+    } else {
+        let mut boosted = frame.mcep;
+        for coeff in &mut boosted[3..15] {
+            *coeff *= 1.05;
+        }
+        liftered_mcep = boosted;
+        &liftered_mcep
+    };
 
+    let (bark_buf, bark_bins) = mcep_to_bark_log_spectrum_for_sr(mcep_ref, lut.core.sr);
+    let bark_log = &bark_buf[..bark_bins];
+
+    let apply_tilt = frame.tilt_db.is_finite() && frame.tilt_db.abs() > 1e-3;
+    let tilt_neper = if apply_tilt {
+        f64::from(frame.tilt_db.clamp(-12.0, 12.0)) * (10.0_f64.ln() / 20.0)
+    } else {
+        0.0
+    };
+
+    let spec_bins = lut.core.spec_bins;
+    let apply_uv_tame = !frame.voiced && lut.core.is_fullband && !lut.is_identity_copy;
     let mut raw_power_sum = 0.0_f64;
-    for k in 0..VOCODER_SPEC_BINS {
-        let val = (sample_bark_log_table(&bark_log, lut.warped_src_hz[k]) + lut.sculpt_log_delta[k])
+    for k in 0..spec_bins {
+        let tilt_delta = if apply_tilt {
+            tilt_neper * lut.tilt_curve[k]
+        } else {
+            0.0
+        };
+        let uv_delta = if apply_uv_tame {
+            lut.unvoiced_hf_tame[k]
+        } else {
+            0.0
+        };
+        let val = (sample_bark_log_table_for_sr(bark_log, lut.warped_src_hz[k], lut.core.sr)
+            + lut.sculpt_log_delta[k]
+            + tilt_delta
+            + uv_delta)
             .clamp(-20.0, 12.0);
         out_log_h[k] = val;
         let p = (2.0 * val).exp();
-        raw_power_sum += if k == 0 || k == VOCODER_SPEC_BINS - 1 {
+        raw_power_sum += if k == 0 || k == spec_bins - 1 {
             p
         } else {
             2.0 * p
         };
     }
 
-    let raw_mean_power = (raw_power_sum / (VOCODER_FFT_SIZE as f64)).max(1e-24);
+    let raw_mean_power = (raw_power_sum / (lut.core.fft_size as f64)).max(1e-24);
     let target_power = (2.0 * f64::from(frame.log_energy.clamp(-14.0, 1.0))).exp();
     let log_gain = 0.5 * (target_power / raw_mean_power).ln();
 
-    for slot in out_log_h.iter_mut() {
+    for slot in out_log_h.iter_mut().take(spec_bins) {
         *slot = (*slot + log_gain).clamp(-22.0, 10.0);
     }
 }
 
-/// Reusable scratch buffers for zero-allocation pitch-synchronous synthesis.
+/// Reusable scratch buffers for zero-allocation pitch-synchronous synthesis (`512` or `1024`-pt).
 struct SynthScratch {
-    log_h: [f64; VOCODER_SPEC_BINS],
-    re: [f64; VOCODER_FFT_SIZE],
-    im: [f64; VOCODER_FFT_SIZE],
-    noise_re: [f64; VOCODER_FFT_SIZE],
-    noise_im: [f64; VOCODER_FFT_SIZE],
+    log_h: Vec<f64>,
+    re: Vec<f64>,
+    im: Vec<f64>,
+    noise_re: Vec<f64>,
+    noise_im: Vec<f64>,
 }
 
 impl SynthScratch {
-    fn new() -> Self {
+    fn new(core: CoreConfig) -> Self {
         Self {
-            log_h: [0.0; VOCODER_SPEC_BINS],
-            re: [0.0; VOCODER_FFT_SIZE],
-            im: [0.0; VOCODER_FFT_SIZE],
-            noise_re: [0.0; VOCODER_FFT_SIZE],
-            noise_im: [0.0; VOCODER_FFT_SIZE],
+            log_h: vec![0.0; core.spec_bins],
+            re: vec![0.0; core.fft_size],
+            im: vec![0.0; core.fft_size],
+            noise_re: vec![0.0; core.fft_size],
+            noise_im: vec![0.0; core.fft_size],
         }
     }
 }
 
-/// Synthesizes a sub-sample-accurate periodic pulse via real cepstrum with optional Gilles
-/// Degottex mixed-phase glottal opening dispersion (`0..1.6 kHz`) and continuous upper-harmonic
-/// phase dispersion (`> 1.8 kHz`), eliminating metallic minimum-phase vocoder buzz while keeping
-/// the Parseval magnitude spectrum strictly invariant.
-#[allow(clippy::too_many_arguments)]
-fn emit_minimum_phase_pulse(
-    out_16k: &mut [f64],
-    scratch: &mut SynthScratch,
-    ap: &[f32; AP_BANDS],
-    breath_delta: f64,
+/// Instantaneous placement, amplitude, and mixed-phase parameters for a periodic voiced pulse.
+#[derive(Clone, Copy)]
+struct PeriodicPulseParams {
     t_gci: f64,
     amp_scale: f64,
+    breath_delta: f64,
     glottal_disp_rad: f64,
-    hf_disp_phase: Option<&[f64; VOCODER_SPEC_BINS]>,
+}
+
+/// Synthesizes a sub-sample-accurate periodic pulse via real cepstrum with optional Gilles
+/// Degottex mixed-phase glottal opening dispersion (`0..1.65 kHz`) and continuous upper-harmonic
+/// phase dispersion (`> 2.1 kHz`), eliminating metallic minimum-phase vocoder buzz while keeping
+/// the Parseval magnitude spectrum strictly invariant across both `16 kHz` and `32 kHz` cores.
+fn emit_minimum_phase_pulse(
+    out_core: &mut [f64],
+    scratch: &mut SynthScratch,
+    core: CoreConfig,
+    ap: &[f32; AP_BANDS],
+    params: PeriodicPulseParams,
+    hf_disp_phase: Option<&[f64]>,
 ) {
+    let fft_size = core.fft_size;
+    let spec_bins = core.spec_bins;
+    let nyq = fft_size / 2;
+
     // 1. Build symmetric periodic log-magnitude spectrum.
-    for k in 0..VOCODER_SPEC_BINS {
-        let f_hz = (k as f64) * BIN_HZ;
-        let ap_val = eval_smooth_ap(ap, f_hz, breath_delta);
+    for k in 0..spec_bins {
+        let f_hz = (k as f64) * core.bin_hz;
+        let ap_val = eval_smooth_ap(ap, f_hz, params.breath_delta);
         let per_sq = (1.0 - ap_val * ap_val).max(1e-4);
         let log_per = scratch.log_h[k] + 0.5 * per_sq.ln();
         scratch.re[k] = log_per;
-        if k > 0 && k < VOCODER_SPEC_BINS - 1 {
-            scratch.re[VOCODER_FFT_SIZE - k] = log_per;
+        if k > 0 && k < spec_bins - 1 {
+            scratch.re[fft_size - k] = log_per;
         }
     }
     scratch.im.fill(0.0);
 
     // 2. Real cepstrum -> minimum-phase causal liftering.
     ifft_in_place(&mut scratch.re, &mut scratch.im);
-    for c in &mut scratch.re[1..(VOCODER_FFT_SIZE / 2)] {
+    for c in &mut scratch.re[1..nyq] {
         *c *= 2.0;
     }
-    scratch.re[(VOCODER_FFT_SIZE / 2 + 1)..].fill(0.0);
+    scratch.re[(nyq + 1)..].fill(0.0);
     scratch.im.fill(0.0);
 
     // 3. Transform back to complex log-spectrum (log_mag + i * phi_min).
     fft_in_place(&mut scratch.re, &mut scratch.im);
 
     // 4. Exponentiate and apply exact sub-sample delay + Degottex mixed-phase glottal & HF dispersion.
-    let t_floor = t_gci.floor() as usize;
-    let frac = (t_gci - (t_floor as f64)).clamp(0.0, 1.0);
-    let delay = (PULSE_PRE_PAD as f64) + frac;
+    let t_floor = params.t_gci.floor() as usize;
+    let frac = (params.t_gci - (t_floor as f64)).clamp(0.0, 1.0);
+    let delay = (core.pre_pad as f64) + frac;
 
     let mag_dc = scratch.re[0].exp();
     scratch.re[0] = mag_dc;
     scratch.im[0] = 0.0;
 
-    let nyq = VOCODER_FFT_SIZE / 2;
     let mag_nyq = scratch.re[nyq].exp();
     scratch.re[nyq] = mag_nyq * (PI * delay).cos();
     scratch.im[nyq] = 0.0;
 
+    let fft_size_f = fft_size as f64;
     for k in 1..nyq {
-        let f_hz = (k as f64) * BIN_HZ;
+        let f_hz = (k as f64) * core.bin_hz;
         let mag = scratch.re[k].exp();
-        let mut phase = scratch.im[k] - TAU * (k as f64) * delay / (VOCODER_FFT_SIZE as f64);
+        let mut phase = scratch.im[k] - TAU * (k as f64) * delay / fft_size_f;
 
         // Low-frequency maximum-phase glottal opening phase curve (softens needle-spike impulse).
-        if glottal_disp_rad > 1e-4 && f_hz < 1650.0 {
-            phase -= glottal_disp_rad * (PI * (f_hz / 1650.0)).sin();
+        if params.glottal_disp_rad > 1e-4 && f_hz < 1650.0 {
+            phase -= params.glottal_disp_rad * (PI * (f_hz / 1650.0)).sin();
         }
         // Continuous upper-harmonic phase dispersion (`> 2.1 kHz`, unitary allpass `|e^{i*phi}| = 1`).
         if let Some(disp) = hf_disp_phase
             && f_hz > 2100.0
         {
-            let ap_val = eval_smooth_ap(ap, f_hz, breath_delta);
+            let ap_val = eval_smooth_ap(ap, f_hz, params.breath_delta);
             let w_hi = smoothstep((f_hz - 2100.0) / 3600.0) * (0.35 + 0.55 * ap_val);
             phase += w_hi * disp[k];
         }
@@ -1507,32 +2040,36 @@ fn emit_minimum_phase_pulse(
         let i_val = mag * s;
         scratch.re[k] = r_val;
         scratch.im[k] = i_val;
-        scratch.re[VOCODER_FFT_SIZE - k] = r_val;
-        scratch.im[VOCODER_FFT_SIZE - k] = -i_val;
+        scratch.re[fft_size - k] = r_val;
+        scratch.im[fft_size - k] = -i_val;
     }
 
-    // 5. Inverse FFT -> real minimum-phase impulse response shifted to `PULSE_PRE_PAD + frac`.
+    // 5. Inverse FFT -> real minimum-phase impulse response shifted to `pre_pad + frac`.
     ifft_in_place(&mut scratch.re, &mut scratch.im);
 
-    // Smooth lead-in on first 8 pre-cursor samples and tail fade on last 32 samples.
-    for (n, slot) in scratch.re.iter_mut().enumerate().take(8) {
-        let fade = 0.5 * (1.0 - (PI * ((n as f64) + 0.5) / 8.0).cos());
+    // Smooth 0.5 ms lead-in on pre-cursor samples and 2.0 ms tail fade.
+    let lead_in = core.pre_pad / 2;
+    let lead_in_f = lead_in as f64;
+    for (n, slot) in scratch.re.iter_mut().enumerate().take(lead_in) {
+        let fade = 0.5 * (1.0 - (PI * ((n as f64) + 0.5) / lead_in_f).cos());
         *slot *= fade;
     }
-    let tail_start = VOCODER_FFT_SIZE - 32;
-    for i in 0..32 {
-        let fade = f64::midpoint(1.0, (PI * ((i as f64) + 1.0) / 32.0).cos());
+    let tail_len = if core.is_fullband { 64usize } else { 32usize };
+    let tail_start = fft_size - tail_len;
+    let tail_len_f = tail_len as f64;
+    for i in 0..tail_len {
+        let fade = f64::midpoint(1.0, (PI * ((i as f64) + 1.0) / tail_len_f).cos());
         scratch.re[tail_start + i] *= fade;
     }
 
-    // 6. Overlap-add into output buffer centered on `t_floor - PULSE_PRE_PAD`.
-    let out_len = out_16k.len();
+    // 6. Overlap-add into output buffer centered on `t_floor - pre_pad`.
+    let out_len = out_core.len();
     for (n, &sample) in scratch.re.iter().enumerate() {
         let pos = t_floor + n;
-        if pos >= PULSE_PRE_PAD {
-            let idx = pos - PULSE_PRE_PAD;
+        if pos >= core.pre_pad {
+            let idx = pos - core.pre_pad;
             if idx < out_len {
-                out_16k[idx] += sample * amp_scale;
+                out_core[idx] += sample * params.amp_scale;
             }
         }
     }
@@ -1550,12 +2087,16 @@ struct AperiodicPulseParams {
 /// Synthesizes a phase-randomized voiced aperiodic pulse via frequency-domain white-noise
 /// convolution, applies a `2*T0` energy-normalized Hann window, and overlap-adds at `t_gci`.
 fn emit_voiced_aperiodic_pulse(
-    out_16k: &mut [f64],
+    out_core: &mut [f64],
     scratch: &mut SynthScratch,
+    core: CoreConfig,
     ap: &[f32; AP_BANDS],
     params: AperiodicPulseParams,
     rng: &mut Rng,
 ) {
+    let fft_size = core.fft_size;
+    let nyq = fft_size / 2;
+
     // Unit-RMS white noise (`uniform [-1, 1]` has std = 1/sqrt(3)).
     for s in &mut scratch.noise_re {
         *s = f64::from(rng.next_bipolar()) * SQRT_3;
@@ -1568,55 +2109,66 @@ fn emit_voiced_aperiodic_pulse(
     scratch.noise_re[0] *= mag0;
     scratch.noise_im[0] = 0.0;
 
-    let nyq = VOCODER_FFT_SIZE / 2;
-    let mag_nyq = scratch.log_h[nyq].exp() * eval_smooth_ap(ap, NYQUIST_HZ, params.breath_delta);
+    let mag_nyq =
+        scratch.log_h[nyq].exp() * eval_smooth_ap(ap, core.nyquist_hz, params.breath_delta);
     scratch.noise_re[nyq] *= mag_nyq;
     scratch.noise_im[nyq] = 0.0;
 
     for k in 1..nyq {
-        let f_hz = (k as f64) * BIN_HZ;
+        let f_hz = (k as f64) * core.bin_hz;
         let mag = scratch.log_h[k].exp() * eval_smooth_ap(ap, f_hz, params.breath_delta);
         scratch.noise_re[k] *= mag;
         scratch.noise_im[k] *= mag;
-        scratch.noise_re[VOCODER_FFT_SIZE - k] = scratch.noise_re[k];
-        scratch.noise_im[VOCODER_FFT_SIZE - k] = -scratch.noise_im[k];
+        scratch.noise_re[fft_size - k] = scratch.noise_re[k];
+        scratch.noise_im[fft_size - k] = -scratch.noise_im[k];
     }
 
     ifft_in_place(&mut scratch.noise_re, &mut scratch.noise_im);
 
-    let win_len = (2.0 * params.t0_samples).round().clamp(64.0, 320.0) as usize;
+    let (min_win, max_win) = if core.is_fullband {
+        (128.0, 640.0)
+    } else {
+        (64.0, 320.0)
+    };
+    let win_len = (2.0 * params.t0_samples).round().clamp(min_win, max_win) as usize;
     let half = win_len / 2;
+    let win_len_f = win_len as f64;
     let mut w_energy = 0.0_f64;
     for n in 0..win_len {
-        let w = 0.5 * (1.0 - (TAU * ((n as f64) + 0.5) / (win_len as f64)).cos());
+        let w = 0.5 * (1.0 - (TAU * ((n as f64) + 0.5) / win_len_f).cos());
         w_energy += w * w;
     }
     let norm = (params.t0_samples / w_energy.max(1e-12)).sqrt() * params.gain_mod;
 
     let center_out = params.t_gci.round() as usize;
     let src_start = nyq - half;
-    let out_len = out_16k.len();
+    let out_len = out_core.len();
     for n in 0..win_len {
-        let w = 0.5 * (1.0 - (TAU * ((n as f64) + 0.5) / (win_len as f64)).cos());
+        let w = 0.5 * (1.0 - (TAU * ((n as f64) + 0.5) / win_len_f).cos());
         let pos = center_out + n;
         if pos >= half {
             let idx = pos - half;
             if idx < out_len {
-                out_16k[idx] += scratch.noise_re[src_start + n] * w * norm;
+                out_core[idx] += scratch.noise_re[src_start + n] * w * norm;
             }
         }
     }
 }
 
-/// Synthesizes a `160`-sample (`10 ms`, 50% overlap exact power-COLA) unvoiced noise frame.
+/// Synthesizes a `10 ms` (`160`-sample at `16 kHz` or `320`-sample at `32 kHz`, 50% overlap
+/// exact power-COLA) unvoiced noise frame.
 fn emit_unvoiced_frame(
-    out_16k: &mut [f64],
+    out_core: &mut [f64],
     scratch: &mut SynthScratch,
+    core: CoreConfig,
     center_out: usize,
     rng: &mut Rng,
 ) {
-    const UV_WIN: usize = FRAME_HOP_SAMPLES_16K * 2; // 160 samples = 10 ms
-    const UV_HALF: usize = FRAME_HOP_SAMPLES_16K; // 80 samples
+    let fft_size = core.fft_size;
+    let nyq = fft_size / 2;
+    let uv_half = core.hop_samples;
+    let uv_win = uv_half * 2;
+    let uv_win_f = uv_win as f64;
 
     for s in &mut scratch.noise_re {
         *s = f64::from(rng.next_bipolar()) * SQRT_3;
@@ -1628,7 +2180,6 @@ fn emit_unvoiced_frame(
     scratch.noise_re[0] *= mag0;
     scratch.noise_im[0] = 0.0;
 
-    let nyq = VOCODER_FFT_SIZE / 2;
     let mag_nyq = scratch.log_h[nyq].exp();
     scratch.noise_re[nyq] *= mag_nyq;
     scratch.noise_im[nyq] = 0.0;
@@ -1637,23 +2188,23 @@ fn emit_unvoiced_frame(
         let mag = scratch.log_h[k].exp();
         scratch.noise_re[k] *= mag;
         scratch.noise_im[k] *= mag;
-        scratch.noise_re[VOCODER_FFT_SIZE - k] = scratch.noise_re[k];
-        scratch.noise_im[VOCODER_FFT_SIZE - k] = -scratch.noise_im[k];
+        scratch.noise_re[fft_size - k] = scratch.noise_re[k];
+        scratch.noise_im[fft_size - k] = -scratch.noise_im[k];
     }
 
     ifft_in_place(&mut scratch.noise_re, &mut scratch.noise_im);
 
     // Sqrt-Hann (sine) window satisfies `w(t)^2 + w(t + hop)^2 == 1.0` identically for
     // incoherent noise overlap-add, delivering zero 200 Hz flutter on crisp `/s, f, sh/`.
-    let src_start = nyq - UV_HALF;
-    let out_len = out_16k.len();
-    for n in 0..UV_WIN {
-        let w = (PI * ((n as f64) + 0.5) / (UV_WIN as f64)).sin();
+    let src_start = nyq - uv_half;
+    let out_len = out_core.len();
+    for n in 0..uv_win {
+        let w = (PI * ((n as f64) + 0.5) / uv_win_f).sin();
         let pos = center_out + n;
-        if pos >= UV_HALF {
-            let idx = pos - UV_HALF;
+        if pos >= uv_half {
+            let idx = pos - uv_half;
             if idx < out_len {
-                out_16k[idx] += scratch.noise_re[src_start + n] * w;
+                out_core[idx] += scratch.noise_re[src_start + n] * w;
             }
         }
     }
@@ -1661,32 +2212,37 @@ fn emit_unvoiced_frame(
 
 /// Adds an auxiliary syrinx periodic voice at frequency multiplier `ratio` over voiced islands.
 fn render_syrinx_voice(
-    out_16k: &mut [f64],
+    out_core: &mut [f64],
     frames: &[AcousticFrame],
     lut: &VocoderSculptLut,
     scratch: &mut SynthScratch,
     ratio: f64,
     gain: f64,
 ) {
-    let total = out_16k.len() as f64;
+    let core = lut.core;
+    let step_unvoiced = if core.is_fullband { 32.0 } else { 16.0 };
+    let total = out_core.len() as f64;
     let mut t_pos = 0.0_f64;
     while t_pos < total {
-        let frame = sample_frame_at_16k(frames, t_pos);
+        let frame = sample_frame_at_core(frames, t_pos, core.hop_samples);
         if !frame.voiced || frame.f0_hz < 40.0 || frame.log_energy < -12.5 {
-            t_pos += 16.0;
+            t_pos += step_unvoiced;
             continue;
         }
         let f0_syr = (f64::from(frame.f0_hz) * ratio).clamp(40.0, 950.0);
-        let t0 = ANALYSIS_SR_F64 / f0_syr;
+        let t0 = core.sr_f64 / f0_syr;
         build_calibrated_log_spectrum(&frame, lut, &mut scratch.log_h);
         emit_minimum_phase_pulse(
-            out_16k,
+            out_core,
             scratch,
+            core,
             &frame.ap,
-            lut.breath_delta,
-            t_pos,
-            t0.sqrt() * gain,
-            0.0,
+            PeriodicPulseParams {
+                t_gci: t_pos,
+                amp_scale: t0.sqrt() * gain,
+                breath_delta: lut.breath_delta,
+                glottal_disp_rad: 0.0,
+            },
             None,
         );
         t_pos += t0;
@@ -1694,7 +2250,8 @@ fn render_syrinx_voice(
 }
 
 /// Adds subtle, energy-matched `8–14 kHz` studio air sheen strictly on high-energy unvoiced
-/// sibilants and fricatives when `out_sr >= 32_000 Hz` (strictly zero energy on vowels!).
+/// sibilants and fricatives when upsampling `16 kHz` banks to `>= 32_000 Hz` (strictly zero
+/// energy on vowels!).
 fn apply_unvoiced_hf_extension(
     signal: &mut [f64],
     frames: &[AcousticFrame],
@@ -1725,7 +2282,7 @@ fn apply_unvoiced_hf_extension(
 
     let sharpness_gain = (1.0 + 0.35 * f64::from(sibilant_sharpness.clamp(-1.0, 1.0))).clamp(0.5, 1.5);
     let mut frame_hf_rms = vec![0.0_f64; frames.len()];
-    let mut log_h = [0.0_f64; VOCODER_SPEC_BINS];
+    let mut log_h = vec![0.0_f64; lut.core.spec_bins];
 
     for (i, frame) in frames.iter().enumerate() {
         if frame.voiced || frame.log_energy < -6.8 {
@@ -1736,13 +2293,13 @@ fn apply_unvoiced_hf_extension(
         let mut p_hi = 0.0_f64;
         for (k, &lh) in log_h.iter().enumerate() {
             let p = (2.0 * lh).exp();
-            let w = if k == 0 || k == VOCODER_SPEC_BINS - 1 {
+            let w = if k == 0 || k == lut.core.spec_bins - 1 {
                 1.0
             } else {
                 2.0
             };
             p_total += w * p;
-            if (k as f64) * BIN_HZ >= 4500.0 {
+            if (k as f64) * lut.core.bin_hz >= 4500.0 {
                 p_hi += w * p;
             }
         }
@@ -1954,55 +2511,60 @@ impl VoicedModConfig {
     }
 }
 
-/// Renders the primary pitch-synchronous voiced stream (Degottex mixed-phase periodic + aperiodic).
+/// Renders the primary pitch-synchronous voiced stream (Degottex mixed-phase periodic + aperiodic)
+/// at either `16 kHz` (`512`-pt) or fullband `32 kHz` (`1024`-pt).
 #[allow(clippy::too_many_lines)]
 fn render_voiced_stream(
-    out_16k: &mut [f64],
+    out_core: &mut [f64],
     frames: &[AcousticFrame],
     lut: &VocoderSculptLut,
     scratch: &mut SynthScratch,
     cfg: VoicedModConfig,
     rng: &mut Rng,
 ) {
+    let core = lut.core;
+    let spec_bins = core.spec_bins;
+    let step_unvoiced = if core.is_fullband { 32.0 } else { 16.0 };
+
     let mut pink_jitter = PinkNoise::new();
     let mut pink_shimmer = PinkNoise::new();
 
     // Locally smooth continuous upper-harmonic dispersion phases (smooth group delay across
     // formant bandwidths eliminates metallic minimum-phase buzz without hollow bin phaseyness).
-    let mut raw_disp = [0.0_f64; VOCODER_SPEC_BINS];
+    let mut raw_disp = vec![0.0_f64; spec_bins];
     for slot in &mut raw_disp {
         *slot = f64::from(rng.next_bipolar()) * 1.45;
     }
-    let mut disp_anchor = [0.0_f64; VOCODER_SPEC_BINS];
+    let mut disp_anchor = vec![0.0_f64; spec_bins];
     for (k, slot) in disp_anchor.iter_mut().enumerate() {
         let lo = k.saturating_sub(2);
-        let hi = (k + 2).min(VOCODER_SPEC_BINS - 1);
+        let hi = (k + 2).min(spec_bins - 1);
         let sum: f64 = raw_disp[lo..=hi].iter().sum();
         *slot = (sum / ((hi - lo + 1) as f64)).clamp(-0.95, 0.95);
     }
-    let mut disp_phase = disp_anchor;
+    let mut disp_phase = disp_anchor.clone();
 
-    let total_samples_f = out_16k.len() as f64;
+    let total_samples_f = out_core.len() as f64;
     let mut t_pos = 0.0_f64;
     let mut pulse_idx = 0u64;
 
     while t_pos < total_samples_f {
-        let frame = sample_frame_at_16k(frames, t_pos);
+        let frame = sample_frame_at_core(frames, t_pos, core.hop_samples);
         if !frame.voiced || frame.f0_hz < 40.0 {
-            t_pos += 16.0;
+            t_pos += step_unvoiced;
             pulse_idx = 0;
             continue;
         }
 
         if cfg.enable_hf_disp {
-            for k in 56..VOCODER_SPEC_BINS {
+            for k in 56..spec_bins {
                 let drift = f64::from(rng.next_bipolar()) * 0.055;
                 disp_phase[k] =
                     (disp_phase[k] * 0.985 + disp_anchor[k] * 0.015 + drift).clamp(-PI, PI);
             }
         }
 
-        let t_s = t_pos / ANALYSIS_SR_F64;
+        let t_s = t_pos / core.sr_f64;
         let pj = f64::from(pink_jitter.next_sample(rng));
         let ps = f64::from(pink_shimmer.next_sample(rng));
         let gravel_j = if cfg.gravel > 0.02 {
@@ -2030,7 +2592,7 @@ fn render_voiced_stream(
 
         let f0_eff = (f64::from(frame.f0_hz) * (1.0 + jitter_mod + tremor_mod + vibrato_mod))
             .clamp(35.0, 780.0);
-        let t0_samples = ANALYSIS_SR_F64 / f0_eff;
+        let t0_samples = core.sr_f64 / f0_eff;
 
         if frame.log_energy >= -12.5 {
             let shimmer_gain = (1.0 + ps * cfg.shimmer_base * 0.65 + gravel_s).clamp(0.82, 1.18);
@@ -2086,19 +2648,23 @@ fn render_voiced_stream(
                 * creak_amp
                 * cfg.primary_chord_norm;
             emit_minimum_phase_pulse(
-                out_16k,
+                out_core,
                 scratch,
+                core,
                 &frame.ap,
-                lut.breath_delta,
-                t_gci,
-                per_gain,
-                cfg.glottal_disp_rad,
-                cfg.enable_hf_disp.then_some(&disp_phase),
+                PeriodicPulseParams {
+                    t_gci,
+                    amp_scale: per_gain,
+                    breath_delta: lut.breath_delta,
+                    glottal_disp_rad: cfg.glottal_disp_rad,
+                },
+                cfg.enable_hf_disp.then_some(disp_phase.as_slice()),
             );
 
             emit_voiced_aperiodic_pulse(
-                out_16k,
+                out_core,
                 scratch,
+                core,
                 &frame.ap,
                 AperiodicPulseParams {
                     t_gci,
@@ -2117,7 +2683,11 @@ fn render_voiced_stream(
 
 /// Synthesizes studio-grade audio from `5 ms` [`AcousticFrame`]s using pitch-synchronous
 /// minimum-phase periodic pulses, phase-randomized aperiodic noise, non-uniform Fant VTLN
-/// vocal-tract sculpting, exact Parseval energy calibration, and windowed-sinc upsampling.
+/// vocal-tract sculpting, exact Parseval energy calibration, dynamic per-frame prosodic tilt,
+/// and windowed-sinc upsampling.
+///
+/// Automatically selects the `16 kHz` (`512`-pt FFT) or fullband studio `32 kHz` (`1024`-pt FFT)
+/// synthesis core based on `source_meta.sample_rate`.
 #[must_use]
 pub fn synthesize_world_frames(
     frames: &[AcousticFrame],
@@ -2131,13 +2701,14 @@ pub fn synthesize_world_frames(
         return Vec::new();
     }
 
+    let core = CoreConfig::from_sr(source_meta.sample_rate);
     let out_sr = options.sample_rate.max(8_000);
     let bio_c = biometrics.clamped();
-    let num_samples_16k = frames.len() * FRAME_HOP_SAMPLES_16K;
-    let mut out_16k = vec![0.0_f64; num_samples_16k];
+    let num_samples_core = frames.len() * core.hop_samples;
+    let mut out_core = vec![0.0_f64; num_samples_core];
 
-    let lut = VocoderSculptLut::new(source_meta, target_profile, bio_c, accent, options);
-    let mut scratch = SynthScratch::new();
+    let lut = VocoderSculptLut::new(core, source_meta, target_profile, bio_c, accent, options);
+    let mut scratch = SynthScratch::new(core);
     let mut rng = Rng::new(options.seed);
 
     let syrinx_ratio_primary = if options.syrinx_ratio > 0.05 {
@@ -2174,18 +2745,18 @@ pub fn synthesize_world_frames(
         if (frame.voiced && frame.f0_hz >= 40.0) || frame.log_energy < -12.5 {
             continue;
         }
-        let center_out = i * FRAME_HOP_SAMPLES_16K + FRAME_HOP_SAMPLES_16K / 2;
+        let center_out = i * core.hop_samples + core.hop_samples / 2;
         build_calibrated_log_spectrum(frame, &lut, &mut scratch.log_h);
-        emit_unvoiced_frame(&mut out_16k, &mut scratch, center_out, &mut rng);
+        emit_unvoiced_frame(&mut out_core, &mut scratch, core, center_out, &mut rng);
     }
 
     // 2. Voiced pitch-synchronous stream.
-    render_voiced_stream(&mut out_16k, frames, &lut, &mut scratch, mod_cfg, &mut rng);
+    render_voiced_stream(&mut out_core, frames, &lut, &mut scratch, mod_cfg, &mut rng);
 
     // 3. Optional dual/tri-source syrinx parallel GCI clocks.
     if syrinx_ratio_primary > 0.05 {
         render_syrinx_voice(
-            &mut out_16k,
+            &mut out_core,
             frames,
             &lut,
             &mut scratch,
@@ -2195,7 +2766,7 @@ pub fn synthesize_world_frames(
     }
     if syrinx_ratio_secondary > 0.05 {
         render_syrinx_voice(
-            &mut out_16k,
+            &mut out_core,
             frames,
             &lut,
             &mut scratch,
@@ -2204,27 +2775,33 @@ pub fn synthesize_world_frames(
         );
     }
 
-    // 4. Studio windowed-sinc upsampling + silky unvoiced HF air extension + DC blocker.
-    let mut rendered = if out_sr == ANALYSIS_SR_HZ {
-        out_16k
+    // 4. Studio windowed-sinc resampling + rate-appropriate HF air / room-tone finishing.
+    let mut rendered = if out_sr == core.sr {
+        out_core
     } else {
-        let mut up = resample_windowed_sinc_f64(&out_16k, ANALYSIS_SR_HZ, out_sr);
+        resample_windowed_sinc_f64(&out_core, core.sr, out_sr)
+    };
+
+    if core.is_fullband {
+        // Real recorded 8-16 kHz human air & sibilants are already natively synthesized by the
+        // 1024-pt fullband core: add only subtle studio room-tone floor on non-identity voices.
+        if !lut.is_identity_copy {
+            apply_studio_room_floor(&mut rendered, out_sr, &mut rng);
+        }
+    } else if out_sr != ANALYSIS_SR_HZ {
         apply_unvoiced_hf_extension(
-            &mut up,
+            &mut rendered,
             frames,
             &lut,
             target_profile.anatomy.sibilant_sharpness,
             out_sr,
             &mut rng,
         );
-        let is_identity_copy =
-            target_profile.name.starts_with("copy:") || target_profile.name == "copy-ref";
-        if source_meta.sample_rate <= ANALYSIS_SR_HZ && !is_identity_copy {
-            apply_voiced_harmonic_air(&mut up, frames, out_sr);
-            apply_studio_room_floor(&mut up, out_sr, &mut rng);
+        if !lut.is_identity_copy {
+            apply_voiced_harmonic_air(&mut rendered, frames, out_sr);
+            apply_studio_room_floor(&mut rendered, out_sr, &mut rng);
         }
-        up
-    };
+    }
 
     let fade_len = ((f64::from(out_sr) * 0.002).round() as usize).min(rendered.len() / 2);
     for n in 0..fade_len {
@@ -2384,7 +2961,9 @@ mod tests {
                 let bark = mcep_to_bark_log_spectrum(&f.mcep);
                 for (k, slot) in sum.iter_mut().enumerate() {
                     let hz = (k as f32) * (BIN_HZ as f32);
-                    let db = sample_bark_log_table(&bark, hz) * (20.0 / 10.0_f64.ln());
+                    let db =
+                        sample_bark_log_table_for_sr(&bark, hz, ANALYSIS_SR_HZ)
+                            * (20.0 / 10.0_f64.ln());
                     *slot += db;
                 }
                 count += 1;
@@ -2397,6 +2976,207 @@ mod tests {
             }
         }
         sum
+    }
+
+    /// Computes average log-magnitude spectral envelope across `513` bins (`0..=16 kHz`, in dB).
+    fn mean_voiced_spectrum_db_32k(frames: &[AcousticFrame]) -> Vec<f64> {
+        let mut sum = vec![0.0_f64; FULLBAND_SPEC_BINS];
+        let mut count = 0usize;
+        let neper_to_db = 20.0 / 10.0_f64.ln();
+        for f in frames {
+            if f.voiced && f.log_energy > -6.0 {
+                let (bark_buf, bins) =
+                    mcep_to_bark_log_spectrum_for_sr(&f.mcep, FULLBAND_ANALYSIS_SR_HZ);
+                let bark = &bark_buf[..bins];
+                for (k, slot) in sum.iter_mut().enumerate() {
+                    let hz = (k as f32) * (BIN_HZ as f32);
+                    *slot +=
+                        sample_bark_log_table_for_sr(bark, hz, FULLBAND_ANALYSIS_SR_HZ)
+                            * neper_to_db;
+                }
+                count += 1;
+            }
+        }
+        if count > 0 {
+            let inv = 1.0 / (count as f64);
+            for v in &mut sum {
+                *v *= inv;
+            }
+        }
+        sum
+    }
+
+    /// Helper: builds a smooth fullband multi-formant + vocal-air log-magnitude spectrum (`513` bins).
+    fn synthetic_fullband_vowel_log_spectrum(formants: &[(f64, f64)]) -> Vec<f64> {
+        let mut log_mag = vec![0.0_f64; FULLBAND_SPEC_BINS];
+        for (k, slot) in log_mag.iter_mut().enumerate() {
+            let f = (k as f64) * BIN_HZ;
+            let mut h_sq = 1.0_f64;
+            for &(fc, bw) in formants {
+                let r = (-PI * bw / FULLBAND_SR_F64).exp();
+                let w = TAU * f / FULLBAND_SR_F64;
+                let wc = TAU * fc / FULLBAND_SR_F64;
+                let c1 = 1.0 - 2.0 * r * wc.cos() * w.cos() + r * r * (2.0 * w).cos();
+                let s1 = 2.0 * r * wc.cos() * w.sin() - r * r * (2.0 * w).sin();
+                let denom = (c1 * c1 + s1 * s1).max(1e-8);
+                let gain = (1.0 - 2.0 * r * wc.cos() + r * r).powi(2);
+                h_sq *= gain / denom;
+            }
+            let tilt = 1.0 / (1.0 + (f / 320.0).powi(2));
+            let air_shelf = 0.0025 * (-0.5 * ((f - 10_500.0) / 2800.0).powi(2)).exp();
+            *slot = 0.5 * (h_sq * tilt + air_shelf + 1e-12).ln();
+        }
+        log_mag
+    }
+
+    /// Builds a unit-energy minimum-phase `1024`-sample vowel impulse response at `32 kHz`.
+    fn make_vowel_ir_32k(formants: &[(f64, f64)]) -> Vec<f64> {
+        let log_spec = synthetic_fullband_vowel_log_spectrum(formants);
+        let mut re = vec![0.0_f64; FULLBAND_FFT_SIZE];
+        let mut im = vec![0.0_f64; FULLBAND_FFT_SIZE];
+        for k in 0..FULLBAND_SPEC_BINS {
+            re[k] = log_spec[k];
+            if k > 0 && k < FULLBAND_SPEC_BINS - 1 {
+                re[FULLBAND_FFT_SIZE - k] = log_spec[k];
+            }
+        }
+        ifft_in_place(&mut re, &mut im);
+        for c in &mut re[1..(FULLBAND_FFT_SIZE / 2)] {
+            *c *= 2.0;
+        }
+        re[(FULLBAND_FFT_SIZE / 2 + 1)..].fill(0.0);
+        im.fill(0.0);
+        fft_in_place(&mut re, &mut im);
+        for k in 0..FULLBAND_FFT_SIZE {
+            let mag = re[k].exp();
+            let (s, c) = im[k].sin_cos();
+            re[k] = mag * c;
+            im[k] = mag * s;
+        }
+        ifft_in_place(&mut re, &mut im);
+        let energy: f64 = re.iter().map(|v| v * v).sum();
+        let norm = 1.0 / energy.sqrt().max(1e-12);
+        for v in &mut re {
+            *v *= norm;
+        }
+        re
+    }
+
+    /// Helper: synthesizes a rich fullband `32 kHz` test utterance with genuine `8-14 kHz` air:
+    /// 1) 0.25 s voiced `/ɑ/` (`F0 = 145 Hz`) with formants + `8-14 kHz` vocal air
+    /// 2) 0.16 s unvoiced fullband sibilant `/s/` (`6.5 kHz` + `10.5 kHz` turbulence)
+    /// 3) 0.25 s voiced `/i/` (`F0 = 170 -> 140 Hz` glide) with formants + `8-14 kHz` vocal air
+    fn make_rich_test_utterance_32k() -> Vec<f32> {
+        let sr = FULLBAND_SR_F64;
+        let n_v1 = (0.25 * sr) as usize;
+        let n_sib = (0.16 * sr) as usize;
+        let n_v2 = (0.25 * sr) as usize;
+        let total = n_v1 + n_sib + n_v2;
+        let mut out = vec![0.0_f64; total];
+
+        let make_bp = |fc: f64, q: f64| -> (f64, f64, f64, f64) {
+            let omega = TAU * fc / sr;
+            let alpha = omega.sin() / (2.0 * q);
+            let inv_a0 = 1.0 / (1.0 + alpha);
+            (
+                alpha * inv_a0,
+                -alpha * inv_a0,
+                (-2.0 * omega.cos()) * inv_a0,
+                (1.0 - alpha) * inv_a0,
+            )
+        };
+
+        let ir_aa = make_vowel_ir_32k(&[
+            (730.0, 90.0),
+            (1090.0, 110.0),
+            (2440.0, 140.0),
+            (3500.0, 180.0),
+            (4700.0, 220.0),
+        ]);
+        let ir_iy = make_vowel_ir_32k(&[
+            (290.0, 75.0),
+            (2280.0, 115.0),
+            (3050.0, 150.0),
+            (3800.0, 190.0),
+            (4900.0, 230.0),
+        ]);
+
+        // Segment 1: Vowel /ɑ/ at F0 = 145 Hz.
+        let mut t = 320.0_f64;
+        while t < (n_v1 as f64) - 160.0 {
+            let t0 = sr / 145.0;
+            let u = t / (n_v1 as f64);
+            let env = 0.20 * (u / 0.12).min(1.0) * ((1.0 - u) / 0.12).min(1.0);
+            let start = t.round() as usize;
+            let gain = env * t0.sqrt();
+            for (k, &h) in ir_aa.iter().enumerate() {
+                if start + k < total {
+                    out[start + k] += h * gain;
+                }
+            }
+            t += t0;
+        }
+
+        // Add realistic 8-14 kHz glottal air turbulence across both voiced segments.
+        let mut rng = Rng::new(7777);
+        let bp_air = make_bp(10_800.0, 1.8);
+        let (mut az1, mut az2) = (0.0_f64, 0.0_f64);
+        for (i, slot) in out.iter_mut().enumerate().take(n_v1) {
+            let w = f64::from(rng.next_bipolar());
+            let y = bp_air.0 * w + az1;
+            az1 = -bp_air.2 * y + az2;
+            az2 = bp_air.1 * w - bp_air.3 * y;
+            let u = (i as f64) / (n_v1 as f64);
+            let env = (u / 0.15).min(1.0) * ((1.0 - u) / 0.15).min(1.0);
+            *slot += y * 0.025 * env;
+        }
+
+        // Segment 2: Fullband unvoiced sibilant /s/ (6.5 kHz + 10.5 kHz turbulence).
+        let bp_s1 = make_bp(6500.0, 2.4);
+        let bp_s2 = make_bp(10_500.0, 2.0);
+        let (mut z1a, mut z2a) = (0.0_f64, 0.0_f64);
+        let (mut z1b, mut z2b) = (0.0_f64, 0.0_f64);
+        for i in 0..n_sib {
+            let white = f64::from(rng.next_bipolar());
+            let ya = bp_s1.0 * white + z1a;
+            z1a = -bp_s1.2 * ya + z2a;
+            z2a = bp_s1.1 * white - bp_s1.3 * ya;
+            let yb = bp_s2.0 * white + z1b;
+            z1b = -bp_s2.2 * yb + z2b;
+            z2b = bp_s2.1 * white - bp_s2.3 * yb;
+            let u = (i as f64) / (n_sib as f64);
+            let env = (u / 0.15).min(1.0) * ((1.0 - u) / 0.15).min(1.0);
+            out[n_v1 + i] += (0.45 * ya + 0.32 * yb) * env;
+        }
+
+        // Segment 3: Vowel /i/ with smooth F0 glide 170 -> 140 Hz + 8-14 kHz glottal air.
+        let mut t2 = (n_v1 + n_sib) as f64 + 160.0;
+        let seg3_end = (total as f64) - 320.0;
+        while t2 < seg3_end {
+            let u = (t2 - (n_v1 + n_sib) as f64) / (n_v2 as f64);
+            let f0 = 170.0 - 30.0 * u.clamp(0.0, 1.0);
+            let t0 = sr / f0;
+            let env = 0.18 * (u / 0.12).min(1.0) * ((1.0 - u) / 0.14).min(1.0);
+            let start = t2.round() as usize;
+            let gain = env * t0.sqrt();
+            for (k, &h) in ir_iy.iter().enumerate() {
+                if start + k < total {
+                    out[start + k] += h * gain;
+                }
+            }
+            t2 += t0;
+        }
+        for i in 0..n_v2 {
+            let w = f64::from(rng.next_bipolar());
+            let y = bp_air.0 * w + az1;
+            az1 = -bp_air.2 * y + az2;
+            az2 = bp_air.1 * w - bp_air.3 * y;
+            let u = (i as f64) / (n_v2 as f64);
+            let env = (u / 0.15).min(1.0) * ((1.0 - u) / 0.15).min(1.0);
+            out[n_v1 + n_sib + i] += y * 0.025 * env;
+        }
+
+        out.into_iter().map(|v| v.clamp(-0.98, 0.98) as f32).collect()
     }
 
     #[test]
@@ -2426,10 +3206,10 @@ mod tests {
             "512-pt FFT -> IFFT roundtrip error too large: {max_err:.3e}"
         );
 
-        // Also verify 1024-pt general fallback path.
-        let mut re1024 = vec![0.0_f64; 1024];
-        let mut im1024 = vec![0.0_f64; 1024];
-        for i in 0..1024 {
+        // Verify 1024-pt precomputed LUT path.
+        let mut re1024 = vec![0.0_f64; FULLBAND_FFT_SIZE];
+        let mut im1024 = vec![0.0_f64; FULLBAND_FFT_SIZE];
+        for i in 0..FULLBAND_FFT_SIZE {
             re1024[i] = (TAU * 7.0 * (i as f64) / 1024.0).sin()
                 + 0.4 * (TAU * 53.0 * (i as f64) / 1024.0).cos();
             im1024[i] = 0.25 * (TAU * 19.0 * (i as f64) / 1024.0).sin();
@@ -2447,6 +3227,28 @@ mod tests {
         assert!(
             max_err_1024 < 1e-12,
             "1024-pt FFT -> IFFT roundtrip error too large: {max_err_1024:.3e}"
+        );
+
+        // Verify 256-pt general non-LUT fallback path.
+        let mut re256 = vec![0.0_f64; 256];
+        let mut im256 = vec![0.0_f64; 256];
+        for i in 0..256 {
+            re256[i] = (TAU * 5.0 * (i as f64) / 256.0).cos();
+            im256[i] = (TAU * 13.0 * (i as f64) / 256.0).sin();
+        }
+        let orig256_re = re256.clone();
+        let orig256_im = im256.clone();
+        fft_in_place(&mut re256, &mut im256);
+        ifft_in_place(&mut re256, &mut im256);
+        let max_err_256 = orig256_re
+            .iter()
+            .zip(orig256_im.iter())
+            .zip(re256.iter().zip(im256.iter()))
+            .map(|((&r0, &i0), (&r1, &i1))| ((r1 - r0).powi(2) + (i1 - i0).powi(2)).sqrt())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_err_256 < 1e-12,
+            "256-pt FFT -> IFFT roundtrip error too large: {max_err_256:.3e}"
         );
     }
 
@@ -2467,7 +3269,7 @@ mod tests {
         for (k, &orig_ln) in log_spec.iter().enumerate() {
             let hz = (k as f32) * (BIN_HZ as f32);
             let rec_direct = mcep_to_log_spectrum_at_hz(&mcep, hz);
-            let rec_table = sample_bark_log_table(&bark_table, hz);
+            let rec_table = sample_bark_log_table_for_sr(&bark_table, hz, ANALYSIS_SR_HZ);
             assert!(
                 (rec_direct - rec_table).abs() < 1e-12,
                 "mcep_to_log_spectrum_at_hz diverged from Bark table at {hz} Hz"
@@ -2481,6 +3283,39 @@ mod tests {
         assert!(
             rmse_db < 1.0,
             "Bark MCEP roundtrip spectral RMSE exceeded 1.0 dB: {rmse_db:.3} dB"
+        );
+
+        // Also verify fullband 32 kHz (16 kHz Nyquist, 160 Bark bins, MCEP_ORDER = 40) roundtrip.
+        let full_spec = synthetic_fullband_vowel_log_spectrum(&[
+            (720.0, 90.0),
+            (1150.0, 110.0),
+            (2480.0, 140.0),
+            (3550.0, 180.0),
+            (4700.0, 220.0),
+        ]);
+        let full_mcep = log_spectrum_to_mcep_for_sr(&full_spec, FULLBAND_ANALYSIS_SR_HZ);
+        let (full_bark, full_bins) =
+            mcep_to_bark_log_spectrum_for_sr(&full_mcep, FULLBAND_ANALYSIS_SR_HZ);
+        assert_eq!(full_bins, FULLBAND_BARK_BINS);
+
+        let mut full_sq_err = 0.0_f64;
+        for (k, &orig_ln) in full_spec.iter().enumerate() {
+            let hz = (k as f32) * (BIN_HZ as f32);
+            let rec_direct =
+                mcep_to_log_spectrum_at_hz_for_sr(&full_mcep, hz, FULLBAND_ANALYSIS_SR_HZ);
+            let rec_table =
+                sample_bark_log_table_for_sr(&full_bark[..full_bins], hz, FULLBAND_ANALYSIS_SR_HZ);
+            assert!(
+                (rec_direct - rec_table).abs() < 1e-12,
+                "fullband mcep_to_log_spectrum_at_hz_for_sr diverged at {hz} Hz"
+            );
+            let err_db = (rec_direct - orig_ln) * neper_to_db;
+            full_sq_err += err_db * err_db;
+        }
+        let full_rmse_db = (full_sq_err / (full_spec.len() as f64)).sqrt();
+        assert!(
+            full_rmse_db < 1.0,
+            "Fullband 32 kHz Bark MCEP roundtrip RMSE exceeded 1.0 dB: {full_rmse_db:.3} dB"
         );
     }
 
@@ -2767,5 +3602,211 @@ mod tests {
             );
             prev = w;
         }
+
+        // 6. Fullband 16 kHz Nyquist monotonicity check.
+        let mut prev_fb = -1.0_f32;
+        for f_int in (0..=16_000).step_by(100) {
+            let w = warp_fant_vtln_hz_nyquist(
+                f_int as f32,
+                FULLBAND_NYQUIST_HZ,
+                &source,
+                &extreme,
+                BiometricState::clenched_grit(),
+                crate::biometrics::AccentPreset::DarkSlavic.setting(),
+            );
+            assert!(
+                w >= prev_fb && (0.0..=16_000.0).contains(&w),
+                "warp_fant_vtln_hz_nyquist violated monotonicity at {f_int} Hz: prev={prev_fb}, cur={w}"
+            );
+            prev_fb = w;
+        }
+    }
+
+    /// Computes mean `8-14 kHz` spectral level (dB) across unvoiced high-energy frames at `32 kHz`.
+    fn mean_unvoiced_hf_db_32k(slice: &[AcousticFrame]) -> f64 {
+        let mut acc = 0.0_f64;
+        let mut n = 0usize;
+        let neper_to_db = 20.0 / 10.0_f64.ln();
+        for f in slice {
+            if !f.voiced && f.log_energy > -6.0 {
+                let (bark_buf, bins) =
+                    mcep_to_bark_log_spectrum_for_sr(&f.mcep, FULLBAND_ANALYSIS_SR_HZ);
+                let bark = &bark_buf[..bins];
+                let band_db = (256..=448)
+                    .map(|k| {
+                        sample_bark_log_table_for_sr(
+                            bark,
+                            (k as f32) * (BIN_HZ as f32),
+                            FULLBAND_ANALYSIS_SR_HZ,
+                        ) * neper_to_db
+                    })
+                    .sum::<f64>()
+                    / 193.0;
+                acc += band_db;
+                n += 1;
+            }
+        }
+        if n > 0 { acc / (n as f64) } else { -120.0 }
+    }
+
+    #[test]
+    fn fullband_32k_copy_synthesis_preserves_hf_air_and_f0() {
+        let orig = make_rich_test_utterance_32k();
+        let frames = analyze_wav_world_for_sr(&orig, FULLBAND_ANALYSIS_SR_HZ, 65.0, 380.0, FULLBAND_ANALYSIS_SR_HZ);
+        assert!(frames.len() >= 100);
+
+        let meta = compute_speaker_meta_for_sr(&frames, "fullband-ref", false, 17.4, FULLBAND_ANALYSIS_SR_HZ);
+        assert_eq!(meta.sample_rate, FULLBAND_ANALYSIS_SR_HZ);
+        assert!(
+            (meta.base_f0_hz - 145.0).abs() < 12.0,
+            "expected median F0 near 145 Hz, got {:.2} Hz",
+            meta.base_f0_hz
+        );
+
+        let voiced_ap4: Vec<f32> = frames
+            .iter()
+            .filter(|f| f.voiced && f.log_energy > -6.0)
+            .map(|f| f.ap[4])
+            .collect();
+        assert!(voiced_ap4.len() >= 20, "expected >= 20 voiced frames with measured band-4 ap");
+        assert!(
+            voiced_ap4.iter().all(|&a| a.is_finite() && (0.15..=0.96).contains(&a)),
+            "band 4 D4C aperiodicity out of calibrated range"
+        );
+
+        let profile = identity_profile_for(&meta);
+        let synth_48k = synthesize_world_frames(
+            &frames,
+            &meta,
+            &profile,
+            BiometricState::healthy(),
+            ArticulatorySetting::neutral(),
+            VocoderSynthOptions { sample_rate: 48_000, ..VocoderSynthOptions::default() },
+        );
+        assert_eq!(synth_48k.len(), frames.len() * 240);
+        assert!(synth_48k.iter().all(|s| s.is_finite() && s.abs() <= 0.99));
+
+        let peak_amp = synth_48k.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        let max_step_48k = synth_48k.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0_f32, f32::max);
+        assert!(
+            peak_amp > 0.1 && max_step_48k < 0.75 * peak_amp,
+            "48 kHz fullband pop detected: step={max_step_48k:.4}, peak={peak_amp:.4}"
+        );
+
+        let re_frames = analyze_wav_world_for_sr(&synth_48k, 48_000, 65.0, 380.0, FULLBAND_ANALYSIS_SR_HZ);
+        let re_meta = compute_speaker_meta_for_sr(&re_frames, "re-analyzed-32k", false, 17.4, FULLBAND_ANALYSIS_SR_HZ);
+
+        let f0_rel_err = ((re_meta.base_f0_hz - meta.base_f0_hz) / meta.base_f0_hz).abs();
+        assert!(
+            f0_rel_err < 0.02,
+            "fullband 32k -> 48k F0 error {:.2}% >= 2.0% ({:.2} vs {:.2} Hz)",
+            f0_rel_err * 100.0,
+            re_meta.base_f0_hz,
+            meta.base_f0_hz
+        );
+
+        let orig_ltas = mean_voiced_spectrum_db_32k(&frames);
+        let synth_ltas = mean_voiced_spectrum_db_32k(&re_frames);
+        let fullband_rmse_db = ((3..=448).map(|k| (synth_ltas[k] - orig_ltas[k]).powi(2)).sum::<f64>() / 446.0).sqrt();
+        assert!(fullband_rmse_db < 2.0, "fullband 0-14 kHz LTAS RMSE {fullband_rmse_db:.3} dB >= 2.0 dB");
+
+        let orig_hf_mean = (256..=448).map(|k| orig_ltas[k]).sum::<f64>() / 193.0;
+        let synth_hf_mean = (256..=448).map(|k| synth_ltas[k]).sum::<f64>() / 193.0;
+        let hf_drift_db = (synth_hf_mean - orig_hf_mean).abs();
+        assert!(
+            hf_drift_db < 2.0,
+            "8-14 kHz HF air level drifted {hf_drift_db:.2} dB (orig={orig_hf_mean:.2}, synth={synth_hf_mean:.2})"
+        );
+
+        let sib_hf_orig = mean_unvoiced_hf_db_32k(&frames[56..76]);
+        let sib_hf_synth = mean_unvoiced_hf_db_32k(&re_frames[56..76.min(re_frames.len())]);
+        assert!(
+            (sib_hf_synth - sib_hf_orig).abs() < 3.0,
+            "sibilant 8-14 kHz drifted {:.2} dB (orig={sib_hf_orig:.2}, synth={sib_hf_synth:.2})",
+            sib_hf_synth - sib_hf_orig
+        );
+    }
+
+    #[test]
+    fn fullband_32k_dynamic_tilt_and_sculpted_synthesis() {
+        let orig = make_rich_test_utterance_32k();
+        let frames = analyze_wav_world_for_sr(
+            &orig,
+            FULLBAND_ANALYSIS_SR_HZ,
+            65.0,
+            380.0,
+            FULLBAND_ANALYSIS_SR_HZ,
+        );
+        let meta = compute_speaker_meta_for_sr(
+            &frames,
+            "fullband-ref",
+            false,
+            17.4,
+            FULLBAND_ANALYSIS_SR_HZ,
+        );
+        let profile = identity_profile_for(&meta);
+
+        // Verify per-frame dynamic `tilt_db` visibly shifts 3 kHz brightness relative to 250 Hz.
+        let mut bright_frames = frames.clone();
+        let mut warm_frames = frames.clone();
+        for f in &mut bright_frames {
+            f.tilt_db = 2.5;
+        }
+        for f in &mut warm_frames {
+            f.tilt_db = -2.5;
+        }
+        let bright_48k = synthesize_world_frames(
+            &bright_frames,
+            &meta,
+            &profile,
+            BiometricState::healthy(),
+            ArticulatorySetting::neutral(),
+            VocoderSynthOptions::default(),
+        );
+        let warm_48k = synthesize_world_frames(
+            &warm_frames,
+            &meta,
+            &profile,
+            BiometricState::healthy(),
+            ArticulatorySetting::neutral(),
+            VocoderSynthOptions::default(),
+        );
+        let bright_ltas = mean_voiced_spectrum_db_32k(&analyze_wav_world_for_sr(
+            &bright_48k,
+            48_000,
+            65.0,
+            380.0,
+            FULLBAND_ANALYSIS_SR_HZ,
+        ));
+        let warm_ltas = mean_voiced_spectrum_db_32k(&analyze_wav_world_for_sr(
+            &warm_48k,
+            48_000,
+            65.0,
+            380.0,
+            FULLBAND_ANALYSIS_SR_HZ,
+        ));
+        let bin_250 = (250.0 / BIN_HZ).round() as usize;
+        let bin_3000 = (3000.0 / BIN_HZ).round() as usize;
+        let bright_slope = bright_ltas[bin_3000] - bright_ltas[bin_250];
+        let warm_slope = warm_ltas[bin_3000] - warm_ltas[bin_250];
+        assert!(
+            bright_slope > warm_slope + 3.0,
+            "expected tilt_db +/-2.5 dB to shift 3 kHz slope > 3 dB (bright={bright_slope:.2}, warm={warm_slope:.2})"
+        );
+
+        // Verify non-identity sculpted fullband 32 kHz -> 48 kHz path (liftering + 65 Hz cleanup + room floor).
+        let mut sculpted_profile = profile;
+        sculpted_profile.name = String::from("studio-fullband-sculpt");
+        let sculpted_48k = synthesize_world_frames(
+            &frames,
+            &meta,
+            &sculpted_profile,
+            BiometricState::healthy(),
+            ArticulatorySetting::neutral(),
+            VocoderSynthOptions::default(),
+        );
+        assert_eq!(sculpted_48k.len(), frames.len() * 240);
+        assert!(sculpted_48k.iter().all(|s| s.is_finite() && s.abs() <= 0.99));
+        assert!(slice_rms(&sculpted_48k) > 0.05);
     }
 }

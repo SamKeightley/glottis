@@ -3219,13 +3219,14 @@ mod tests {
                 m
             },
             ap: if voiced {
-                [0.03, 0.07, 0.14, 0.25]
+                [0.03, 0.07, 0.14, 0.25, 0.42]
             } else {
                 [1.0; crate::acoustic_frame::AP_BANDS]
             },
             f0_hz: if voiced { f0 } else { 0.0 },
             log_energy: log_e,
             voiced,
+            tilt_db: 0.0,
         };
 
         let mut units = Vec::new();

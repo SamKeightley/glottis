@@ -48,7 +48,7 @@ pub mod wav;
 
 pub use acoustic_frame::{
     ANALYSIS_SR_HZ, AP_BANDS, AcousticFrame, BankSpeakerMeta, FRAME_HOP_S, FRAME_HOP_SAMPLES_16K,
-    MCEP_ORDER,
+    FRAME_HOP_SAMPLES_32K, FULLBAND_ANALYSIS_SR_HZ, MCEP_ORDER,
 };
 pub use aero::{
     JetIncisorAero, OralAeroOutput, OralPressureChamber, PlosiveChamberState, PlosivePhase,
@@ -76,8 +76,10 @@ pub use clone::{
 };
 pub use convert::{StreamingConverter, convert_voice};
 pub use diphone::{
-    DiphoneBank, DiphoneSymbol, DiphoneUnit, GBANK_MAGIC, GBANK_VERSION, LabSegment,
-    SelectedDiphone, TargetSegment, parse_cmu_arctic_lab, utterance_to_diphone_targets,
+    DiphoneBank, DiphoneSelectStats, DiphoneSymbol, DiphoneUnit, GBANK_MAGIC, GBANK_VERSION,
+    LabSegment, SelectedDiphone, TargetSegment, forced_align_utterance, parse_alignment_file,
+    parse_cmu_arctic_lab, parse_praat_textgrid, text_to_diphone_symbols,
+    utterance_to_diphone_targets,
 };
 pub use director::{DirectorState, DirectorTrack, EmotionPreset, NeuromuscularSynergy};
 pub use formant::{
@@ -118,6 +120,9 @@ pub use text::{parse_pitch_spec_hz, text_to_utterance};
 pub use timbre::TimbreEq;
 pub use tract::{NoiseSpec, TractNoiseInjection, TractRadiation};
 pub use vocoder::{
-    BARK_BINS, VOCODER_FFT_SIZE, VOCODER_SPEC_BINS, VocoderSynthOptions, analyze_wav_world,
-    compute_speaker_meta, synthesize_world_frames, warp_fant_vtln_hz,
+    BARK_BINS, FULLBAND_BARK_BINS, FULLBAND_FFT_SIZE, FULLBAND_SPEC_BINS, VOCODER_FFT_SIZE,
+    VOCODER_SPEC_BINS, VocoderSynthOptions, analyze_wav_world, analyze_wav_world_for_sr,
+    compute_speaker_meta, compute_speaker_meta_for_sr, log_spectrum_to_mcep,
+    log_spectrum_to_mcep_for_sr, mcep_to_log_spectrum_at_hz_for_sr, synthesize_world_frames,
+    warp_fant_vtln_hz,
 };
