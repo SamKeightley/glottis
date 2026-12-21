@@ -9,9 +9,8 @@
 use std::f32::consts::{PI, TAU};
 
 use crate::glottis::{
-    Biquad64, DEFAULT_MAX_VOICED_FREQ_HZ, DsmParams, GlottalControl, GlottalCycleState,
-    GlottalOutput, GlottalVoiceQuality, aerodynamic_soft_bound, compute_max_voiced_freq_hz,
-    klatt_tilt_pole,
+    DEFAULT_MAX_VOICED_FREQ_HZ, DsmExcitationStage, DsmParams, GlottalControl, GlottalCycleState,
+    GlottalOutput, GlottalVoiceQuality, aerodynamic_soft_bound, klatt_tilt_pole,
 };
 use crate::profile::{Anatomy, SpeakerProfile, SpeakingHabits, WallMaterial};
 use crate::rng::{PinkNoise, Rng};
@@ -29,21 +28,6 @@ const GCI_BIN_PHASE: f64 = 77.0 / 128.0;
 const MAX_MANIFOLD_CYCLES: usize = 32;
 /// Number of organically distinct cycles synthesized by [`GlottalManifold::for_profile`].
 const PROFILE_MANIFOLD_CYCLES: usize = 16;
-/// Maximum number of glottal harmonics synthesized by [`HnmHarmonicNoiseSource`].
-const HNM_MAX_HARMONICS: usize = 64;
-/// Harmonic spectral-envelope & 4-band aspiration refresh interval in seconds (`0.5 ms`).
-const HNM_UPDATE_HOP_S: f32 = 0.000_5;
-/// Calibrated RMS gain matching `LfGlottis`'s canonical `~0.18–0.24` modal flow-derivative scale
-/// for exact consonant-to-vowel loudness balance in `FormantTract::step_hires`.
-const HNM_CALIB_GAIN: f32 = 0.228;
-/// Center frequencies (Hz) of the 4 pitch-synchronous stochastic glottal aspiration bands
-/// spanning `[0–1k, 1–2.5k, 2.5–4.5k, 4.5–10k]`.
-const HNM_NOISE_BAND_HZ: [f64; 4] = [550.0, 1_650.0, 3_300.0, 6_200.0];
-/// Quality factors (`Q`) of the 4 cascaded 4-pole stochastic glottal aspiration bandpass filters.
-const HNM_NOISE_BAND_Q: [f64; 4] = [0.80, 0.95, 1.05, 0.90];
-/// Expected RMS of the pitch-synchronous open-phase modulation `0.62 + 0.58 * open_phase_norm`
-/// over a modal glottal cycle for exact per-band harmonic + noise power conservation.
-const HNM_PS_MOD_RMS: f32 = 0.842;
 
 /// Normalized damped-resonator supraglottal acoustic reactance `X(F0/F1)` (Titze 2008 Fig. 2).
 ///
@@ -360,7 +344,6 @@ impl LfCycleCoeffs {
     /// normalized so peak negative excitation at closure (`phase == te`) equals `-1.0`, with
     /// exact zero DC mean over `[0, 1)` (preserving exact `C¹` continuity & zero DC under
     /// Titze open-phase `mucosal_ripple` modulation).
-    #[cfg(test)]
     #[inline]
     fn eval_derivative(&self, phase: f32) -> f32 {
         let e = if phase < self.te {
@@ -917,718 +900,7 @@ impl GlottalWavetableBank {
     }
 }
 
-/// Extracts a unit-RMS (`sqrt(0.5 * sum mag^2) == 1.0`) 64-harmonic magnitude profile from a
-/// 128-bin single-cycle glottal derivative table so cloned `GlottalManifold` / `GlottalWavetable`
-/// signatures imprint onto [`HnmHarmonicNoiseSource`] without reintroducing impulsive buzz.
-fn extract_harmonic_spectrum(deriv_128: &[f32; 128]) -> [f32; HNM_MAX_HARMONICS] {
-    let mut mags = [0.0_f32; HNM_MAX_HARMONICS];
-    let mut sum_sq = 0.0_f64;
-    for (idx, slot) in mags.iter_mut().enumerate() {
-        let h = (idx + 1) as f64;
-        let step = std::f64::consts::TAU * h / 128.0;
-        let (mut re, mut im) = (0.0_f64, 0.0_f64);
-        for (bin, &val) in deriv_128.iter().enumerate() {
-            let safe = if val.is_finite() { f64::from(val) } else { 0.0 };
-            let (sn, cs) = (step * (bin as f64)).sin_cos();
-            re += safe * cs;
-            im -= safe * sn;
-        }
-        let mag = (re * re + im * im).sqrt() / 64.0;
-        *slot = mag as f32;
-        sum_sq += mag * mag;
-    }
-    let rms = (0.5 * sum_sq).sqrt();
-    if rms <= 1e-6 {
-        return [0.0; HNM_MAX_HARMONICS];
-    }
-    let inv_rms = (1.0 / rms) as f32;
-    for mag in &mut mags {
-        *mag *= inv_rms;
-    }
-    mags
-}
-
-/// Extracts a unit-RMS 64-harmonic magnitude spectrum from a [`GlottalWavetable`], using its
-/// direct derivative table when `has_derivative == true` or centered cyclic finite differences
-/// of `samples` otherwise.
-fn extract_wavetable_spectrum(table: &GlottalWavetable) -> [f32; HNM_MAX_HARMONICS] {
-    if table.has_derivative {
-        extract_harmonic_spectrum(&table.derivative)
-    } else {
-        let diff: [f32; 128] = std::array::from_fn(|i| {
-            let prev = table.samples[(i + 127) & 127];
-            let next = table.samples[(i + 1) & 127];
-            0.5 * (next - prev)
-        });
-        extract_harmonic_spectrum(&diff)
-    }
-}
-
-/// Instantaneous physical control parameters driving [`HnmHarmonicNoiseSource`].
-#[derive(Debug, Clone, Copy)]
-struct HnmParams {
-    phase_now: f32,
-    f0_hz: f32,
-    eff_rd: f32,
-    te: f32,
-    tp: f32,
-    ra_scale: f32,
-    epilarynx_twang: f32,
-    epilarynx_inertance: f32,
-    phonation_tension: f32,
-    glottal_skew_bias: f32,
-    lung_pressure_pa: f32,
-    breathiness: f32,
-    gravel: f32,
-    asymmetry: f32,
-    age_years: f32,
-    chink_cm2: f32,
-    voicing: f32,
-    vocal_effort: f32,
-    phrase_end_factor: f32,
-    startup_breathy_env: f32,
-    aspiration_softness: f32,
-    above_f1: f32,
-    open_phase_norm: f32,
-    supra_f1_mod: f32,
-    amp_scale: f32,
-    mucosal_ripple: f32,
-    syrinx_phase: f32,
-    syrinx_f0: f32,
-    syrinx_active: bool,
-    third_phase: f32,
-    third_f0: f32,
-    third_active: bool,
-    kargyraa_depth: f32,
-    sub2_phase: f32,
-}
-
-/// Evaluates the squared-magnitude response `|H(f)|^4` of a cascaded 4-pole constant-peak-gain
-/// bandpass resonator centered at `fc` with quality factor `q`, used for exact Parseval
-/// passband energy matching between Fant LF harmonics and stochastic glottal aspiration bands.
-#[inline]
-fn bp4_power_resp(fh: f32, fc: f32, q: f32) -> f32 {
-    let ratio = fh / fc.max(1.0);
-    let detune = q * (ratio - 1.0 / ratio.max(1e-4));
-    let denom = 1.0 + detune * detune;
-    1.0 / (denom * denom)
-}
-
-/// Computes continuous real-human 4-band glottal aperiodicity `ap[4]` across
-/// `[0–1k, 1–2.5k, 2.5–4.5k, 4.5–10k]` from speaker physiology and dynamic syllable arcs.
-#[must_use]
-fn compute_hnm_aperiodicity(p: &HnmParams) -> [f32; 4] {
-    let f0 = p.f0_hz.clamp(45.0, 880.0);
-    let male_low_f0 = ((195.0 - f0) / 85.0).clamp(0.0, 1.0);
-    let rd_soft = ((p.eff_rd - 0.85) / 1.15).clamp(-0.45, 1.0);
-    let breath_drive = (p.breathiness - 0.04).clamp(-0.04, 0.50);
-    let gravel_drive = p.gravel.clamp(0.0, 1.0);
-    let asym_drive = (p.asymmetry * 2.0).clamp(0.0, 1.0);
-    let elder_bow = ((p.age_years - 55.0).max(0.0) / 40.0).clamp(0.0, 1.0);
-    let tension = p.phonation_tension.clamp(-1.0, 1.0);
-    let twang_ring = ((p.epilarynx_twang - 0.24) / 0.76).clamp(0.0, 1.0);
-
-    let mut ap = [
-        (0.145
-            + 0.105 * male_low_f0
-            + 0.06 * rd_soft
-            + 0.22 * breath_drive
-            + 0.06 * gravel_drive
-            + 0.05 * asym_drive
-            + 0.05 * elder_bow
-            - 0.05 * tension)
-            .clamp(0.10, 0.42),
-        (0.300
-            + 0.180 * male_low_f0
-            + 0.10 * rd_soft
-            + 0.32 * breath_drive
-            + 0.10 * gravel_drive
-            + 0.07 * asym_drive
-            + 0.07 * elder_bow
-            - 0.10 * tension
-            - 0.05 * twang_ring)
-            .clamp(0.20, 0.68),
-        (0.480
-            + 0.165 * male_low_f0
-            + 0.12 * rd_soft
-            + 0.34 * breath_drive
-            + 0.12 * gravel_drive
-            + 0.08 * asym_drive
-            + 0.08 * elder_bow
-            - 0.12 * tension
-            - 0.07 * twang_ring)
-            .clamp(0.32, 0.84),
-        (0.660
-            + 0.135 * male_low_f0
-            + 0.10 * rd_soft
-            + 0.28 * breath_drive
-            + 0.10 * gravel_drive
-            + 0.07 * asym_drive
-            + 0.07 * elder_bow
-            - 0.10 * tension
-            - 0.06 * twang_ring)
-            .clamp(0.48, 0.92),
-    ];
-
-    // Dynamic breathy onset / low-pressure / phrase-end rise smoothly pulls `ap` toward `0.92`
-    // so syllables breathe softly in and sigh cleanly out into natural air.
-    let onset_rise = ((0.58 - p.voicing) / 0.58).clamp(0.0, 1.0);
-    let low_p_rise = ((650.0 - p.lung_pressure_pa) / 500.0).clamp(0.0, 1.0);
-    let end_rise = p.phrase_end_factor.clamp(0.0, 1.0);
-    let startup_rise = p.startup_breathy_env.clamp(0.0, 1.0);
-    let dyn_air = (onset_rise * 0.85)
-        .max(low_p_rise * 0.65)
-        .max(end_rise * 0.55)
-        .max(startup_rise * 0.45)
-        .clamp(0.0, 0.92);
-    if dyn_air > 1e-4 {
-        let band_w = [0.65_f32, 0.85, 0.95, 1.00];
-        for (a, &w) in ap.iter_mut().zip(&band_w) {
-            *a = (*a + (0.92 - *a) * (dyn_air * w)).clamp(0.0, 0.96);
-        }
-    }
-    ap
-}
-
-/// Continuously interpolates 4-band aperiodicity `ap[4]` to harmonic frequency `fh` (Hz),
-/// rolling smoothly into turbulent glottal jet dominance above `4.5 kHz` / `F_m`.
-#[inline]
-fn interpolate_hnm_ap(fh: f32, ap: [f32; 4], fm_hz: f32) -> f32 {
-    let val = if fh <= 550.0 {
-        ap[0]
-    } else if fh <= 1_650.0 {
-        let t = (fh - 550.0) / 1_100.0;
-        ap[0] + (ap[1] - ap[0]) * t
-    } else if fh <= 3_300.0 {
-        let t = (fh - 1_650.0) / 1_650.0;
-        ap[1] + (ap[2] - ap[1]) * t
-    } else if fh <= 4_500.0 {
-        let t = (fh - 3_300.0) / 1_200.0;
-        ap[2] + (ap[3] - ap[2]) * t
-    } else {
-        let t = ((fh - 4_500.0) / 1_100.0).clamp(0.0, 1.0);
-        let fm_factor = ((4_200.0 - fm_hz) / 1_600.0).clamp(0.0, 1.0);
-        let target_hi = (0.91 + 0.05 * fm_factor).max(ap[3]);
-        ap[3] + (target_hi - ap[3]) * t
-    };
-    val.clamp(0.0, 0.98)
-}
-
-/// Zero-allocation, zero-aliasing First-Principles Multi-Band Phase-Dispersed Harmonic +
-/// Stochastic Glottal Source (Stylianou 2001 HNM / Morise 2016 WORLD-D4C physics).
-///
-/// Replaces coherent time-domain impulsive closure spikes with an exact Fant (1995) spectral
-/// envelope synthesized via fast single-`sin_cos` angle-addition recurrence, Golden-Angle
-/// harmonic phase dispersion with ultra-gentle `dt`-scaled micro-wander on `h >= 5`, and
-/// exact Parseval passband-matched 4-band pitch-synchronous stochastic glottal aspiration.
-#[derive(Debug, Clone)]
-struct HnmHarmonicNoiseSource {
-    /// Whether initial golden-angle dispersion phasors & `wander_rng` have been initialized.
-    initialized: bool,
-    /// Number of active primary harmonics (`1..=HNM_MAX_HARMONICS`, strictly `< 0.41 * sr`).
-    n_harm: usize,
-    /// Cached per-harmonic amplitudes `env[h] * sqrt(1 - ap_h^2)` refreshed every `~0.5 ms`.
-    h_amps: [f32; HNM_MAX_HARMONICS],
-    /// Unit-circle cosine of each harmonic's dispersed phase offset (slowly micro-wandering for `h >= 5`).
-    disp_cos: [f32; HNM_MAX_HARMONICS],
-    /// Unit-circle sine of each harmonic's dispersed phase offset (slowly micro-wandering for `h >= 5`).
-    disp_sin: [f32; HNM_MAX_HARMONICS],
-    /// Precomputed `sqrt(h)` table (`h = 1..=64`) avoiding per-sample `sqrt` in the inner loop.
-    sqrt_h: [f32; HNM_MAX_HARMONICS],
-    /// Dedicated deterministic PRNG seeded lazily from caller `rng` for `h >= 5` micro-wander.
-    wander_rng: Rng,
-    /// Stage-1 2nd-order bandpass filters for the 4 stochastic glottal aspiration bands.
-    noise_bp_a: [Biquad64; 4],
-    /// Stage-2 cascaded 2nd-order bandpass filters (`-12 dB/oct` skirts matching Fant LF rolloff).
-    noise_bp_b: [Biquad64; 4],
-    /// Exact analytical inverse-RMS normalization factors for unit-RMS 4-pole bandpass noise.
-    noise_inv_rms: [f32; 4],
-    /// Target per-band stochastic aspiration gains matching Fant LF passband energy.
-    noise_gains: [f32; 4],
-    /// Exponentially smoothed 4-band aperiodicity `ap[4]` (`~5 ms` time constant).
-    smoothed_ap: [f32; 4],
-    /// Exponentially smoothed dynamic maximum voiced frequency `F_m` in Hz (`~15 ms`).
-    smoothed_fm_hz: f32,
-    /// Cached return-phase corner frequency `fa_eff` (Hz) shared with optional syrinx voices.
-    cached_fa_eff: f32,
-    /// Cached `H1` warmth multiplier shared with optional syrinx voices.
-    cached_h1_mult: f32,
-    /// Cached `H2` balance multiplier shared with optional syrinx voices.
-    cached_h2_mult: f32,
-    /// Cached sample rate (Hz) programmed into `noise_bp_a/b` and `noise_inv_rms`.
-    cached_sr_hz: f64,
-    /// Cached `f0_hz` at last envelope refresh.
-    cached_f0: f32,
-    /// Cached `eff_rd` at last envelope refresh.
-    cached_rd: f32,
-    /// Cached `voicing` at last envelope refresh.
-    cached_voicing: f32,
-    /// Elapsed time (s) since last `~0.5 ms` harmonic-envelope refresh.
-    update_accum_s: f32,
-}
-
-impl HnmHarmonicNoiseSource {
-    /// Creates a new zero-allocation HNM glottal source ready for lazy initialization on step 0.
-    #[must_use]
-    const fn new() -> Self {
-        Self {
-            initialized: false,
-            n_harm: 1,
-            h_amps: [0.0; HNM_MAX_HARMONICS],
-            disp_cos: [1.0; HNM_MAX_HARMONICS],
-            disp_sin: [0.0; HNM_MAX_HARMONICS],
-            sqrt_h: [1.0; HNM_MAX_HARMONICS],
-            wander_rng: Rng::new(0x517C_C1B7_2722_0A95),
-            noise_bp_a: [Biquad64::identity(); 4],
-            noise_bp_b: [Biquad64::identity(); 4],
-            noise_inv_rms: [1.0; 4],
-            noise_gains: [0.0; 4],
-            smoothed_ap: [0.22, 0.44, 0.60, 0.76],
-            smoothed_fm_hz: DEFAULT_MAX_VOICED_FREQ_HZ,
-            cached_fa_eff: 800.0,
-            cached_h1_mult: 1.18,
-            cached_h2_mult: 1.02,
-            cached_sr_hz: 0.0,
-            cached_f0: 0.0,
-            cached_rd: 0.0,
-            cached_voicing: -1.0,
-            update_accum_s: HNM_UPDATE_HOP_S,
-        }
-    }
-
-    /// Initializes Zero-Chorus Golden-Angle phase dispersion phasors, `sqrt(h)` table, and
-    /// deterministic `wander_rng` once on the first voiced/active sample.
-    fn init_phases(&mut self, rng: &mut Rng) {
-        self.wander_rng = Rng::new(rng.next_u64() ^ 0xA5A5_5A5A_1357_2468);
-        for idx in 0..HNM_MAX_HARMONICS {
-            let h = idx + 1;
-            let hf = h as f32;
-            let theta = if h <= 3 {
-                // Near-coherent `h = 1..=3` preserves warm natural chest pulse asymmetry.
-                ((h - 1) as f32) * 0.14
-            } else if h <= 6 {
-                // Fixed golden-ratio spread on `h = 4..=6`.
-                let phi_golden = f32::midpoint(1.0, 5.0_f32.sqrt());
-                ((hf * phi_golden).fract() - 0.5) * 2.2
-            } else {
-                // Fixed golden-angle (`137.508°`) equidistributed spread on `h >= 7`.
-                (hf * 2.399_963_2).rem_euclid(TAU)
-            };
-            let (sn, cs) = theta.sin_cos();
-            self.disp_sin[idx] = sn;
-            self.disp_cos[idx] = cs;
-            self.sqrt_h[idx] = hf.sqrt();
-        }
-        self.initialized = true;
-    }
-
-    /// Reconfigures the 4 cascaded 4-pole stochastic bandpass filters and exact analytical
-    /// unit-RMS normalizers whenever the sample rate changes.
-    fn update_noise_filters(&mut self, sr_hz: f64) {
-        if (sr_hz - self.cached_sr_hz).abs() <= 1.0 {
-            return;
-        }
-        for b in 0..4 {
-            let fc = HNM_NOISE_BAND_HZ[b].min(sr_hz * 0.42);
-            let q = HNM_NOISE_BAND_Q[b];
-            self.noise_bp_a[b].set_bandpass(fc, q, sr_hz);
-            self.noise_bp_b[b].set_bandpass(fc, q, sr_hz);
-            // Exact analytical RMS of a cascaded 4-pole constant-peak-gain bandpass driven by
-            // uniform `[-1, 1]` white noise (`Var = 1/3`, `ENBW_4p = (pi/4) * fc / Q`):
-            // `rms = sqrt(pi * fc / (6 * Q * sr_hz))`.
-            let unit_rms = (std::f64::consts::PI * fc / (6.0 * q * sr_hz))
-                .max(1e-9)
-                .sqrt();
-            self.noise_inv_rms[b] = (1.0 / unit_rms) as f32;
-        }
-        self.cached_sr_hz = sr_hz;
-    }
-
-    /// Recomputes Fant (1995) harmonic magnitudes, optional cloned wavetable/manifold spectral
-    /// blend, continuous 4-band aperiodicity scaling, exact Parseval passband-matched 4-band
-    /// stochastic aspiration gains, and unit-circle phasor renormalization (~every 0.5 ms).
-    #[allow(clippy::too_many_lines)]
-    fn refresh_envelope(
-        &mut self,
-        p: &HnmParams,
-        sr_hz: f64,
-        wt_spec: Option<(&[f32; HNM_MAX_HARMONICS], f32)>,
-    ) {
-        // Keep slowly-wandering dispersion phasors locked to exact unit circle `r == 1.0`.
-        for idx in 4..HNM_MAX_HARMONICS {
-            let c = self.disp_cos[idx];
-            let s = self.disp_sin[idx];
-            let inv_r = 1.5 - f32::midpoint(c * c, s * s);
-            self.disp_cos[idx] = c * inv_r;
-            self.disp_sin[idx] = s * inv_r;
-        }
-
-        let sr = sr_hz.clamp(8_000.0, 192_000.0) as f32;
-        let f0 = p.f0_hz.clamp(32.0, 880.0);
-        let nyq_cap = (0.41 * sr).min(18_000.0);
-        let nyq_fade_lo = nyq_cap * 0.86;
-        let nyq_fade_span = (nyq_cap - nyq_fade_lo).max(1.0);
-        let n_harm = ((nyq_cap / f0).floor() as usize).clamp(1, HNM_MAX_HARMONICS);
-        self.n_harm = n_harm;
-
-        // Exact Fant (1995) / Hanson (1997) LF glottal spectral envelope:
-        // higher-F0 female vocal folds exhibit a longer relative return phase `T_a / T_0`, so the
-        // spectral corners `f_corner` and `fa_base` scale sublinearly (`f0^0.45`) above `120 Hz`
-        // (bit-exact below `120 Hz` for warm baritone voices, preventing +6 dB thin/bright glare
-        // on female voices).
-        let f0_sublin = if f0 > 120.0 {
-            120.0 * (f0 / 120.0).powf(0.45)
-        } else {
-            f0
-        };
-        let f_corner = 1.85 * f0_sublin;
-        let ra_fant = ((-1.0 + 4.8 * p.eff_rd) / 100.0).clamp(0.008, 0.12);
-        let ra_eff = (ra_fant * p.ra_scale).clamp(0.006, 0.14);
-        let fa_base = (f0_sublin / (TAU * ra_eff)).clamp(220.0, 2_600.0);
-
-        let twang_mult =
-            1.0 + 0.38 * p.epilarynx_twang + 0.14 * (p.epilarynx_inertance - 1.0).clamp(-0.6, 1.5);
-        let tension_mult = 1.0 + 0.25 * p.phonation_tension;
-        let pressure_mult =
-            (0.72 + 0.30 * (p.lung_pressure_pa / 900.0).clamp(0.15, 2.2)).clamp(0.75, 1.38);
-        let oq_mult = (1.0 - 0.45 * (p.te - 0.56)).clamp(0.72, 1.32);
-        let sq_val = (p.tp / (p.te - p.tp).max(0.04)).clamp(1.0, 5.0);
-        let sq_mult = (1.0 + 0.10 * (sq_val - 2.4) + 0.35 * p.glottal_skew_bias).clamp(0.75, 1.35);
-        let above_f1_mult = 1.0 - 0.48 * p.above_f1;
-        let fa_eff = (fa_base
-            * twang_mult
-            * tension_mult
-            * pressure_mult
-            * oq_mult
-            * sq_mult
-            * above_f1_mult)
-            .clamp(200.0, 3_600.0);
-
-        // Physically coupled H1 / H2 balance: H1 warmed by Rd, breathiness, and Hanson (1997)
-        // posterior cartilaginous chink; H2 balanced and subtly stronger on chest/pressed males.
-        let rd_warm = ((p.eff_rd - 0.65) / 1.15).clamp(0.0, 1.0);
-        let breath_warm = (p.breathiness / 0.30).clamp(0.0, 1.0);
-        let chink_excess = ((p.chink_cm2 - 0.014).max(0.0) / 0.018).clamp(0.0, 1.0);
-        let chest_press = ((1.05 - p.eff_rd) / 0.65).clamp(0.0, 1.0);
-        let male_chest = ((195.0 - f0) / 85.0).clamp(0.0, 1.0);
-        let h1_mult =
-            (1.10 + 0.14 * rd_warm + 0.10 * breath_warm + 0.34 * chink_excess).clamp(1.10, 1.54);
-        let h2_mult =
-            (0.98 + 0.10 * chest_press + 0.06 * male_chest * chest_press).clamp(0.98, 1.14);
-
-        self.cached_fa_eff = fa_eff;
-        self.cached_h1_mult = h1_mult;
-        self.cached_h2_mult = h2_mult;
-
-        let inv_corner_hz = 1.0 / f_corner.max(20.0);
-        let inv_return_hz = 1.0 / fa_eff.max(100.0);
-
-        let mut env = [0.0_f32; HNM_MAX_HARMONICS];
-        let mut fant_sum_sq = 0.0_f32;
-        for (idx, slot) in env.iter_mut().take(n_harm).enumerate() {
-            let h = idx + 1;
-            let fh = (h as f32) * f0;
-            let r_c = fh * inv_corner_hz;
-            let r_a = fh * inv_return_hz;
-            let mut mag = 1.0 / ((1.0 + r_c * r_c) * (1.0 + r_a * r_a)).sqrt();
-            if h == 1 {
-                mag *= h1_mult;
-            } else if h == 2 {
-                mag *= h2_mult;
-            }
-            if fh > nyq_fade_lo {
-                mag *= ((nyq_cap - fh) / nyq_fade_span).clamp(0.0, 1.0);
-            }
-            *slot = mag;
-            fant_sum_sq += mag * mag;
-        }
-
-        // Smoothly imprint cloned `GlottalManifold` / `GlottalWavetable` harmonic magnitude
-        // profile onto the Fant LF envelope while keeping exact RMS calibration & Golden-Angle
-        // phase dispersion (zero impulsive phase-locked buzz!).
-        if let Some((spec, blend)) = wt_spec
-            && blend > 1e-4
-        {
-            let fant_rms = (0.5 * fant_sum_sq).sqrt();
-            let wt_energy: f32 = spec.iter().take(n_harm).map(|&v| v * v).sum();
-            if wt_energy > 1e-6 && fant_rms > 1e-6 {
-                let b = blend.clamp(0.0, 1.0);
-                for (idx, slot) in env.iter_mut().take(n_harm).enumerate() {
-                    let fh = ((idx + 1) as f32) * f0;
-                    let nyq_w = if fh > nyq_fade_lo {
-                        ((nyq_cap - fh) / nyq_fade_span).clamp(0.0, 1.0)
-                    } else {
-                        1.0
-                    };
-                    let mut wt_mag = spec[idx] * fant_rms * nyq_w;
-                    if idx == 0 {
-                        wt_mag *= 1.0 + 0.16 * chink_excess;
-                    }
-                    *slot = *slot * (1.0 - b) + wt_mag * b;
-                }
-            }
-        }
-
-        // Accumulate exact 4-pole passband-matched harmonic energy across the 4 aspiration bands
-        // and apply continuous per-harmonic aperiodicity attenuation `sqrt(1 - ap(fh)^2)`.
-        let ap = self.smoothed_ap;
-        let fm_hz = self.smoothed_fm_hz;
-        let mut band_energy = [0.0_f32; 4];
-        let fc_f32 = [
-            HNM_NOISE_BAND_HZ[0].min(sr_hz * 0.42) as f32,
-            HNM_NOISE_BAND_HZ[1].min(sr_hz * 0.42) as f32,
-            HNM_NOISE_BAND_HZ[2].min(sr_hz * 0.42) as f32,
-            HNM_NOISE_BAND_HZ[3].min(sr_hz * 0.42) as f32,
-        ];
-        let q_f32 = [
-            HNM_NOISE_BAND_Q[0] as f32,
-            HNM_NOISE_BAND_Q[1] as f32,
-            HNM_NOISE_BAND_Q[2] as f32,
-            HNM_NOISE_BAND_Q[3] as f32,
-        ];
-
-        for idx in 0..n_harm {
-            let fh = ((idx + 1) as f32) * f0;
-            let mag = env[idx];
-            let p_h = 0.5 * mag * mag;
-            for b in 0..4 {
-                band_energy[b] += p_h * bp4_power_resp(fh, fc_f32[b], q_f32[b]);
-            }
-            let ap_h = interpolate_hnm_ap(fh, ap, fm_hz);
-            self.h_amps[idx] = mag * (1.0 - ap_h * ap_h).max(0.0).sqrt();
-        }
-        for slot in self.h_amps.iter_mut().skip(n_harm) {
-            *slot = 0.0;
-        }
-
-        // For low-F0 voices where `64 * f0 < 10 kHz`, integrate the analytical Fant LF tail up to
-        // `min(10.5 kHz, 0.42 * sr)` into Bands 2 & 3 so high-band glottal air never starves.
-        let tail_cap = (0.42 * sr).min(10_500.0);
-        let mut h_tail = n_harm + 1;
-        while (h_tail as f32) * f0 <= tail_cap && h_tail <= 192 {
-            let fh = (h_tail as f32) * f0;
-            let r_c = fh * inv_corner_hz;
-            let r_a = fh * inv_return_hz;
-            let p_h = 0.5 / ((1.0 + r_c * r_c) * (1.0 + r_a * r_a));
-            band_energy[2] += p_h * bp4_power_resp(fh, fc_f32[2], q_f32[2]);
-            band_energy[3] += p_h * bp4_power_resp(fh, fc_f32[3], q_f32[3]);
-            h_tail += 1;
-        }
-
-        // Exact energy-matched 4-band stochastic aspiration gains (Band 3 carries a gentle 1.35x
-        // turbulent-jet presence factor scaled smoothly by `aspiration_softness`).
-        let asp_hi_tilt = 1.12 - 0.24 * p.aspiration_softness.clamp(0.0, 1.0);
-        for b in 0..4 {
-            let band_rms = band_energy[b].max(0.0).sqrt();
-            let jet_presence = if b == 3 { 1.35 * asp_hi_tilt } else { 1.0 };
-            self.noise_gains[b] = (ap[b] * band_rms * jet_presence) / HNM_PS_MOD_RMS;
-        }
-
-        self.cached_f0 = f0;
-        self.cached_rd = p.eff_rd;
-        self.cached_voicing = p.voicing;
-        self.update_accum_s = 0.0;
-    }
-
-    /// Synthesizes an auxiliary avian syrinx chord voice via the same single-`sin_cos`
-    /// zero-aliasing angle-addition recurrence and Golden-Angle dispersion phasors.
-    fn eval_aux_syrinx(&self, phase: f32, aux_f0: f32, sr: f32) -> f32 {
-        let f0 = aux_f0.clamp(35.0, 1_600.0);
-        let nyq_cap = (0.41 * sr).min(18_000.0);
-        let n_aux = ((nyq_cap / f0).floor() as usize).clamp(1, HNM_MAX_HARMONICS);
-        let inv_corner_hz = 1.0 / (1.85 * f0).max(20.0);
-        let inv_return_hz = 1.0 / self.cached_fa_eff.max(100.0);
-        let ap = self.smoothed_ap;
-        let fm_hz = self.smoothed_fm_hz;
-
-        let (s1, c1) = (phase * TAU).sin_cos();
-        let mut ch = c1;
-        let mut sh = s1;
-        let mut sum = 0.0_f32;
-        for idx in 0..n_aux {
-            let h = idx + 1;
-            let fh = (h as f32) * f0;
-            let r_c = fh * inv_corner_hz;
-            let r_a = fh * inv_return_hz;
-            let mut mag = 1.0 / ((1.0 + r_c * r_c) * (1.0 + r_a * r_a)).sqrt();
-            if h == 1 {
-                mag *= self.cached_h1_mult;
-            } else if h == 2 {
-                mag *= self.cached_h2_mult;
-            }
-            let ap_h = interpolate_hnm_ap(fh, ap, fm_hz);
-            let amp = mag * (1.0 - ap_h * ap_h).max(0.0).sqrt();
-            let wave = sh * self.disp_cos[idx] + ch * self.disp_sin[idx];
-            sum += amp * wave;
-
-            let next_c = ch * c1 - sh * s1;
-            let next_s = sh * c1 + ch * s1;
-            ch = next_c;
-            sh = next_s;
-        }
-        sum
-    }
-
-    /// Synthesizes zero-half-cycle-DC Tuvan Kargyraa period-2 (`0.5*F0`, `1.5*F0`, `2.5*F0`)
-    /// ventricular false-fold subharmonics using cosine odd multiples (`∫_0^{0.5} cos(2π k u) du = 0`).
-    #[inline]
-    fn eval_kargyraa_subharmonic(depth: f32, sub2_phase: f32) -> f32 {
-        let (sin_base, cos_base) = (sub2_phase * TAU).sin_cos();
-        let triple_sin = 3.0 * sin_base - 4.0 * sin_base * sin_base * sin_base;
-        let triple_cos = 4.0 * cos_base * cos_base * cos_base - 3.0 * cos_base;
-        let double_sin = 2.0 * sin_base * cos_base;
-        let double_cos = cos_base * cos_base - sin_base * sin_base;
-        let fifth_cos = triple_cos * double_cos - triple_sin * double_sin;
-        depth * (0.95 * cos_base + 0.45 * triple_cos + 0.18 * fifth_cos)
-    }
-
-    /// Advances the 4 energy-matched 4-pole stochastic glottal aspiration bands by one sample.
-    #[inline]
-    fn step_stochastic_bands(&mut self, rng: &mut Rng) -> f32 {
-        let mut stoch_raw = 0.0_f32;
-        for b in 0..4 {
-            let white = f64::from(rng.next_bipolar());
-            let bp1 = self.noise_bp_a[b].process(white);
-            let bp2 = self.noise_bp_b[b].process(bp1);
-            let unit_n = (bp2 as f32) * self.noise_inv_rms[b];
-            stoch_raw += unit_n * self.noise_gains[b];
-        }
-        stoch_raw
-    }
-
-    /// Smooths dynamic `F_m` (`~15 ms`) and 4-band `ap[4]` (`~5 ms`), snapping immediately on
-    /// first sample or sample-rate changes.
-    fn update_smoothed_controls(&mut self, p: &HnmParams, snap: bool, dt: f32) {
-        let target_fm = compute_max_voiced_freq_hz(DsmParams {
-            rd: p.eff_rd,
-            breathiness: p.breathiness,
-            vocal_effort: p.vocal_effort,
-            phonation_tension: p.phonation_tension,
-            epilarynx_twang: p.epilarynx_twang,
-            age_years: p.age_years,
-            mucosal_ripple: p.mucosal_ripple,
-            glottal_skew_bias: p.glottal_skew_bias,
-            startup_breathy_env: p.startup_breathy_env,
-            voicing: p.voicing,
-            closure_gate: 0.5,
-        });
-        let target_ap = compute_hnm_aperiodicity(p);
-        if snap {
-            self.smoothed_fm_hz = target_fm;
-            self.smoothed_ap = target_ap;
-        } else {
-            let fm_alpha = (dt / (0.015 + dt)).clamp(0.0, 1.0);
-            self.smoothed_fm_hz =
-                (self.smoothed_fm_hz + (target_fm - self.smoothed_fm_hz) * fm_alpha)
-                    .clamp(2_000.0, 4_800.0);
-            let ap_alpha = (dt / (0.005 + dt)).clamp(0.0, 1.0);
-            for (cur, &tgt) in self.smoothed_ap.iter_mut().zip(&target_ap) {
-                *cur = (*cur + (tgt - *cur) * ap_alpha).clamp(0.0, 0.96);
-            }
-        }
-    }
-
-    /// Advances the HNM harmonic + 4-band stochastic glottal source by one sample, returning
-    /// `(voiced_hnm_deriv, stochastic_glottal, max_voiced_freq_hz)`.
-    fn step(
-        &mut self,
-        p: &HnmParams,
-        wt_spec: Option<(&[f32; HNM_MAX_HARMONICS], f32)>,
-        rng: &mut Rng,
-        dt: f32,
-    ) -> (f32, f32, f32) {
-        if !dt.is_finite() || dt <= 1e-7 {
-            return (0.0, 0.0, self.smoothed_fm_hz);
-        }
-        let dt64 = f64::from(dt);
-        let sr_hz = (1.0 / dt64).clamp(8_000.0, 192_000.0);
-
-        let first_step = !self.initialized;
-        if first_step {
-            self.init_phases(rng);
-        }
-        let sr_changed = (sr_hz - self.cached_sr_hz).abs() > 1.0;
-        self.update_noise_filters(sr_hz);
-        self.update_smoothed_controls(p, first_step || sr_changed, dt);
-
-        self.update_accum_s += dt;
-        let need_refresh = first_step
-            || sr_changed
-            || self.update_accum_s >= HNM_UPDATE_HOP_S
-            || (p.f0_hz - self.cached_f0).abs() > 2.0
-            || (p.eff_rd - self.cached_rd).abs() > 0.05
-            || (p.voicing - self.cached_voicing).abs() > 0.05;
-        if need_refresh {
-            self.refresh_envelope(p, sr_hz, wt_spec);
-        }
-
-        // Fast single-sin_cos angle-addition harmonic recurrence (`h = 1..=n_harm`) with
-        // ultra-gentle `dt`-scaled micro-wander on `h >= 5`.
-        let (s1, c1) = (p.phase_now * TAU).sin_cos();
-        let mut ch = c1;
-        let mut sh = s1;
-        let wander_scale = 0.000_18 * (dt * 48_000.0).max(0.0).sqrt();
-        let mut primary_harm = 0.0_f32;
-        for idx in 0..self.n_harm {
-            if idx >= 4 {
-                let dtheta = self.wander_rng.next_bipolar() * wander_scale * self.sqrt_h[idx];
-                let c_d = 1.0 - 0.5 * dtheta * dtheta;
-                let dc = self.disp_cos[idx];
-                let ds = self.disp_sin[idx];
-                self.disp_cos[idx] = dc * c_d - ds * dtheta;
-                self.disp_sin[idx] = ds * c_d + dc * dtheta;
-            }
-            primary_harm += self.h_amps[idx] * (sh * self.disp_cos[idx] + ch * self.disp_sin[idx]);
-            let next_c = ch * c1 - sh * s1;
-            let next_s = sh * c1 + ch * s1;
-            ch = next_c;
-            sh = next_s;
-        }
-        primary_harm *= p.supra_f1_mod;
-
-        let sr_f32 = sr_hz as f32;
-        let chord_harm = match (p.syrinx_active, p.third_active) {
-            (true, true) => {
-                let s1_h = self.eval_aux_syrinx(p.syrinx_phase, p.syrinx_f0, sr_f32);
-                let s2_h = self.eval_aux_syrinx(p.third_phase, p.third_f0, sr_f32);
-                0.48 * primary_harm + 0.28 * s1_h + 0.24 * s2_h
-            }
-            (true, false) => {
-                0.62 * primary_harm
-                    + 0.38 * self.eval_aux_syrinx(p.syrinx_phase, p.syrinx_f0, sr_f32)
-            }
-            (false, true) => {
-                0.62 * primary_harm + 0.38 * self.eval_aux_syrinx(p.third_phase, p.third_f0, sr_f32)
-            }
-            (false, false) => primary_harm,
-        };
-
-        let karg = p.kargyraa_depth.clamp(0.0, 1.0);
-        let harm_total = if karg > 1e-6 {
-            (chord_harm + Self::eval_kargyraa_subharmonic(karg, p.sub2_phase)) / (1.0 + 0.24 * karg)
-        } else {
-            chord_harm
-        };
-
-        let v_clamped = p.voicing.clamp(0.0, 1.0);
-        let voice_fade = ((v_clamped - 0.005).max(0.0) / 0.025).clamp(0.0, 1.0)
-            * (p.lung_pressure_pa.max(0.0) / 40.0).clamp(0.0, 1.0);
-        let asp_open =
-            (p.open_phase_norm.clamp(0.0, 1.0) + (1.0 - v_clamped) * 0.50).clamp(0.0, 1.0);
-        let ps_mod = 0.62 + 0.58 * asp_open;
-        let stoch_raw = self.step_stochastic_bands(rng);
-        let shout_headroom =
-            1.0 + 0.14 * ((p.lung_pressure_pa - 1_200.0).max(0.0) / 1_000.0).clamp(0.0, 1.0);
-        let scale = HNM_CALIB_GAIN * p.amp_scale * shout_headroom;
-        let harm_out = harm_total * scale;
-        let stoch_out = stoch_raw * ps_mod * scale * voice_fade;
-
-        (harm_out + stoch_out, stoch_out, self.smoothed_fm_hz)
-    }
-}
-
-/// Parametric LF glottal pulse generator with exact phase accumulation, biological modulation,
-/// and first-principles Multi-Band Phase-Dispersed HNM + Stochastic glottal excitation.
+/// Parametric LF glottal pulse generator with exact phase accumulation and biological modulation.
 #[derive(Debug, Clone)]
 pub struct LfGlottis {
     /// Instantaneous glottal cycle phase in `[0.0, 1.0)`.
@@ -1741,18 +1013,12 @@ pub struct LfGlottis {
     /// Optional single inverse-filtered glottal pulse wavetable blended with the LF pulse.
     /// Boxed to keep `LfGlottis` compact when no wavetable is attached.
     wavetable: Option<Box<GlottalWavetable>>,
-    /// Precomputed 64-harmonic unit-RMS spectral magnitude profile for `wavetable`.
-    wavetable_spec: Option<Box<[f32; HNM_MAX_HARMONICS]>>,
     /// Optional multi-effort wavetable bank (`soft`/`modal`/`pressed`) crossfaded by vocal effort.
     wavetable_bank: Option<Box<GlottalWavetableBank>>,
-    /// Precomputed 64-harmonic unit-RMS spectral magnitude profiles `[soft, modal, pressed]`.
-    wavetable_bank_specs: Option<Box<[[f32; HNM_MAX_HARMONICS]; 3]>>,
     /// Optional living multi-cycle QCP glottal residual manifold traversed via Markov neighbor walk.
     manifold: Option<Box<GlottalManifold>>,
     /// Pre-integrated normalized `[0.0, 1.0]` volume-velocity pulses matching `manifold.cycles`.
     manifold_pulses: Vec<[f32; 128]>,
-    /// Precomputed 64-harmonic unit-RMS spectral magnitude profiles matching `manifold.cycles`.
-    manifold_specs: Vec<[f32; HNM_MAX_HARMONICS]>,
     /// Active cycle index in `manifold`.
     manifold_idx: usize,
     /// Previous cycle index in `manifold` crossfaded across `phase ∈ [0.0, 0.12]` for zero click.
@@ -1761,16 +1027,21 @@ pub struct LfGlottis {
     manifold_walk_state: f32,
     /// Fine-grained Klatt & Klatt (1990) glottal voice-quality controls.
     voice_quality: GlottalVoiceQuality,
-    /// Multi-band Golden-Angle phase-dispersed HNM + 4-band stochastic glottal flow-derivative
-    /// source driving `FormantTract::step_hires` with natural non-buzzy human timbre.
-    hnm: HnmHarmonicNoiseSource,
+    /// Drugman DSM / Stylianou HNM band-wise stochastic excitation & phase-dispersion stage.
+    dsm: DsmExcitationStage,
     /// One-pole Klatt spectral-tilt low-pass filter state.
     tilt_lpf: f32,
     /// Deterministic logistic-map chaos state driving irregular creaky/glottalized double-pulsing.
     glot_chaos_state: f32,
-    /// Most recent pitch-synchronous intra-cycle glottal state (including HNM radiated
+    /// Most recent pitch-synchronous intra-cycle glottal state (including analytical radiated
     /// glottal flow derivative `dU_g/dt`, open-phase envelope, aperture, and aspiration mod).
     last_cycle: GlottalCycleState,
+    /// Previous wavetable sample for finite-difference derivative when a legacy flow-only
+    /// wavetable is active.
+    prev_wt_pulse: f32,
+    /// One-pole low-pass smoother (`~2.8 kHz`) for legacy flow-only wavetable finite-difference
+    /// fallback when `has_derivative == false`.
+    wt_deriv_lpf: f32,
     /// One-pole low-pass filter (`~140 Hz`) isolating slow supraglottal back-pressure for
     /// `inertive_beta` while separating instantaneous `F1` standing-wave AC pressure.
     supra_slow_lpf: f32,
@@ -1842,12 +1113,9 @@ impl LfGlottis {
             subglottal_bwd_pa: 0.0,
             register_chaos_state: 0.43,
             wavetable: None,
-            wavetable_spec: None,
             wavetable_bank: None,
-            wavetable_bank_specs: None,
             manifold: None,
             manifold_pulses: Vec::new(),
-            manifold_specs: Vec::new(),
             manifold_idx: 0,
             prev_manifold_idx: 0,
             manifold_walk_state: 0.61,
@@ -1857,7 +1125,7 @@ impl LfGlottis {
                 tilt_db: 0.0,
                 glottalization: 0.0,
             },
-            hnm: HnmHarmonicNoiseSource::new(),
+            dsm: DsmExcitationStage::new(),
             tilt_lpf: 0.0,
             glot_chaos_state: 0.53,
             last_cycle: GlottalCycleState {
@@ -1868,6 +1136,8 @@ impl LfGlottis {
                 stochastic_glottal: 0.0,
                 max_voiced_freq_hz: DEFAULT_MAX_VOICED_FREQ_HZ,
             },
+            prev_wt_pulse: 0.0,
+            wt_deriv_lpf: 0.0,
             supra_slow_lpf: 0.0,
             sub_slow_lpf: 0.0,
         }
@@ -2010,18 +1280,13 @@ impl LfGlottis {
     /// Sets the optional inverse-filtered glottal pulse wavetable (clamping `blend` to `[0.0, 1.0]`).
     pub fn set_wavetable(&mut self, mut table: GlottalWavetable) {
         self.wavetable_bank = None;
-        self.wavetable_bank_specs = None;
         self.manifold = None;
         self.manifold_pulses.clear();
-        self.manifold_specs.clear();
         if table.blend <= 0.0 || !table.blend.is_finite() {
             self.wavetable = None;
-            self.wavetable_spec = None;
             return;
         }
         table.blend = table.blend.clamp(0.0, 1.0);
-        let spec = extract_wavetable_spectrum(&table);
-        self.wavetable_spec = Some(Box::new(spec));
         self.wavetable = Some(Box::new(table));
     }
 
@@ -2030,50 +1295,35 @@ impl LfGlottis {
     pub fn set_wavetable_bank(&mut self, mut bank: GlottalWavetableBank) {
         self.manifold = None;
         self.manifold_pulses.clear();
-        self.manifold_specs.clear();
         if !bank.sanitize() {
             self.wavetable_bank = None;
-            self.wavetable_bank_specs = None;
             return;
         }
         self.wavetable = None;
-        self.wavetable_spec = None;
-        let specs = [
-            extract_wavetable_spectrum(&bank.soft),
-            extract_wavetable_spectrum(&bank.modal),
-            extract_wavetable_spectrum(&bank.pressed),
-        ];
-        self.wavetable_bank_specs = Some(Box::new(specs));
         self.wavetable_bank = Some(Box::new(bank));
     }
 
     /// Attaches a living multi-cycle [`GlottalManifold`], stepped on every glottal phase wrap
     /// via a smooth local Markov-chain neighbor walk (`-2..=+2` modulo `len`) with a click-free
-    /// `0..0.12` cosine crossfade and harmonic spectral blending into [`HnmHarmonicNoiseSource`].
+    /// `0..0.12` cosine crossfade and `1.3 kHz` phase-locked analytical LF closure crossover.
     pub fn set_wavetable_manifold(&mut self, manifold: &GlottalManifold) {
         self.wavetable = None;
-        self.wavetable_spec = None;
         self.wavetable_bank = None;
-        self.wavetable_bank_specs = None;
         let Some(sanitized) =
             GlottalManifold::from_cycles(&manifold.cycles, &manifold.stochastic_envs, manifold.blend)
         else {
             self.manifold = None;
             self.manifold_pulses.clear();
-            self.manifold_specs.clear();
             self.manifold_idx = 0;
             self.prev_manifold_idx = 0;
             return;
         };
         let mut pulses = Vec::with_capacity(sanitized.cycles.len());
-        let mut specs = Vec::with_capacity(sanitized.cycles.len());
         for cyc in &sanitized.cycles {
             let deriv64: [f64; 128] = std::array::from_fn(|bin| f64::from(cyc[bin]));
             pulses.push(integrate_normalized_flow(&deriv64));
-            specs.push(extract_harmonic_spectrum(cyc));
         }
         self.manifold_pulses = pulses;
-        self.manifold_specs = specs;
         self.manifold = Some(Box::new(sanitized));
         self.manifold_idx = 0;
         self.prev_manifold_idx = 0;
@@ -2544,77 +1794,61 @@ impl LfGlottis {
         }
     }
 
-    /// Evaluates the active cloned [`GlottalManifold`], [`GlottalWavetableBank`], or single
-    /// [`GlottalWavetable`] unit-RMS 64-harmonic spectral profile into `out`, returning the
-    /// effective crossfade blend weight in `[0.0, 1.0]` (`0.0` when no table/manifold is active).
-    fn eval_active_wt_spectrum(
+    /// Samples direct `te`-warped glottal derivative and post-GCI stochastic envelope from the
+    /// active [`GlottalManifold`], wavetable bank, or single table when `has_derivative == true`.
+    fn eval_direct_wavetable_derivative(
         &self,
         phase_now: f32,
+        phase_eff: f32,
         dynamic_effort: f32,
-        out: &mut [f32; HNM_MAX_HARMONICS],
-    ) -> f32 {
+    ) -> Option<(f32, f32, f32)> {
         if let Some(manifold) = self.manifold.as_deref()
-            && !self.manifold_specs.is_empty()
+            && !manifold.cycles.is_empty()
             && manifold.blend > 0.0
         {
-            let len = self.manifold_specs.len();
+            let len = manifold.cycles.len();
             let cur_idx = self.manifold_idx % len;
             let prev_idx = self.prev_manifold_idx % len;
-            if phase_now < 0.12 && prev_idx != cur_idx {
+            let phi_tpl = warp_phase_to_gci(phase_eff, self.lf_coeffs.te);
+            let cur_d = sample_wavetable_cubic(&manifold.cycles[cur_idx], phi_tpl);
+            let cur_s = manifold
+                .stochastic_envs
+                .get(cur_idx)
+                .map_or(1.0, |env| sample_wavetable_cubic(env, phi_tpl));
+            let (deriv, stoch) = if phase_now < 0.12 && prev_idx != cur_idx {
+                let prev_d = sample_wavetable_cubic(&manifold.cycles[prev_idx], phi_tpl);
+                let prev_s = manifold
+                    .stochastic_envs
+                    .get(prev_idx)
+                    .map_or(1.0, |env| sample_wavetable_cubic(env, phi_tpl));
                 let xfade = 0.5 - 0.5 * (PI * (phase_now / 0.12)).cos();
-                let prev_s = &self.manifold_specs[prev_idx];
-                let cur_s = &self.manifold_specs[cur_idx];
-                for (dst, (&p_val, &c_val)) in
-                    out.iter_mut().zip(prev_s.iter().zip(cur_s.iter()))
-                {
-                    *dst = p_val * (1.0 - xfade) + c_val * xfade;
-                }
-            } else {
-                out.copy_from_slice(&self.manifold_specs[cur_idx]);
-            }
-            return manifold.blend.clamp(0.0, 1.0);
-        }
-        if let Some(bank) = self.wavetable_bank.as_deref()
-            && let Some(specs) = self.wavetable_bank_specs.as_deref()
-        {
-            let e = if dynamic_effort.is_finite() {
-                dynamic_effort.clamp(0.0, 1.0)
-            } else {
-                0.5
-            };
-            let (lo_tab, hi_tab, lo_spec, hi_spec, frac) = if e <= 0.5 {
-                (&bank.soft, &bank.modal, &specs[0], &specs[1], e * 2.0)
-            } else {
                 (
-                    &bank.modal,
-                    &bank.pressed,
-                    &specs[1],
-                    &specs[2],
-                    (e - 0.5) * 2.0,
+                    prev_d * (1.0 - xfade) + cur_d * xfade,
+                    prev_s * (1.0 - xfade) + cur_s * xfade,
                 )
+            } else {
+                (cur_d, cur_s)
             };
-            let lo_b = lo_tab.blend.clamp(0.0, 1.0);
-            let hi_b = hi_tab.blend.clamp(0.0, 1.0);
-            let w_lo = (1.0 - frac) * lo_b;
-            let w_hi = frac * hi_b;
-            let total_b = (w_lo + w_hi).clamp(0.0, 1.0);
-            if total_b <= 1e-6 {
-                return 0.0;
-            }
-            let inv_b = 1.0 / total_b;
-            for (dst, (&ls, &hs)) in out.iter_mut().zip(lo_spec.iter().zip(hi_spec.iter())) {
-                *dst = (ls * w_lo + hs * w_hi) * inv_b;
-            }
-            return total_b;
+            return Some((
+                deriv.clamp(-1.35, 1.35),
+                stoch.clamp(0.35, 2.20),
+                manifold.blend.clamp(0.0, 1.0),
+            ));
+        }
+        if let Some(bank) = self.wavetable_bank.as_deref() {
+            return bank.blend_derivative_for_effort(dynamic_effort, phase_eff, self.lf_coeffs.te);
         }
         if let Some(table) = self.wavetable.as_deref()
-            && let Some(spec) = self.wavetable_spec.as_deref()
+            && table.has_derivative
             && table.blend > 0.0
         {
-            out.copy_from_slice(spec);
-            return table.blend.clamp(0.0, 1.0);
+            let blend = table.blend.clamp(0.0, 1.0);
+            let phi_tpl = warp_phase_to_gci(phase_eff, self.lf_coeffs.te);
+            let deriv = sample_wavetable_cubic(&table.derivative, phi_tpl).clamp(-1.35, 1.35);
+            let stoch = sample_wavetable_cubic(&table.stochastic_env, phi_tpl).clamp(0.35, 2.20);
+            return Some((deriv, stoch, blend));
         }
-        0.0
+        None
     }
 
     /// Advances the LF glottal source by one sample (`dt = 1 / sample_rate`).
@@ -3237,6 +2471,146 @@ impl LfGlottis {
         let voiced_flow_norm = (voiced_flow / 500.0).clamp(0.0, 2.5);
         let excitation = aerodynamic_soft_bound(voiced_flow_norm * 1.5 + aspiration + throat_rasp);
 
+        // Compute exact analytical voiced glottal flow derivative `E(t) = dU_g/dt` (incorporating
+        // LF closure sharpness, two-way inertive skewing, open-phase F1 standing-wave coupling,
+        // syrinx chord, direct Catmull-Rom `te`-warped wavetable derivative blend, shimmer,
+        // fry/diplophonia, pitch-synchronous voiced breathiness, and false-fold rasp) for Klatt
+        // cascade synthesis. Strictly voiced so unvoiced closures and fricatives stay crystal clean.
+        let lf_deriv = self.lf_coeffs.eval_derivative(phase_eff);
+        let wt_direct =
+            self.eval_direct_wavetable_derivative(phase_now, phase_eff, dynamic_effort);
+        let base_primary_deriv = if let Some((wt_deriv, _, wt_blend)) = wt_direct {
+            // Preserve the real-human QCP opening dome, mucosal knee, and post-GCI rebound across
+            // low/mid glottal harmonics while keeping exact continuous-time analytical Fant LF
+            // closure-corner resolution above ~1.3 kHz (preventing 128-bin cubic blunting on
+            // high harmonics of deep male voices).
+            let wt_xover_alpha = if dt > 0.0 {
+                let rc = 1.0 / (TAU * 1_300.0);
+                (dt / (rc + dt)).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let wt_delta = wt_deriv - lf_deriv;
+            self.wt_deriv_lpf += (wt_delta - self.wt_deriv_lpf) * wt_xover_alpha;
+            lf_deriv + self.wt_deriv_lpf * wt_blend
+        } else if self.wavetable.is_some()
+            || self.wavetable_bank.is_some()
+            || self.manifold.is_some()
+        {
+            let raw_wt_diff = ((pulse - self.prev_wt_pulse) / (effective_f0 * dt).max(1e-4) * 0.14)
+                .clamp(-1.3, 1.3);
+            let wt_lpf_alpha = if dt > 0.0 {
+                let rc = 1.0 / (TAU * 2_800.0);
+                (dt / (rc + dt)).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            self.wt_deriv_lpf += (raw_wt_diff - self.wt_deriv_lpf) * wt_lpf_alpha;
+            0.70 * lf_deriv + 0.30 * self.wt_deriv_lpf
+        } else {
+            self.wt_deriv_lpf = 0.0;
+            lf_deriv
+        };
+        let primary_deriv = base_primary_deriv * supra_f1_mod;
+        self.prev_wt_pulse = pulse;
+        // Hanson (1997) posterior cartilaginous glottal chink & conversational fundamental warmth
+        // (`H1* - H2*`): conversational voices (`rd > 0.72 || eff_chink_cm2 > 0.014`) radiate an
+        // in-phase, exact zero-DC sinusoidal fundamental wave `+sin(2π φ)` warming `H1` for lush
+        // human `0.1-0.5 kHz` vowel body while keeping tight pressed voices (`chink <= 0.012 &&
+        // rd <= 0.68`, continuously zero up to `0.014 / 0.72`) completely clean.
+        let eff_chink_cm2 = if anatomy.glottal_rest_area_cm2.is_finite() {
+            (anatomy.glottal_rest_area_cm2 + elder_bow * 0.008).clamp(0.0, 0.08)
+        } else {
+            0.015
+        };
+        let h1_warmth = if eff_chink_cm2 <= 0.014 && rd <= 0.72 {
+            0.0
+        } else {
+            let chink_excess = ((eff_chink_cm2 - 0.014).max(0.0) / 0.018).clamp(0.0, 1.0);
+            let rd_softness = ((rd - 0.72).max(0.0) / 0.80).clamp(0.0, 1.0);
+            let rd_floor = 0.085 * ((rd - 0.72).max(0.0) / 0.48).clamp(0.0, 1.0);
+            let chink_term = 0.145 * chink_excess + 0.035 * rd_softness * chink_excess;
+            (chink_term + rd_floor).clamp(0.0, 0.26)
+        };
+        let active_wt_blend = wt_direct.map_or(0.0, |(_, _, b)| b);
+        let h1_scale = h1_warmth * (1.0 - 0.65 * active_wt_blend);
+        let primary_h1 = h1_scale * (phase_now * TAU).sin();
+        let karg_sub_wave = if karg > 1e-6 {
+            let half_offset = if cycle_index_now.is_multiple_of(2) {
+                0.0_f32
+            } else {
+                1.0_f32
+            };
+            let sub2_phase = f32::midpoint(phase_now, half_offset);
+            0.22 * karg * (sub2_phase * TAU).sin()
+        } else {
+            0.0
+        };
+        let chord_deriv = match (syrinx_active, third_active) {
+            (true, true) => {
+                let s1_d = self.lf_coeffs.eval_derivative(syrinx_phase_eff)
+                    + h1_scale * (syrinx_phase_now * TAU).sin();
+                let s2_d = self.lf_coeffs.eval_derivative(third_phase_eff)
+                    + h1_scale * (third_phase_now * TAU).sin();
+                0.48 * (primary_deriv + primary_h1) + 0.28 * s1_d + 0.24 * s2_d
+            }
+            (true, false) => {
+                let s1_d = self.lf_coeffs.eval_derivative(syrinx_phase_eff)
+                    + h1_scale * (syrinx_phase_now * TAU).sin();
+                0.62 * (primary_deriv + primary_h1) + 0.38 * s1_d
+            }
+            (false, true) => {
+                let s2_d = self.lf_coeffs.eval_derivative(third_phase_eff)
+                    + h1_scale * (third_phase_now * TAU).sin();
+                0.62 * (primary_deriv + primary_h1) + 0.38 * s2_d
+            }
+            (false, false) => primary_deriv + primary_h1,
+        };
+        let karg_gain = if karg > 1e-6 {
+            1.0 / (1.0 + 0.24 * karg)
+        } else {
+            1.0
+        };
+        let combined_deriv = (chord_deriv + karg_sub_wave) * karg_gain;
+        let amp_scale = (peak_flow / 420.0).clamp(0.0, 1.6) * self.smooth_voicing;
+        let voiced_asp = hp_asp * self.smooth_voicing;
+        let param_gate = parametric_post_gci_gate(phase_eff, self.lf_coeffs.te);
+        let closure_gate = if let Some((_, wt_stoch, wt_blend)) = wt_direct {
+            let wt_gate = ((wt_stoch - 0.55) / 0.90).clamp(0.0, 1.55);
+            param_gate * (1.0 - wt_blend) + wt_gate * wt_blend
+        } else {
+            param_gate
+        };
+        let (voiced_dsm, stochastic_glottal, max_voiced_freq_hz) = self.dsm.process(
+            combined_deriv * amp_scale,
+            DsmParams {
+                rd,
+                breathiness: eff_breathiness,
+                vocal_effort: effort,
+                phonation_tension: tension,
+                epilarynx_twang: twang,
+                age_years: anatomy.age_years,
+                mucosal_ripple: anatomy.mucosal_ripple,
+                glottal_skew_bias: anatomy.glottal_skew_bias,
+                startup_breathy_env,
+                voicing: self.smooth_voicing,
+                closure_gate,
+            },
+            rng,
+            dt,
+        );
+        let raw_flow_deriv = aerodynamic_soft_bound(
+            voiced_dsm + voiced_asp * 0.72 + throat_rasp * 1.15,
+        );
+        let flow_derivative = if self.voice_quality.tilt_db > 0.05 {
+            let tilt_a = klatt_tilt_pole(self.voice_quality.tilt_db, dt);
+            self.tilt_lpf = (1.0 - tilt_a) * raw_flow_deriv + tilt_a * self.tilt_lpf;
+            aerodynamic_soft_bound(self.tilt_lpf)
+        } else {
+            self.tilt_lpf = raw_flow_deriv;
+            raw_flow_deriv
+        };
+
         let abduction_area = (1.0 - self.smooth_voicing) * 0.28;
         let ary_chink = (1.0 - self.arytenoid_adduction) * 0.015 * self.smooth_voicing;
         let glottal_area_cm2 = anatomy.glottal_rest_area_cm2
@@ -3249,101 +2623,6 @@ impl LfGlottis {
         let open_phase_norm = (pulse * self.smooth_voicing).clamp(0.0, 1.0);
         let glottal_area_norm = (glottal_area_cm2 / 0.25).clamp(0.0, 1.0);
         let aspiration_mod = (0.30 + 0.90 * open_phase_norm).clamp(0.25, 1.25);
-
-        // First-principles Multi-Band Phase-Dispersed Harmonic + 4-Band Stochastic Glottal Source
-        // (Stylianou 2001 HNM / Morise 2016 WORLD-D4C physics) generating natural, non-buzzy
-        // voiced `flow_derivative` for `FormantTract::step_hires` while honoring every physical
-        // parameter (Fant Rd, OQ/SQ, Hanson posterior chink, Titze epilarynx inertance & above-F1
-        // thinning, open-phase F1/subglottal AC coupling, syrinx chords, Kargyraa F0/2, fry/creak
-        // doublets, ventricular gravel, and cloned `GlottalManifold`/`GlottalWavetable` spectra).
-        let eff_chink_cm2 = if anatomy.glottal_rest_area_cm2.is_finite() {
-            (anatomy.glottal_rest_area_cm2 + elder_bow * 0.008).clamp(0.0, 0.08)
-        } else {
-            0.015
-        };
-        let sub2_phase = if karg > 1e-6 {
-            let half_offset = if cycle_index_now.is_multiple_of(2) {
-                0.0_f32
-            } else {
-                1.0_f32
-            };
-            f32::midpoint(phase_now, half_offset)
-        } else {
-            0.0
-        };
-        let syrinx_f0_now = if syrinx_active {
-            (effective_f0 * anatomy.syrinx_ratio.clamp(0.05, 4.0)).clamp(35.0, 1_600.0)
-        } else {
-            0.0
-        };
-        let third_f0_now = if third_active {
-            (effective_f0 * self.syrinx_ratio_2.clamp(0.05, 4.0)).clamp(35.0, 1_600.0)
-        } else {
-            0.0
-        };
-        let amp_scale = (peak_flow / 420.0).clamp(0.0, 1.6) * self.smooth_voicing;
-        let hnm_params = HnmParams {
-            phase_now,
-            f0_hz: effective_f0,
-            eff_rd: rd,
-            te: self.lf_coeffs.te,
-            tp: self.lf_coeffs.tp,
-            ra_scale: self.lf_coeffs.cached_ra_scale,
-            epilarynx_twang: twang,
-            epilarynx_inertance: self.epilarynx_inertance,
-            phonation_tension: tension,
-            glottal_skew_bias: anatomy.glottal_skew_bias,
-            lung_pressure_pa: pressure_pos,
-            breathiness: eff_breathiness,
-            gravel: eff_gravel,
-            asymmetry: anatomy.asymmetry.clamp(0.0, 0.5),
-            age_years: anatomy.age_years,
-            chink_cm2: eff_chink_cm2,
-            voicing: self.smooth_voicing,
-            vocal_effort: effort,
-            phrase_end_factor: eff_phrase_end,
-            startup_breathy_env,
-            aspiration_softness: asp_soft,
-            above_f1,
-            open_phase_norm,
-            supra_f1_mod,
-            amp_scale,
-            mucosal_ripple: anatomy.mucosal_ripple,
-            syrinx_phase: syrinx_phase_now,
-            syrinx_f0: syrinx_f0_now,
-            syrinx_active,
-            third_phase: third_phase_now,
-            third_f0: third_f0_now,
-            third_active,
-            kargyraa_depth: karg,
-            sub2_phase,
-        };
-        let mut wt_spec_buf = [0.0_f32; HNM_MAX_HARMONICS];
-        let wt_spec_opt = if self.manifold.is_some()
-            || self.wavetable_bank.is_some()
-            || self.wavetable.is_some()
-        {
-            let wt_blend = self.eval_active_wt_spectrum(phase_now, dynamic_effort, &mut wt_spec_buf);
-            if wt_blend > 1e-4 {
-                Some((&wt_spec_buf, wt_blend))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let (voiced_hnm, stochastic_glottal, max_voiced_freq_hz) =
-            self.hnm.step(&hnm_params, wt_spec_opt, rng, dt);
-        let raw_flow_deriv = aerodynamic_soft_bound(voiced_hnm + throat_rasp * 0.90);
-        let flow_derivative = if self.voice_quality.tilt_db > 0.05 {
-            let tilt_a = klatt_tilt_pole(self.voice_quality.tilt_db, dt);
-            self.tilt_lpf = (1.0 - tilt_a) * raw_flow_deriv + tilt_a * self.tilt_lpf;
-            aerodynamic_soft_bound(self.tilt_lpf)
-        } else {
-            self.tilt_lpf = raw_flow_deriv;
-            raw_flow_deriv
-        };
-
         self.last_cycle = GlottalCycleState {
             flow_derivative,
             open_phase_norm,
@@ -3444,6 +2723,22 @@ fn warp_phase_to_gci(phase: f32, te: f32) -> f32 {
     } else {
         GCI_PHASE + ((p - te_c) / (1.0 - te_c).max(0.05)) * (1.0 - GCI_PHASE)
     }
+}
+
+/// Evaluates the physiological post-GCI return-phase constriction jet envelope peaking at
+/// `φ ≈ (te + 0.055) mod 1` (`[0.15, 1.0]`, mean `~0.48`), matching real-human QCP measurements.
+#[inline]
+fn parametric_post_gci_gate(phase: f32, te: f32) -> f32 {
+    let post_gci_peak = (te + 0.055).rem_euclid(1.0);
+    let delta = (phase - post_gci_peak).rem_euclid(1.0);
+    let pulse = if delta <= 0.46 {
+        0.5 + 0.5 * (PI * (delta / 0.46)).cos()
+    } else if delta >= 0.68 {
+        0.5 - 0.5 * (PI * ((delta - 0.68) / 0.32)).cos()
+    } else {
+        0.0
+    };
+    (0.15 + 0.85 * pulse).clamp(0.0, 1.0)
 }
 
 /// Integrates a zero-DC glottal flow derivative into a cyclic `[0.0, 1.0]` volume-velocity pulse.
@@ -6760,210 +6055,6 @@ mod tests {
         assert!(
             dc_mean < 0.03,
             "Kargyraa flow_derivative must remain zero-DC: mean={dc_mean:.5}"
-        );
-    }
-
-    #[test]
-    fn hnm_source_achieves_human_crest_factor_calibrated_rms_and_sr_invariance() {
-        for &(sr_hz, f0_hz, is_female) in &[
-            (44_100.0_f64, 120.0_f32, false),
-            (48_000.0_f64, 120.0_f32, false),
-            (96_000.0_f64, 120.0_f32, false),
-            (48_000.0_f64, 200.0_f32, true),
-            (96_000.0_f64, 200.0_f32, true),
-        ] {
-            let mut prof = if is_female {
-                SpeakerProfile::neutral_female()
-            } else {
-                SpeakerProfile::neutral_male()
-            };
-            prof.habits.jitter_amount = 0.0;
-            prof.habits.shimmer_amount = 0.0;
-            prof.habits.neuromuscular_drift = 0.0;
-
-            let dt = (1.0 / sr_hz) as f32;
-            let ctrl = GlottalControl {
-                target_f0_hz: f0_hz,
-                lung_pressure_pa: 950.0,
-                voicing: 1.0,
-                phrase_end_factor: 0.0,
-                supraglottal_pressure_pa: 0.0,
-            };
-            let mut g = LfGlottis::new();
-            let mut rng = Rng::new(4_800);
-            let warmup = (sr_hz * 0.08) as usize;
-            let count = (sr_hz * 0.40) as usize;
-            let mut sum = 0.0_f64;
-            let mut sq = 0.0_f64;
-            let mut peak = 0.0_f32;
-            for idx in 0..(warmup + count) {
-                let _ = g.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
-                let d = g.last_flow_derivative();
-                assert!(d.is_finite() && d.abs() <= 2.5 + 1e-5);
-                if idx >= warmup {
-                    sum += f64::from(d);
-                    sq += f64::from(d) * f64::from(d);
-                    peak = peak.max(d.abs());
-                }
-            }
-            let dc = (sum / (count as f64)).abs();
-            let rms = (sq / (count as f64)).sqrt() as f32;
-            let crest = peak / rms.max(1e-6);
-            assert!(
-                dc < 5e-3,
-                "HNM flow_derivative must be zero-DC (sr={sr_hz}, female={is_female}): dc={dc:.5}"
-            );
-            assert!(
-                (0.16..=0.28).contains(&rms),
-                "HNM RMS must stay calibrated near 0.18..0.24 (sr={sr_hz}, female={is_female}): rms={rms:.4}"
-            );
-            assert!(
-                (1.9..=3.2).contains(&crest),
-                "HNM Golden-Angle dispersion must yield natural human crest factor 2.2..2.9 (sr={sr_hz}, female={is_female}): crest={crest:.3}"
-            );
-        }
-    }
-
-    #[test]
-    fn hnm_four_band_periodicity_matches_human_male_vs_female_and_dynamic_air_rise() {
-        let sr = 48_000.0_f64;
-        let dt = (1.0 / sr) as f32;
-
-        let measure_bands = |mut prof: SpeakerProfile,
-                             f0_hz: f32,
-                             voicing: f32,
-                             lung_pressure_pa: f32,
-                             phrase_end_factor: f32|
-         -> ([f64; 4], [f32; 4]) {
-            prof.habits.jitter_amount = 0.0;
-            prof.habits.shimmer_amount = 0.0;
-            prof.habits.neuromuscular_drift = 0.0;
-            prof.habits.fry_tendency = 0.0;
-            let lag_t0 = (sr / f64::from(f0_hz)).round() as usize;
-            let mut g = LfGlottis::new();
-            let mut rng = Rng::new(7_001);
-            let ctrl = GlottalControl {
-                target_f0_hz: f0_hz,
-                lung_pressure_pa,
-                voicing,
-                phrase_end_factor,
-                supraglottal_pressure_pa: 0.0,
-            };
-            let warmup = 4_800_usize;
-            let count = 24_000_usize;
-            let mut derivs = Vec::with_capacity(count);
-            for idx in 0..(warmup + count) {
-                let _ = g.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
-                if idx >= warmup {
-                    derivs.push(g.last_flow_derivative());
-                }
-            }
-            let (p0, _) = bandpass_lag_autocorr_4pole(&derivs, 550.0, 2.0, sr, lag_t0);
-            let (p1, _) = bandpass_lag_autocorr_4pole(&derivs, 1_650.0, 2.5, sr, lag_t0);
-            let (p2, _) = bandpass_lag_autocorr_4pole(&derivs, 3_300.0, 2.5, sr, lag_t0);
-            let (p3, _) = bandpass_lag_autocorr_4pole(&derivs, 5_500.0, 3.0, sr, lag_t0);
-            ([p0, p1, p2, p3], g.hnm.smoothed_ap)
-        };
-
-        let (male_corr, male_ap) =
-            measure_bands(SpeakerProfile::neutral_male(), 120.0, 1.0, 950.0, 0.0);
-        let (female_corr, female_ap) =
-            measure_bands(SpeakerProfile::neutral_female(), 200.0, 1.0, 950.0, 0.0);
-        let (soft_corr, soft_ap) =
-            measure_bands(SpeakerProfile::neutral_female(), 200.0, 0.30, 500.0, 0.65);
-
-        // Verify male vs female base ap[0..4] sit in human physiological ranges.
-        assert!(
-            (0.20..=0.30).contains(&male_ap[0])
-                && (0.40..=0.56).contains(&male_ap[1])
-                && (0.56..=0.72).contains(&male_ap[2])
-                && (0.72..=0.86).contains(&male_ap[3]),
-            "male 4-band ap out of human range: {male_ap:?}"
-        );
-        assert!(
-            (0.13..=0.23).contains(&female_ap[0])
-                && (0.28..=0.44).contains(&female_ap[1])
-                && (0.46..=0.62).contains(&female_ap[2])
-                && (0.64..=0.78).contains(&female_ap[3]),
-            "female 4-band ap out of human range: {female_ap:?}"
-        );
-        // Periodicity must decrease monotonically across the 4 frequency bands.
-        assert!(
-            male_corr[0] > 0.85
-                && male_corr[0] > male_corr[1]
-                && male_corr[1] > male_corr[2]
-                && male_corr[2] > male_corr[3]
-                && male_corr[3] < 0.25,
-            "male 4-band periodicity must decline smoothly across bands: {male_corr:?}"
-        );
-        assert!(
-            female_corr[0] > 0.90
-                && female_corr[0] > female_corr[1]
-                && female_corr[1] > female_corr[2]
-                && female_corr[2] > female_corr[3]
-                && female_corr[3] < 0.28,
-            "female 4-band periodicity must decline smoothly across bands: {female_corr:?}"
-        );
-        // Female voice should have cleaner mid-band periodicity than huskier lower-F0 male.
-        assert!(
-            female_corr[1] > male_corr[1] + 0.04,
-            "female 1.65 kHz periodicity should exceed huskier male: female={:.3}, male={:.3}",
-            female_corr[1],
-            male_corr[1]
-        );
-        // Dynamic breathy onset / low pressure / phrase end must raise aperiodicity cleanly.
-        assert!(
-            soft_ap[0] > female_ap[0] + 0.15
-                && soft_ap[1] > female_ap[1] + 0.20
-                && soft_corr[1] < female_corr[1] - 0.15,
-            "low voicing/pressure/phrase-end must raise aperiodicity into soft air: base_ap={female_ap:?}, soft_ap={soft_ap:?}, base_corr={female_corr:?}, soft_corr={soft_corr:?}"
-        );
-    }
-
-    #[test]
-    fn hnm_micro_wander_stays_pitch_solid_with_zero_aliasing() {
-        let sr = 44_100.0_f32;
-        let dt = 1.0 / sr;
-        let mut prof = SpeakerProfile::neutral_female();
-        prof.habits.jitter_amount = 0.0;
-        prof.habits.shimmer_amount = 0.0;
-        prof.habits.neuromuscular_drift = 0.0;
-        prof.habits.breathiness = 0.02;
-
-        let f0 = 350.0_f32;
-        let mut g = LfGlottis::new();
-        let mut rng = Rng::new(8_888);
-        let ctrl = GlottalControl {
-            target_f0_hz: f0,
-            lung_pressure_pa: 950.0,
-            voicing: 1.0,
-            phrase_end_factor: 0.0,
-            supraglottal_pressure_pa: 0.0,
-        };
-        let warmup = 4_410_usize;
-        let count = 44_100_usize; // Full 1.0 s verifying zero chorus detuning over time.
-        let mut derivs = Vec::with_capacity(count);
-        for idx in 0..(warmup + count) {
-            let _ = g.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
-            if idx >= warmup {
-                derivs.push(g.last_flow_derivative());
-            }
-        }
-        // Harmonic h = 10 (3500 Hz) must stay razor-locked onto 3500 Hz vs ±15 Hz sidebands.
-        let on_h10 = dft_magnitude(&derivs, f0 * 10.0, sr);
-        let side_lo = dft_magnitude(&derivs, f0 * 10.0 - 15.0, sr).max(1e-6);
-        let side_hi = dft_magnitude(&derivs, f0 * 10.0 + 15.0, sr).max(1e-6);
-        assert!(
-            on_h10 > side_lo * 15.0 && on_h10 > side_hi * 15.0,
-            "HNM 0.00018 micro-wander must remain 100% pitch-solid without chorus smearing: on={on_h10:.5}, lo={side_lo:.5}, hi={side_hi:.5}"
-        );
-
-        // Zero harmonic aliasing near Nyquist (44.1 kHz -> 0.41*sr = 18_081 Hz, 52*350 = 18_200 Hz).
-        assert!(
-            (g.hnm.n_harm as f32) * f0 < 0.41 * sr,
-            "active HNM harmonics must stay strictly below 0.41 * sr: n_harm={}, top_hz={:.1}",
-            g.hnm.n_harm,
-            (g.hnm.n_harm as f32) * f0
         );
     }
 }

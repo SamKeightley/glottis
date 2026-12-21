@@ -19,13 +19,15 @@ use glottis_core::wav::{
     write_wav_stereo_i24,
 };
 use glottis_core::{
-    AccentPreset, ArticulatorySetting, BinauralConfig, BiometricState, CharacterGender,
-    DirectorState, DirectorTrack, EmotionPreset, GasMedium, GlottalVoiceQuality, GlottalWavetable,
-    GlottalWavetableBank, GlottisKind, GlottisTrack, MicProfile, Phoneme, PhonemeEvent,
-    SpatialConfig, SpeakerProfile, StreamingConverter, StreamingSynthesizer, SynthConfig,
-    Synthesizer, TractModel, Utterance, WallMaterial, clone_voice_from_samples,
-    compare_to_reference_audio, convert_voice, optimize_cloned_profile,
-    run_intelligibility_benchmark, text_to_utterance,
+    ANALYSIS_SR_HZ, AccentPreset, ArticulatorySetting, BankSpeakerMeta, BinauralConfig,
+    BiometricState, CharacterGender, DiphoneBank, DirectorState, DirectorTrack, EmotionPreset,
+    GasMedium, GlottalVoiceQuality, GlottalWavetable, GlottalWavetableBank, GlottisKind,
+    GlottisTrack, LabSegment, MicProfile, Phoneme, PhonemeEvent, SpatialConfig, SpeakerProfile,
+    StreamingConverter, StreamingSynthesizer, SynthConfig, Synthesizer, TractModel, Utterance,
+    VocoderSynthOptions, WallMaterial, analyze_wav_world, clone_voice_from_samples,
+    compare_to_reference_audio, compute_speaker_meta, convert_voice, optimize_cloned_profile,
+    parse_cmu_arctic_lab, run_intelligibility_benchmark, synthesize_world_frames,
+    text_to_utterance,
 };
 
 const STREAM_CHUNK_SIZE: usize = 512;
@@ -58,6 +60,14 @@ struct DirectRegionSpec {
     rate_scale: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum EngineKind {
+    #[default]
+    Auto,
+    Diphone,
+    Parametric,
+}
+
 #[derive(Debug, Clone)]
 enum RunMode {
     Synthesize,
@@ -72,6 +82,8 @@ enum RunMode {
     Reperform(String),
     RenderTrack(String),
     Multimodal3d,
+    BuildBank { corpus_dir: String, out_bank: String },
+    CopySynth(String),
 }
 
 enum RenderedAudio {
@@ -82,6 +94,15 @@ enum RenderedAudio {
 #[allow(clippy::struct_excessive_bools)]
 struct CliArgs {
     profile_name: String,
+    profile_explicit: bool,
+    bank_path: Option<String>,
+    engine: EngineKind,
+    bank_name: Option<String>,
+    bank_female: bool,
+    bank_tract_cm: Option<f32>,
+    bank_max_variants: usize,
+    bank_f0_min: Option<f32>,
+    bank_f0_max: Option<f32>,
     graft_spec: Option<String>,
     graft_tract: Option<String>,
     graft_folds: Option<String>,
@@ -223,6 +244,18 @@ fn print_usage() {
     eprintln!("                              [f0:110->155->95], [larynx:-0.4->+0.3], [twang:0.1->0.7], [rate:0.85]");
     eprintln!("  --export-track <file.gtrack> Export the compiled 2 ms high-resolution acoustic parameter track");
     eprintln!("  --render-track <file.gtrack> Render audio directly from an edited 2 ms .gtrack parameter score");
+    eprintln!("  --build-bank <dir> <out.gbank>");
+    eprintln!("                              Build a non-AI multi-variant .gbank diphone bank from CMU Arctic wav/ + lab/");
+    eprintln!("  --copy-synth <in.wav>       Run pure-DSP WORLD vocoder copy-synthesis (or Fant VTLN conversion with --profile)");
+    eprintln!("  --bank <path.gbank>         Explicit .gbank diphone bank for synthesis (auto-discovered in banks/ by default)");
+    eprintln!("  --engine <auto|diphone|parametric>");
+    eprintln!("                              Synthesis engine selector (default: auto uses banks/*.gbank when present)");
+    eprintln!("  --bank-name <id>            Speaker name metadata for --build-bank (default: corpus directory name)");
+    eprintln!("  --bank-female               Mark --build-bank speaker metadata as female (default: male)");
+    eprintln!("  --bank-tract-cm <8..40>     Reference vocal-tract length in cm for --build-bank (default: 14.8 F / 17.4 M)");
+    eprintln!("  --bank-max-variants <1..64> Max diverse diphone variants retained per (L, R) pair (default: 12)");
+    eprintln!("  --bank-f0-min <40..400>     Minimum F0 analysis search bound in Hz for --build-bank/--copy-synth");
+    eprintln!("  --bank-f0-max <80..700>     Maximum F0 analysis search bound in Hz for --build-bank/--copy-synth");
     eprintln!("  --convert <source.wav>      Speech-to-speech: preserve source acting/prosody with target anatomy");
     eprintln!("  --pipe-convert              Real-time streaming voice conversion: raw LE f32 mono PCM stdin -> stdout (44.1 kHz)");
     eprintln!("  --stream-morph <target>     Stream 512-sample chunks morphing live to a preset across /a e i o u/");
@@ -341,6 +374,15 @@ where
 {
     let mut cli = CliArgs {
         profile_name: String::from("male"),
+        profile_explicit: false,
+        bank_path: None,
+        engine: EngineKind::Auto,
+        bank_name: None,
+        bank_female: false,
+        bank_tract_cm: None,
+        bank_max_variants: 12,
+        bank_f0_min: None,
+        bank_f0_max: None,
         graft_spec: None,
         graft_tract: None,
         graft_folds: None,
@@ -424,6 +466,7 @@ where
     while let Some(arg) = args.next() {
         if try_parse_dna_flag(arg.as_str(), &mut args, &mut cli)?
             || try_parse_frontier_flag(arg.as_str(), &mut args, &mut cli)?
+            || try_parse_diphone_flag(arg.as_str(), &mut args, &mut cli)?
         {
             continue;
         }
@@ -446,7 +489,10 @@ where
             "--gpu-fit" => cli.gpu_fit = true,
             "--load-profile" => cli.load_profile = Some(next_val("--load-profile")?),
             "--save-profile" => cli.save_profile = Some(next_val("--save-profile")?),
-            "--profile" => cli.profile_name = next_val("--profile")?,
+            "--profile" => {
+                cli.profile_name = next_val("--profile")?;
+                cli.profile_explicit = true;
+            }
             "--list-profiles" => cli.mode = RunMode::ListProfiles,
             "--graft" => cli.graft_spec = Some(next_val("--graft")?),
             "--gas" => {
@@ -802,6 +848,396 @@ fn try_parse_frontier_flag(
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+fn try_parse_diphone_flag(
+    flag: &str,
+    args: &mut impl Iterator<Item = String>,
+    cli: &mut CliArgs,
+) -> Result<bool, String> {
+    let mut next_val = || {
+        args.next()
+            .ok_or_else(|| format!("error: {flag} requires a value"))
+    };
+    match flag {
+        "--build-bank" => {
+            let corpus_dir = next_val()?;
+            let out_bank = next_val()?;
+            cli.mode = RunMode::BuildBank {
+                corpus_dir,
+                out_bank,
+            };
+        }
+        "--copy-synth" => {
+            cli.mode = RunMode::CopySynth(next_val()?);
+        }
+        "--bank" => {
+            cli.bank_path = Some(next_val()?);
+        }
+        "--engine" => {
+            let raw = next_val()?;
+            cli.engine = match raw.trim().to_ascii_lowercase().as_str() {
+                "auto" => EngineKind::Auto,
+                "diphone" | "bank" | "unit" => EngineKind::Diphone,
+                "parametric" | "formant" | "rules" => EngineKind::Parametric,
+                other => {
+                    return Err(format!(
+                        "error: unknown --engine `{other}` (expected: auto, diphone, parametric)"
+                    ));
+                }
+            };
+        }
+        "--bank-name" => {
+            cli.bank_name = Some(next_val()?);
+        }
+        "--bank-female" => {
+            cli.bank_female = true;
+        }
+        "--bank-tract-cm" => {
+            cli.bank_tract_cm = Some(parse_f32_range(flag, &next_val()?, 8.0, 40.0)?);
+        }
+        "--bank-max-variants" => {
+            let raw = next_val()?;
+            let parsed = raw
+                .parse::<usize>()
+                .map_err(|err| format!("error: invalid {flag} `{raw}`: {err}"))?;
+            cli.bank_max_variants = parsed.clamp(1, 64);
+        }
+        "--bank-f0-min" => {
+            cli.bank_f0_min = Some(parse_f32_range(flag, &next_val()?, 40.0, 400.0)?);
+        }
+        "--bank-f0-max" => {
+            cli.bank_f0_max = Some(parse_f32_range(flag, &next_val()?, 80.0, 700.0)?);
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn find_default_bank_file(filename: &str) -> Option<String> {
+    let candidates = [
+        Path::new("banks").join(filename),
+        Path::new("..").join("banks").join(filename),
+        Path::new("..").join("..").join("banks").join(filename),
+    ];
+    for cand in candidates {
+        if cand.is_file() {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+    }
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for ancestor in dir.ancestors().take(4) {
+            let cand = ancestor.join("banks").join(filename);
+            if cand.is_file() {
+                return Some(cand.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_diphone_bank_path(
+    cli: &CliArgs,
+    profile: &SpeakerProfile,
+) -> Result<Option<String>, String> {
+    if cli.engine == EngineKind::Parametric {
+        return Ok(None);
+    }
+    if let Some(ref explicit) = cli.bank_path {
+        return Ok(Some(explicit.clone()));
+    }
+    if cli.engine == EngineKind::Auto
+        && (cli.glottis != GlottisKind::Lf
+            || cli.tract_model != TractModel::Formant
+            || cli.clone_path.is_some()
+            || cli.morph_to.is_some())
+    {
+        return Ok(None);
+    }
+
+    let prefer_female =
+        profile.habits.base_f0_hz >= 152.0 || profile.anatomy.tract_length_cm <= 15.9;
+    let primary = if prefer_female {
+        "us_female_slt.gbank"
+    } else {
+        "us_male_rms.gbank"
+    };
+    let secondary = if prefer_female {
+        "us_male_rms.gbank"
+    } else {
+        "us_female_slt.gbank"
+    };
+    if let Some(found) = find_default_bank_file(primary).or_else(|| find_default_bank_file(secondary))
+    {
+        return Ok(Some(found));
+    }
+
+    if cli.engine == EngineKind::Diphone {
+        Err(format!(
+            "error: --engine diphone requested, but neither `banks/{primary}` nor `--bank <path.gbank>` was found"
+        ))
+    } else {
+        Ok(None)
+    }
+}
+
+fn run_build_bank(cli: &CliArgs, corpus_dir: &str, out_bank: &str) -> Result<(), String> {
+    let started = Instant::now();
+    let wav_dir = Path::new(corpus_dir).join("wav");
+    let lab_dir = Path::new(corpus_dir).join("lab");
+    if !wav_dir.is_dir() || !lab_dir.is_dir() {
+        return Err(format!(
+            "error: --build-bank expects `{corpus_dir}/wav` and `{corpus_dir}/lab` directories"
+        ));
+    }
+
+    let mut pairs: Vec<(String, std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    let entries = fs::read_dir(&wav_dir)
+        .map_err(|err| format!("error reading `{}`: {err}", wav_dir.display()))?;
+    for entry in entries.flatten() {
+        let wav_path = entry.path();
+        if wav_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+            && let Some(stem) = wav_path.file_stem().and_then(|s| s.to_str())
+        {
+            let lab_path = lab_dir.join(format!("{stem}.lab"));
+            if lab_path.is_file() {
+                pairs.push((stem.to_owned(), wav_path, lab_path));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    if pairs.is_empty() {
+        return Err(format!(
+            "error: no matching wav/*.wav + lab/*.lab pairs found in `{corpus_dir}`"
+        ));
+    }
+
+    let speaker_name = cli.bank_name.clone().unwrap_or_else(|| {
+        Path::new(corpus_dir)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("cmu-arctic")
+            .to_owned()
+    });
+    let is_female = cli.bank_female;
+    let tract_cm = cli
+        .bank_tract_cm
+        .unwrap_or(if is_female { 14.8 } else { 17.4 });
+    let f0_min = cli
+        .bank_f0_min
+        .unwrap_or(if is_female { 105.0 } else { 55.0 });
+    let f0_max = cli
+        .bank_f0_max
+        .unwrap_or(if is_female { 360.0 } else { 220.0 });
+    let max_variants = cli.bank_max_variants.clamp(1, 64);
+
+    let threads = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .min(pairs.len().max(1));
+    println!(
+        "Analyzing {} aligned CMU Arctic sentences from `{corpus_dir}` across {threads} threads (female={is_female}, tract={tract_cm:.1} cm, F0={f0_min:.0}..{f0_max:.0} Hz)...",
+        pairs.len()
+    );
+
+    let indexed_pairs: Vec<(u16, std::path::PathBuf, std::path::PathBuf)> = pairs
+        .into_iter()
+        .enumerate()
+        .take(usize::from(u16::MAX))
+        .map(|(i, (_, w, l))| (i as u16, w, l))
+        .collect();
+    let chunk_size = indexed_pairs.len().div_ceil(threads).max(1);
+
+    let mut analyzed: Vec<(u16, Vec<LabSegment>, Vec<glottis_core::AcousticFrame>)> =
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in indexed_pairs.chunks(chunk_size) {
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::with_capacity(chunk.len());
+                    for (utt_id, wav_path, lab_path) in chunk {
+                        let Ok(lab_text) = fs::read_to_string(lab_path) else {
+                            continue;
+                        };
+                        let labs = parse_cmu_arctic_lab(&lab_text);
+                        if labs.len() < 2 {
+                            continue;
+                        }
+                        let Some(wav_str) = wav_path.to_str() else {
+                            continue;
+                        };
+                        let Ok(wav) = read_wav(wav_str) else {
+                            continue;
+                        };
+                        let frames =
+                            analyze_wav_world(&wav.samples, wav.sample_rate, f0_min, f0_max);
+                        if frames.len() >= 4 {
+                            local.push((*utt_id, labs, frames));
+                        }
+                    }
+                    local
+                }));
+            }
+            let mut merged = Vec::new();
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    merged.extend(part);
+                }
+            }
+            merged
+        });
+    analyzed.sort_by_key(|(utt_id, _, _)| *utt_id);
+    if analyzed.is_empty() {
+        return Err(String::from("error: failed to analyze any valid utterances"));
+    }
+
+    let total_frames: usize = analyzed.iter().map(|(_, _, f)| f.len()).sum();
+    let mut all_frames = Vec::with_capacity(total_frames);
+    for (_, _, frames) in &analyzed {
+        all_frames.extend_from_slice(frames);
+    }
+    let meta = compute_speaker_meta(&all_frames, &speaker_name, is_female, tract_cm);
+
+    let utt_refs: Vec<(u16, &[LabSegment], &[glottis_core::AcousticFrame])> = analyzed
+        .iter()
+        .map(|(id, labs, frames)| (*id, labs.as_slice(), frames.as_slice()))
+        .collect();
+    let bank = DiphoneBank::build_from_utterances(meta, &utt_refs, max_variants);
+
+    if let Some(parent) = Path::new(out_bank).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("error creating directory `{}`: {err}", parent.display()))?;
+    }
+    let encoded = bank.save_to_bytes();
+    fs::write(out_bank, &encoded)
+        .map_err(|err| format!("error writing `.gbank` file `{out_bank}`: {err}"))?;
+
+    let elapsed_s = started.elapsed().as_secs_f64();
+    let size_mb = (encoded.len() as f64) / (1024.0 * 1024.0);
+    println!(
+        "Built `{out_bank}` in {elapsed_s:.2}s ({size_mb:.2} MB): speaker=`{}`, median_F0={:.1} Hz, tract={:.1} cm, pairs={}/1681, units={}, analyzed={} utts ({total_frames} frames)",
+        bank.meta.name,
+        bank.meta.base_f0_hz,
+        bank.meta.tract_length_cm,
+        bank.covered_pair_count(),
+        bank.units.len(),
+        analyzed.len(),
+    );
+    Ok(())
+}
+
+fn identity_profile_from_meta(meta: &BankSpeakerMeta) -> SpeakerProfile {
+    SpeakerProfile {
+        name: format!("copy:{}", meta.name),
+        anatomy: glottis_core::Anatomy {
+            tract_length_cm: meta.tract_length_cm,
+            pharynx_ratio: if meta.is_female { 0.45 } else { 0.50 },
+            lip_protrusion_bias: 0.0,
+            larynx_height: 0.0,
+            epilarynx_twang: if meta.is_female { 0.20 } else { 0.24 },
+            chest_resonance: if meta.is_female { 0.24 } else { 0.28 },
+            ..glottis_core::Anatomy::default()
+        },
+        habits: glottis_core::SpeakingHabits {
+            base_f0_hz: meta.base_f0_hz,
+            glottal_rd: if meta.is_female { 0.98 } else { 0.72 },
+            breathiness: if meta.is_female { 0.085 } else { 0.05 },
+            jitter_amount: 0.004,
+            shimmer_amount: 0.012,
+            gravel: 0.0,
+            subharmonic: 0.0,
+            ..glottis_core::SpeakingHabits::default()
+        },
+    }
+}
+
+fn run_copy_synth(
+    cli: &CliArgs,
+    in_wav: &str,
+    profile: &SpeakerProfile,
+    biometrics: BiometricState,
+    accent: ArticulatorySetting,
+    config: SynthConfig,
+) -> Result<(Vec<f32>, String), String> {
+    let wav = read_wav(in_wav)
+        .map_err(|err| format!("error reading `{in_wav}`: {err}"))?;
+    let f0_min = cli.bank_f0_min.unwrap_or(55.0);
+    let f0_max = cli.bank_f0_max.unwrap_or(420.0);
+    let mut frames = analyze_wav_world(&wav.samples, wav.sample_rate, f0_min, f0_max);
+    if frames.is_empty() {
+        return Err(format!("error: `{in_wav}` produced zero analysis frames"));
+    }
+    let stem = Path::new(in_wav)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("copy-src");
+    let prelim_meta = compute_speaker_meta(&frames, stem, cli.bank_female, 16.0);
+    let inferred_female = cli.bank_female || prelim_meta.base_f0_hz >= 152.0;
+    let src_tract = cli
+        .bank_tract_cm
+        .unwrap_or(if inferred_female { 14.8 } else { 17.4 });
+    let meta = BankSpeakerMeta {
+        is_female: inferred_female,
+        tract_length_cm: src_tract,
+        sample_rate: ANALYSIS_SR_HZ,
+        ..prelim_meta
+    };
+
+    let custom_sculpt = cli.profile_explicit
+        || cli.gas.is_some()
+        || cli.age_years.is_some()
+        || cli.graft_spec.is_some()
+        || cli.load_profile.is_some()
+        || cli.pitch_shift_st.is_some()
+        || cli.size_scale.is_some()
+        || cli.syrinx_ratio.is_some()
+        || cli.kargyraa_depth.is_some()
+        || cli.overtone_hz.is_some();
+
+    let target_profile = if custom_sculpt {
+        let pitch_ratio = (profile.habits.base_f0_hz / meta.base_f0_hz.max(40.0)).clamp(0.35, 3.0);
+        if (pitch_ratio - 1.0).abs() > 0.03 {
+            for frame in &mut frames {
+                if frame.voiced && frame.f0_hz > 35.0 {
+                    frame.f0_hz = (frame.f0_hz * pitch_ratio).clamp(35.0, 900.0);
+                }
+            }
+        }
+        profile.clone()
+    } else {
+        identity_profile_from_meta(&meta)
+    };
+
+    let opts = VocoderSynthOptions {
+        sample_rate: config.sample_rate,
+        seed: config.seed,
+        kargyraa_depth: cli.kargyraa_depth.unwrap_or(0.0),
+        syrinx_ratio: cli
+            .syrinx_ratio
+            .unwrap_or(target_profile.anatomy.syrinx_ratio),
+        syrinx_second_ratio: cli.syrinx_ratio2.unwrap_or(0.0),
+        overtone_lock_hz: cli.overtone_hz,
+        overtone_lock_strength: cli
+            .overtone_strength
+            .unwrap_or(if cli.overtone_hz.is_some() { 0.85 } else { 0.0 }),
+    };
+    let audio = synthesize_world_frames(&frames, &meta, &target_profile, biometrics, accent, opts);
+    let label = if custom_sculpt {
+        format!("copy-synth:{stem} -> {}", target_profile.name)
+    } else {
+        format!("copy-synth:{stem} (identity, F0={:.1} Hz)", meta.base_f0_hz)
+    };
+    println!(
+        "WORLD copy-synthesis `{in_wav}` ({} frames, src F0={:.1} Hz, female={inferred_female}) -> `{label}`",
+        frames.len(),
+        meta.base_f0_hz
+    );
+    Ok((audio, label))
 }
 
 fn parse_named_preset(name: &str, allow_morph: bool) -> Result<SpeakerProfile, String> {
@@ -2033,6 +2469,17 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+    if let RunMode::BuildBank {
+        ref corpus_dir,
+        ref out_bank,
+    } = cli.mode
+    {
+        if let Err(msg) = run_build_bank(&cli, corpus_dir, out_bank) {
+            eprintln!("{msg}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
     if let Some(ref synth_wav_path) = cli.compare_wav {
         let Some(ref ref_wav_path) = cli.compare_ref else {
             eprintln!("error: --compare-wav requires --compare-ref <real_voice.wav>");
@@ -2090,8 +2537,20 @@ fn main() -> ExitCode {
             run_benchmark(&profile, config);
             return ExitCode::SUCCESS;
         }
-        RunMode::ListProfiles | RunMode::Intelligibility | RunMode::CaptureScore { .. } => {
+        RunMode::ListProfiles
+        | RunMode::Intelligibility
+        | RunMode::CaptureScore { .. }
+        | RunMode::BuildBank { .. } => {
             unreachable!("handled above")
+        }
+        RunMode::CopySynth(ref in_wav) => {
+            match run_copy_synth(&cli, in_wav, &profile, biometrics, accent, config) {
+                Ok((audio, lbl)) => (RenderedAudio::Mono(audio), lbl),
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    return ExitCode::FAILURE;
+                }
+            }
         }
         RunMode::PipeConvert => {
             if let Err(err) = run_pipe_convert(profile, config) {
@@ -2281,7 +2740,64 @@ fn main() -> ExitCode {
                     track.hop_s * 1000.0
                 );
             }
-            if cli.binaural {
+            let resolved_bank = match resolve_diphone_bank_path(&cli, &profile) {
+                Ok(path) => path,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Some(ref bank_path) = resolved_bank {
+                let bank = match DiphoneBank::load_from_file(bank_path) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        eprintln!("error loading diphone bank `{bank_path}`: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                println!(
+                    "Using diphone bank `{bank_path}` ({}, F0={:.1} Hz, {} pairs, {} units) -> `{}`",
+                    bank.meta.name,
+                    bank.meta.base_f0_hz,
+                    bank.covered_pair_count(),
+                    bank.units.len(),
+                    profile.name,
+                );
+                if cli.binaural {
+                    let stereo = synth.synthesize_binaural_with_diphone_bank(
+                        &utterance,
+                        &bank,
+                        director.as_ref(),
+                        binaural_cfg,
+                        biometrics,
+                        accent,
+                    );
+                    (
+                        RenderedAudio::Stereo(stereo),
+                        format!(
+                            "{} [diphone:{}, binaural az={:+.0}deg el={:+.0}deg]",
+                            profile.name,
+                            bank.meta.name,
+                            binaural_cfg.azimuth_deg,
+                            binaural_cfg.elevation_deg
+                        ),
+                    )
+                } else {
+                    let mono = synth.synthesize_with_diphone_bank(
+                        &utterance,
+                        &bank,
+                        director.as_ref(),
+                        spatial_cfg,
+                        biometrics,
+                        accent,
+                        cli.self_voice,
+                    );
+                    (
+                        RenderedAudio::Mono(mono),
+                        format!("{} [diphone:{}]", profile.name, bank.meta.name),
+                    )
+                }
+            } else if cli.binaural {
                 let stereo = synth.synthesize_binaural(
                     &utterance,
                     director.as_ref(),
@@ -2562,6 +3078,57 @@ mod tests {
         assert_eq!(cmp.compare_ref.as_deref(), Some("real_actor.wav"));
         assert!(parse_args_from(["--oversample", "3"]).is_err());
         assert!(parse_args_from(["--sample-rate", "4000"]).is_err());
+    }
+
+    #[test]
+    fn parse_diphone_and_copy_synth_flags() {
+        let bb = parse_args_from([
+            "--build-bank",
+            "corpus/slt",
+            "banks/slt.gbank",
+            "--bank-name",
+            "cmu-us-slt",
+            "--bank-female",
+            "--bank-tract-cm",
+            "14.8",
+            "--bank-max-variants",
+            "12",
+            "--bank-f0-min",
+            "110",
+            "--bank-f0-max",
+            "340",
+        ])
+        .expect("parse build-bank flags");
+        assert!(matches!(
+            bb.mode,
+            RunMode::BuildBank { ref corpus_dir, ref out_bank }
+            if corpus_dir == "corpus/slt" && out_bank == "banks/slt.gbank"
+        ));
+        assert_eq!(bb.bank_name.as_deref(), Some("cmu-us-slt"));
+        assert!(bb.bank_female);
+        assert_eq!(bb.bank_tract_cm, Some(14.8));
+        assert_eq!(bb.bank_max_variants, 12);
+
+        let dp = parse_args_from([
+            "--profile",
+            "elena",
+            "--engine",
+            "diphone",
+            "--bank",
+            "banks/us_female_slt.gbank",
+            "--text",
+            "Good morning.",
+        ])
+        .expect("parse diphone flags");
+        assert_eq!(dp.engine, EngineKind::Diphone);
+        assert_eq!(dp.bank_path.as_deref(), Some("banks/us_female_slt.gbank"));
+        assert!(dp.profile_explicit);
+
+        let cs = parse_args_from(["--copy-synth", "input.wav", "--out", "copy.wav"])
+            .expect("parse copy-synth flags");
+        assert!(matches!(cs.mode, RunMode::CopySynth(ref p) if p == "input.wav"));
+        assert!(!cs.profile_explicit);
+        assert!(parse_args_from(["--engine", "neural"]).is_err());
     }
 
     #[test]

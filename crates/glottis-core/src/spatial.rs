@@ -1808,29 +1808,27 @@ impl Biquad {
 ///
 /// - [`MicProfile::FlatReference`]: strictly bit-exact unity passthrough (`return input;`) with
 ///   zero filtering, zero phase shift, and zero gain change.
-/// - [`MicProfile::StudioCondenser`]: open large-diaphragm (`U87`/`C414`) treated-booth voicing
-///   (2-pole `88 Hz` rumble HPF, controlled `+1.65 dB` `175 Hz` chest proximity shelf, clean
-///   `-1.15 dB` `740 Hz` anti-honk cut, `+2.05 dB` `1.6 kHz` vocal-body fill, `-1.95 dB`
-///   `2.55 kHz` anti-ring polish, open `+2.35 dB` `3.75 kHz` studio air high-shelf, silky
-///   `13.8 kHz` top LPF, and a `4.8%` 2-stage Schroeder-diffused 6-tap `4.3–12.7 ms` band-limited
-///   `260 Hz–3.4 kHz` treated vocal-booth micro-field).
-/// - [`MicProfile::BroadcastDynamic`]: dynamic broadcast (`SM7B`/`RE20`) voicing (2-pole `56 Hz`
-///   sub-rumble HPF, warm controlled `+2.1 dB` `155 Hz` proximity shelf, `-1.35 dB` `680 Hz`
-///   anti-box/honk cut, `+1.85 dB` `1.6 kHz` articulation body, `-1.75 dB` `2.55 kHz` polish,
-///   open `+2.35 dB` `3.85 kHz` broadcast presence shelf, smooth `12.8 kHz` top LPF, and a tight
-///   `2.9%` 2-stage Schroeder-diffused 4-tap `4.1–11.7 ms` treated vocal-booth micro-field).
-/// - [`MicProfile::CloseIntimate`]: close-mic narrative/audiobook voicing (zero HPF, `+2.95 dB`
-///   near-field chest shelf below `145 Hz`, clean `-0.95 dB` `720 Hz` anti-honk polish, velvety
-///   `-1.9 dB` `5.8 kHz` de-ess dip, soft `10.2 kHz` top polish, and zero room tail).
+/// - [`MicProfile::StudioCondenser`]: large-diaphragm (`U87`/`C414`) studio voiceover voicing
+///   (2-pole `85 Hz` rumble HPF, `+1.2 dB` `165 Hz` chest warmth shelf, `+2.4 dB` `1.58 kHz`
+///   vocal-body fill, `-2.0 dB` `2.55 kHz` anti-ring polish, `+2.3 dB` `4.0 kHz` studio air
+///   high-shelf, silky `13.5 kHz` top LPF, and a `5.2%` 2-stage Schroeder-diffused 6-tap damped
+///   `3.6 kHz` vocal-booth micro-field).
+/// - [`MicProfile::BroadcastDynamic`]: dynamic broadcast (`SM7B`/`RE20`) voicing (2-pole `52 Hz`
+///   sub-rumble HPF, `+2.0 dB` `165 Hz` proximity warmth shelf, `+2.2 dB` `1.58 kHz` vocal-body
+///   fill, `-1.8 dB` `2.55 kHz` anti-ring polish, `+2.6 dB` `4.05 kHz` broadcast air high-shelf,
+///   smooth `12.8 kHz` top polish, and a tight `3.0%` 2-stage Schroeder-diffused 4-tap damped
+///   `3.6 kHz` vocal-booth micro-field).
+/// - [`MicProfile::CloseIntimate`]: close-mic narrative/audiobook voicing (zero HPF, `+3.0 dB`
+///   near-field chest shelf below `145 Hz`, velvety `-1.8 dB` `5.8 kHz` de-ess dip, soft
+///   `10.0 kHz` top polish, and zero room tail).
 /// - [`MicProfile::StageRoom`]: warm auditorium / PA voicing (2-pole `95 Hz` HPF, `-1.0 dB`
-///   `85 Hz` rumble shelf, `-0.8 dB` `650 Hz` anti-mud cut, `+1.8 dB` `2.6 kHz` projection
-///   presence, smooth `12.5 kHz` top polish, and a `9%` wet 2-stage Schroeder-diffused 4-tap
-///   prime-spaced `11–37 ms` damped room early-reflection network).
+///   `85 Hz` rumble shelf, `+1.8 dB` `2.6 kHz` projection presence, smooth `12.5 kHz` top polish,
+///   and a `9%` wet 2-stage Schroeder-diffused 4-tap prime-spaced `11–37 ms` damped room
+///   early-reflection network).
 #[derive(Debug, Clone)]
 pub struct MicProfileFilter {
     hpf: Biquad,
     low_shelf: Biquad,
-    anti_box_eq: Biquad,
     mid_eq: Biquad,
     anti_reed_eq: Biquad,
     presence_eq: Biquad,
@@ -1844,9 +1842,7 @@ pub struct MicProfileFilter {
     er_ap2_write: usize,
     er_ap2_delay: usize,
     er_lpf_state: f64,
-    er_hpf_state: f64,
     er_damp_alpha: f64,
-    er_hpf_alpha: f64,
     er_wet: f64,
     er_tap_count: usize,
     er_tap_delays: [usize; MIC_ER_MAX_TAPS],
@@ -1868,7 +1864,6 @@ impl MicProfileFilter {
         Self {
             hpf: Biquad::identity(),
             low_shelf: Biquad::identity(),
-            anti_box_eq: Biquad::identity(),
             mid_eq: Biquad::identity(),
             anti_reed_eq: Biquad::identity(),
             presence_eq: Biquad::identity(),
@@ -1882,9 +1877,7 @@ impl MicProfileFilter {
             er_ap2_write: 0,
             er_ap2_delay: 1,
             er_lpf_state: 0.0,
-            er_hpf_state: 0.0,
             er_damp_alpha: 1.0,
-            er_hpf_alpha: 0.0,
             er_wet: 0.0,
             er_tap_count: 0,
             er_tap_delays: [0; MIC_ER_MAX_TAPS],
@@ -1899,7 +1892,6 @@ impl MicProfileFilter {
     pub fn reset(&mut self) {
         self.hpf.reset();
         self.low_shelf.reset();
-        self.anti_box_eq.reset();
         self.mid_eq.reset();
         self.anti_reed_eq.reset();
         self.presence_eq.reset();
@@ -1911,7 +1903,6 @@ impl MicProfileFilter {
         self.er_ap2_buf.fill(0.0);
         self.er_ap2_write = 0;
         self.er_lpf_state = 0.0;
-        self.er_hpf_state = 0.0;
         self.cached_profile = None;
         self.cached_sr = 0.0;
     }
@@ -1933,14 +1924,13 @@ impl MicProfileFilter {
             ((sec * sr).round() as usize).clamp(1, max_ap_delay)
         };
         let one_pole_alpha = |fc_hz: f64| -> f64 {
-            let rc = 1.0 / (std::f64::consts::TAU * fc_hz.clamp(80.0, sr * 0.45));
+            let rc = 1.0 / (std::f64::consts::TAU * fc_hz.clamp(200.0, sr * 0.45));
             let dt = 1.0 / sr;
             (dt / (rc + dt)).clamp(1e-4, 1.0)
         };
 
         self.hpf.set_identity();
         self.low_shelf.set_identity();
-        self.anti_box_eq.set_identity();
         self.mid_eq.set_identity();
         self.anti_reed_eq.set_identity();
         self.presence_eq.set_identity();
@@ -1952,54 +1942,47 @@ impl MicProfileFilter {
         self.er_ap1_delay = ap_delay_samples(0.0013);
         self.er_ap2_delay = ap_delay_samples(0.0029);
         self.er_damp_alpha = 1.0;
-        self.er_hpf_alpha = 0.0;
 
         match profile {
             MicProfile::FlatReference => {}
             MicProfile::StudioCondenser => {
-                self.hpf.set_hpf(88.0, sr);
-                self.low_shelf.set_low_shelf(175.0, q_butterworth, 1.65, sr);
-                self.anti_box_eq.set_peaking(740.0, 1.25, -1.15, sr);
-                self.mid_eq.set_peaking(1_600.0, 1.05, 2.05, sr);
-                self.anti_reed_eq.set_peaking(2_550.0, 1.45, -1.95, sr);
-                self.presence_eq.set_high_shelf(3_750.0, 0.72, 2.35, sr);
-                self.polish_lpf.set_lpf(13_800.0, sr);
-                self.er_wet = 0.048;
+                self.hpf.set_hpf(85.0, sr);
+                self.low_shelf.set_low_shelf(165.0, q_butterworth, 1.2, sr);
+                self.mid_eq.set_peaking(1_580.0, 0.78, 2.4, sr);
+                self.anti_reed_eq.set_peaking(2_550.0, 1.35, -2.0, sr);
+                self.presence_eq.set_high_shelf(4_000.0, 0.72, 2.3, sr);
+                self.polish_lpf.set_lpf(13_500.0, sr);
+                self.er_wet = 0.052;
                 self.er_tap_count = 6;
-                let taps = [0.0043, 0.0059, 0.0077, 0.0095, 0.0113, 0.0127];
+                let taps = [0.0035, 0.0047, 0.0063, 0.0083, 0.0101, 0.0115];
                 self.er_tap_delays = taps.map(delay_samples);
-                self.er_tap_gains = [0.33, -0.28, 0.22, -0.17, 0.12, -0.07];
-                self.er_damp_alpha = one_pole_alpha(3_400.0);
-                self.er_hpf_alpha = one_pole_alpha(260.0);
+                self.er_tap_gains = [0.34, -0.29, 0.23, -0.18, 0.13, -0.08];
+                self.er_damp_alpha = one_pole_alpha(3_600.0);
             }
             MicProfile::BroadcastDynamic => {
-                self.hpf.set_hpf(56.0, sr);
-                self.low_shelf.set_low_shelf(155.0, q_butterworth, 2.10, sr);
-                self.anti_box_eq.set_peaking(680.0, 1.10, -1.35, sr);
-                self.mid_eq.set_peaking(1_600.0, 1.05, 1.85, sr);
-                self.anti_reed_eq.set_peaking(2_550.0, 1.45, -1.75, sr);
-                self.presence_eq.set_high_shelf(3_850.0, 0.72, 2.35, sr);
+                self.hpf.set_hpf(52.0, sr);
+                self.low_shelf.set_low_shelf(165.0, q_butterworth, 2.15, sr);
+                self.mid_eq.set_peaking(1_580.0, 0.78, 2.2, sr);
+                self.anti_reed_eq.set_peaking(2_550.0, 1.35, -1.8, sr);
+                self.presence_eq.set_high_shelf(4_050.0, 0.72, 2.6, sr);
                 self.polish_lpf.set_lpf(12_800.0, sr);
-                self.er_wet = 0.029;
+                self.er_wet = 0.030;
                 self.er_tap_count = 4;
-                let taps = [0.0041, 0.0061, 0.0087, 0.0117];
+                let taps = [0.0031, 0.0047, 0.0069, 0.0095];
                 for (dst, sec) in self.er_tap_delays.iter_mut().zip(taps) {
                     *dst = delay_samples(sec);
                 }
-                self.er_tap_gains = [-0.38, 0.30, -0.22, 0.14, 0.0, 0.0];
-                self.er_damp_alpha = one_pole_alpha(3_200.0);
-                self.er_hpf_alpha = one_pole_alpha(260.0);
+                self.er_tap_gains = [-0.40, 0.31, -0.23, 0.15, 0.0, 0.0];
+                self.er_damp_alpha = one_pole_alpha(3_600.0);
             }
             MicProfile::CloseIntimate => {
-                self.low_shelf.set_low_shelf(145.0, q_butterworth, 2.95, sr);
-                self.anti_box_eq.set_peaking(720.0, 1.15, -0.95, sr);
-                self.presence_eq.set_peaking(5_800.0, 1.5, -1.90, sr);
-                self.polish_lpf.set_lpf(10_200.0, sr);
+                self.low_shelf.set_low_shelf(145.0, q_butterworth, 3.0, sr);
+                self.presence_eq.set_peaking(5_800.0, 1.5, -1.8, sr);
+                self.polish_lpf.set_lpf(10_000.0, sr);
             }
             MicProfile::StageRoom => {
                 self.hpf.set_hpf(95.0, sr);
                 self.low_shelf.set_low_shelf(85.0, q_butterworth, -1.0, sr);
-                self.anti_box_eq.set_peaking(650.0, 1.10, -0.80, sr);
                 self.presence_eq.set_peaking(2_600.0, 1.0, 1.8, sr);
                 self.polish_lpf.set_lpf(12_500.0, sr);
                 self.er_wet = 0.09;
@@ -2010,7 +1993,6 @@ impl MicProfileFilter {
                 }
                 self.er_tap_gains = [0.42, -0.31, 0.22, -0.15, 0.0, 0.0];
                 self.er_damp_alpha = one_pole_alpha(3_800.0);
-                self.er_hpf_alpha = one_pole_alpha(240.0);
             }
         }
 
@@ -2038,8 +2020,7 @@ impl MicProfileFilter {
         };
         let y0 = self.hpf.process(x);
         let y1 = self.low_shelf.process(y0);
-        let y_box = self.anti_box_eq.process(y1);
-        let y2 = self.mid_eq.process(y_box);
+        let y2 = self.mid_eq.process(y1);
         let y3 = self.anti_reed_eq.process(y2);
         let y4 = self.presence_eq.process(y3);
         let dry = self.polish_lpf.process(y4);
@@ -2082,15 +2063,9 @@ impl MicProfileFilter {
             if self.er_lpf_state.abs() < 1e-24 {
                 self.er_lpf_state = 0.0;
             }
-            // Treated-booth bass-trap HPF (~260 Hz) strips low-frequency box mud from ER glue.
-            self.er_hpf_state += (self.er_lpf_state - self.er_hpf_state) * self.er_hpf_alpha;
-            if self.er_hpf_state.abs() < 1e-24 {
-                self.er_hpf_state = 0.0;
-            }
-            let er_clean = self.er_lpf_state - self.er_hpf_state;
             self.er_buf[self.er_write] = dry as f32;
             self.er_write = (self.er_write + 1) & MIC_ER_BUF_MASK;
-            dry + self.er_wet * er_clean
+            dry + self.er_wet * self.er_lpf_state
         } else {
             dry
         };
@@ -3059,54 +3034,5 @@ mod tests {
             (0.90..=1.10).contains(&ratio),
             "dynamic head motion must stay gain-neutral without comb blowup: ratio={ratio:.4}"
         );
-    }
-
-    #[test]
-    fn mic_profile_open_studio_presence_avoids_boxy_mid_honk_and_uses_4_to_14ms_booth_taps() {
-        let sr = NOMINAL_SAMPLE_RATE_HZ;
-        let gain_db_vs_flat = |profile: MicProfile, freq_hz: f32| -> f32 {
-            let mut filter = MicProfileFilter::new();
-            let mut flat_sq = 0.0_f64;
-            let mut out_sq = 0.0_f64;
-            for n in 0..4_096 {
-                let x = (TAU * freq_hz * (n as f32) / sr).sin();
-                let y = filter.process(x, profile, sr);
-                if n >= 1_024 {
-                    flat_sq += f64::from(x) * f64::from(x);
-                    out_sq += f64::from(y) * f64::from(y);
-                }
-            }
-            (10.0 * (out_sq.max(1e-24) / flat_sq.max(1e-24)).log10()) as f32
-        };
-
-        for profile in [MicProfile::StudioCondenser, MicProfile::BroadcastDynamic] {
-            let g_150 = gain_db_vs_flat(profile, 150.0);
-            let g_720 = gain_db_vs_flat(profile, 720.0);
-            let g_4500 = gain_db_vs_flat(profile, 4_500.0);
-
-            assert!(
-                g_720 < -0.3,
-                "{profile:?} must avoid 600–1000 Hz nasal/boxy honk (720 Hz={g_720:+.2} dB)"
-            );
-            assert!(
-                (0.3..=2.4).contains(&g_150),
-                "{profile:?} 150 Hz chest proximity must be warm yet controlled without boominess: {g_150:+.2} dB"
-            );
-            assert!(
-                g_4500 > 1.2 && g_4500 < 3.5,
-                "{profile:?} 4.5 kHz studio presence must be open and silky: {g_4500:+.2} dB"
-            );
-
-            let mut f = MicProfileFilter::new();
-            let _ = f.process(0.0, profile, sr);
-            assert!(f.er_tap_count >= 4);
-            for &delay_smp in &f.er_tap_delays[..f.er_tap_count] {
-                let delay_ms = (delay_smp as f32) * 1_000.0 / sr;
-                assert!(
-                    (4.0..=14.0).contains(&delay_ms),
-                    "{profile:?} early reflection tap {delay_ms:.2} ms must lie within 4–14 ms treated-booth window"
-                );
-            }
-        }
     }
 }

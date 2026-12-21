@@ -16,6 +16,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod acoustic_frame;
 pub mod aero;
 pub mod area_tables;
 pub mod articulator;
@@ -23,6 +24,7 @@ pub mod benchmark;
 pub mod biometrics;
 pub mod clone;
 pub mod convert;
+pub mod diphone;
 pub mod director;
 pub mod formant;
 pub mod glottis;
@@ -41,8 +43,13 @@ pub mod synth;
 pub mod text;
 pub mod timbre;
 pub mod tract;
+pub mod vocoder;
 pub mod wav;
 
+pub use acoustic_frame::{
+    ANALYSIS_SR_HZ, AP_BANDS, AcousticFrame, BankSpeakerMeta, FRAME_HOP_S, FRAME_HOP_SAMPLES_16K,
+    MCEP_ORDER,
+};
 pub use aero::{
     JetIncisorAero, OralAeroOutput, OralPressureChamber, PlosiveChamberState, PlosivePhase,
 };
@@ -68,6 +75,10 @@ pub use clone::{
     optimize_cloned_profile,
 };
 pub use convert::{StreamingConverter, convert_voice};
+pub use diphone::{
+    DiphoneBank, DiphoneSymbol, DiphoneUnit, GBANK_MAGIC, GBANK_VERSION, LabSegment,
+    SelectedDiphone, TargetSegment, parse_cmu_arctic_lab, utterance_to_diphone_targets,
+};
 pub use director::{DirectorState, DirectorTrack, EmotionPreset, NeuromuscularSynergy};
 pub use formant::{
     FormantFrame, FormantTrack, FormantTract, IntraCycleCoupling, OversampleDecimator,
@@ -106,3 +117,7 @@ pub use synth::{GlottisKind, SynthConfig, Synthesizer, TractModel};
 pub use text::{parse_pitch_spec_hz, text_to_utterance};
 pub use timbre::TimbreEq;
 pub use tract::{NoiseSpec, TractNoiseInjection, TractRadiation};
+pub use vocoder::{
+    BARK_BINS, VOCODER_FFT_SIZE, VOCODER_SPEC_BINS, VocoderSynthOptions, analyze_wav_world,
+    compute_speaker_meta, synthesize_world_frames, warp_fant_vtln_hz,
+};
