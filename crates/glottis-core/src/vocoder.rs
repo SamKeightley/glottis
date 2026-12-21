@@ -1431,8 +1431,11 @@ impl SynthScratch {
     }
 }
 
-/// Synthesizes a sub-sample-accurate causal minimum-phase periodic pulse via real cepstrum and
-/// overlap-adds it into `out_16k` at continuous sample instant `t_gci`.
+/// Synthesizes a sub-sample-accurate periodic pulse via real cepstrum with optional Gilles
+/// Degottex mixed-phase glottal opening dispersion (`0..1.6 kHz`) and continuous upper-harmonic
+/// phase dispersion (`> 1.8 kHz`), eliminating metallic minimum-phase vocoder buzz while keeping
+/// the Parseval magnitude spectrum strictly invariant.
+#[allow(clippy::too_many_arguments)]
 fn emit_minimum_phase_pulse(
     out_16k: &mut [f64],
     scratch: &mut SynthScratch,
@@ -1440,6 +1443,8 @@ fn emit_minimum_phase_pulse(
     breath_delta: f64,
     t_gci: f64,
     amp_scale: f64,
+    glottal_disp_rad: f64,
+    hf_disp_phase: Option<&[f64; VOCODER_SPEC_BINS]>,
 ) {
     // 1. Build symmetric periodic log-magnitude spectrum.
     for k in 0..VOCODER_SPEC_BINS {
@@ -1465,7 +1470,7 @@ fn emit_minimum_phase_pulse(
     // 3. Transform back to complex log-spectrum (log_mag + i * phi_min).
     fft_in_place(&mut scratch.re, &mut scratch.im);
 
-    // 4. Exponentiate and apply exact sub-sample delay `PULSE_PRE_PAD + frac` in frequency domain.
+    // 4. Exponentiate and apply exact sub-sample delay + Degottex mixed-phase glottal & HF dispersion.
     let t_floor = t_gci.floor() as usize;
     let frac = (t_gci - (t_floor as f64)).clamp(0.0, 1.0);
     let delay = (PULSE_PRE_PAD as f64) + frac;
@@ -1480,8 +1485,23 @@ fn emit_minimum_phase_pulse(
     scratch.im[nyq] = 0.0;
 
     for k in 1..nyq {
+        let f_hz = (k as f64) * BIN_HZ;
         let mag = scratch.re[k].exp();
-        let phase = scratch.im[k] - TAU * (k as f64) * delay / (VOCODER_FFT_SIZE as f64);
+        let mut phase = scratch.im[k] - TAU * (k as f64) * delay / (VOCODER_FFT_SIZE as f64);
+
+        // Low-frequency maximum-phase glottal opening phase curve (softens needle-spike impulse).
+        if glottal_disp_rad > 1e-4 && f_hz < 1650.0 {
+            phase -= glottal_disp_rad * (PI * (f_hz / 1650.0)).sin();
+        }
+        // Continuous upper-harmonic phase dispersion (`> 2.1 kHz`, unitary allpass `|e^{i*phi}| = 1`).
+        if let Some(disp) = hf_disp_phase
+            && f_hz > 2100.0
+        {
+            let ap_val = eval_smooth_ap(ap, f_hz, breath_delta);
+            let w_hi = smoothstep((f_hz - 2100.0) / 3600.0) * (0.35 + 0.55 * ap_val);
+            phase += w_hi * disp[k];
+        }
+
         let (s, c) = phase.sin_cos();
         let r_val = mag * c;
         let i_val = mag * s;
@@ -1666,6 +1686,8 @@ fn render_syrinx_voice(
             lut.breath_delta,
             t_pos,
             t0.sqrt() * gain,
+            0.0,
+            None,
         );
         t_pos += t0;
     }
@@ -1706,7 +1728,7 @@ fn apply_unvoiced_hf_extension(
     let mut log_h = [0.0_f64; VOCODER_SPEC_BINS];
 
     for (i, frame) in frames.iter().enumerate() {
-        if frame.voiced || frame.log_energy < -8.5 {
+        if frame.voiced || frame.log_energy < -6.8 {
             continue;
         }
         build_calibrated_log_spectrum(frame, lut, &mut log_h);
@@ -1725,9 +1747,9 @@ fn apply_unvoiced_hf_extension(
             }
         }
         let hf_ratio = (p_hi / p_total.max(1e-24)).sqrt();
-        if hf_ratio > 0.25 {
+        if hf_ratio > 0.34 {
             let rms = f64::from(frame.log_energy).exp();
-            let gate = ((hf_ratio - 0.25) / 0.75).clamp(0.0, 1.0);
+            let gate = ((hf_ratio - 0.34) / 0.66).clamp(0.0, 1.0);
             frame_hf_rms[i] = 0.18 * rms * hf_ratio * gate * sharpness_gain;
         }
     }
@@ -1823,6 +1845,33 @@ fn apply_voiced_harmonic_air(signal: &mut [f64], frames: &[AcousticFrame], out_s
     }
 }
 
+/// Adds an ultra-subtle `-64 dB` pink-shaped studio room-tone floor faded smoothly at the edges
+/// so pauses, open-tract breaths, and speech live in one continuous organic microphone space.
+fn apply_studio_room_floor(signal: &mut [f64], out_sr: u32, rng: &mut Rng) {
+    if signal.is_empty() {
+        return;
+    }
+    let rms = (signal.iter().map(|&s| s * s).sum::<f64>() / (signal.len() as f64)).sqrt();
+    if rms < 1e-4 {
+        return;
+    }
+    // ~ -64 dB below active speech RMS (imperceptible as hiss, removes digital-vacuum gating).
+    let floor_amp = (rms * 0.000_65).clamp(1e-6, 0.0003);
+    let fade_len = ((f64::from(out_sr) * 0.025).round() as usize).min(signal.len() / 2);
+    let mut pink = PinkNoise::new();
+    let total = signal.len();
+    for (n, sample) in signal.iter_mut().enumerate() {
+        let env = if n < fade_len {
+            (n as f64) / (fade_len as f64)
+        } else if n + fade_len >= total {
+            ((total - 1 - n) as f64) / (fade_len as f64)
+        } else {
+            1.0
+        };
+        *sample += f64::from(pink.next_sample(rng)) * floor_amp * env;
+    }
+}
+
 /// Applies a clean `30 Hz` 1st-order DC blocker and gentle transparent peak limiter into `[-0.99, 0.99]`.
 fn finalize_audio_f32(signal: &[f64], sample_rate: u32) -> Vec<f32> {
     let r = (-TAU * 30.0 / f64::from(sample_rate.max(8_000))).exp();
@@ -1848,7 +1897,7 @@ fn finalize_audio_f32(signal: &[f64], sample_rate: u32) -> Vec<f32> {
     out
 }
 
-/// Biological pitch and amplitude modulation settings for the voiced pitch-synchronous stream.
+/// Biological pitch, phase-dispersion, and amplitude modulation settings for the voiced stream.
 #[derive(Clone, Copy)]
 struct VoicedModConfig {
     primary_chord_norm: f64,
@@ -1860,6 +1909,10 @@ struct VoicedModConfig {
     tremor_hz: f64,
     vibrato_st: f64,
     shiver: f64,
+    glottal_disp_rad: f64,
+    enable_hf_disp: bool,
+    base_f0_ref_hz: f64,
+    fry_tendency: f64,
 }
 
 impl VoicedModConfig {
@@ -1869,6 +1922,9 @@ impl VoicedModConfig {
         options: VocoderSynthOptions,
         primary_chord_norm: f64,
     ) -> Self {
+        let is_identity_copy =
+            target_profile.name.starts_with("copy:") || target_profile.name == "copy-ref";
+        let rd_scale = (f64::from(target_profile.habits.glottal_rd) / 0.85).clamp(0.55, 1.75);
         Self {
             primary_chord_norm,
             kargyraa_eff: f64::from(
@@ -1886,11 +1942,20 @@ impl VoicedModConfig {
             tremor_hz: 6.2 + 1.8 * f64::from(bio_c.shiver) + 1.2 * f64::from(bio_c.adrenaline),
             vibrato_st: f64::from(target_profile.habits.vibrato_depth.clamp(0.0, 3.0)),
             shiver: f64::from(bio_c.shiver),
+            glottal_disp_rad: if is_identity_copy {
+                0.0
+            } else {
+                (0.62 * rd_scale).clamp(0.35, 1.05)
+            },
+            enable_hf_disp: !is_identity_copy,
+            base_f0_ref_hz: f64::from(target_profile.habits.base_f0_hz.max(50.0)),
+            fry_tendency: f64::from(target_profile.habits.fry_tendency.clamp(0.0, 0.85)),
         }
     }
 }
 
-/// Renders the primary pitch-synchronous voiced stream (periodic minimum-phase + aperiodic pulses).
+/// Renders the primary pitch-synchronous voiced stream (Degottex mixed-phase periodic + aperiodic).
+#[allow(clippy::too_many_lines)]
 fn render_voiced_stream(
     out_16k: &mut [f64],
     frames: &[AcousticFrame],
@@ -1901,6 +1966,22 @@ fn render_voiced_stream(
 ) {
     let mut pink_jitter = PinkNoise::new();
     let mut pink_shimmer = PinkNoise::new();
+
+    // Locally smooth continuous upper-harmonic dispersion phases (smooth group delay across
+    // formant bandwidths eliminates metallic minimum-phase buzz without hollow bin phaseyness).
+    let mut raw_disp = [0.0_f64; VOCODER_SPEC_BINS];
+    for slot in &mut raw_disp {
+        *slot = f64::from(rng.next_bipolar()) * 1.45;
+    }
+    let mut disp_anchor = [0.0_f64; VOCODER_SPEC_BINS];
+    for (k, slot) in disp_anchor.iter_mut().enumerate() {
+        let lo = k.saturating_sub(2);
+        let hi = (k + 2).min(VOCODER_SPEC_BINS - 1);
+        let sum: f64 = raw_disp[lo..=hi].iter().sum();
+        *slot = (sum / ((hi - lo + 1) as f64)).clamp(-0.95, 0.95);
+    }
+    let mut disp_phase = disp_anchor;
+
     let total_samples_f = out_16k.len() as f64;
     let mut t_pos = 0.0_f64;
     let mut pulse_idx = 0u64;
@@ -1911,6 +1992,14 @@ fn render_voiced_stream(
             t_pos += 16.0;
             pulse_idx = 0;
             continue;
+        }
+
+        if cfg.enable_hf_disp {
+            for k in 56..VOCODER_SPEC_BINS {
+                let drift = f64::from(rng.next_bipolar()) * 0.055;
+                disp_phase[k] =
+                    (disp_phase[k] * 0.985 + disp_anchor[k] * 0.015 + drift).clamp(-PI, PI);
+            }
         }
 
         let t_s = t_pos / ANALYSIS_SR_F64;
@@ -1951,6 +2040,31 @@ fn render_voiced_stream(
                 1.0
             };
             let is_odd = (pulse_idx & 1) == 1;
+
+            // Gentle physiological phrase-final creak/laryngealization on low trailing voiced tails.
+            let creak_w = if cfg.enable_hf_disp
+                && cfg.fry_tendency > 0.05
+                && f0_eff < cfg.base_f0_ref_hz * 0.85
+                && frame.log_energy < -3.0
+            {
+                let pitch_drop =
+                    ((cfg.base_f0_ref_hz * 0.85 - f0_eff) / (cfg.base_f0_ref_hz * 0.25))
+                        .clamp(0.0, 1.0);
+                pitch_drop * cfg.fry_tendency
+            } else {
+                0.0
+            };
+            let creak_amp = if is_odd && creak_w > 1e-3 {
+                1.0 - 0.22 * creak_w
+            } else {
+                1.0
+            };
+            let creak_offset = if is_odd && creak_w > 1e-3 {
+                0.03 * creak_w * t0_samples
+            } else {
+                0.0
+            };
+
             let kargyraa_amp = if cfg.kargyraa_eff > 1e-4 && is_odd {
                 1.0 - 0.55 * cfg.kargyraa_eff
             } else {
@@ -1961,7 +2075,7 @@ fn render_voiced_stream(
             } else {
                 0.0
             };
-            let t_gci = (t_pos + pulse_timing_offset).min(total_samples_f - 1.0);
+            let t_gci = (t_pos + pulse_timing_offset + creak_offset).min(total_samples_f - 1.0);
 
             build_calibrated_log_spectrum(&frame, lut, &mut scratch.log_h);
 
@@ -1969,6 +2083,7 @@ fn render_voiced_stream(
                 * shimmer_gain
                 * shiver_amp
                 * kargyraa_amp
+                * creak_amp
                 * cfg.primary_chord_norm;
             emit_minimum_phase_pulse(
                 out_16k,
@@ -1977,6 +2092,8 @@ fn render_voiced_stream(
                 lut.breath_delta,
                 t_gci,
                 per_gain,
+                cfg.glottal_disp_rad,
+                cfg.enable_hf_disp.then_some(&disp_phase),
             );
 
             emit_voiced_aperiodic_pulse(
@@ -2104,6 +2221,7 @@ pub fn synthesize_world_frames(
             target_profile.name.starts_with("copy:") || target_profile.name == "copy-ref";
         if source_meta.sample_rate <= ANALYSIS_SR_HZ && !is_identity_copy {
             apply_voiced_harmonic_air(&mut up, frames, out_sr);
+            apply_studio_room_floor(&mut up, out_sr, &mut rng);
         }
         up
     };

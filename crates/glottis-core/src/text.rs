@@ -947,7 +947,44 @@ fn is_syntactic_boundary_trigger(word: &str) -> bool {
             | "unless"
             | "however"
             | "whereas"
+            | "before"
+            | "after"
+            | "since"
+            | "whether"
+            | "whenever"
+            | "wherever"
+            | "without"
+            | "despite"
+            | "instead"
     )
+}
+
+/// Returns `true` when `word` is a participial `-ing` phrase head (e.g., *"moving through..."*,
+/// *"carrying every..."*) suitable for natural intermediate-phrase chunking inside long
+/// unpunctuated sentences, excluding common non-participial `-ing` nouns/adjectives.
+fn is_participial_phrase_head(word: &str) -> bool {
+    word.len() >= 6
+        && word.ends_with("ing")
+        && !matches!(
+            word,
+            "morning"
+                | "evening"
+                | "nothing"
+                | "something"
+                | "anything"
+                | "everything"
+                | "building"
+                | "feeling"
+                | "meaning"
+                | "meeting"
+                | "spring"
+                | "string"
+                | "ceiling"
+                | "darling"
+                | "wedding"
+                | "warning"
+                | "lightning"
+        )
 }
 
 enum ParsedToken<'a> {
@@ -2131,8 +2168,8 @@ pub fn text_to_utterance(text: &str) -> Utterance {
         ClauseKind::Statement
     };
 
-    // Subtle pre-phrase inhalation breath at the start of a sentence.
-    events.push(PhonemeEvent::with_duration(Phoneme::Breath, 0.0, 0.11));
+    // Subtle pre-phrase inhalation breath at the start of an utterance.
+    events.push(PhonemeEvent::with_duration(Phoneme::Breath, 0.0, 0.145));
 
     let raw_tokens = split_tokens_with_tags(trimmed);
     let parsed = parse_token_stream(&raw_tokens);
@@ -2174,14 +2211,19 @@ pub fn text_to_utterance(text: &str) -> Utterance {
                 );
 
                 // Syntactic IntermediatePhrase auto-phrasing inside long unpunctuated stretches
-                // (>= 5 words since last clause boundary) before conjunctions/relativizers when
-                // at least 2 words follow in the clause.
-                if words_since_boundary >= 5
+                // before subordinators/prepositions (`>= 4` words in, `>= 2` remaining) or
+                // participial `-ing` modifiers (`>= 4` words in, `>= 3` remaining), matching
+                // natural human prosodic chunking (Wightman et al. 1992).
+                let remaining_words = count_words_after_in_clause(&parsed, idx);
+                let triggers_ip = (words_since_boundary >= 4
                     && is_syntactic_boundary_trigger(clean)
-                    && count_words_after_in_clause(&parsed, idx) >= 2
-                {
+                    && remaining_words >= 2)
+                    || (words_since_boundary >= 4
+                        && is_participial_phrase_head(clean)
+                        && remaining_words >= 3);
+                if triggers_ip {
                     events.push(
-                        PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.032)
+                        PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.075)
                             .with_clause_kind(ClauseKind::IntermediatePhrase),
                     );
                     words_since_boundary = 0;
@@ -2218,9 +2260,13 @@ pub fn text_to_utterance(text: &str) -> Utterance {
                     _ => None,
                 });
                 let next_breaks_ip = next_word_clean.is_some_and(|(ni, nc)| {
-                    words_since_boundary + 1 >= 5
+                    let rem = count_words_after_in_clause(&parsed, ni);
+                    (words_since_boundary + 1 >= 4
                         && is_syntactic_boundary_trigger(nc)
-                        && count_words_after_in_clause(&parsed, ni) >= 2
+                        && rem >= 2)
+                        || (words_since_boundary + 1 >= 4
+                            && is_participial_phrase_head(nc)
+                            && rem >= 3)
                 });
                 let adj_next_clean = if next_breaks_ip {
                     None
@@ -2378,13 +2424,13 @@ pub fn text_to_utterance(text: &str) -> Utterance {
                 match punct {
                     ',' => {
                         events.push(
-                            PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.185)
+                            PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.210)
                                 .with_clause_kind(clause_kind),
                         );
                     }
                     ':' => {
                         events.push(
-                            PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.215)
+                            PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.255)
                                 .with_clause_kind(clause_kind),
                         );
                     }
@@ -2393,10 +2439,10 @@ pub fn text_to_utterance(text: &str) -> Utterance {
                             && last_ev.phoneme == Phoneme::Silence
                             && last_ev.clause_kind == Some(ClauseKind::Continuation)
                         {
-                            last_ev.duration_s = Some(0.240);
+                            last_ev.duration_s = Some(0.295);
                         } else {
                             events.push(
-                                PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.240)
+                                PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.295)
                                     .with_clause_kind(clause_kind),
                             );
                         }
@@ -2404,9 +2450,9 @@ pub fn text_to_utterance(text: &str) -> Utterance {
                     '.' | '!' | '?' => {
                         let next_break = inspect_next_clause_break(&parsed, idx + 1);
                         let (quiet_s, breath_s) = match punct {
-                            '?' => (0.395_f32, 0.190_f32),
-                            '!' => (0.300_f32, 0.190_f32),
-                            _ => (0.285_f32, 0.185_f32),
+                            '?' => (0.420_f32, 0.215_f32),
+                            '!' => (0.330_f32, 0.210_f32),
+                            _ => (0.315_f32, 0.210_f32),
                         };
                         match next_break {
                             NextClauseBreak::ExplicitPause => {
@@ -2454,7 +2500,7 @@ pub fn text_to_utterance(text: &str) -> Utterance {
     }
 
     events.push(
-        PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.16)
+        PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.24)
             .with_clause_kind(final_clause_kind),
     );
 
@@ -11139,7 +11185,7 @@ mod tests {
 
         let utt = text_to_utterance("men");
         assert_eq!(utt.events[0].phoneme, Phoneme::Breath);
-        assert_eq!(utt.events[0].duration_s, Some(0.11));
+        assert_eq!(utt.events[0].duration_s, Some(0.145));
 
         let profile = SpeakerProfile::neutral_male();
         let sched = schedule_utterance(&utt, &profile.habits);
@@ -12017,7 +12063,7 @@ mod tests {
             long.events.iter().any(|e| {
                 e.phoneme == Phoneme::Silence
                     && e.clause_kind == Some(ClauseKind::IntermediatePhrase)
-                    && e.duration_s == Some(0.032)
+                    && e.duration_s.is_some_and(|d| d >= 0.075)
             }),
             "expected automatic syntactic IntermediatePhrase break before `because`"
         );
