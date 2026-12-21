@@ -63,17 +63,32 @@ cargo run --release -p glottis-cli -- \
 # Run synthesis throughput & real-time factor (RTF) benchmark
 cargo run --release -p glottis-cli -- --benchmark
 
-# Strictly 0% AI Natural Speech: build compact .gbank multi-variant diphone banks from
-# public-domain CMU Arctic studio corpora (wav/ + lab/) and sculpt any speaker with Fant VTLN
+# Strictly 0% AI Natural Speech: build compact Multisyn v2 .gbank voice banks from studio corpora:
+# - Fullband 24-48 kHz corpora (e.g. LibriTTS-R with wav/ + lab/*.TextGrid) auto-select native 32->48 kHz
+#   fullband (0-16 kHz) analysis and full-corpus variable-length contiguous unit selection (`max_variants=0`)
+cargo run --release -p glottis-cli -- \
+  --build-bank /path/to/libritts_r/7976 banks/studio_female_fullband.gbank \
+  --bank-name libritts-r-7976 --bank-female --bank-tract-cm 14.8
+cargo run --release -p glottis-cli -- \
+  --build-bank /path/to/libritts_r/251 banks/studio_male_fullband.gbank \
+  --bank-name libritts-r-251 --bank-tract-cm 17.4
+
+# Or align ANY unaligned studio corpus (wav/ + txt/) with zero external tools via the built-in
+# pure-Rust Viterbi forced aligner (`--align-from <boot.gbank>`):
+cargo run --release -p glottis-cli -- \
+  --build-bank /path/to/my_studio_voice banks/my_voice.gbank \
+  --bank-name my-voice --align-from banks/studio_female_fullband.gbank
+
+# Public-domain 16 kHz CMU Arctic corpora (wav/ + lab/*.lab) are also supported natively:
 cargo run --release -p glottis-cli -- \
   --build-bank /path/to/cmu_arctic/slt banks/us_female_slt.gbank \
-  --bank-name cmu-us-slt --bank-female --bank-tract-cm 14.8 --bank-max-variants 12
+  --bank-name cmu-us-slt --bank-female --bank-tract-cm 14.8
 cargo run --release -p glottis-cli -- \
   --build-bank /path/to/cmu_arctic/rms banks/us_male_rms.gbank \
-  --bank-name cmu-us-rms --bank-tract-cm 17.4 --bank-max-variants 12
+  --bank-name cmu-us-rms --bank-tract-cm 17.4
 
-# Once banks/us_female_slt.gbank & banks/us_male_rms.gbank exist, glottis-cli auto-selects them
-# (override with `--engine diphone`, `--engine parametric`, or `--bank <path.gbank>`)
+# Auto-discovery prefers fullband studio banks (`banks/studio_{female,male}_fullband.gbank`) over
+# 16 kHz CMU Arctic banks (override with `--engine diphone`, `--engine parametric`, or `--bank <path.gbank>`)
 cargo run --release -p glottis-cli -- \
   --profile elena --sample-rate 48000 \
   --text "Good morning. Listen closely to the quiet wind moving through the blue valley." \

@@ -21,13 +21,14 @@ use glottis_core::wav::{
 use glottis_core::{
     ANALYSIS_SR_HZ, AccentPreset, ArticulatorySetting, BankSpeakerMeta, BinauralConfig,
     BiometricState, CharacterGender, DiphoneBank, DirectorState, DirectorTrack, EmotionPreset,
-    GasMedium, GlottalVoiceQuality, GlottalWavetable, GlottalWavetableBank, GlottisKind,
-    GlottisTrack, LabSegment, MicProfile, Phoneme, PhonemeEvent, SpatialConfig, SpeakerProfile,
-    StreamingConverter, StreamingSynthesizer, SynthConfig, Synthesizer, TractModel, Utterance,
-    VocoderSynthOptions, WallMaterial, analyze_wav_world, clone_voice_from_samples,
-    compare_to_reference_audio, compute_speaker_meta, convert_voice, optimize_cloned_profile,
-    parse_cmu_arctic_lab, run_intelligibility_benchmark, synthesize_world_frames,
-    text_to_utterance,
+    FULLBAND_ANALYSIS_SR_HZ, GasMedium, GlottalVoiceQuality, GlottalWavetable,
+    GlottalWavetableBank, GlottisKind, GlottisTrack, LabSegment, MicProfile, Phoneme, PhonemeEvent,
+    SpatialConfig, SpeakerProfile, StreamingConverter, StreamingSynthesizer, SynthConfig,
+    Synthesizer, TractModel, Utterance, VocoderSynthOptions, WallMaterial,
+    analyze_wav_world_for_sr, clone_voice_from_samples, compare_to_reference_audio,
+    compute_speaker_meta_for_sr, convert_voice, forced_align_utterance, optimize_cloned_profile,
+    parse_alignment_file, run_intelligibility_benchmark, synthesize_world_frames,
+    text_to_diphone_symbols, text_to_utterance, utterance_to_diphone_targets,
 };
 
 const STREAM_CHUNK_SIZE: usize = 512;
@@ -103,6 +104,8 @@ struct CliArgs {
     bank_max_variants: usize,
     bank_f0_min: Option<f32>,
     bank_f0_max: Option<f32>,
+    bank_sr: Option<u32>,
+    align_from_bank: Option<String>,
     graft_spec: Option<String>,
     graft_tract: Option<String>,
     graft_folds: Option<String>,
@@ -245,7 +248,9 @@ fn print_usage() {
     eprintln!("  --export-track <file.gtrack> Export the compiled 2 ms high-resolution acoustic parameter track");
     eprintln!("  --render-track <file.gtrack> Render audio directly from an edited 2 ms .gtrack parameter score");
     eprintln!("  --build-bank <dir> <out.gbank>");
-    eprintln!("                              Build a non-AI multi-variant .gbank diphone bank from CMU Arctic wav/ + lab/");
+    eprintln!("                              Build a non-AI Multisyn v2 .gbank bank from wav/ + lab/ (.lab/.TextGrid) or txt/");
+    eprintln!("  --align-from <boot.gbank>   Enable pure-Rust Viterbi forced alignment from wav/ + txt/ for --build-bank");
+    eprintln!("  --bank-sr <16000|32000>     Override analysis sample rate (default: auto 32 kHz fullband for >=22 kHz WAVs)");
     eprintln!("  --copy-synth <in.wav>       Run pure-DSP WORLD vocoder copy-synthesis (or Fant VTLN conversion with --profile)");
     eprintln!("  --bank <path.gbank>         Explicit .gbank diphone bank for synthesis (auto-discovered in banks/ by default)");
     eprintln!("  --engine <auto|diphone|parametric>");
@@ -253,7 +258,7 @@ fn print_usage() {
     eprintln!("  --bank-name <id>            Speaker name metadata for --build-bank (default: corpus directory name)");
     eprintln!("  --bank-female               Mark --build-bank speaker metadata as female (default: male)");
     eprintln!("  --bank-tract-cm <8..40>     Reference vocal-tract length in cm for --build-bank (default: 14.8 F / 17.4 M)");
-    eprintln!("  --bank-max-variants <1..64> Max diverse diphone variants retained per (L, R) pair (default: 12)");
+    eprintln!("  --bank-max-variants <0..256> Max diphone variants per pair (0 = full-corpus contiguous Multisyn, default: 0)");
     eprintln!("  --bank-f0-min <40..400>     Minimum F0 analysis search bound in Hz for --build-bank/--copy-synth");
     eprintln!("  --bank-f0-max <80..700>     Maximum F0 analysis search bound in Hz for --build-bank/--copy-synth");
     eprintln!("  --convert <source.wav>      Speech-to-speech: preserve source acting/prosody with target anatomy");
@@ -380,9 +385,11 @@ where
         bank_name: None,
         bank_female: false,
         bank_tract_cm: None,
-        bank_max_variants: 12,
+        bank_max_variants: 0,
         bank_f0_min: None,
         bank_f0_max: None,
+        bank_sr: None,
+        align_from_bank: None,
         graft_spec: None,
         graft_tract: None,
         graft_folds: None,
@@ -901,7 +908,22 @@ fn try_parse_diphone_flag(
             let parsed = raw
                 .parse::<usize>()
                 .map_err(|err| format!("error: invalid {flag} `{raw}`: {err}"))?;
-            cli.bank_max_variants = parsed.clamp(1, 64);
+            cli.bank_max_variants = parsed.min(256);
+        }
+        "--bank-sr" => {
+            let raw = next_val()?;
+            let sr = raw
+                .parse::<u32>()
+                .map_err(|err| format!("error: invalid {flag} `{raw}`: {err}"))?;
+            if sr != ANALYSIS_SR_HZ && sr != FULLBAND_ANALYSIS_SR_HZ {
+                return Err(format!(
+                    "error: {flag} expects `16000` or `32000`, got `{sr}`"
+                ));
+            }
+            cli.bank_sr = Some(sr);
+        }
+        "--align-from" => {
+            cli.align_from_bank = Some(next_val()?);
         }
         "--bank-f0-min" => {
             cli.bank_f0_min = Some(parse_f32_range(flag, &next_val()?, 40.0, 400.0)?);
@@ -959,41 +981,61 @@ fn resolve_diphone_bank_path(
 
     let prefer_female =
         profile.habits.base_f0_hz >= 152.0 || profile.anatomy.tract_length_cm <= 15.9;
-    let primary = if prefer_female {
-        "us_female_slt.gbank"
+    let search_order = if prefer_female {
+        [
+            "studio_female_fullband.gbank",
+            "us_female_slt.gbank",
+            "studio_male_fullband.gbank",
+            "us_male_rms.gbank",
+        ]
     } else {
-        "us_male_rms.gbank"
+        [
+            "studio_male_fullband.gbank",
+            "us_male_rms.gbank",
+            "studio_female_fullband.gbank",
+            "us_female_slt.gbank",
+        ]
     };
-    let secondary = if prefer_female {
-        "us_male_rms.gbank"
-    } else {
-        "us_female_slt.gbank"
-    };
-    if let Some(found) = find_default_bank_file(primary).or_else(|| find_default_bank_file(secondary))
-    {
-        return Ok(Some(found));
+    for cand in search_order {
+        if let Some(found) = find_default_bank_file(cand) {
+            return Ok(Some(found));
+        }
     }
 
     if cli.engine == EngineKind::Diphone {
         Err(format!(
-            "error: --engine diphone requested, but neither `banks/{primary}` nor `--bank <path.gbank>` was found"
+            "error: --engine diphone requested, but neither `banks/{}` nor `--bank <path.gbank>` was found",
+            search_order[0]
         ))
     } else {
         Ok(None)
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_build_bank(cli: &CliArgs, corpus_dir: &str, out_bank: &str) -> Result<(), String> {
     let started = Instant::now();
     let wav_dir = Path::new(corpus_dir).join("wav");
     let lab_dir = Path::new(corpus_dir).join("lab");
-    if !wav_dir.is_dir() || !lab_dir.is_dir() {
+    let txt_dir = Path::new(corpus_dir).join("txt");
+    if !wav_dir.is_dir() {
         return Err(format!(
-            "error: --build-bank expects `{corpus_dir}/wav` and `{corpus_dir}/lab` directories"
+            "error: --build-bank expects `{corpus_dir}/wav` directory"
         ));
     }
 
-    let mut pairs: Vec<(String, std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    let bootstrap_bank = if let Some(ref boot_path) = cli.align_from_bank {
+        Some(DiphoneBank::load_from_file(boot_path).map_err(|err| {
+            format!("error loading --align-from bootstrap bank `{boot_path}`: {err}")
+        })?)
+    } else {
+        None
+    };
+
+    // Pair each WAV with either a `.TextGrid`/`.lab` alignment file OR a `.txt` transcript
+    // (for pure-Rust Viterbi forced alignment when `--align-from` is active).
+    let mut pairs: Vec<(String, std::path::PathBuf, Option<std::path::PathBuf>, Option<std::path::PathBuf>)> =
+        Vec::new();
     let entries = fs::read_dir(&wav_dir)
         .map_err(|err| format!("error reading `{}`: {err}", wav_dir.display()))?;
     for entry in entries.flatten() {
@@ -1004,24 +1046,50 @@ fn run_build_bank(cli: &CliArgs, corpus_dir: &str, out_bank: &str) -> Result<(),
             .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
             && let Some(stem) = wav_path.file_stem().and_then(|s| s.to_str())
         {
-            let lab_path = lab_dir.join(format!("{stem}.lab"));
-            if lab_path.is_file() {
-                pairs.push((stem.to_owned(), wav_path, lab_path));
+            let align_path = [
+                lab_dir.join(format!("{stem}.TextGrid")),
+                lab_dir.join(format!("{stem}.lab")),
+                wav_dir.join(format!("{stem}.TextGrid")),
+                wav_dir.join(format!("{stem}.lab")),
+            ]
+            .into_iter()
+            .find(|p| p.is_file());
+            let txt_path = [
+                txt_dir.join(format!("{stem}.txt")),
+                wav_dir.join(format!("{stem}.normalized.txt")),
+                wav_dir.join(format!("{stem}.txt")),
+            ]
+            .into_iter()
+            .find(|p| p.is_file());
+            if align_path.is_some() || (bootstrap_bank.is_some() && txt_path.is_some()) {
+                pairs.push((stem.to_owned(), wav_path, align_path, txt_path));
             }
         }
     }
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
     if pairs.is_empty() {
         return Err(format!(
-            "error: no matching wav/*.wav + lab/*.lab pairs found in `{corpus_dir}`"
+            "error: no matching wav/*.wav + lab/*.{{lab,TextGrid}} (or txt/*.txt with --align-from) found in `{corpus_dir}`"
         ));
     }
+
+    // Auto-select fullband 32 kHz (0–16 kHz studio air) when input WAVs are >= 22.05 kHz.
+    let first_sr = pairs[0]
+        .1
+        .to_str()
+        .and_then(|p| read_wav(p).ok())
+        .map_or(ANALYSIS_SR_HZ, |w| w.sample_rate);
+    let analysis_sr = cli.bank_sr.unwrap_or(if first_sr >= 22_050 {
+        FULLBAND_ANALYSIS_SR_HZ
+    } else {
+        ANALYSIS_SR_HZ
+    });
 
     let speaker_name = cli.bank_name.clone().unwrap_or_else(|| {
         Path::new(corpus_dir)
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("cmu-arctic")
+            .unwrap_or("studio-corpus")
             .to_owned()
     });
     let is_female = cli.bank_female;
@@ -1033,24 +1101,32 @@ fn run_build_bank(cli: &CliArgs, corpus_dir: &str, out_bank: &str) -> Result<(),
         .unwrap_or(if is_female { 105.0 } else { 55.0 });
     let f0_max = cli
         .bank_f0_max
-        .unwrap_or(if is_female { 360.0 } else { 220.0 });
-    let max_variants = cli.bank_max_variants.clamp(1, 64);
+        .unwrap_or(if is_female { 380.0 } else { 230.0 });
+    let max_variants = cli.bank_max_variants.min(256);
 
     let threads = std::thread::available_parallelism()
         .map_or(4, std::num::NonZeroUsize::get)
         .min(pairs.len().max(1));
     println!(
-        "Analyzing {} aligned CMU Arctic sentences from `{corpus_dir}` across {threads} threads (female={is_female}, tract={tract_cm:.1} cm, F0={f0_min:.0}..{f0_max:.0} Hz)...",
-        pairs.len()
+        "Analyzing {} sentences from `{corpus_dir}` across {threads} threads (src={} Hz -> analysis={} Hz, female={is_female}, tract={tract_cm:.1} cm, max_var={max_variants})...",
+        pairs.len(),
+        first_sr,
+        analysis_sr,
     );
 
-    let indexed_pairs: Vec<(u16, std::path::PathBuf, std::path::PathBuf)> = pairs
+    let indexed_pairs: Vec<(
+        u16,
+        std::path::PathBuf,
+        Option<std::path::PathBuf>,
+        Option<std::path::PathBuf>,
+    )> = pairs
         .into_iter()
         .enumerate()
         .take(usize::from(u16::MAX))
-        .map(|(i, (_, w, l))| (i as u16, w, l))
+        .map(|(i, (_, w, a, t))| (i as u16, w, a, t))
         .collect();
     let chunk_size = indexed_pairs.len().div_ceil(threads).max(1);
+    let boot_ref = bootstrap_bank.as_ref();
 
     let mut analyzed: Vec<(u16, Vec<LabSegment>, Vec<glottis_core::AcousticFrame>)> =
         std::thread::scope(|scope| {
@@ -1058,23 +1134,38 @@ fn run_build_bank(cli: &CliArgs, corpus_dir: &str, out_bank: &str) -> Result<(),
             for chunk in indexed_pairs.chunks(chunk_size) {
                 handles.push(scope.spawn(move || {
                     let mut local = Vec::with_capacity(chunk.len());
-                    for (utt_id, wav_path, lab_path) in chunk {
-                        let Ok(lab_text) = fs::read_to_string(lab_path) else {
-                            continue;
-                        };
-                        let labs = parse_cmu_arctic_lab(&lab_text);
-                        if labs.len() < 2 {
-                            continue;
-                        }
+                    for (utt_id, wav_path, align_path, txt_path) in chunk {
                         let Some(wav_str) = wav_path.to_str() else {
                             continue;
                         };
                         let Ok(wav) = read_wav(wav_str) else {
                             continue;
                         };
-                        let frames =
-                            analyze_wav_world(&wav.samples, wav.sample_rate, f0_min, f0_max);
-                        if frames.len() >= 4 {
+                        let frames = analyze_wav_world_for_sr(
+                            &wav.samples,
+                            wav.sample_rate,
+                            f0_min,
+                            f0_max,
+                            analysis_sr,
+                        );
+                        if frames.len() < 4 {
+                            continue;
+                        }
+                        let labs = if let Some(ap) = align_path {
+                            let Ok(lab_text) = fs::read_to_string(ap) else {
+                                continue;
+                            };
+                            parse_alignment_file(&lab_text)
+                        } else if let (Some(tp), Some(boot)) = (txt_path, boot_ref) {
+                            let Ok(txt) = fs::read_to_string(tp) else {
+                                continue;
+                            };
+                            let syms = text_to_diphone_symbols(&txt);
+                            forced_align_utterance(&frames, &syms, boot)
+                        } else {
+                            continue;
+                        };
+                        if labs.len() >= 2 {
                             local.push((*utt_id, labs, frames));
                         }
                     }
@@ -1099,7 +1190,13 @@ fn run_build_bank(cli: &CliArgs, corpus_dir: &str, out_bank: &str) -> Result<(),
     for (_, _, frames) in &analyzed {
         all_frames.extend_from_slice(frames);
     }
-    let meta = compute_speaker_meta(&all_frames, &speaker_name, is_female, tract_cm);
+    let meta = compute_speaker_meta_for_sr(
+        &all_frames,
+        &speaker_name,
+        is_female,
+        tract_cm,
+        analysis_sr,
+    );
 
     let utt_refs: Vec<(u16, &[LabSegment], &[glottis_core::AcousticFrame])> = analyzed
         .iter()
@@ -1120,12 +1217,14 @@ fn run_build_bank(cli: &CliArgs, corpus_dir: &str, out_bank: &str) -> Result<(),
     let elapsed_s = started.elapsed().as_secs_f64();
     let size_mb = (encoded.len() as f64) / (1024.0 * 1024.0);
     println!(
-        "Built `{out_bank}` in {elapsed_s:.2}s ({size_mb:.2} MB): speaker=`{}`, median_F0={:.1} Hz, tract={:.1} cm, pairs={}/1681, units={}, analyzed={} utts ({total_frames} frames)",
+        "Built Multisyn v2 `{out_bank}` in {elapsed_s:.2}s ({size_mb:.2} MB): speaker=`{}`, sr={} Hz, median_F0={:.1} Hz, tract={:.1} cm, pairs={}/1681, units={}, pool_frames={} (from {} utts)",
         bank.meta.name,
+        bank.meta.sample_rate,
         bank.meta.base_f0_hz,
         bank.meta.tract_length_cm,
         bank.covered_pair_count(),
         bank.units.len(),
+        bank.frame_pool.len(),
         analyzed.len(),
     );
     Ok(())
@@ -1168,7 +1267,13 @@ fn run_copy_synth(
         .map_err(|err| format!("error reading `{in_wav}`: {err}"))?;
     let f0_min = cli.bank_f0_min.unwrap_or(55.0);
     let f0_max = cli.bank_f0_max.unwrap_or(420.0);
-    let mut frames = analyze_wav_world(&wav.samples, wav.sample_rate, f0_min, f0_max);
+    let analysis_sr = cli.bank_sr.unwrap_or(if wav.sample_rate >= 22_050 {
+        FULLBAND_ANALYSIS_SR_HZ
+    } else {
+        ANALYSIS_SR_HZ
+    });
+    let mut frames =
+        analyze_wav_world_for_sr(&wav.samples, wav.sample_rate, f0_min, f0_max, analysis_sr);
     if frames.is_empty() {
         return Err(format!("error: `{in_wav}` produced zero analysis frames"));
     }
@@ -1176,7 +1281,8 @@ fn run_copy_synth(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("copy-src");
-    let prelim_meta = compute_speaker_meta(&frames, stem, cli.bank_female, 16.0);
+    let prelim_meta =
+        compute_speaker_meta_for_sr(&frames, stem, cli.bank_female, 16.0, analysis_sr);
     let inferred_female = cli.bank_female || prelim_meta.base_f0_hz >= 152.0;
     let src_tract = cli
         .bank_tract_cm
@@ -1184,7 +1290,7 @@ fn run_copy_synth(
     let meta = BankSpeakerMeta {
         is_female: inferred_female,
         tract_length_cm: src_tract,
-        sample_rate: ANALYSIS_SR_HZ,
+        sample_rate: analysis_sr,
         ..prelim_meta
     };
 
@@ -2755,13 +2861,26 @@ fn main() -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 };
+                let sched_preview =
+                    glottis_core::prosody::schedule_utterance(&utterance, &profile.habits);
+                let targets_preview = utterance_to_diphone_targets(&utterance, &sched_preview);
+                let (_, stats) = bank.select_units_viterbi_with_stats(&targets_preview);
+                let contig_pct = if stats.total_diphones > 1 {
+                    100.0 * (stats.contiguous_joins as f32) / ((stats.total_diphones - 1) as f32)
+                } else {
+                    0.0
+                };
                 println!(
-                    "Using diphone bank `{bank_path}` ({}, F0={:.1} Hz, {} pairs, {} units) -> `{}`",
+                    "Using Multisyn v2 bank `{bank_path}` ({}, {} Hz, F0={:.1} Hz, {} pairs, {} units) -> `{}` | {}/{} contiguous ({contig_pct:.0}% unbroken spans, max_run={})",
                     bank.meta.name,
+                    bank.meta.sample_rate,
                     bank.meta.base_f0_hz,
                     bank.covered_pair_count(),
                     bank.units.len(),
                     profile.name,
+                    stats.contiguous_joins,
+                    stats.total_diphones.saturating_sub(1),
+                    stats.max_contiguous_run,
                 );
                 if cli.binaural {
                     let stereo = synth.synthesize_binaural_with_diphone_bank(
