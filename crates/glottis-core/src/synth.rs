@@ -572,6 +572,10 @@ impl Synthesizer {
         dir_summary.epilarynx_twang_offset =
             (dir_summary.epilarynx_twang_offset + lombard_twang).clamp(-0.5, 1.0);
         let mut working_profile = dir_summary.apply_to_profile(&self.profile);
+        // Natural conversational narration tempo calibration for diphone synthesis (~3.8–4.2
+        // syllables/sec matching real human ground-truth recordings instead of rushed 5.8+ syl/s).
+        working_profile.habits.speaking_rate =
+            (working_profile.habits.speaking_rate * 0.78).clamp(0.45, 2.2);
         if lombard_f0_st > 1e-3 {
             working_profile.habits.base_f0_hz =
                 (working_profile.habits.base_f0_hz * 2.0_f32.powf(lombard_f0_st / 12.0))

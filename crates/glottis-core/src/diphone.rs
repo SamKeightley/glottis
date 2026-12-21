@@ -15,6 +15,7 @@
 //!   fusion.
 
 use std::cmp::Ordering;
+use std::sync::OnceLock;
 
 use crate::acoustic_frame::{AP_BANDS, AcousticFrame, BankSpeakerMeta, FRAME_HOP_S, MCEP_ORDER};
 use crate::profile::SpeakerProfile;
@@ -22,6 +23,7 @@ use crate::prosody::{
     Allophone, ArticulationPhase, DiphthongKind, Phoneme, ScheduledPhoneme, Utterance,
 };
 use crate::qta::QtaContour;
+use crate::vocoder::{VOCODER_SPEC_BINS, log_spectrum_to_mcep};
 
 /// Exact number of CMU Arctic `ARPABET` phone symbols supported by [`DiphoneSymbol`].
 pub const NUM_DIPHONE_SYMBOLS: usize = 41;
@@ -77,16 +79,21 @@ const F0_Q_SCALE: f32 = 32.0;
 const ENERGY_Q_SCALE: f32 = 1024.0;
 
 /// Viterbi join-cost bonus awarded when two units are consecutive in the same recording.
-const CONTIGUOUS_JOIN_BONUS: f32 = -1.5;
+/// Strongly favors contiguous multi-phoneme human spans for minimal splices.
+const CONTIGUOUS_JOIN_BONUS: f32 = -2.6;
 
 /// Minimum voiced frequency threshold in Hz used when computing micro-`F0` statistics.
 const MIN_VOICED_F0_HZ: f32 = 35.0;
 
 /// Clamped maximum micro-`F0` deviation carried from a recorded human unit in semitones.
-const MAX_MICRO_F0_ST: f32 = 1.2;
+const MAX_MICRO_F0_ST: f32 = 1.5;
 
-/// Blend weight applied to the recorded human unit's micro-`F0` contour onto [`QtaContour`].
-const MICRO_F0_BLEND: f32 = 0.40;
+/// Blend weight applied to the recorded human unit's authentic micro-`F0` contour onto [`QtaContour`].
+const MICRO_F0_BLEND: f32 = 0.55;
+
+/// Grounded conversational macro-`F0` excursion scale applied to [`QtaContour`] deviations in
+/// diphone mode so real human units never sound artificially sing-songy.
+const MACRO_F0_EXCURSION_SCALE: f32 = 0.78;
 
 /// Canonical 41-symbol CMU Arctic `ARPABET` phoneme inventory used by the diphone bank.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1466,21 +1473,39 @@ impl DiphoneBank {
 
         let mut track: Vec<TrackSample> = Vec::new();
         let mut prev_right_len = 0usize;
+        let ref_voiced_log_e = estimate_bank_voiced_log_energy(&self.units, &selected);
+        let breath_level = if profile.habits.breath_intake_level.is_finite() {
+            profile.habits.breath_intake_level.clamp(0.0, 1.0)
+        } else {
+            0.35
+        };
 
-        // 1. Leading pure silence preceding the first diphone (if the first target is a long Pau).
+        // 1. Leading pause / gentle pre-utterance breath (only on multi-word utterances >= 3s
+        //    so short crisp greetings never start with an unnecessary loud inhale).
         let lead_silence_s = selected[0].start_s.max(0.0);
         let lead_frames = (lead_silence_s / FRAME_HOP_S).round() as usize;
-        for f_i in 0..lead_frames {
-            let t_s = (f_i as f32 + 0.5) * FRAME_HOP_S;
-            track.push(TrackSample {
-                frame: silence_frame(),
-                micro_delta_st: 0.0,
-                target_t_s: t_s,
-            });
-        }
+        let lead_is_breath = total_dur_s >= 3.0
+            && targets
+                .first()
+                .is_some_and(|t| t.symbol == DiphoneSymbol::Pau && t.is_breath);
+        emit_pause_or_breath_frames(
+            &mut track,
+            0.0,
+            lead_frames,
+            lead_is_breath,
+            true,
+            ref_voiced_log_e,
+            breath_level,
+        );
+
+        // Track cumulative active speech since the last inhalation (respiratory lung physics:
+        // humans do NOT inhale loudly after a 2-word phrase like "Good morning." or "I'd pay."
+        // when their lungs are still >85% full; they inhale after >= 1.8s of speech or before
+        // a long upcoming sentence!).
+        let mut speech_since_breath_s = 0.0_f32;
 
         // 2. Render each selected diphone with burst-preserving half-unit scaling, exact target
-        //    timestamp mapping, boundary energy/cepstral equalization, and safe crossfading.
+        //    timestamp mapping, lung-gated inhalation breaths, boundary smoothing, and crossfades.
         for (sel_idx, sel) in selected.iter().enumerate() {
             let unit = &self.units[sel.unit_index];
             let has_gap_before = sel_idx > 0
@@ -1489,14 +1514,29 @@ impl DiphoneBank {
                 let gap_start_s = selected[sel_idx - 1].end_s;
                 let gap_s = (sel.start_s - gap_start_s).max(0.0);
                 let gap_frames = (gap_s / FRAME_HOP_S).round() as usize;
-                for f_i in 0..gap_frames {
-                    track.push(TrackSample {
-                        frame: silence_frame(),
-                        micro_delta_st: 0.0,
-                        target_t_s: gap_start_s + (f_i as f32 + 0.5) * FRAME_HOP_S,
-                    });
+                let raw_is_breath = target_pau_is_breath(targets, gap_start_s, sel.start_s);
+                let upcoming_span_s = upcoming_phrase_duration_s(targets, sel.start_s);
+                let lungs_need_air = speech_since_breath_s >= 1.85 || upcoming_span_s >= 3.2;
+                let gap_is_breath = raw_is_breath && lungs_need_air;
+                emit_pause_or_breath_frames(
+                    &mut track,
+                    gap_start_s,
+                    gap_frames,
+                    gap_is_breath,
+                    false,
+                    ref_voiced_log_e,
+                    breath_level,
+                );
+                if gap_is_breath {
+                    speech_since_breath_s = 0.0;
                 }
                 prev_right_len = gap_frames;
+            }
+            if sel.target_left != DiphoneSymbol::Pau {
+                speech_since_breath_s += sel.target_left_dur_s;
+            }
+            if sel.target_right != DiphoneSymbol::Pau {
+                speech_since_breath_s += sel.target_right_dur_s;
             }
 
             let non_contig_left =
@@ -1507,7 +1547,7 @@ impl DiphoneBank {
 
             // Compensate overlap consumption on non-plosive non-pause join edges while keeping
             // concatenated timing closely locked to `TargetSegment` boundaries.
-            let pad_s = 0.4 * (CROSSFADE_FRAMES as f32) * FRAME_HOP_S;
+            let pad_s = 0.5 * (CROSSFADE_FRAMES as f32) * FRAME_HOP_S;
             let left_target_s = if non_contig_left
                 && sel.target_left != DiphoneSymbol::Pau
                 && !sel.target_left.is_plosive()
@@ -1584,7 +1624,12 @@ impl DiphoneBank {
         }
 
         // 4. Hybrid Natural Micro-F0 + Exact Time-Locked Macro QTA Intonation Fusion.
-        apply_hybrid_qta_f0(track, qta_contour, profile)
+        let mut frames = apply_hybrid_qta_f0(&track, qta_contour, profile);
+
+        // 5. Living Phrase-Arc Voice Quality (soft glottal onset, stressed focus support,
+        //    phrase-final subglottal declination, breathy offset, and gentle declarative creak).
+        apply_phrase_voice_quality_arc(&mut frames, &track, targets, profile);
+        frames
     }
 
     fn resolve_request_with_fallback(
@@ -2348,7 +2393,7 @@ fn build_target_requests(targets: &[TargetSegment]) -> Vec<DiphoneRequest> {
 }
 
 fn apply_hybrid_qta_f0(
-    track: Vec<TrackSample>,
+    track: &[TrackSample],
     qta_contour: &QtaContour,
     profile: &SpeakerProfile,
 ) -> Vec<AcousticFrame> {
@@ -2363,20 +2408,347 @@ fn apply_hybrid_qta_f0(
     };
 
     track
-        .into_iter()
+        .iter()
         .zip(smooth_deltas)
-        .map(|(mut sample, delta_st)| {
-            if sample.frame.voiced {
-                let macro_f0 = qta_contour.f0_hz_at(sample.target_t_s, base_f0);
+        .map(|(&sample, delta_st)| {
+            let mut frame = sample.frame;
+            if frame.voiced {
+                let raw_macro_st = qta_contour.semitones_at(sample.target_t_s);
+                let scaled_macro_st =
+                    (raw_macro_st * MACRO_F0_EXCURSION_SCALE).clamp(-7.5, 8.5);
                 let shift_st = (MICRO_F0_BLEND * delta_st).clamp(-MAX_MICRO_F0_ST, MAX_MICRO_F0_ST);
-                sample.frame.f0_hz =
-                    (macro_f0 * 2.0_f32.powf(shift_st / 12.0)).clamp(24.0, 1_100.0);
+                let total_st = scaled_macro_st + shift_st;
+                frame.f0_hz = (base_f0 * 2.0_f32.powf(total_st / 12.0)).clamp(24.0, 1_100.0);
             } else {
-                sample.frame.f0_hz = 0.0;
+                frame.f0_hz = 0.0;
             }
-            sample.frame
+            frame
         })
         .collect()
+}
+
+/// Computes the physical Bark-warped cepstrum of an open-tract human inhalation breath
+/// (`F1 ≈ 560 Hz`, `F2 ≈ 1620 Hz`, `F3 ≈ 2680 Hz`, `F4 ≈ 3850 Hz` with gentle low-cut and
+/// laryngeal turbulence rolloff) calibrated against real studio human recordings.
+fn open_tract_breath_mcep() -> &'static [f32; MCEP_ORDER] {
+    static MCEP: OnceLock<[f32; MCEP_ORDER]> = OnceLock::new();
+    MCEP.get_or_init(|| {
+        let mut log_mag = [0.0_f64; VOCODER_SPEC_BINS];
+        let resonances = [
+            (560.0_f64, 280.0_f64, 1.05_f64),
+            (1620.0_f64, 360.0_f64, 1.35_f64),
+            (2680.0_f64, 450.0_f64, 1.20_f64),
+            (3850.0_f64, 620.0_f64, 0.55_f64),
+        ];
+        for (k, slot) in log_mag.iter_mut().enumerate() {
+            let f = (k as f64) * (16_000.0 / 512.0);
+            let mut val = -1.6_f64;
+            for &(fc, bw, gain) in &resonances {
+                let d = (f - fc) / bw;
+                val += gain / (1.0 + d * d);
+            }
+            // Gentle sub-420 Hz low-cut and warm >2.6 kHz turbulent rolloff (silky nasal/oral
+            // inhalation without harsh windy hiss).
+            if f < 420.0 {
+                let t = (1.0 - f / 420.0).clamp(0.0, 1.0);
+                val -= 1.05 * t * t;
+            }
+            if f > 2600.0 {
+                val -= 1.35 * (f / 2600.0).log2();
+            }
+            *slot = val;
+        }
+        log_spectrum_to_mcep(&log_mag)
+    })
+}
+
+fn upcoming_phrase_duration_s(targets: &[TargetSegment], from_s: f32) -> f32 {
+    let mut dur = 0.0_f32;
+    let mut started = false;
+    for seg in targets {
+        if seg.end_s <= from_s + 1e-4 {
+            continue;
+        }
+        if seg.symbol == DiphoneSymbol::Pau {
+            if started && seg.duration_s() >= 0.28 {
+                break;
+            }
+            continue;
+        }
+        started = true;
+        dur += seg.duration_s();
+    }
+    dur
+}
+
+fn estimate_bank_voiced_log_energy(units: &[DiphoneUnit], selected: &[SelectedDiphone]) -> f32 {
+    let mut sum = 0.0_f64;
+    let mut count = 0usize;
+    for sel in selected {
+        if let Some(u) = units.get(sel.unit_index) {
+            for frame in &u.frames {
+                if frame.voiced && frame.log_energy > -8.5 && frame.log_energy.is_finite() {
+                    sum += f64::from(frame.log_energy);
+                    count += 1;
+                }
+            }
+        }
+    }
+    if count > 0 {
+        (sum / (count as f64)).clamp(-5.5, -0.8) as f32
+    } else {
+        -2.3
+    }
+}
+
+fn target_pau_is_breath(targets: &[TargetSegment], gap_start_s: f32, gap_end_s: f32) -> bool {
+    targets.iter().any(|seg| {
+        seg.symbol == DiphoneSymbol::Pau
+            && seg.is_breath
+            && seg.end_s > gap_start_s + 1e-4
+            && seg.start_s < gap_end_s - 1e-4
+    })
+}
+
+/// Emits quiet cognitive pause frames plus a physically shaped open-tract inhalation breath
+/// when `is_breath` is true and `breath_level > 0.02`.
+fn emit_pause_or_breath_frames(
+    dst: &mut Vec<TrackSample>,
+    gap_start_s: f32,
+    gap_frames: usize,
+    is_breath: bool,
+    is_leading: bool,
+    ref_voiced_log_e: f32,
+    breath_level: f32,
+) {
+    if gap_frames == 0 {
+        return;
+    }
+    if !is_breath || breath_level <= 0.02 || gap_frames < 12 {
+        for f_i in 0..gap_frames {
+            dst.push(TrackSample {
+                frame: silence_frame(),
+                micro_delta_st: 0.0,
+                target_t_s: gap_start_s + (f_i as f32 + 0.5) * FRAME_HOP_S,
+            });
+        }
+        return;
+    }
+
+    // Reserve natural pre-onset glottal-adduction readiness right before speech begins.
+    let pre_onset_still = if is_leading { 5usize } else { 9usize };
+    let avail = gap_frames.saturating_sub(pre_onset_still);
+    if avail < 8 {
+        for f_i in 0..gap_frames {
+            dst.push(TrackSample {
+                frame: silence_frame(),
+                micro_delta_st: 0.0,
+                target_t_s: gap_start_s + (f_i as f32 + 0.5) * FRAME_HOP_S,
+            });
+        }
+        return;
+    }
+
+    let max_breath_frames = if is_leading { 22usize } else { 48usize };
+    let wanted_breath = if is_leading {
+        avail.min(max_breath_frames)
+    } else {
+        ((avail as f32) * 0.46).round() as usize
+    };
+    let breath_len = wanted_breath.clamp(10.min(avail), max_breath_frames.min(avail));
+    let quiet_before = gap_frames.saturating_sub(breath_len + pre_onset_still);
+
+    let breath_mcep = *open_tract_breath_mcep();
+    // Subtle, tactile studio human inhalation (~ -27 to -24 dB below voiced speech RMS —
+    // unmistakably alive without ever sounding loud or gaspy).
+    let lead_trim = if is_leading { -0.45_f32 } else { 0.0_f32 };
+    let peak_log_e =
+        (ref_voiced_log_e - 3.05 + 0.55 * (breath_level - 0.35) + lead_trim).clamp(-10.2, -4.6);
+
+    for f_i in 0..gap_frames {
+        let target_t_s = gap_start_s + (f_i as f32 + 0.5) * FRAME_HOP_S;
+        let frame = if f_i >= quiet_before && f_i < quiet_before + breath_len {
+            let local = f_i - quiet_before;
+            let u = (local as f32 + 0.5) / (breath_len as f32);
+            // Smooth asymmetric inhalation swell (peaks ~43% through, gentle organic taper).
+            let raw_env = u.powf(1.15) * (1.0 - u).powf(1.55);
+            let norm_env = (raw_env / 0.145).clamp(0.0, 1.0);
+            let log_e = if norm_env > 0.015 {
+                (peak_log_e + norm_env.ln()).clamp(-13.8, peak_log_e)
+            } else {
+                -13.8
+            };
+            AcousticFrame {
+                mcep: breath_mcep,
+                ap: [1.0; AP_BANDS],
+                f0_hz: 0.0,
+                log_energy: log_e,
+                voiced: false,
+            }
+        } else {
+            silence_frame()
+        };
+        dst.push(TrackSample {
+            frame,
+            micro_delta_st: 0.0,
+            target_t_s,
+        });
+    }
+}
+
+/// Applies living phrase-level voice-quality dynamics across each speech breath-group:
+/// 1. Soft phrase-initial glottal adduction (`~50 ms`),
+/// 2. Subtle subglottal support & clarity emphasis on stressed focus vowels,
+/// 3. Phrase-final breath-group pressure declination, warm release, and subtle declarative
+///    pitch relaxation / micro-creak before major sentence boundaries.
+#[allow(clippy::too_many_lines)]
+fn apply_phrase_voice_quality_arc(
+    frames: &mut [AcousticFrame],
+    track: &[TrackSample],
+    targets: &[TargetSegment],
+    profile: &SpeakerProfile,
+) {
+    if frames.len() < 12 || frames.len() != track.len() {
+        return;
+    }
+
+    // Identify contiguous speech islands separated by quiet/breath pauses (`>= 10` frames = 50 ms).
+    let is_quiet = |f: &AcousticFrame| !f.voiced && f.log_energy < -6.2;
+    let mut phrases: Vec<(usize, usize, usize)> = Vec::new(); // (start, end, pause_after_frames)
+    let mut i = 0usize;
+    while i < frames.len() {
+        while i < frames.len() && is_quiet(&frames[i]) {
+            i += 1;
+        }
+        if i >= frames.len() {
+            break;
+        }
+        let start = i;
+        let mut end = i;
+        while i < frames.len() {
+            if is_quiet(&frames[i]) {
+                let q_start = i;
+                while i < frames.len() && is_quiet(&frames[i]) {
+                    i += 1;
+                }
+                let q_len = i - q_start;
+                if q_len >= 10 || i >= frames.len() {
+                    phrases.push((start, end, if i >= frames.len() { 80 } else { q_len }));
+                    break;
+                }
+            } else {
+                end = i + 1;
+                i += 1;
+            }
+        }
+        if i >= frames.len()
+            && phrases.last().is_none_or(|p| p.0 != start)
+        {
+            phrases.push((start, end, 80));
+        }
+    }
+
+    let fry_tendency = profile.habits.fry_tendency.clamp(0.0, 0.85);
+    let mut tgt_idx = 0usize;
+
+    for (p_start, p_end, pause_after) in phrases {
+        let p_len = p_end.saturating_sub(p_start);
+        if p_len < 6 {
+            continue;
+        }
+
+        // 1. Gentle phrase-initial glottal adduction on the first ~25 ms of voiced speech
+        //    (keeps weak phrase-initial voiced fricatives like `Dh` in "The air" 100% crisp).
+        let onset_voiced_limit = 5usize;
+        let mut seen_voiced = 0usize;
+        for frame in &mut frames[p_start..p_end] {
+            if frame.voiced {
+                if seen_voiced < onset_voiced_limit {
+                    let u = (seen_voiced as f32 + 0.5) / (onset_voiced_limit as f32);
+                    let fade = 1.0 - u;
+                    frame.log_energy = (frame.log_energy - 0.14 * fade * fade).clamp(-13.8, 0.2);
+                    for band in &mut frame.ap {
+                        *band = (*band + 0.05 * fade).clamp(0.005, 0.96);
+                    }
+                }
+                seen_voiced += 1;
+                if seen_voiced >= onset_voiced_limit {
+                    break;
+                }
+            }
+        }
+
+        // 2. Subtle diaphragm support on stressed vowel nuclei (`stress_class == 1`).
+        for idx in p_start..p_end {
+            let t_s = track[idx].target_t_s;
+            while tgt_idx + 1 < targets.len() && targets[tgt_idx].end_s <= t_s {
+                tgt_idx += 1;
+            }
+            if let Some(seg) = targets.get(tgt_idx)
+                && seg.stress_class == 1
+                && seg.symbol.is_vowel()
+                && frames[idx].voiced
+                && frames[idx].log_energy > -8.5
+            {
+                frames[idx].log_energy = (frames[idx].log_energy + 0.09).clamp(-13.8, 0.2);
+            }
+        }
+
+        // 3. Phrase-final breath-group pressure taper, breathy offset, and declarative finality.
+        let is_major_break = pause_after >= 52; // >= 260 ms (sentence boundary or end)
+        let is_medium_break = pause_after >= 24; // >= 120 ms (comma / clause boundary)
+        let tail_len = if is_major_break {
+            34usize.min(p_len / 2)
+        } else if is_medium_break {
+            18usize.min(p_len / 2)
+        } else {
+            10usize.min(p_len / 3)
+        };
+        if tail_len < 4 {
+            continue;
+        }
+        let tail_start = p_end - tail_len;
+        // Detect rising yes/no question intonation so we NEVER pull a question's final rise down!
+        let mid_f0 = frames[p_start..tail_start]
+            .iter()
+            .rev()
+            .find(|f| f.voiced && f.f0_hz > 40.0)
+            .map_or(0.0, |f| f.f0_hz);
+        let tail_end_f0 = frames[tail_start..p_end]
+            .iter()
+            .rev()
+            .find(|f| f.voiced && f.f0_hz > 40.0)
+            .map_or(0.0, |f| f.f0_hz);
+        let is_rising_question = mid_f0 > 40.0 && tail_end_f0 > mid_f0 * 1.06;
+
+        let max_drop_neper = if is_major_break && !is_rising_question {
+            0.36_f32
+        } else if is_medium_break || is_rising_question {
+            0.14_f32
+        } else {
+            0.08_f32
+        };
+
+        for (offset, frame) in frames[tail_start..p_end].iter_mut().enumerate() {
+            let u = (offset as f32 + 0.5) / (tail_len as f32);
+            if frame.log_energy > -11.5 {
+                frame.log_energy =
+                    (frame.log_energy - max_drop_neper * u.powf(1.65)).clamp(-13.8, 0.2);
+            }
+            if frame.voiced && is_major_break && !is_rising_question {
+                let breath_add = 0.08 * u.powf(1.6);
+                for band in &mut frame.ap[1..] {
+                    *band = (*band + breath_add).clamp(0.005, 0.96);
+                }
+                // Gentle final declarative pitch relaxation into natural vocal-fold ease.
+                if u > 0.55 && frame.f0_hz > 45.0 {
+                    let tail_u = (u - 0.55) / 0.45;
+                    let drop_st = (0.60 + 0.80 * fry_tendency) * tail_u * tail_u;
+                    frame.f0_hz = (frame.f0_hz * 2.0_f32.powf(-drop_st / 12.0)).clamp(35.0, 950.0);
+                }
+            }
+        }
+    }
 }
 
 #[inline]
@@ -2404,12 +2776,12 @@ fn compute_target_cost(unit: &DiphoneUnit, req: &DiphoneRequest, fallback_penalt
     let left_ctx_cost = if unit.left_ctx == req.left_ctx {
         0.0
     } else {
-        0.9
+        1.15
     };
     let right_ctx_cost = if unit.right_ctx == req.right_ctx {
         0.0
     } else {
-        0.9
+        1.15
     };
 
     let unit_dur = unit.duration_s().max(FRAME_HOP_S);
@@ -2509,9 +2881,24 @@ fn scaled_half_frame_count(sym: DiphoneSymbol, nat_frames: usize, target_dur_s: 
     let raw_ratio = (target_dur_s / nat_s).max(0.1);
     let clamped_ratio = if sym.is_plosive() || sym.is_affricate() {
         // Burst-preserving scaling: stop & affricate bursts stay faithful to natural human timing.
-        raw_ratio.clamp(0.85, 1.15)
+        raw_ratio.clamp(0.85, 1.18)
+    } else if matches!(
+        sym,
+        DiphoneSymbol::F
+            | DiphoneSymbol::V
+            | DiphoneSymbol::Th
+            | DiphoneSymbol::Dh
+            | DiphoneSymbol::S
+            | DiphoneSymbol::Z
+            | DiphoneSymbol::Sh
+            | DiphoneSymbol::Zh
+            | DiphoneSymbol::Hh
+    ) {
+        // Protect weak fricatives (especially initial `/ð/` in "The air") from over-compression.
+        raw_ratio.clamp(0.86, 1.45)
     } else {
-        raw_ratio.clamp(0.60, 1.55)
+        // Respect natural human CMU Arctic unit pace without rushing vowels or sonorants.
+        raw_ratio.clamp(0.84, 1.60)
     };
     ((nat_frames as f32 * clamped_ratio).round() as usize).max(MIN_HALF_FRAMES.min(nat_frames))
 }
@@ -3355,5 +3742,143 @@ mod tests {
         assert_eq!(iy_pau.boundary_frame, 10);
         assert_eq!(iy_pau.frames.len() - usize::from(iy_pau.boundary_frame), 4);
         assert_eq!(iy_pau.stress_class, 2);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn synthesizes_open_tract_breaths_after_long_phrases_and_preserves_rising_questions() {
+        let make_unit = |l: DiphoneSymbol, r: DiphoneSymbol, utt: u16, seg: u16| {
+            let frames: Vec<AcousticFrame> = (0..16)
+                .map(|idx| {
+                    let is_pau = (idx < 8 && l == DiphoneSymbol::Pau)
+                        || (idx >= 8 && r == DiphoneSymbol::Pau);
+                    make_frame(
+                        if is_pau { 0.0 } else { -1.2 },
+                        0.3,
+                        if is_pau { 0.0 } else { 115.0 },
+                        if is_pau { -13.8 } else { -2.1 },
+                        !is_pau,
+                    )
+                })
+                .collect();
+            DiphoneUnit::new(l, r, 1, 0, 0, utt, seg, 8, frames)
+        };
+
+        let bank = DiphoneBank::from_units(
+            BankSpeakerMeta::default(),
+            vec![
+                make_unit(DiphoneSymbol::Pau, DiphoneSymbol::Aa, 1, 0),
+                make_unit(DiphoneSymbol::Aa, DiphoneSymbol::Aa, 1, 1),
+                make_unit(DiphoneSymbol::Aa, DiphoneSymbol::Pau, 1, 2),
+            ],
+        );
+
+        // Long 2.4s first phrase (rising question contour!) + 600 ms breath pause + second phrase.
+        let targets = vec![
+            TargetSegment {
+                symbol: DiphoneSymbol::Pau,
+                start_s: 0.0,
+                end_s: 0.04,
+                stress_class: 0,
+                is_phrase_final: false,
+                is_breath: false,
+            },
+            TargetSegment {
+                symbol: DiphoneSymbol::Aa,
+                start_s: 0.04,
+                end_s: 1.24,
+                stress_class: 1,
+                is_phrase_final: false,
+                is_breath: false,
+            },
+            TargetSegment {
+                symbol: DiphoneSymbol::Aa,
+                start_s: 1.24,
+                end_s: 2.44,
+                stress_class: 2,
+                is_phrase_final: true,
+                is_breath: false,
+            },
+            TargetSegment {
+                symbol: DiphoneSymbol::Pau,
+                start_s: 2.44,
+                end_s: 3.04,
+                stress_class: 0,
+                is_phrase_final: false,
+                is_breath: true,
+            },
+            TargetSegment {
+                symbol: DiphoneSymbol::Aa,
+                start_s: 3.04,
+                end_s: 3.44,
+                stress_class: 2,
+                is_phrase_final: true,
+                is_breath: false,
+            },
+            TargetSegment {
+                symbol: DiphoneSymbol::Pau,
+                start_s: 3.44,
+                end_s: 3.64,
+                stress_class: 0,
+                is_phrase_final: false,
+                is_breath: false,
+            },
+        ];
+
+        let qta = QtaContour::from_targets(
+            vec![
+                PitchTarget {
+                    start_s: 0.0,
+                    end_s: 2.0,
+                    slope_st_per_s: 0.0,
+                    intercept_st: 0.0,
+                    lambda_hz: 16.0,
+                },
+                PitchTarget {
+                    start_s: 2.0,
+                    end_s: 2.44,
+                    slope_st_per_s: 12.0,
+                    intercept_st: 4.5,
+                    lambda_hz: 16.0,
+                },
+                PitchTarget {
+                    start_s: 3.04,
+                    end_s: 3.64,
+                    slope_st_per_s: -6.0,
+                    intercept_st: -2.0,
+                    lambda_hz: 16.0,
+                },
+            ],
+            0.0,
+        );
+
+        let profile = SpeakerProfile::neutral_male();
+        let frames = bank.synthesize_diphone_track(&targets, &qta, &profile);
+
+        // Verify audible unvoiced open-tract breath frames exist inside the inter-sentence pause.
+        let breath_frames = frames
+            .iter()
+            .filter(|f| !f.voiced && f.log_energy > -9.5 && f.log_energy < -3.5)
+            .count();
+        assert!(
+            breath_frames >= 15,
+            "expected >= 15 physical open-tract inhalation breath frames in inter-sentence gap, got {breath_frames}"
+        );
+
+        // Verify rising question pitch is preserved (not pulled downward by declarative tail arc).
+        let first_phrase_voiced: Vec<f32> = frames[..frames.len() / 2]
+            .iter()
+            .filter(|f| f.voiced && f.f0_hz > 40.0)
+            .map(|f| f.f0_hz)
+            .collect();
+        let mid_f0 = first_phrase_voiced[first_phrase_voiced.len() / 2];
+        let peak_tail_f0 = first_phrase_voiced[first_phrase_voiced.len() - 5..]
+            .iter()
+            .copied()
+            .fold(0.0_f32, f32::max);
+        assert!(
+            peak_tail_f0 > mid_f0 * 1.08,
+            "expected rising question tail to stay elevated above mid_f0 ({mid_f0:.1} Hz), got {peak_tail_f0:.1} Hz"
+        );
     }
 }

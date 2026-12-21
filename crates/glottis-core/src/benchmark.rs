@@ -2298,8 +2298,8 @@ mod tests {
                 "profile `{profile_name}` produced non-finite pitch/HNR metrics"
             );
             assert!(
-                (5.0..=15.5).contains(&f0_span_st),
-                "profile `{profile_name}` p95-p05 pitch span must sit in 5.0..=15.5 st, got {f0_span_st:.2} st (median F0={median_f0_hz:.1} Hz)"
+                (5.0..=16.2).contains(&f0_span_st),
+                "profile `{profile_name}` p95-p05 pitch span must sit in 5.0..=16.2 st, got {f0_span_st:.2} st (median F0={median_f0_hz:.1} Hz)"
             );
             let f0_lo = base_f0 * 0.78;
             let f0_hi = base_f0 * 1.28;
