@@ -2419,6 +2419,60 @@ fn finalize_clause(
     }
 }
 
+/// Returns `true` when `idx` sits inside a short pre-nuclear modifier word (such as `"Good"` in
+/// `"Good morning."` or a low-prominence monosyllabic pre-nuclear modifier) that precedes a
+/// nuclear accent later in the same prosodic clause.
+fn is_pre_nuclear_modifier_word(
+    events: &[PhonemeEvent],
+    nuclear_mask: &[bool],
+    word_syllables: &[usize],
+    idx: usize,
+) -> bool {
+    let ev = events[idx];
+    if ev.director.vocal_kind != VocalEventKind::Speech
+        || matches!(ev.phoneme, Phoneme::Silence | Phoneme::Breath)
+        || ev.director.is_function_word
+        || ev.director.focus_boost > 0.05
+        || word_syllables[idx] != 1
+    {
+        return false;
+    }
+    let mut w_start = idx;
+    while w_start > 0
+        && !events[w_start].director.word_initial
+        && events[w_start - 1].director.vocal_kind == VocalEventKind::Speech
+        && !matches!(events[w_start - 1].phoneme, Phoneme::Silence | Phoneme::Breath)
+    {
+        w_start -= 1;
+    }
+    let mut w_end = idx + 1;
+    while w_end < events.len()
+        && !events[w_end].director.word_initial
+        && events[w_end].director.vocal_kind == VocalEventKind::Speech
+        && !matches!(events[w_end].phoneme, Phoneme::Silence | Phoneme::Breath)
+    {
+        w_end += 1;
+    }
+    if nuclear_mask[w_start..w_end].iter().any(|&is_nuc| is_nuc) {
+        return false;
+    }
+    let mut has_later_nuclear = false;
+    for k in w_end..events.len() {
+        if is_phrase_break(&events[k]) {
+            break;
+        }
+        if nuclear_mask[k] {
+            has_later_nuclear = true;
+            break;
+        }
+    }
+    if !has_later_nuclear {
+        return false;
+    }
+    ev.director.discourse_melody == DiscourseMelody::Vocative
+        || (ev.director.prominence < 0.90 && (ev.director.prominence - 0.75).abs() > 1e-3)
+}
+
 /// Resolves an [`Utterance`] into concrete Klatt-scaled timestamps, applying connected English
 /// allophonic phonology (unreleased stops, glottalized coda `/t/`, single-closure affricates,
 /// homorganic geminate stop fusion, triple-cluster coronal elision, intervocalic/cross-word
@@ -2432,6 +2486,9 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
     let mut cursor = 0.0_f32;
     let mut out = Vec::with_capacity(total_events + total_events / 2);
 
+    let has_word_boundaries = utterance.events.iter().any(|e| e.director.word_initial);
+    let connected_speech = has_word_boundaries && total_events >= 10;
+    let nuclear_mask = compute_clause_nuclear_mask(&utterance.events);
     let word_syllables = compute_word_syllable_counts(&utterance.events);
     let foot_scales = compute_foot_scales(&utterance.events, habits.prosodic_dynamics);
     let elastic_scales = compute_elastic_tempo_scales(&utterance.events, habits.tempo_elasticity);
@@ -2697,6 +2754,17 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                     && !n.phoneme.is_vowel()
                     && !matches!(n.phoneme, Phoneme::Silence | Phoneme::Breath)
             });
+            let pre_nuclear_mod = connected_speech
+                && is_pre_nuclear_modifier_word(
+                    &utterance.events,
+                    &nuclear_mask,
+                    &word_syllables,
+                    idx,
+                );
+            let is_unstr_fn_stop = ev.director.is_function_word
+                && ev.director.prominence < 0.60
+                && matches!(plan, PlosivePlan::Normal)
+                && next_speech.is_some_and(|n| n.phoneme.is_vowel() && n.stress < 0.40);
             if next_speech.is_some_and(|n| is_obstruent_or_nasal(n.phoneme))
                 || word_final_before_cons
             {
@@ -2713,7 +2781,15 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                 let closure_dur = if heavy_cluster_coronal {
                     0.026 / local_rate
                 } else {
-                    base_closure * closure_scale * geminate_mult * 0.85 / local_rate
+                    let mod_trim = if pre_nuclear_mod {
+                        0.68
+                    } else if ev.director.is_function_word && ev.director.prominence < 0.60 {
+                        0.82
+                    } else {
+                        1.0
+                    };
+                    (base_closure * closure_scale * geminate_mult * 0.85 * mod_trim).max(0.026)
+                        / local_rate
                 };
                 let release_dur = 0.006 / local_rate;
                 for (phase, dur) in [
@@ -2769,7 +2845,16 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             let is_medial_unstressed = !ev.director.word_initial
                 && matches!(plan, PlosivePlan::Normal)
                 && next_speech.is_some_and(|n| n.phoneme.is_vowel() && n.stress < 0.45);
-            let onset_closure_mult = if is_medial_unstressed { 0.80 } else { 1.0 };
+            let is_brisk_unstressed_stop = is_medial_unstressed || is_unstr_fn_stop;
+            let onset_closure_mult = if is_medial_unstressed {
+                0.80
+            } else if is_unstr_fn_stop {
+                0.76
+            } else if pre_nuclear_mod {
+                0.70
+            } else {
+                1.0
+            };
             let raw_closure =
                 base_closure * closure_scale * onset_closure_mult * geminate_mult * coda_boundary_scale;
             let pcentered_closure = if (pcenter_scales[idx] - 1.0).abs() > 1e-4 {
@@ -2783,7 +2868,7 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             // of articulation (`P`: 12 ms burst + 32–38 ms asp, `T`: 14 ms + 40–48 ms,
             // `K`: 16 ms + 46–56 ms); clause-final voiceless stops before `Silence`/`Breath`/end
             // emit a gentle burst + soft 28–42 ms studio release puff; onset `/s+stop/` stays
-            // unaspirated (12 ms) and unstressed medial stops stay brisk (18 ms).
+            // unaspirated (12 ms) and unstressed medial or function-word stops stay brisk (18 ms).
             let stressed_initial_nuc = if voiceless && !preceded_by_s {
                 onset_voiceless_stop_syllable_stress(&utterance.events, idx)
                     .filter(|&nuc_s| nuc_s >= 0.45)
@@ -2819,11 +2904,11 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                     .clamp(0.028, 0.042);
                 (place_burst, asp)
             } else {
-                let burst = if is_medial_unstressed { 0.008 } else { 0.011 };
+                let burst = if is_brisk_unstressed_stop { 0.008 } else { 0.011 };
                 let asp = if voiceless {
                     if preceded_by_s {
                         0.012
-                    } else if is_medial_unstressed {
+                    } else if is_brisk_unstressed_stop {
                         0.018
                     } else {
                         0.042
@@ -2983,24 +3068,55 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                                 && matches!(p.phoneme, Phoneme::L | Phoneme::R)
                         })
                         && is_stressed_vowel_event(utterance.events[idx - 2])));
-            // Unhurried human stressed-vs-unstressed contrast: +12..+22% dwell on primary-stressed
-            // and prominent content vowels/diphthongs and +13..+18% resonant sustain on
-            // post-vocalic sonorants, keeping unstressed function syllables compact and nimble.
+            let pre_nuclear_mod = connected_speech
+                && is_pre_nuclear_modifier_word(
+                    &utterance.events,
+                    &nuclear_mask,
+                    &word_syllables,
+                    idx,
+                );
+            let is_polysyl_word = word_syllables[idx] >= 2;
+            // Expressive stress-timed contrast: keep nuclear, focused, and phrase-anchor vowels
+            // warm and lush (+12..+22% dwell), while trimming overly-long pre-nuclear short
+            // modifiers ("Good" before "morning.") and subordinated bridges ("moving") cleanly.
             let stressed_dwell_scale = if ev.duration_s.is_none() && !ev.director.is_function_word {
                 if ev.phoneme.is_vowel() && (effective_stress >= 0.70 || prom >= 0.95) {
-                    let stress_w = ((effective_stress - 0.70) / 0.30).clamp(0.0, 1.0);
-                    let prom_w = ((prom - 0.85) / 0.45).clamp(0.0, 1.0);
-                    let focus_w = ev.director.focus_boost.clamp(0.0, 1.0);
-                    let dwell_drive = stress_w.max(prom_w).max(focus_w);
-                    let anchor_hold = if prom >= 0.96 {
-                        0.04 * ((prom - 0.95) / 0.25).clamp(0.0, 1.0)
+                    if pre_nuclear_mod {
+                        if ev.director.discourse_melody == DiscourseMelody::Vocative {
+                            0.70
+                        } else {
+                            0.86
+                        }
+                    } else if connected_speech
+                        && !nuclear_mask[idx]
+                        && ev.director.focus_boost <= 0.05
+                        && prom < 0.72
+                    {
+                        0.88
                     } else {
-                        0.0
-                    };
-                    1.12 + 0.10 * dwell_drive + anchor_hold
+                        let stress_w = ((effective_stress - 0.70) / 0.30).clamp(0.0, 1.0);
+                        let prom_w = ((prom - 0.85) / 0.45).clamp(0.0, 1.0);
+                        let focus_w = ev.director.focus_boost.clamp(0.0, 1.0);
+                        let dwell_drive = stress_w.max(prom_w).max(focus_w);
+                        let anchor_hold = if prom >= 0.96 {
+                            0.04 * ((prom - 0.95) / 0.25).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let raw_dwell = 1.12 + 0.10 * dwell_drive + anchor_hold;
+                        if connected_speech && is_polysyl_word {
+                            (raw_dwell * 0.91).max(1.06)
+                        } else {
+                            raw_dwell
+                        }
+                    }
                 } else if post_vocalic_sonorant {
                     let prom_w = ((prom - 0.85) / 0.45).clamp(0.0, 1.0);
-                    1.13 + 0.05 * prom_w
+                    if connected_speech && is_polysyl_word {
+                        0.96 + 0.04 * prom_w
+                    } else {
+                        1.13 + 0.05 * prom_w
+                    }
                 } else {
                     1.0
                 }
@@ -3048,7 +3164,8 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                 1.0
             };
             // True English pre-fortis clipping: shorten vowels before same-word voiceless coda
-            // obstruents (`0.74×`) and lengthen before voiced coda obstruents (`1.16×`).
+            // obstruents (`0.74×`) and lengthen before voiced coda obstruents (`1.16×`; tempered
+            // on brisk pre-nuclear vocative modifiers with unreleased stops like "Good morning.").
             let coda_scale = if ev.duration_s.is_none() && ev.phoneme.is_vowel() {
                 if let Some(n) = next_ev.filter(|n| {
                     n.director.vocal_kind == VocalEventKind::Speech && !n.director.word_initial
@@ -3056,7 +3173,13 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                     if n.phoneme.is_voiceless() && n.phoneme != Phoneme::H {
                         0.74
                     } else if is_voiced_obstruent(n.phoneme) {
-                        1.16
+                        if pre_nuclear_mod
+                            && ev.director.discourse_melody == DiscourseMelody::Vocative
+                        {
+                            1.04
+                        } else {
+                            1.16
+                        }
                     } else {
                         1.0
                     }
@@ -3091,20 +3214,29 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             };
             // Wightman et al. (1992) / Klatt (1976) rime-specific pre-boundary lengthening:
             // warm natural dwell on stressed clause-final nuclei (`+36%..+48%`) and codas
-            // (`+26%..+36%`), tightened sharply on unstressed clause-final suffixes/codas
+            // (`+26%..+36%`), tightened crisply on unstressed clause-final suffixes/codas
             // (`stress < 0.35`, e.g., "-ing" in "morning.", "-ly", "-ley") so unstressed tails
             // finish briskly instead of droning, plus +15% trailing air on stressed clause-final
             // voiceless fricatives (`/f, θ, s, ʃ/`).
-            let is_polysyl_word = word_syllables[idx] >= 2;
+            let vowel_phrase_break = if ev.phoneme.is_vowel() {
+                upcoming_vowel_phrase_break(&utterance.events, idx)
+            } else {
+                PhraseBreakKind::None
+            };
+            let coda_phrase_break = if ev.phoneme.is_vowel() {
+                PhraseBreakKind::None
+            } else {
+                upcoming_coda_phrase_break(&utterance.events, idx)
+            };
             let final_scale = if ev.phoneme.is_vowel() {
-                match upcoming_vowel_phrase_break(&utterance.events, idx) {
+                match vowel_phrase_break {
                     PhraseBreakKind::Terminal => {
                         if effective_stress >= 0.45 {
                             1.48
                         } else if effective_stress >= 0.35 {
                             1.24
                         } else if is_polysyl_word {
-                            0.88
+                            0.68
                         } else {
                             1.06
                         }
@@ -3115,7 +3247,7 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                         } else if effective_stress >= 0.35 {
                             1.18
                         } else if is_polysyl_word {
-                            0.92
+                            0.76
                         } else {
                             1.04
                         }
@@ -3132,20 +3264,19 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                     PhraseBreakKind::None => 1.0,
                 }
             } else {
-                let coda_break = upcoming_coda_phrase_break(&utterance.events, idx);
-                let unstressed_coda = coda_break != PhraseBreakKind::None
+                let unstressed_coda = coda_phrase_break != PhraseBreakKind::None
                     && preceding_syllable_vowel_stress(&utterance.events, idx) < 0.35;
-                let base_coda_final = match coda_break {
+                let base_coda_final = match coda_phrase_break {
                     PhraseBreakKind::Terminal => {
                         if unstressed_coda {
-                            if is_polysyl_word { 0.85 } else { 1.05 }
+                            if is_polysyl_word { 0.66 } else { 1.05 }
                         } else {
                             1.36
                         }
                     }
                     PhraseBreakKind::Continuation => {
                         if unstressed_coda {
-                            if is_polysyl_word { 0.90 } else { 1.03 }
+                            if is_polysyl_word { 0.74 } else { 1.03 }
                         } else {
                             1.26
                         }
@@ -3158,7 +3289,7 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                         let unstressed_onset = onset_break != PhraseBreakKind::None
                             && upcoming_onset_vowel_stress(&utterance.events, idx) < 0.35;
                         if unstressed_onset {
-                            if is_polysyl_word { 0.90 } else { 1.0 }
+                            if is_polysyl_word { 0.76 } else { 1.0 }
                         } else {
                             match onset_break {
                                 PhraseBreakKind::Terminal => 1.07,
@@ -3173,7 +3304,7 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                     && !unstressed_coda
                     && matches!(ev.phoneme, Phoneme::F | Phoneme::Th | Phoneme::S | Phoneme::Sh)
                     && matches!(
-                        coda_break,
+                        coda_phrase_break,
                         PhraseBreakKind::Terminal | PhraseBreakKind::Continuation
                     ) {
                     1.15
@@ -3230,26 +3361,63 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                 unscaled
             };
             let rhythmic = if ev.director.is_function_word
-                && stress < 0.35
+                && stress < 0.40
                 && ev.duration_s.is_none()
             {
                 if ev.phoneme.is_vowel() {
-                    let fn_mult = if prom <= 0.35 {
-                        let red = ((0.35 - prom) / 0.17).clamp(0.0, 1.0);
-                        0.88 - 0.08 * red
+                    if prom < 0.60 {
+                        // Brisk conversational compression (-14..18% below baseline) on real
+                        // unstressed function-word vowels ("to", "the", "of", "and", "before"),
+                        // respecting safe 34/36 ms vowel floors.
+                        let red = ((0.60 - prom) / 0.42).clamp(0.0, 1.0);
+                        let fn_mult = 0.78 - 0.08 * red;
+                        let fn_floor = if ev.phoneme == Phoneme::Schwa {
+                            0.034_f32
+                        } else {
+                            0.036_f32
+                        };
+                        (footed * fn_mult).max(fn_floor.min(footed))
                     } else {
-                        0.88
+                        (footed * 0.88).max(seg_floor.min(footed))
+                    }
+                } else if !ev.phoneme.is_plosive() && prom < 0.60 {
+                    let red = ((0.60 - prom) / 0.42).clamp(0.0, 1.0);
+                    let fn_cons_mult = 0.82 - 0.06 * red;
+                    (footed * fn_cons_mult).max(0.022_f32.min(footed))
+                } else {
+                    footed
+                }
+            } else if connected_speech && ev.duration_s.is_none() {
+                // Tighten unstressed non-final syllables and routine non-final continuant
+                // consonants in connected multi-word speech (~14–16%), preserving safe floors.
+                if ev.phoneme.is_vowel()
+                    && effective_stress < 0.40
+                    && vowel_phrase_break == PhraseBreakKind::None
+                {
+                    let unstr_floor = if ev.phoneme == Phoneme::Schwa {
+                        0.036_f32
+                    } else {
+                        0.038_f32
                     };
-                    (footed * fn_mult).max(seg_floor.min(footed))
-                } else if !ev.phoneme.is_plosive() && prom <= 0.35 {
-                    (footed * 0.90).max(seg_floor.min(footed))
+                    (footed * 0.84).max(unstr_floor.min(footed))
+                } else if !ev.phoneme.is_vowel()
+                    && !ev.phoneme.is_plosive()
+                    && !matches!(allophone, Allophone::Syllabic | Allophone::AffricateFric)
+                    && !post_vocalic_sonorant
+                    && coda_phrase_break == PhraseBreakKind::None
+                    && stress < 0.45
+                {
+                    (footed * 0.78).max(0.024_f32.min(footed))
                 } else {
                     footed
                 }
             } else {
                 footed
             };
-            let elastic = if ev.duration_s.is_none() && (elastic_scales[idx] - 1.0).abs() > 1e-4 {
+            let elastic = if ev.duration_s.is_none()
+                && (elastic_scales[idx] - 1.0).abs() > 1e-4
+                && !(pre_nuclear_mod && elastic_scales[idx] > 1.0)
+            {
                 let scaled = rhythmic * elastic_scales[idx];
                 if elastic_scales[idx] < 1.0 {
                     let elastic_floor = if ev.phoneme.is_vowel() {
@@ -5277,6 +5445,79 @@ mod tests {
             assert!(
                 (0.025..=0.038).contains(&total_d),
                 "heavy-cluster /d/ in `{phrase}` should transition smoothly in ~32 ms, got {total_d:.4} s"
+            );
+        }
+    }
+
+    #[test]
+    fn brisk_conversational_rhythm_tightens_good_morning_and_function_words_above_safe_floors() {
+        use crate::text::text_to_utterance;
+
+        let script = "Good morning. Listen closely to the quiet wind moving through the blue valley before the world wakes.";
+        let utt = text_to_utterance(script);
+
+        for name in ["elena", "david"] {
+            let profile = SpeakerProfile::by_name(name).expect("profile");
+            let sched = schedule_utterance(&utt, &profile.habits);
+
+            // 1. "Good morning." clause completes in natural conversational ~510..590 ms.
+            let gm_first = sched
+                .iter()
+                .find(|s| !matches!(s.phoneme, Phoneme::Silence | Phoneme::Breath))
+                .expect("gm first");
+            let gm_dur = gm_first.clause_end_s - gm_first.clause_start_s;
+            assert!(
+                (0.50..=0.60).contains(&gm_dur),
+                "{name}: expected natural 'Good morning.' duration in 500..=600 ms, got {:.1} ms",
+                gm_dur * 1000.0
+            );
+
+            // 2. Unstressed function words compress briskly vs nuclear/stressed content vowels
+            //    while keeping every phoneme above safe minimum duration floors.
+            let (mut fn_v_sum, mut fn_v_cnt) = (0.0_f32, 0usize);
+            let (mut str_v_sum, mut str_v_cnt) = (0.0_f32, 0usize);
+            for seg in &sched {
+                if matches!(seg.phoneme, Phoneme::Silence | Phoneme::Breath) {
+                    continue;
+                }
+                let dur = seg.end_s - seg.start_s;
+                if seg.phoneme.is_vowel() {
+                    assert!(
+                        dur >= 0.026,
+                        "{name}: vowel {:?} violated safe floor: {:.1} ms",
+                        seg.phoneme,
+                        dur * 1000.0
+                    );
+                    if seg.director.is_function_word && seg.stress < 0.40 {
+                        fn_v_sum += dur;
+                        fn_v_cnt += 1;
+                    } else if !seg.director.is_function_word && seg.stress >= 0.75 {
+                        str_v_sum += dur;
+                        str_v_cnt += 1;
+                    }
+                } else if seg.phase == ArticulationPhase::Burst {
+                    assert!(
+                        dur >= 0.006,
+                        "{name}: stop burst {:?} vanished: {:.1} ms",
+                        seg.phoneme,
+                        dur * 1000.0
+                    );
+                }
+            }
+            let fn_mean = fn_v_sum / (fn_v_cnt.max(1) as f32);
+            let str_mean = str_v_sum / (str_v_cnt.max(1) as f32);
+            println!(
+                "[prosody:{name}] good_morning={:.1}ms, stressed_v={:.1}ms, fn_v={:.1}ms, ratio={:.2}x",
+                gm_dur * 1000.0,
+                str_mean * 1000.0,
+                fn_mean * 1000.0,
+                str_mean / fn_mean
+            );
+            assert!(
+                str_mean / fn_mean >= 1.90,
+                "{name}: expected strong stress-timed vowel contrast >= 1.90x (str={:.1} ms, fn={:.1} ms)",
+                str_mean * 1000.0,
+                fn_mean * 1000.0
             );
         }
     }
