@@ -10,7 +10,10 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
+use glottis_core::director::NeuromuscularSynergy;
+use glottis_core::lf_glottis::GlottalManifold;
 use glottis_core::performance::{MuscleScore, capture_muscle_score, reperform_muscle_score};
+use glottis_core::profile::VoiceAlgebraSpec;
 use glottis_core::wav::{
     read_wav, write_wav_f32, write_wav_i16, write_wav_i24, write_wav_stereo_i16,
     write_wav_stereo_i24,
@@ -80,9 +83,16 @@ enum RenderedAudio {
 struct CliArgs {
     profile_name: String,
     graft_spec: Option<String>,
+    graft_tract: Option<String>,
+    graft_folds: Option<String>,
+    graft_habits: Option<String>,
+    graft_space: Option<String>,
+    size_scale: Option<f32>,
+    pitch_shift_st: Option<f32>,
     clone_path: Option<String>,
     optimize_steps: usize,
     gpu_fit: bool,
+    gpu_fit_pop: Option<usize>,
     load_profile: Option<String>,
     save_profile: Option<String>,
     text_input: Option<String>,
@@ -91,6 +101,10 @@ struct CliArgs {
     age_years: Option<f32>,
     emotion: Option<EmotionPreset>,
     accent: Option<AccentPreset>,
+    synergy_arousal: Option<f32>,
+    synergy_warmth: Option<f32>,
+    synergy_dominance: Option<f32>,
+    synergy_grit: Option<f32>,
     congestion: Option<f32>,
     clench: Option<f32>,
     hydration: Option<f32>,
@@ -103,7 +117,13 @@ struct CliArgs {
     elevation_deg: Option<f32>,
     distance_m: Option<f32>,
     angle_deg: Option<f32>,
+    head_motion: Option<f32>,
     syrinx_ratio: Option<f32>,
+    syrinx_ratio2: Option<f32>,
+    kargyraa_depth: Option<f32>,
+    overtone_hz: Option<f32>,
+    overtone_strength: Option<f32>,
+    morph_to: Option<String>,
     direct_regions: Vec<DirectRegionSpec>,
     mode: RunMode,
     glottis: GlottisKind,
@@ -150,7 +170,8 @@ fn print_usage() {
     eprintln!("VOICE SOURCE (pick one):");
     eprintln!("  --clone <voice.wav>         Analyze a reference WAV and clone its vocal anatomy & habits");
     eprintln!("  --optimize-steps <N>        Iterative synthesis-by-analysis refinement steps (default: 0)");
-    eprintln!("  --gpu-fit                   Refine cloned anatomy via batched GPU evolutionary fitting");
+    eprintln!("  --gpu-fit                   Refine cloned Voice DNA via batched GPU evolutionary fitting");
+    eprintln!("  --gpu-fit-pop <8..4096>     GPU evolutionary fitter population size (default: 64 with --gpu-fit)");
     eprintln!("  --load-profile <file>       Load a saved .glottis speaker profile");
     eprintln!("  --graft <t>,<g>,<h>         Voice Algebra: combine <tract>,<glottis>,<habits> presets or characters");
     eprintln!("  --profile <name>            Core preset (male, female, narrator, veteran, giant, syrinx, morph)");
@@ -159,7 +180,8 @@ fn print_usage() {
     eprintln!("  --save-profile <file>       Save the resolved/cloned speaker profile to disk");
     eprintln!();
     eprintln!("PHYSICS, BIOMETRICS, ACCENTS & 3D SPATIAL CONTROLS:");
-    eprintln!("  --gas <name>                Atmosphere: air, helium, sf6, trimix, alpine (1D & 2D FDTD)");
+    eprintln!("  --gas <name>                Atmosphere: air, helium, sf6, trimix, alpine, alien-dense, martian-co2,");
+    eprintln!("                              cryo-methane, hydrogen-helium (1D & 2D FDTD)");
     eprintln!("  --material <name>           Wall metamaterial: mucosa, cello, brass, stone, glass, chitin");
     eprintln!("  --age <5..95>               Physiological age modeling (pediatric growth to presbyphonia)");
     eprintln!("  --emotion <preset>          Acting preset: neutral, authority, whisper, shout, exhausted, terrified, singing");
@@ -188,6 +210,7 @@ fn print_usage() {
     eprintln!("  --prosody-dynamics <0.4..1.8> Stress-timed rhythmic contrast & metrical dynamics multiplier (default: 1.0)");
     eprintln!("  --drift <0.0..1.0>          Slow 1-3 Hz neuromuscular motor-unit drift & return-phase micro-variation");
     print_dna_usage();
+    print_frontier_usage();
     eprintln!();
     eprintln!("MODE:");
     eprintln!("  --text <sentence>           Synthesize English text with inline physics/acting tags:");
@@ -214,12 +237,14 @@ fn print_usage() {
     eprintln!("  --intelligibility           Run 12-vowel Peterson-Barney, /r/, /l/, and 13-band LTAS conformance benchmark");
     eprintln!("  --compare-ref <real.wav>    Compare rendered speech (or --compare-wav) against a real human voice WAV");
     eprintln!("  --compare-wav <synth.wav>   Existing WAV file to diff against --compare-ref without re-synthesizing");
-    eprintln!("  --fdtd-2d                   Synthesize a 0.6s /a/ vowel via 2D GPU Yee FDTD (requires --features gpu)");
+    eprintln!("  --fdtd-2d                   Synthesize speech via 2D GPU Yee FDTD track renderer (requires --features gpu)");
     eprintln!();
     eprintln!("OUTPUT OPTIONS:");
     eprintln!("  --out <path.wav>            Output WAV path (default: glottis_demo.wav)");
-    eprintln!("  --glottis <lf|two-mass>     Vocal-fold excitation model (default: lf)");
-    eprintln!("  --tract <formant|waveguide> Vocal-tract acoustic engine (default: formant)");
+    eprintln!("  --glottis <lf|two-mass|continuum>");
+    eprintln!("                              Vocal-fold excitation model (default: lf; alias: ribbon)");
+    eprintln!("  --tract <formant|waveguide|hybrid-waveguide>");
+    eprintln!("                              Vocal-tract acoustic engine (default: formant; alias: hybrid)");
     eprintln!("  --sample-rate <Hz>          Output sample rate (e.g. 44100, 48000, 96000; default: 44100)");
     eprintln!("  --oversample <1|2|4>        Internal physics oversampling factor (default: 2)");
     eprintln!("  --wav-i24                   Write 24-bit studio PCM WAV (mono or stereo binaural)");
@@ -241,6 +266,25 @@ fn print_dna_usage() {
     eprintln!("  --abduction <0..1>          Pre-voiceless glottal abduction anticipation strength");
     eprintln!("  --declination <0.4..1.8>    Declarative F0 declination slope multiplier across clauses");
     eprintln!("  --breath-intake <0..1>      Natural phrase-start respiratory inhalation level");
+}
+
+fn print_frontier_usage() {
+    eprintln!("  --kargyraa <0..1>           Tuvan Kargyraa F0/2 ventricular subharmonic depth");
+    eprintln!("  --overtone-hz <400..6000>   Tuvan Sygit/Khoomei whistle overtone lock target frequency (Hz)");
+    eprintln!("  --overtone-strength <0..1>  Tuvan whistle overtone lock strength (default: 0.85 with --overtone-hz)");
+    eprintln!("  --syrinx-ratio2 <0..4>      Avian tri-source syrinx third harmonic chord ratio");
+    eprintln!("  --head-motion <0..1>        6-DOF dynamic studio head-sway microphone motion depth");
+    eprintln!("  --morph-to <profile>        Perceptual mid-utterance metamorphosis target profile");
+    eprintln!("  --graft-tract <profile>     Voice Algebra skull/tract geometry source override");
+    eprintln!("  --graft-folds <profile>     Voice Algebra vocal-fold oscillator source override");
+    eprintln!("  --graft-habits <profile>    Voice Algebra prosodic/motor habits source override");
+    eprintln!("  --graft-space <profile>     4-way Voice Algebra acoustic space/wall/mic source");
+    eprintln!("  --size-scale <0.65..1.80>   4-way Voice Algebra proportional linear anatomical scale");
+    eprintln!("  --pitch-shift <-18..18>     4-way Voice Algebra log-frequency pitch shift in semitones");
+    eprintln!("  --synergy-arousal <-1..1>   Coupled neuromuscular arousal axis (-1 weary .. +1 urgent)");
+    eprintln!("  --synergy-warmth <-1..1>    Coupled neuromuscular warmth axis (-1 stern .. +1 smiling)");
+    eprintln!("  --synergy-dominance <-1..1> Coupled neuromuscular dominance axis (-1 intimate .. +1 commanding)");
+    eprintln!("  --synergy-grit <0..1>       Coupled neuromuscular ventricular grit drive");
 }
 
 fn parse_f32_range(flag: &str, raw: &str, min: f32, max: f32) -> Result<f32, String> {
@@ -298,9 +342,16 @@ where
     let mut cli = CliArgs {
         profile_name: String::from("male"),
         graft_spec: None,
+        graft_tract: None,
+        graft_folds: None,
+        graft_habits: None,
+        graft_space: None,
+        size_scale: None,
+        pitch_shift_st: None,
         clone_path: None,
         optimize_steps: 0,
         gpu_fit: false,
+        gpu_fit_pop: None,
         load_profile: None,
         save_profile: None,
         text_input: None,
@@ -309,6 +360,10 @@ where
         age_years: None,
         emotion: None,
         accent: None,
+        synergy_arousal: None,
+        synergy_warmth: None,
+        synergy_dominance: None,
+        synergy_grit: None,
         congestion: None,
         clench: None,
         hydration: None,
@@ -321,7 +376,13 @@ where
         elevation_deg: None,
         distance_m: None,
         angle_deg: None,
+        head_motion: None,
         syrinx_ratio: None,
+        syrinx_ratio2: None,
+        kargyraa_depth: None,
+        overtone_hz: None,
+        overtone_strength: None,
+        morph_to: None,
         direct_regions: Vec::new(),
         mode: RunMode::Synthesize,
         glottis: GlottisKind::Lf,
@@ -361,7 +422,9 @@ where
 
     let mut args = iter.into_iter().map(Into::into);
     while let Some(arg) = args.next() {
-        if try_parse_dna_flag(arg.as_str(), &mut args, &mut cli)? {
+        if try_parse_dna_flag(arg.as_str(), &mut args, &mut cli)?
+            || try_parse_frontier_flag(arg.as_str(), &mut args, &mut cli)?
+        {
             continue;
         }
         let mut next_val = |flag: &str| {
@@ -390,7 +453,7 @@ where
                 let raw = next_val("--gas")?;
                 let parsed = GasMedium::from_name(&raw).ok_or_else(|| {
                     format!(
-                        "error: unknown --gas `{raw}` (expected: air, helium, sf6, trimix, alpine)"
+                        "error: unknown --gas `{raw}` (expected: air, helium, sf6, trimix, alpine, alien-dense, martian-co2, cryo-methane, hydrogen-helium)"
                     )
                 })?;
                 cli.gas = Some(parsed);
@@ -575,12 +638,13 @@ where
             "--text" => cli.text_input = Some(next_val("--text")?),
             "--glottis" => {
                 let raw = next_val("--glottis")?;
-                cli.glottis = match raw.as_str() {
+                cli.glottis = match raw.trim().to_ascii_lowercase().as_str() {
                     "lf" => GlottisKind::Lf,
                     "two-mass" => GlottisKind::TwoMass,
+                    "continuum" | "ribbon" => GlottisKind::Continuum,
                     other => {
                         return Err(format!(
-                            "error: unknown --glottis `{other}` (expected: lf, two-mass)"
+                            "error: unknown --glottis `{other}` (expected: lf, two-mass, continuum)"
                         ));
                     }
                 };
@@ -590,9 +654,12 @@ where
                 cli.tract_model = match raw.trim().to_ascii_lowercase().as_str() {
                     "formant" | "klatt" => TractModel::Formant,
                     "waveguide" | "tube" | "1d" => TractModel::Waveguide,
+                    "hybrid-waveguide" | "hybrid_waveguide" | "hybrid" => {
+                        TractModel::HybridWaveguide
+                    }
                     other => {
                         return Err(format!(
-                            "error: unknown --tract `{other}` (expected: formant, waveguide)"
+                            "error: unknown --tract `{other}` (expected: formant, waveguide, hybrid-waveguide)"
                         ));
                     }
                 };
@@ -661,6 +728,76 @@ fn try_parse_dna_flag(
         }
         "--breath-intake" => {
             cli.breath_intake = Some(parse_f32_range(flag, &next_val()?, 0.0, 1.0)?);
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn try_parse_frontier_flag(
+    flag: &str,
+    args: &mut impl Iterator<Item = String>,
+    cli: &mut CliArgs,
+) -> Result<bool, String> {
+    let mut next_val = || {
+        args.next()
+            .ok_or_else(|| format!("error: {flag} requires a value"))
+    };
+    match flag {
+        "--gpu-fit-pop" => {
+            let raw = next_val()?;
+            let pop = raw
+                .parse::<usize>()
+                .map_err(|err| format!("error: invalid {flag} `{raw}`: {err}"))?;
+            cli.gpu_fit_pop = Some(pop.clamp(8, 4_096));
+        }
+        "--kargyraa" => {
+            cli.kargyraa_depth = Some(parse_f32_range(flag, &next_val()?, 0.0, 1.0)?);
+        }
+        "--overtone-hz" => {
+            cli.overtone_hz = Some(parse_f32_range(flag, &next_val()?, 400.0, 6_000.0)?);
+        }
+        "--overtone-strength" => {
+            cli.overtone_strength = Some(parse_f32_range(flag, &next_val()?, 0.0, 1.0)?);
+        }
+        "--syrinx-ratio2" => {
+            cli.syrinx_ratio2 = Some(parse_f32_range(flag, &next_val()?, 0.0, 4.0)?);
+        }
+        "--head-motion" => {
+            cli.head_motion = Some(parse_f32_range(flag, &next_val()?, 0.0, 1.0)?);
+        }
+        "--morph-to" => {
+            cli.morph_to = Some(next_val()?);
+        }
+        "--graft-tract" => {
+            cli.graft_tract = Some(next_val()?);
+        }
+        "--graft-folds" => {
+            cli.graft_folds = Some(next_val()?);
+        }
+        "--graft-habits" => {
+            cli.graft_habits = Some(next_val()?);
+        }
+        "--graft-space" => {
+            cli.graft_space = Some(next_val()?);
+        }
+        "--size-scale" => {
+            cli.size_scale = Some(parse_f32_range(flag, &next_val()?, 0.65, 1.80)?);
+        }
+        "--pitch-shift" => {
+            cli.pitch_shift_st = Some(parse_f32_range(flag, &next_val()?, -18.0, 18.0)?);
+        }
+        "--synergy-arousal" => {
+            cli.synergy_arousal = Some(parse_f32_range(flag, &next_val()?, -1.0, 1.0)?);
+        }
+        "--synergy-warmth" => {
+            cli.synergy_warmth = Some(parse_f32_range(flag, &next_val()?, -1.0, 1.0)?);
+        }
+        "--synergy-dominance" => {
+            cli.synergy_dominance = Some(parse_f32_range(flag, &next_val()?, -1.0, 1.0)?);
+        }
+        "--synergy-grit" => {
+            cli.synergy_grit = Some(parse_f32_range(flag, &next_val()?, 0.0, 1.0)?);
         }
         _ => return Ok(false),
     }
@@ -778,7 +915,15 @@ fn run_list_profiles() {
     }
 }
 
-fn parse_graft_spec(spec: &str) -> Result<SpeakerProfile, String> {
+#[derive(Default)]
+struct ClonedGlottalSource {
+    wavetable_bank: Option<GlottalWavetableBank>,
+    glottal_manifold: Option<GlottalManifold>,
+}
+
+fn parse_graft_parts(
+    spec: &str,
+) -> Result<(SpeakerProfile, SpeakerProfile, SpeakerProfile), String> {
     let parts: Vec<&str> = spec.split(',').map(str::trim).collect();
     if parts.len() != 3 || parts.iter().any(|part| part.is_empty()) {
         return Err(format!(
@@ -788,7 +933,90 @@ fn parse_graft_spec(spec: &str) -> Result<SpeakerProfile, String> {
     let tract = parse_named_preset(parts[0], true)?;
     let glottis = parse_named_preset(parts[1], true)?;
     let habits = parse_named_preset(parts[2], true)?;
-    Ok(SpeakerProfile::graft(&tract, &glottis, &habits))
+    Ok((tract, glottis, habits))
+}
+
+fn apply_voice_algebra(
+    cli: &CliArgs,
+    base: SpeakerProfile,
+) -> Result<(SpeakerProfile, bool), String> {
+    let has_four_way = cli.graft_space.is_some()
+        || cli.size_scale.is_some()
+        || cli.pitch_shift_st.is_some();
+    let has_axis_override = cli.graft_tract.is_some()
+        || cli.graft_folds.is_some()
+        || cli.graft_habits.is_some();
+
+    if !has_four_way && !has_axis_override && cli.graft_spec.is_none() {
+        return Ok((base, false));
+    }
+
+    let (mut tract, mut folds, mut habits) = if let Some(ref spec) = cli.graft_spec {
+        parse_graft_parts(spec)?
+    } else {
+        (base.clone(), base.clone(), base.clone())
+    };
+
+    if let Some(ref name) = cli.graft_tract {
+        tract = parse_named_preset(name, true)?;
+    }
+    if let Some(ref name) = cli.graft_folds {
+        folds = parse_named_preset(name, true)?;
+    }
+    if let Some(ref name) = cli.graft_habits {
+        habits = parse_named_preset(name, true)?;
+    }
+
+    if !has_four_way {
+        let grafted = SpeakerProfile::graft(&tract, &folds, &habits);
+        println!(
+            "Grafted voice `{}` (tract={:.2} cm, F0={:.1} Hz, rate={:.2}x)",
+            grafted.name,
+            grafted.anatomy.tract_length_cm,
+            grafted.habits.base_f0_hz,
+            grafted.habits.speaking_rate,
+        );
+        return Ok((grafted, false));
+    }
+
+    let space = if let Some(ref name) = cli.graft_space {
+        parse_named_preset(name, true)?
+    } else if cli.graft_spec.is_some() {
+        tract.clone()
+    } else {
+        base.clone()
+    };
+
+    let any_graft = cli.graft_spec.is_some() || has_axis_override || cli.graft_space.is_some();
+    let label = if any_graft {
+        format!(
+            "algebra({}+{}+{}+{})",
+            tract.name, folds.name, habits.name, space.name
+        )
+    } else {
+        base.name
+    };
+    let size_scale = cli.size_scale.unwrap_or(1.0).clamp(0.65, 1.80);
+    let pitch_shift_semitones = cli.pitch_shift_st.unwrap_or(0.0).clamp(-18.0, 18.0);
+    let composed = SpeakerProfile::compose_algebra(
+        VoiceAlgebraSpec {
+            skull_tract: &tract,
+            vocal_folds: &folds,
+            motor_habits: &habits,
+            acoustic_space: &space,
+            age_override: cli.age_years,
+            size_scale,
+            pitch_shift_semitones,
+        },
+        label,
+    );
+    println!(
+        "Composed 4-way Voice Algebra `{}` (tract={:.2} cm, F0={:.1} Hz, size={size_scale:.2}x, pitch={pitch_shift_semitones:+.1} st)",
+        composed.name,
+        composed.anatomy.tract_length_cm,
+        composed.habits.base_f0_hz,
+    );
+    Ok((composed, cli.age_years.is_some()))
 }
 
 fn build_wavetable_bank(
@@ -825,7 +1053,7 @@ fn write_output_wav(
 fn resolve_cloned_profile(
     cli: &CliArgs,
     wav_path: &str,
-) -> Result<(SpeakerProfile, Option<GlottalWavetableBank>), String> {
+) -> Result<(SpeakerProfile, ClonedGlottalSource), String> {
     let wav = read_wav(wav_path)
         .map_err(|err| format!("error reading reference voice `{wav_path}`: {err}"))?;
     let label = Path::new(wav_path)
@@ -837,15 +1065,17 @@ fn resolve_cloned_profile(
     if cli.optimize_steps > 0 {
         report = optimize_cloned_profile(report, &wav.samples, wav.sample_rate, cli.optimize_steps);
     }
+    let gpu_fit_pop = cli.gpu_fit_pop.unwrap_or(64).clamp(8, 4_096);
     if cli.gpu_fit {
         #[cfg(feature = "gpu")]
         {
-            report.profile = run_gpu_fit(&report);
+            report.profile =
+                run_gpu_fit(&report, &wav.samples, wav.sample_rate as f32, gpu_fit_pop);
         }
         #[cfg(not(feature = "gpu"))]
         {
-            return Err(String::from(
-                "--gpu-fit requires building glottis-cli with `--features gpu`",
+            return Err(format!(
+                "--gpu-fit (pop={gpu_fit_pop}) requires building glottis-cli with `--features gpu`"
             ));
         }
     }
@@ -854,6 +1084,10 @@ fn resolve_cloned_profile(
         .iter()
         .filter(|wt| wt.is_some())
         .count();
+    let manifold_cycles = report
+        .glottal_manifold
+        .as_ref()
+        .map_or(0, |manifold| manifold.cycles.len());
     println!(
         "Analyzed `{wav_path}` ({} voiced frames @ {} Hz, opt_steps={}, gpu_fit={}):",
         report.voiced_frames, wav.sample_rate, cli.optimize_steps, cli.gpu_fit
@@ -878,7 +1112,7 @@ fn resolve_cloned_profile(
         report.harmonicity,
     );
     println!(
-        "  Tract eigenmodes: [{:.3}, {:.3}, {:.3}, {:.3}] | twang={:.2} | effort_wavetables={effort_count}/3",
+        "  Tract eigenmodes: [{:.3}, {:.3}, {:.3}, {:.3}] | twang={:.2} | effort_wavetables={effort_count}/3 | manifold_cycles={manifold_cycles}",
         report.profile.anatomy.tract_eigenmodes[0],
         report.profile.anatomy.tract_eigenmodes[1],
         report.profile.anatomy.tract_eigenmodes[2],
@@ -886,29 +1120,31 @@ fn resolve_cloned_profile(
         report.profile.anatomy.epilarynx_twang,
     );
     let bank = build_wavetable_bank(&report.effort_wavetables, report.glottal_wavetable.as_ref());
-    Ok((report.profile, bank))
+    Ok((
+        report.profile,
+        ClonedGlottalSource {
+            wavetable_bank: bank,
+            glottal_manifold: report.glottal_manifold,
+        },
+    ))
 }
 
-fn resolve_profile(
-    cli: &CliArgs,
-) -> Result<(SpeakerProfile, Option<GlottalWavetableBank>), String> {
-    let (mut profile, bank) = if let Some(ref profile_path) = cli.load_profile {
+fn resolve_profile(cli: &CliArgs) -> Result<(SpeakerProfile, ClonedGlottalSource), String> {
+    let (base_profile, cloned_source) = if let Some(ref profile_path) = cli.load_profile {
         let loaded = SpeakerProfile::load_from_file(profile_path)
             .map_err(|err| format!("error loading profile `{profile_path}`: {err}"))?;
-        println!("Loaded speaker profile `{}` from `{profile_path}`", loaded.name);
-        (loaded, None)
+        println!(
+            "Loaded speaker profile `{}` from `{profile_path}`",
+            loaded.name
+        );
+        (loaded, ClonedGlottalSource::default())
     } else if let Some(ref wav_path) = cli.clone_path {
         resolve_cloned_profile(cli, wav_path)?
-    } else if let Some(ref graft_spec) = cli.graft_spec {
-        let grafted = parse_graft_spec(graft_spec)?;
-        println!(
-            "Grafted voice `{}` (tract={:.2} cm, F0={:.1} Hz, rate={:.2}x)",
-            grafted.name,
-            grafted.anatomy.tract_length_cm,
-            grafted.habits.base_f0_hz,
-            grafted.habits.speaking_rate,
-        );
-        (grafted, None)
+    } else if cli.graft_spec.is_some() {
+        (
+            SpeakerProfile::neutral_male(),
+            ClonedGlottalSource::default(),
+        )
     } else {
         if cli.gpu_fit {
             #[cfg(not(feature = "gpu"))]
@@ -922,10 +1158,15 @@ fn resolve_profile(
                 eprintln!("note: --gpu-fit is only applied when used with --clone <voice.wav>");
             }
         }
-        (parse_named_preset(&cli.profile_name, true)?, None)
+        (
+            parse_named_preset(&cli.profile_name, true)?,
+            ClonedGlottalSource::default(),
+        )
     };
 
-    if let Some(age) = cli.age_years {
+    let (mut profile, age_applied) = apply_voice_algebra(cli, base_profile)?;
+
+    if !age_applied && let Some(age) = cli.age_years {
         profile = profile.with_age(age);
     }
     if let Some(gas) = cli.gas {
@@ -959,8 +1200,67 @@ fn resolve_profile(
         profile.habits.neuromuscular_drift = drift.clamp(0.0, 1.0);
     }
     apply_dna_overrides(cli, &mut profile);
+    if let Some(synergy) = build_synergy(cli) {
+        profile = synergy.apply_synergy_to_profile(&profile);
+    }
 
-    Ok((profile, bank))
+    Ok((profile, cloned_source))
+}
+
+fn build_synergy(cli: &CliArgs) -> Option<NeuromuscularSynergy> {
+    if cli.synergy_arousal.is_none()
+        && cli.synergy_warmth.is_none()
+        && cli.synergy_dominance.is_none()
+        && cli.synergy_grit.is_none()
+    {
+        return None;
+    }
+    Some(
+        NeuromuscularSynergy {
+            arousal: cli.synergy_arousal.unwrap_or(0.0),
+            warmth: cli.synergy_warmth.unwrap_or(0.0),
+            dominance: cli.synergy_dominance.unwrap_or(0.0),
+            vocal_grit: cli.synergy_grit.unwrap_or(0.0),
+        }
+        .clamped(),
+    )
+}
+
+fn resolve_morph_target(cli: &CliArgs) -> Result<Option<SpeakerProfile>, String> {
+    cli.morph_to
+        .as_deref()
+        .map(|name| parse_named_preset(name, true))
+        .transpose()
+}
+
+fn build_synthesizer(
+    profile: SpeakerProfile,
+    config: SynthConfig,
+    cli: &CliArgs,
+    morph_target: Option<SpeakerProfile>,
+    glottal_manifold: Option<GlottalManifold>,
+) -> Synthesizer {
+    let mut synth = Synthesizer::new(profile, config);
+    if let Some(depth) = cli.head_motion {
+        synth = synth.with_head_motion_depth(depth.clamp(0.0, 1.0));
+    }
+    if let Some(depth) = cli.kargyraa_depth {
+        synth = synth.with_kargyraa_depth(depth.clamp(0.0, 1.0));
+    }
+    if let Some(target_hz) = cli.overtone_hz {
+        let strength = cli.overtone_strength.unwrap_or(0.85).clamp(0.0, 1.0);
+        synth = synth.with_overtone_lock(Some(target_hz.clamp(400.0, 6_000.0)), strength);
+    }
+    if let Some(ratio2) = cli.syrinx_ratio2 {
+        synth = synth.with_syrinx_second_ratio(ratio2.clamp(0.0, 4.0));
+    }
+    if let Some(target) = morph_target {
+        synth = synth.with_morph_target(target);
+    }
+    if let Some(manifold) = glottal_manifold {
+        synth = synth.with_glottal_manifold(manifold);
+    }
+    synth
 }
 
 fn apply_dna_overrides(cli: &CliArgs, profile: &mut SpeakerProfile) {
@@ -1319,16 +1619,28 @@ fn run_intelligibility() {
 }
 
 #[cfg(feature = "gpu")]
-fn run_gpu_fit(report: &glottis_core::CloneReport) -> SpeakerProfile {
-    let config = glottis_gpu::fitter::BatchFitConfig::default();
+fn run_gpu_fit(
+    report: &glottis_core::CloneReport,
+    reference_samples: &[f32],
+    sample_rate_hz: f32,
+    population_size: usize,
+) -> SpeakerProfile {
+    let config = glottis_gpu::fitter::BatchFitConfig {
+        population_size: population_size.clamp(8, 4_096),
+        ..glottis_gpu::fitter::BatchFitConfig::default()
+    };
     let started = Instant::now();
-    let fitted = glottis_gpu::fitter::fit_anatomy_batched(report, config);
+    let fitted = glottis_gpu::fitter::fit_voice_dna_gpu(
+        report,
+        reference_samples,
+        sample_rate_hz,
+        config,
+    );
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "GPU batched evolutionary fit complete (pop={}, gens={}, {:.2} ms): tract={:.2} cm, pharynx={:.3}, nasal={:.2} cm",
+        "GPU Voice DNA evolutionary fit complete (pop={}, gens={}, {elapsed_ms:.2} ms): tract={:.2} cm, pharynx={:.3}, nasal={:.2} cm",
         config.population_size,
         config.generations,
-        elapsed_ms,
         fitted.anatomy.tract_length_cm,
         fitted.anatomy.pharynx_ratio,
         fitted.anatomy.nasal_length_cm,
@@ -1608,156 +1920,40 @@ fn run_gpu_benchmarks(profile: &SpeakerProfile) {
 }
 
 #[cfg(feature = "gpu")]
-#[allow(clippy::too_many_lines)]
-fn run_fdtd_2d(profile: &SpeakerProfile, config: SynthConfig) -> Result<Vec<f32>, String> {
-    use glottis_core::articulator::build_tract_areas;
-    use glottis_core::glottis::{GlottalControl, TwoMassGlottis};
-    use glottis_core::rng::Rng;
-    use glottis_core::tract::DEFAULT_TRACT_SEGMENTS;
-    use glottis_gpu::backend::GpuFdtd2dEngine;
-    use glottis_gpu::{GpuFdtd2dConfig, SagittalMaskOptions, build_anatomical_sagittal_mask};
-
-    let width = 64_u32;
-    let height = 32_u32;
-    let audio_rate = config.sample_rate.max(8_000);
-    let dx = 0.0045_f32;
-    let gas = GasMedium::Custom {
-        sound_speed_cm_s: profile.anatomy.gas_sound_speed_cm_s,
-        density_g_cm3: profile.anatomy.gas_density_g_cm3,
+#[allow(clippy::unnecessary_wraps)]
+fn run_fdtd_2d(
+    track: &GlottisTrack,
+    profile: &SpeakerProfile,
+    config: SynthConfig,
+) -> Result<Vec<f32>, String> {
+    let fdtd_cfg = glottis_gpu::FdtdTrackRenderConfig {
+        sample_rate: config.sample_rate.max(8_000),
+        seed: config.seed,
+        ..glottis_gpu::FdtdTrackRenderConfig::default()
     };
-    let mut fdtd_cfg = GpuFdtd2dConfig {
-        width,
-        height,
-        dx,
-        glottis_x: 5,
-        glottis_y: height / 2,
-        syrinx_x: 7,
-        syrinx_y: (height / 2).saturating_add(1),
-        lip_x: (width * 72) / 100,
-        lip_y: height / 2,
-        ..GpuFdtd2dConfig::for_gas(gas)
-    }
-    .with_gas(gas);
-
-    // Pick an integer oversampling ratio that guarantees CFL stability for any atmospheric gas.
-    let oversample = ((1.0_f32 / fdtd_cfg.dt) / (audio_rate as f32))
-        .ceil()
-        .clamp(1.0, 32.0) as usize;
-    let fdtd_rate = (audio_rate as usize) * oversample;
-    let dt = 1.0_f32 / (fdtd_rate as f32);
-    fdtd_cfg.dt = dt;
-
-    let ah_target = Phoneme::Ah.target();
-    let mut areas = vec![2.0_f32; DEFAULT_TRACT_SEGMENTS];
-    build_tract_areas(&ah_target, &profile.anatomy, &mut areas);
-    let mask_opts = SagittalMaskOptions {
-        piriform_depth_cm: profile.anatomy.piriform_length_cm,
-        giant_scale: (profile.anatomy.tract_length_cm / 17.5).clamp(0.75, 2.0),
-        ..SagittalMaskOptions::default()
-    };
-    let mask = build_anatomical_sagittal_mask(&fdtd_cfg, &areas, mask_opts);
-
-    let mut engine = GpuFdtd2dEngine::new_headless(fdtd_cfg, &mask)
-        .map_err(|err| format!("error initializing GPU 2D FDTD engine: {err}"))?;
-
-    let audio_samples = ((audio_rate as f32) * 0.6).round() as usize;
-    let total_steps = audio_samples * oversample;
-    let mut glottis = TwoMassGlottis::new();
-    let mut rng = Rng::new(config.seed);
-
-    let dual_syrinx = profile.anatomy.syrinx_ratio > 0.05;
-    let mut syrinx_glottis = TwoMassGlottis::new();
-    let mut syrinx_rng = Rng::new(config.seed ^ 0x5359_5249_4E58_0001);
-
-    let mut excitations = Vec::with_capacity(total_steps);
-    let mut syrinx_excitations = if dual_syrinx {
-        Vec::with_capacity(total_steps)
-    } else {
-        Vec::new()
-    };
-
-    let control = GlottalControl {
-        target_f0_hz: profile.habits.base_f0_hz,
-        lung_pressure_pa: ah_target.lung_pressure_pa,
-        voicing: ah_target.voicing,
-        phrase_end_factor: 0.0,
-        supraglottal_pressure_pa: 0.0,
-    };
-    let syrinx_control = GlottalControl {
-        target_f0_hz: (profile.habits.base_f0_hz * profile.anatomy.syrinx_ratio)
-            .clamp(45.0, 1200.0),
-        ..control
-    };
-    for _ in 0..total_steps {
-        let out = glottis.step(control, &profile.anatomy, &profile.habits, &mut rng, dt);
-        excitations.push(out.excitation);
-        if dual_syrinx {
-            let s_out = syrinx_glottis.step(
-                syrinx_control,
-                &profile.anatomy,
-                &profile.habits,
-                &mut syrinx_rng,
-                dt,
-            );
-            syrinx_excitations.push(s_out.excitation);
-        }
-    }
-
     let started = Instant::now();
-    let chunk_steps = 1024_usize;
-    let mut raw_mic = Vec::with_capacity(total_steps);
-    if dual_syrinx {
-        for (g_chunk, s_chunk) in excitations
-            .chunks(chunk_steps)
-            .zip(syrinx_excitations.chunks(chunk_steps))
-        {
-            let mic_chunk = engine
-                .run_steps_dual_source(g_chunk, s_chunk)
-                .map_err(|err| format!("GPU 2D FDTD dual-source step failed: {err}"))?;
-            raw_mic.extend_from_slice(&mic_chunk);
-        }
-    } else {
-        for exc_chunk in excitations.chunks(chunk_steps) {
-            let mic_chunk = engine
-                .run_steps(exc_chunk)
-                .map_err(|err| format!("GPU 2D FDTD step failed: {err}"))?;
-            raw_mic.extend_from_slice(&mic_chunk);
-        }
-    }
+    let samples = glottis_gpu::render_track_fdtd_2d(track, profile, fdtd_cfg);
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-
-    // Decimate by `oversample` back to `audio_rate` and peak-normalize to 0.9.
-    let mut samples = Vec::with_capacity(audio_samples);
-    let inv_over = 1.0_f32 / (oversample as f32);
-    for group in raw_mic.chunks_exact(oversample) {
-        let avg = group.iter().copied().sum::<f32>() * inv_over;
-        samples.push(if avg.is_finite() { avg } else { 0.0 });
-    }
-
-    let peak = samples
-        .iter()
-        .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
-    if peak > 1e-6 {
-        let gain = 0.9 / peak;
-        for sample in &mut samples {
-            *sample *= gain;
-        }
-    }
-
     println!(
-        "GPU 2D FDTD /a/ synthesis complete ({width}x{height} anatomical grid, c={:.0} m/s, CFL={:.2}, oversample={}x, syrinx={:.2}, {total_steps} steps in {elapsed_ms:.2} ms)",
-        fdtd_cfg.sound_speed,
-        fdtd_cfg.cfl_number(),
-        oversample,
-        profile.anatomy.syrinx_ratio,
+        "GPU 2D FDTD track synthesis complete ({}x{} grid, dx={:.4} m, hybrid_mix={:.2}, {} frames, {:.2}s in {elapsed_ms:.2} ms)",
+        fdtd_cfg.width,
+        fdtd_cfg.height,
+        fdtd_cfg.dx_m,
+        fdtd_cfg.hybrid_mix,
+        track.frames.len(),
+        track.duration_s,
     );
     Ok(samples)
 }
 
 #[cfg(not(feature = "gpu"))]
-fn run_fdtd_2d(_profile: &SpeakerProfile, _config: SynthConfig) -> Result<Vec<f32>, String> {
+fn run_fdtd_2d(
+    _track: &GlottisTrack,
+    _profile: &SpeakerProfile,
+    _config: SynthConfig,
+) -> Result<Vec<f32>, String> {
     Err(String::from(
-        "--fdtd-2d requires building glottis-cli with `--features gpu`",
+        "--fdtd-2d requires rebuilding glottis-cli with `--features gpu`",
     ))
 }
 
@@ -1849,8 +2045,15 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let (profile, wavetable_bank) = match resolve_profile(&cli) {
+    let (profile, cloned_source) = match resolve_profile(&cli) {
         Ok(p) => p,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let morph_target = match resolve_morph_target(&cli) {
+        Ok(target) => target,
         Err(msg) => {
             eprintln!("{msg}");
             return ExitCode::FAILURE;
@@ -1947,14 +2150,20 @@ fn main() -> ExitCode {
                 config.oversample,
                 profile.name
             );
-            let synth = Synthesizer::new(profile.clone(), config);
+            let synth = build_synthesizer(
+                profile.clone(),
+                config,
+                &cli,
+                morph_target,
+                cloned_source.glottal_manifold,
+            );
             if cli.binaural {
                 let stereo = synth.synthesize_from_track_binaural(
                     &track,
                     binaural_cfg,
                     biometrics,
                     accent,
-                    wavetable_bank,
+                    cloned_source.wavetable_bank,
                 );
                 (
                     RenderedAudio::Stereo(stereo),
@@ -1967,7 +2176,7 @@ fn main() -> ExitCode {
                     biometrics,
                     accent,
                     cli.self_voice,
-                    wavetable_bank,
+                    cloned_source.wavetable_bank,
                 );
                 (
                     RenderedAudio::Mono(mono),
@@ -2008,22 +2217,57 @@ fn main() -> ExitCode {
                 }
             }
         }
-        RunMode::Fdtd2d => match run_fdtd_2d(&profile, config) {
-            Ok(audio) => (
-                RenderedAudio::Mono(audio),
-                format!("{} (2D FDTD /a/)", profile.name),
-            ),
-            Err(msg) => {
-                eprintln!("{msg}");
-                return ExitCode::FAILURE;
+        RunMode::Fdtd2d => {
+            let utterance = cli
+                .text_input
+                .as_deref()
+                .map_or_else(Utterance::demo_phrase, text_to_utterance);
+            let synth = build_synthesizer(
+                profile.clone(),
+                config,
+                &cli,
+                morph_target,
+                cloned_source.glottal_manifold,
+            );
+            let track = synth.compile_track(&utterance, director.as_ref());
+            if let Some(ref track_out) = cli.export_track {
+                if let Err(err) = track.save_to_file(track_out) {
+                    eprintln!("error exporting .gtrack `{track_out}`: {err}");
+                    return ExitCode::FAILURE;
+                }
+                println!(
+                    "Exported {} frames ({:.2}s @ {:.1} ms hop) -> {track_out}",
+                    track.frames.len(),
+                    track.duration_s,
+                    track.hop_s * 1000.0
+                );
             }
-        },
+            match run_fdtd_2d(&track, &profile, config) {
+                Ok(audio) => (
+                    RenderedAudio::Mono(audio),
+                    format!("{} (2D FDTD)", profile.name),
+                ),
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
         RunMode::Synthesize => {
             let utterance = cli
                 .text_input
                 .as_deref()
                 .map_or_else(Utterance::demo_phrase, text_to_utterance);
-            let synth = Synthesizer::new(profile.clone(), config);
+            let morph_suffix = morph_target
+                .as_ref()
+                .map_or_default(|target| format!(" -> {}", target.name));
+            let synth = build_synthesizer(
+                profile.clone(),
+                config,
+                &cli,
+                morph_target,
+                cloned_source.glottal_manifold,
+            );
             if let Some(ref track_out) = cli.export_track {
                 let track = synth.compile_track(&utterance, director.as_ref());
                 if let Err(err) = track.save_to_file(track_out) {
@@ -2044,12 +2288,12 @@ fn main() -> ExitCode {
                     binaural_cfg,
                     biometrics,
                     accent,
-                    wavetable_bank,
+                    cloned_source.wavetable_bank,
                 );
                 (
                     RenderedAudio::Stereo(stereo),
                     format!(
-                        "{} (binaural az={:+.0}deg el={:+.0}deg)",
+                        "{}{morph_suffix} (binaural az={:+.0}deg el={:+.0}deg)",
                         profile.name, binaural_cfg.azimuth_deg, binaural_cfg.elevation_deg
                     ),
                 )
@@ -2061,9 +2305,12 @@ fn main() -> ExitCode {
                     biometrics,
                     accent,
                     cli.self_voice,
-                    wavetable_bank,
+                    cloned_source.wavetable_bank,
                 );
-                (RenderedAudio::Mono(mono), profile.name.clone())
+                (
+                    RenderedAudio::Mono(mono),
+                    format!("{}{morph_suffix}", profile.name),
+                )
             }
         }
     };
@@ -2517,6 +2764,208 @@ mod tests {
         assert!(parse_args_from(["--abduction", "-0.2"]).is_err());
         assert!(parse_args_from(["--declination", "2.2"]).is_err());
         assert!(parse_args_from(["--breath-intake", "1.5"]).is_err());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn parse_frontier_20_feature_flags_and_ranges() {
+        let cli = parse_args_from([
+            "--glottis",
+            "continuum",
+            "--tract",
+            "hybrid-waveguide",
+            "--kargyraa",
+            "0.72",
+            "--overtone-hz",
+            "1680",
+            "--overtone-strength",
+            "0.92",
+            "--syrinx-ratio2",
+            "2.0",
+            "--head-motion",
+            "0.65",
+            "--morph-to",
+            "giant",
+            "--graft",
+            "chloe,walter,elena",
+            "--graft-space",
+            "giant",
+            "--size-scale",
+            "1.25",
+            "--pitch-shift",
+            "-4.0",
+            "--synergy-arousal",
+            "0.85",
+            "--synergy-warmth",
+            "0.25",
+            "--synergy-dominance",
+            "0.70",
+            "--synergy-grit",
+            "0.45",
+            "--gpu-fit",
+            "--gpu-fit-pop",
+            "256",
+            "--fdtd-2d",
+            "--text",
+            "Hello frontier",
+        ])
+        .expect("parse all 20-feature frontier flags");
+
+        assert_eq!(cli.glottis, GlottisKind::Continuum);
+        assert_eq!(cli.tract_model, TractModel::HybridWaveguide);
+        assert_eq!(cli.kargyraa_depth, Some(0.72));
+        assert_eq!(cli.overtone_hz, Some(1_680.0));
+        assert_eq!(cli.overtone_strength, Some(0.92));
+        assert_eq!(cli.syrinx_ratio2, Some(2.0));
+        assert_eq!(cli.head_motion, Some(0.65));
+        assert_eq!(cli.morph_to.as_deref(), Some("giant"));
+        assert_eq!(cli.graft_space.as_deref(), Some("giant"));
+        assert_eq!(cli.size_scale, Some(1.25));
+        assert_eq!(cli.pitch_shift_st, Some(-4.0));
+        assert!(cli.gpu_fit);
+        assert_eq!(cli.gpu_fit_pop, Some(256));
+        assert!(matches!(cli.mode, RunMode::Fdtd2d));
+        assert_eq!(cli.text_input.as_deref(), Some("Hello frontier"));
+
+        // Aliases for --glottis and --tract plus default --overtone-strength (None -> 0.85).
+        let aliases = parse_args_from([
+            "--glottis",
+            "ribbon",
+            "--tract",
+            "hybrid",
+            "--overtone-hz",
+            "2200",
+        ])
+        .expect("parse continuum/hybrid aliases");
+        assert_eq!(aliases.glottis, GlottisKind::Continuum);
+        assert_eq!(aliases.tract_model, TractModel::HybridWaveguide);
+        assert_eq!(aliases.overtone_hz, Some(2_200.0));
+        assert_eq!(aliases.overtone_strength, None);
+
+        // Morph target resolution & synthesizer fluent wiring.
+        let morph = resolve_morph_target(&cli)
+            .expect("resolve morph target")
+            .expect("morph target present");
+        assert_eq!(morph, SpeakerProfile::giant_titan());
+        let bad_morph = parse_args_from(["--morph-to", "nonexistent-voice"]).expect("parse bad");
+        assert!(resolve_morph_target(&bad_morph).is_err());
+
+        // 4-way Voice Algebra composition preserves space/scale/pitch cleanly.
+        let alg_cli = parse_args_from([
+            "--graft",
+            "chloe,walter,elena",
+            "--graft-space",
+            "giant",
+            "--size-scale",
+            "1.25",
+            "--pitch-shift",
+            "-4.0",
+        ])
+        .expect("parse 4-way algebra");
+        let chloe = SpeakerProfile::by_name("chloe").expect("chloe");
+        let walter = SpeakerProfile::by_name("walter").expect("walter");
+        let elena = SpeakerProfile::by_name("elena").expect("elena");
+        let giant = SpeakerProfile::giant_titan();
+        let (composed, _) = resolve_profile(&alg_cli).expect("resolve 4-way algebra");
+        assert!(
+            (composed.anatomy.tract_length_cm - chloe.anatomy.tract_length_cm * 1.25).abs() < 1e-3
+        );
+        let expected_f0 = elena.habits.base_f0_hz * 2.0_f32.powf(-4.0 / 12.0);
+        assert!((composed.habits.base_f0_hz - expected_f0).abs() < 1e-2);
+        assert!((composed.anatomy.room_mix - giant.anatomy.room_mix).abs() < 1e-6);
+        assert!((composed.anatomy.chest_resonance - giant.anatomy.chest_resonance).abs() < 1e-6);
+
+        // 3-way --graft-tract/--graft-folds/--graft-habits without 4-way flags preserves 3-way graft.
+        let three_way = parse_args_from([
+            "--graft-tract",
+            "chloe",
+            "--graft-folds",
+            "walter",
+            "--graft-habits",
+            "elena",
+        ])
+        .expect("parse 3-way axis flags");
+        let (graft3, _) = resolve_profile(&three_way).expect("resolve 3-way axis graft");
+        assert!((graft3.anatomy.tract_length_cm - chloe.anatomy.tract_length_cm).abs() < 1e-4);
+        assert!((graft3.habits.base_f0_hz - walter.habits.base_f0_hz).abs() < 1e-4);
+
+        // Programmatic out-of-range size_scale & pitch_shift_st clamp cleanly in resolve_profile.
+        let mut clamp_alg = parse_args_from(["--profile", "male"]).expect("male");
+        clamp_alg.size_scale = Some(3.0);
+        clamp_alg.pitch_shift_st = Some(30.0);
+        let male = SpeakerProfile::neutral_male();
+        let (clamped_p, _) = resolve_profile(&clamp_alg).expect("resolve clamped algebra");
+        assert!(
+            (clamped_p.anatomy.tract_length_cm - male.anatomy.tract_length_cm * 1.80).abs() < 1e-3
+        );
+        let expected_hi_f0 = male.habits.base_f0_hz * 2.0_f32.powf(18.0 / 12.0);
+        assert!((clamped_p.habits.base_f0_hz - expected_hi_f0).abs() < 1e-2);
+
+        // Neuromuscular synergy coupling & clamping.
+        let syn_cli = parse_args_from([
+            "--profile",
+            "male",
+            "--synergy-arousal",
+            "0.85",
+            "--synergy-warmth",
+            "0.25",
+            "--synergy-dominance",
+            "0.70",
+            "--synergy-grit",
+            "0.45",
+        ])
+        .expect("parse synergy");
+        let syn = build_synergy(&syn_cli).expect("synergy active");
+        assert!(syn.to_director_state().effort > 0.85);
+        let (syn_prof, _) = resolve_profile(&syn_cli).expect("resolve synergy profile");
+        assert!(syn_prof.anatomy.vowel_space_expansion > male.anatomy.vowel_space_expansion + 0.12);
+        assert!(syn_prof.habits.prosodic_dynamics > male.habits.prosodic_dynamics + 0.25);
+        assert!(syn_prof.habits.gravel > male.habits.gravel + 0.20);
+        let _synth = build_synthesizer(syn_prof, SynthConfig::default(), &cli, Some(morph), None);
+
+        // --gpu-fit-pop clamping (8..=4096) and validation.
+        let pop_lo = parse_args_from(["--gpu-fit-pop", "2"]).expect("clamp low pop");
+        assert_eq!(pop_lo.gpu_fit_pop, Some(8));
+        let pop_hi = parse_args_from(["--gpu-fit-pop", "99999"]).expect("clamp high pop");
+        assert_eq!(pop_hi.gpu_fit_pop, Some(4_096));
+        assert!(parse_args_from(["--gpu-fit-pop", "abc"]).is_err());
+
+        // Exotic planetary/cryogenic atmospheres parse cleanly through --gas.
+        for (name, expected) in [
+            ("alien-dense", GasMedium::alien_dense()),
+            ("alien", GasMedium::alien_dense()),
+            ("martian-co2", GasMedium::martian_co2()),
+            ("martian", GasMedium::martian_co2()),
+            ("cryo-methane", GasMedium::cryo_methane()),
+            ("titan", GasMedium::cryo_methane()),
+            ("hydrogen-helium", GasMedium::hydrogen_helium()),
+            ("h2he", GasMedium::hydrogen_helium()),
+        ] {
+            let parsed = parse_args_from(["--gas", name]).expect("exotic gas");
+            assert_eq!(parsed.gas, Some(expected));
+        }
+        assert!(parse_args_from(["--gas", "kryptonite"]).is_err());
+
+        // Out-of-range rejections across every frontier flag.
+        assert!(parse_args_from(["--glottis", "plasma"]).is_err());
+        assert!(parse_args_from(["--kargyraa", "-0.1"]).is_err());
+        assert!(parse_args_from(["--kargyraa", "1.2"]).is_err());
+        assert!(parse_args_from(["--overtone-hz", "200"]).is_err());
+        assert!(parse_args_from(["--overtone-hz", "8000"]).is_err());
+        assert!(parse_args_from(["--overtone-strength", "1.3"]).is_err());
+        assert!(parse_args_from(["--syrinx-ratio2", "-0.1"]).is_err());
+        assert!(parse_args_from(["--syrinx-ratio2", "4.5"]).is_err());
+        assert!(parse_args_from(["--head-motion", "-0.1"]).is_err());
+        assert!(parse_args_from(["--head-motion", "1.2"]).is_err());
+        assert!(parse_args_from(["--size-scale", "0.5"]).is_err());
+        assert!(parse_args_from(["--size-scale", "2.0"]).is_err());
+        assert!(parse_args_from(["--pitch-shift", "-20"]).is_err());
+        assert!(parse_args_from(["--pitch-shift", "20"]).is_err());
+        assert!(parse_args_from(["--synergy-arousal", "1.5"]).is_err());
+        assert!(parse_args_from(["--synergy-warmth", "-1.5"]).is_err());
+        assert!(parse_args_from(["--synergy-dominance", "2.0"]).is_err());
+        assert!(parse_args_from(["--synergy-grit", "-0.1"]).is_err());
+        assert!(parse_args_from(["--synergy-grit", "1.2"]).is_err());
     }
 
     #[cfg(feature = "gpu")]

@@ -2054,8 +2054,34 @@ fn compute_foot_scales(events: &[PhonemeEvent], prosodic_dynamics: f32) -> Vec<f
             }
         }
 
-        // Group into stress-timed metrical feet: stressed head (`>= 0.55`) + trailing unstressed
-        // syllables up to the next stressed beat or phrase end.
+        // 1. Phrase-initial unstressed anacrusis chain (`>= 3` unstressed syllables before first
+        //    stressed beat in a multi-word phrase) receives smooth Lehiste–Klatt compression.
+        if len > 6 {
+            let first_stressed = nuclei
+                .iter()
+                .position(|n| n.2 >= 0.55)
+                .unwrap_or(nuclei.len());
+            if first_stressed >= 3 {
+                let extra_n = (first_stressed - 3) as f32;
+                let lk_compress = 0.08 + 0.06 * (1.0 - (-0.70 * (extra_n + 1.0)).exp());
+                let base = (1.0 - lk_compress).clamp(0.84, 0.92);
+                let vowel_scale = weighted_rhythm_scale(base, prosodic_dynamics);
+                let cons_scale = f32::midpoint(1.0, vowel_scale);
+                let chain_end = nuclei[first_stressed - 1].1;
+                for slot in &mut scales[phrase_start..chain_end] {
+                    *slot = cons_scale;
+                }
+                for &(ns, ne, _) in &nuclei[..first_stressed] {
+                    for slot in &mut scales[ns..ne] {
+                        *slot = vowel_scale;
+                    }
+                }
+            }
+        }
+
+        // 2. Group into stress-timed metrical feet: stressed head (`>= 0.55`) + trailing unstressed
+        //    syllables up to the next stressed beat or phrase end, applying Lehiste–Klatt non-linear
+        //    compression when 3+ unstressed syllables span between stressed nuclei.
         let mut k = 0usize;
         while k < nuclei.len() {
             if nuclei[k].2 < 0.55 {
@@ -2069,7 +2095,15 @@ fn compute_foot_scales(events: &[PhonemeEvent], prosodic_dynamics: f32) -> Vec<f
             }
             let unstressed_count = m - tail_start;
             if unstressed_count >= 2 {
-                let base = if unstressed_count == 2 { 0.86 } else { 0.78 };
+                let base = if unstressed_count == 2 {
+                    0.86
+                } else if len > 6 {
+                    let extra_n = (unstressed_count - 3) as f32;
+                    let lk_compress = 0.08 + 0.06 * (1.0 - (-0.70 * (extra_n + 1.0)).exp());
+                    (0.86 * (1.0 - lk_compress)).clamp(0.72, 0.80)
+                } else {
+                    0.78
+                };
                 let vowel_scale = weighted_rhythm_scale(base, prosodic_dynamics);
                 let cons_scale = f32::midpoint(1.0, vowel_scale);
                 let tail_ev_start = nuclei[k].1;
@@ -2088,6 +2122,118 @@ fn compute_foot_scales(events: &[PhonemeEvent], prosodic_dynamics: f32) -> Vec<f
     }
 
     scales
+}
+
+/// Computes Morton–Marcus–Frankish (1976/1981) P-center onset compensation multipliers:
+/// when a stressed syllable (`stress >= 0.55`, non-function word) begins with a heavy word-initial
+/// consonant onset cluster (`>= 2` onset consonants such as `/sp, st, kr, kl, bl, fr/`), tightens
+/// the onset cluster and trims the immediately preceding unstressed boundary by `8–12%` so the
+/// stressed vowel's perceptual center lands smoothly on the rhythmic beat.
+fn compute_pcenter_scales(events: &[PhonemeEvent], plans: &[PlosivePlan]) -> Vec<f32> {
+    let len = events.len();
+    let mut scales = vec![1.0_f32; len];
+
+    for v_idx in 0..len {
+        let v_ev = events[v_idx];
+        if v_ev.director.vocal_kind != VocalEventKind::Speech
+            || !v_ev.phoneme.is_vowel()
+            || v_ev.director.is_function_word
+            || v_ev.stress.clamp(0.0, 1.0) < 0.55
+            || v_ev.director.word_initial
+        {
+            continue;
+        }
+
+        // Walk backward to the start of this word's onset consonant cluster.
+        let mut c_start = v_idx;
+        let mut onset_units = 0usize;
+        let mut reached_word_init = false;
+        while c_start > 0 {
+            let prev = events[c_start - 1];
+            let is_speech_cons = prev.director.vocal_kind == VocalEventKind::Speech
+                && !prev.phoneme.is_vowel()
+                && !matches!(prev.phoneme, Phoneme::Silence | Phoneme::Breath);
+            if !is_speech_cons {
+                break;
+            }
+            c_start -= 1;
+            let active_cons = !matches!(
+                plans[c_start],
+                PlosivePlan::ElideTrapped | PlosivePlan::FuseIntoNext
+            );
+            let is_affricate_head = c_start + 1 < v_idx
+                && is_affricate_pair(events[c_start].phoneme, events[c_start + 1].phoneme);
+            if active_cons && !is_affricate_head {
+                onset_units += 1;
+            }
+            if prev.director.word_initial {
+                reached_word_init = true;
+                break;
+            }
+        }
+
+        if !reached_word_init || onset_units < 2 {
+            continue;
+        }
+
+        let (cons_mult, stop_closure_mult, prev_trim) = if onset_units >= 3 {
+            (0.88_f32, 0.90_f32, 0.88_f32)
+        } else {
+            (0.90_f32, 0.92_f32, 0.90_f32)
+        };
+
+        for k in c_start..v_idx {
+            if events[k].duration_s.is_none()
+                && !matches!(plans[k], PlosivePlan::ElideTrapped | PlosivePlan::FuseIntoNext)
+            {
+                let m = if events[k].phoneme.is_plosive() {
+                    stop_closure_mult
+                } else {
+                    cons_mult
+                };
+                scales[k] = scales[k].min(m);
+            }
+        }
+
+        if c_start > 0 {
+            let prev_idx = c_start - 1;
+            let prev = events[prev_idx];
+            if prev.director.vocal_kind == VocalEventKind::Speech
+                && !matches!(prev.phoneme, Phoneme::Silence | Phoneme::Breath)
+                && prev.duration_s.is_none()
+                && !prev.phoneme.is_plosive()
+                && prev.stress.clamp(0.0, 1.0) < 0.45
+            {
+                scales[prev_idx] = scales[prev_idx].min(prev_trim);
+            }
+        }
+    }
+
+    scales
+}
+
+/// Returns `true` when an upcoming window of speech events within the current clause contains a
+/// contrastive target or high-prominence focal turn.
+fn has_upcoming_contrast_or_focus(events: &[PhonemeEvent], start_idx: usize) -> bool {
+    let mut seen_speech = 0usize;
+    for ev in &events[start_idx..] {
+        if ev.clause_kind.is_some()
+            || matches!(ev.phoneme, Phoneme::Silence | Phoneme::Breath)
+            || ev.director.vocal_kind != VocalEventKind::Speech
+        {
+            break;
+        }
+        if ev.director.discourse_melody == DiscourseMelody::ContrastTarget
+            || (ev.director.focus_boost >= 0.45 && ev.director.prominence >= 1.12)
+        {
+            return true;
+        }
+        seen_speech += 1;
+        if seen_speech >= 12 {
+            break;
+        }
+    }
+    false
 }
 
 fn compute_plosive_plans(events: &[PhonemeEvent]) -> Vec<PlosivePlan> {
@@ -2290,6 +2436,7 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
     let foot_scales = compute_foot_scales(&utterance.events, habits.prosodic_dynamics);
     let elastic_scales = compute_elastic_tempo_scales(&utterance.events, habits.tempo_elasticity);
     let plosive_plans = compute_plosive_plans(&utterance.events);
+    let pcenter_scales = compute_pcenter_scales(&utterance.events, &plosive_plans);
     let breath_level = if habits.breath_intake_level.is_finite() {
         habits.breath_intake_level.clamp(0.0, 1.0)
     } else {
@@ -2306,12 +2453,49 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
     let mut clause_start_s = 0.0_f32;
     let mut clause_has_speech = false;
     let mut last_speech_end_s = 0.0_f32;
+    let mut speech_since_pause_s = 0.0_f32;
 
     for (idx, ev) in utterance.events.iter().enumerate() {
         let local_rate = rate * ev.director.rate_scale.clamp(0.45, 2.0);
         let stress = ev.stress.clamp(0.0, 1.0);
         let is_non_speech = ev.director.vocal_kind != VocalEventKind::Speech;
         let is_speech = !is_non_speech && !matches!(ev.phoneme, Phoneme::Silence | Phoneme::Breath);
+
+        // Cognitive micro-pause (`~55–85 ms`): before an unpaused high-prominence contrastive
+        // turn inside a longer phrase (`>= 0.55 s` continuous speech), insert a natural breathing
+        // beat so spoken duty cycle stays human without interrupting singing.
+        if is_speech
+            && ev.director.word_initial
+            && ev.director.sing_f0_hz.is_none()
+            && total_events >= 18
+            && speech_since_pause_s >= 0.55
+            && out
+                .last()
+                .is_some_and(|s: &ScheduledPhoneme| !matches!(s.phoneme, Phoneme::Silence | Phoneme::Breath))
+            && (ev.director.discourse_melody == DiscourseMelody::ContrastTarget
+                || (ev.director.focus_boost >= 0.55 && ev.director.prominence >= 1.15))
+        {
+            let cog_dur = ((0.058 + 0.024 * tempo_elasticity) / rate).clamp(0.048, 0.090);
+            out.push(ScheduledPhoneme {
+                phoneme: Phoneme::Silence,
+                phase: ArticulationPhase::Normal,
+                allophone: Allophone::Default,
+                start_s: cursor,
+                end_s: cursor + cog_dur,
+                stress: 0.0,
+                is_nuclear_accent: false,
+                whisper: false,
+                nasal_anticipate: 0.0,
+                gravel_boost: 0.0,
+                clause_start_s,
+                clause_end_s: cursor + cog_dur,
+                clause_kind: ClauseKind::Statement,
+                director: EventDirectorMod::neutral(),
+            });
+            cursor += cog_dur;
+            speech_since_pause_s = 0.0;
+        }
+
         if is_speech && !clause_has_speech {
             clause_start_s = cursor;
             clause_has_speech = true;
@@ -2344,6 +2528,7 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                 director: ev.director,
             });
             cursor += dur;
+            speech_since_pause_s = 0.0;
             if let Some(kind) = ev.clause_kind
                 && clause_has_speech
             {
@@ -2395,6 +2580,7 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                         director: ev.director,
                     });
                     cursor += dur;
+                    speech_since_pause_s += dur;
                 }
                 last_speech_end_s = cursor;
                 continue;
@@ -2427,6 +2613,7 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                         director: ev.director,
                     });
                     cursor += dur;
+                    speech_since_pause_s += dur;
                 }
                 last_speech_end_s = cursor;
                 continue;
@@ -2452,6 +2639,7 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                     director: ev.director,
                 });
                 cursor += flap_dur;
+                speech_since_pause_s += flap_dur;
                 last_speech_end_s = cursor;
                 continue;
             }
@@ -2482,6 +2670,7 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                         director: ev.director,
                     });
                     cursor += dur;
+                    speech_since_pause_s += dur;
                 }
                 last_speech_end_s = cursor;
                 continue;
@@ -2499,8 +2688,10 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             let base_closure = if voiceless { 0.052 } else { 0.048 };
 
             // Rule 1: Unreleased pre-consonantal stops (`p̚, t̚, k̚, b̚, d̚, g̚`) before another
-            // stop, nasal, obstruent, OR cross-word consonant/glide (e.g., `"but where's"`!) ->
-            // shortened 0.85× Closure + 6 ms gentle release (no explosive burst/VOT hiss).
+            // stop, nasal, obstruent, OR cross-word consonant/glide (e.g., `"but where's"`,
+            // `"world wakes"`, `"hold back"`) -> shortened Closure + 6 ms gentle release (no
+            // explosive burst/VOT hiss). Coda `/t, d/` trapped in a cross-word heavy cluster
+            // (`C + {t, d} + C`) smooths to a short `~32 ms` coarticulated transition (`26 + 6 ms`).
             let word_final_before_cons = next_speech.is_some_and(|n| {
                 n.director.word_initial
                     && !n.phoneme.is_vowel()
@@ -2509,7 +2700,21 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             if next_speech.is_some_and(|n| is_obstruent_or_nasal(n.phoneme))
                 || word_final_before_cons
             {
-                let closure_dur = base_closure * closure_scale * geminate_mult * 0.85 / local_rate;
+                let heavy_cluster_coronal = matches!(ev.phoneme, Phoneme::T | Phoneme::D)
+                    && !ev.director.word_initial
+                    && ev.duration_s.is_none()
+                    && matches!(plan, PlosivePlan::Normal)
+                    && prev_ev.is_some_and(|p| {
+                        p.director.vocal_kind == VocalEventKind::Speech
+                            && !p.phoneme.is_vowel()
+                            && !matches!(p.phoneme, Phoneme::Silence | Phoneme::Breath)
+                    })
+                    && word_final_before_cons;
+                let closure_dur = if heavy_cluster_coronal {
+                    0.026 / local_rate
+                } else {
+                    base_closure * closure_scale * geminate_mult * 0.85 / local_rate
+                };
                 let release_dur = 0.006 / local_rate;
                 for (phase, dur) in [
                     (ArticulationPhase::Closure, closure_dur),
@@ -2532,6 +2737,7 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                         director: ev.director,
                     });
                     cursor += dur;
+                    speech_since_pause_s += dur;
                 }
                 last_speech_end_s = cursor;
                 continue;
@@ -2564,12 +2770,14 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                 && matches!(plan, PlosivePlan::Normal)
                 && next_speech.is_some_and(|n| n.phoneme.is_vowel() && n.stress < 0.45);
             let onset_closure_mult = if is_medial_unstressed { 0.80 } else { 1.0 };
-            let closure_dur = base_closure
-                * closure_scale
-                * onset_closure_mult
-                * geminate_mult
-                * coda_boundary_scale
-                / local_rate;
+            let raw_closure =
+                base_closure * closure_scale * onset_closure_mult * geminate_mult * coda_boundary_scale;
+            let pcentered_closure = if (pcenter_scales[idx] - 1.0).abs() > 1e-4 {
+                (raw_closure * pcenter_scales[idx]).max(0.030_f32.min(raw_closure))
+            } else {
+                raw_closure
+            };
+            let closure_dur = pcentered_closure / local_rate;
             // Lisker & Abramson (1964) authentic English VOT allophony:
             // stressed word-initial voiceless stops (not after `/s/`) separate cleanly by place
             // of articulation (`P`: 12 ms burst + 32–38 ms asp, `T`: 14 ms + 40–48 ms,
@@ -2650,6 +2858,7 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                     director: ev.director,
                 });
                 cursor += dur;
+                speech_since_pause_s += dur;
             }
             last_speech_end_s = cursor;
             continue;
@@ -2721,7 +2930,25 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             } else {
                 1.0
             };
-            (base * pause_scale) / local_rate
+            let mut scaled_pause = base * pause_scale;
+            // Extend mid-clause cognitive micro-pauses before contrastive turns (`but/yet/however`)
+            // and long-phrase intermediate breaks into a natural 55-85 ms breathing beat.
+            if total_events >= 18
+                && ev.clause_kind.is_none()
+                && (0.035..=0.055).contains(&base)
+                && speech_since_pause_s >= 0.25
+                && has_upcoming_contrast_or_focus(&utterance.events, idx + 1)
+            {
+                let cog_target = (0.058 + 0.024 * tempo_elasticity).clamp(0.055, 0.085);
+                scaled_pause = scaled_pause.max(cog_target);
+            } else if total_events >= 20
+                && ev.clause_kind == Some(ClauseKind::IntermediatePhrase)
+                && speech_since_pause_s >= 0.65
+            {
+                let cog_target = (0.058 + 0.022 * tempo_elasticity).clamp(0.055, 0.082);
+                scaled_pause = scaled_pause.max(cog_target);
+            }
+            scaled_pause / local_rate
         } else if is_affricate_fric {
             ev.duration_s.unwrap_or(0.058) / local_rate
         } else {
@@ -2956,6 +3183,21 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                 base_coda_final * fric_air_tail
             };
 
+            let linking_glide_scale = if matches!(ev.phoneme, Phoneme::Y | Phoneme::W)
+                && !ev.director.word_initial
+                && ev.duration_s.is_some_and(|d| (d - 0.032).abs() < 1e-4)
+                && stress <= 0.22
+                && prev_ev.is_some_and(|p| {
+                    p.director.vocal_kind == VocalEventKind::Speech && p.phoneme.is_vowel()
+                })
+                && next_ev.is_some_and(|n| {
+                    n.director.vocal_kind == VocalEventKind::Speech && n.phoneme.is_vowel()
+                }) {
+                0.84
+            } else {
+                1.0
+            };
+
             let unscaled = base
                 * stress_scale
                 * stressed_dwell_scale
@@ -2965,7 +3207,8 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                 * coda_scale
                 * poly_scale
                 * cluster_scale
-                * final_scale;
+                * final_scale
+                * linking_glide_scale;
             // Apply stress-timed metrical foot compression (respecting the 36 ms vowel floor),
             // unstressed function-word compression, and Campbell (1992) elastic tempo push/pull
             // without creating sub-24 ms micro-artifacts.
@@ -3021,10 +3264,20 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             } else {
                 rhythmic
             };
-            let final_base = if ev.duration_s.is_none() && allophone == Allophone::Syllabic {
-                elastic.max(0.072)
+            let pcentered = if ev.duration_s.is_none() && (pcenter_scales[idx] - 1.0).abs() > 1e-4 {
+                let pc_floor = if ev.phoneme.is_vowel() {
+                    0.036_f32
+                } else {
+                    0.022_f32
+                };
+                (elastic * pcenter_scales[idx]).max(pc_floor.min(elastic))
             } else {
                 elastic
+            };
+            let final_base = if ev.duration_s.is_none() && allophone == Allophone::Syllabic {
+                pcentered.max(0.072)
+            } else {
+                pcentered
             };
             final_base / local_rate
         };
@@ -3084,6 +3337,9 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
         cursor += dur;
         if is_speech {
             last_speech_end_s = cursor;
+            speech_since_pause_s += dur;
+        } else if matches!(ev.phoneme, Phoneme::Silence | Phoneme::Breath) {
+            speech_since_pause_s = 0.0;
         }
 
         if let Some(kind) = ev.clause_kind
@@ -4927,5 +5183,101 @@ mod tests {
         assert_eq!(back_k.len(), 3, "phrase-final /k/ in `hold back.` must emit release puff");
         assert_eq!(back_k[1].phase, ArticulationPhase::Burst);
         assert_eq!(back_k[2].phase, ArticulationPhase::Aspiration);
+    }
+
+    #[test]
+    fn pcenter_compensation_nonlinear_foot_compression_cognitive_pauses_and_cluster_td_smoothing() {
+        use crate::text::text_to_utterance;
+
+        let habits = SpeakerProfile::neutral_male().habits;
+
+        // 1. Morton–Marcus–Frankish P-center onset compensation tightens heavy onset clusters
+        //    (/sp/, /bl/) and trims preceding unstressed boundary by ~8-12%.
+        let mut word_init = EventDirectorMod::neutral();
+        word_init.word_initial = true;
+        let single_onset = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::Schwa, 0.20).with_director(word_init),
+                PhonemeEvent::new(Phoneme::P, 0.25).with_director(word_init),
+                PhonemeEvent::new(Phoneme::Ah, 0.85),
+                PhonemeEvent::new(Phoneme::N, 0.25),
+            ],
+            is_question: false,
+        };
+        let cluster_onset = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::Schwa, 0.20).with_director(word_init),
+                PhonemeEvent::new(Phoneme::S, 0.25).with_director(word_init),
+                PhonemeEvent::new(Phoneme::P, 0.25),
+                PhonemeEvent::new(Phoneme::Ah, 0.85),
+                PhonemeEvent::new(Phoneme::N, 0.25),
+            ],
+            is_question: false,
+        };
+        let s_single = schedule_utterance(&single_onset, &habits);
+        let s_cluster = schedule_utterance(&cluster_onset, &habits);
+        let schwa_single = s_single[0].end_s - s_single[0].start_s;
+        let schwa_cluster = s_cluster[0].end_s - s_cluster[0].start_s;
+        assert!(
+            schwa_cluster < schwa_single * 0.93 && schwa_cluster >= 0.036 - 1e-5,
+            "P-center compensation must trim unstressed boundary before /sp/ cluster: single={schwa_single:.4}, cluster={schwa_cluster:.4}"
+        );
+
+        // 2. Lehiste–Klatt non-linear unstressed foot compression tightens 4-unstressed chains
+        //    more than 3-unstressed chains in multi-word phrases while respecting vowel floors.
+        let make_chain = |n_unstr: usize| {
+            let mut evs = vec![
+                PhonemeEvent::new(Phoneme::M, 0.25).with_director(word_init),
+                PhonemeEvent::new(Phoneme::Ah, 0.85),
+            ];
+            for _ in 0..n_unstr {
+                evs.push(PhonemeEvent::new(Phoneme::N, 0.20).with_director(word_init));
+                evs.push(PhonemeEvent::new(Phoneme::Ih, 0.20));
+            }
+            evs.push(PhonemeEvent::new(Phoneme::M, 0.25).with_director(word_init));
+            evs.push(PhonemeEvent::new(Phoneme::Ah, 0.85));
+            Utterance {
+                events: evs,
+                is_question: false,
+            }
+        };
+        let first_ih_dur = |n_unstr: usize| -> f32 {
+            let sc = schedule_utterance(&make_chain(n_unstr), &habits);
+            let seg = sc.iter().find(|s| s.phoneme == Phoneme::Ih).expect("Ih");
+            seg.end_s - seg.start_s
+        };
+        let d2 = first_ih_dur(2);
+        let d3 = first_ih_dur(3);
+        let d4 = first_ih_dur(4);
+        assert!(
+            d2 > d3 && d3 > d4 && d4 >= 0.036 - 1e-5,
+            "Lehiste–Klatt compression must tighten monotonically above 36 ms floor: d2={d2:.4}, d3={d3:.4}, d4={d4:.4}"
+        );
+
+        // 3. Cognitive micro-pause (55-85 ms) at contrastive discourse turn inside longer sentence.
+        let turn_utt = text_to_utterance("She walked slowly across the meadow but winter arrived early.");
+        let turn_sched = schedule_utterance(&turn_utt, &habits);
+        let has_cog_pause = turn_sched.iter().any(|s| {
+            let d = s.end_s - s.start_s;
+            s.phoneme == Phoneme::Silence && (0.055..=0.090).contains(&d)
+        });
+        assert!(
+            has_cog_pause,
+            "expected 55-90 ms cognitive micro-pause before contrastive `but` turn"
+        );
+
+        // 4. Heavy-cluster cross-word C+{t,d}+C smoothing (`world wakes`, `hold back`) yields
+        //    a smooth ~32 ms unreleased coarticulated transition without mid-cluster double burst.
+        for phrase in ["world wakes", "hold back"] {
+            let sc = schedule_utterance(&text_to_utterance(phrase), &habits);
+            let d_spans: Vec<_> = sc.iter().filter(|s| s.phoneme == Phoneme::D).collect();
+            assert_eq!(d_spans.len(), 2, "heavy-cluster /d/ in `{phrase}` must emit 2 unreleased spans");
+            assert!(d_spans.iter().all(|s| s.allophone == Allophone::Unreleased));
+            let total_d = d_spans.iter().map(|s| s.end_s - s.start_s).sum::<f32>();
+            assert!(
+                (0.025..=0.038).contains(&total_d),
+                "heavy-cluster /d/ in `{phrase}` should transition smoothly in ~32 ms, got {total_d:.4} s"
+            );
+        }
     }
 }

@@ -272,6 +272,68 @@ pub struct NonSpeechFrame {
     pub jaw_open: f32,
 }
 
+/// `C¹`-smooth raised-sine ramp from `0.0` to `1.0` over `u in [0.0, 1.0]` with zero first
+/// derivative at both endpoints (`0.5 - 0.5 * cos(pi * u)`).
+#[inline]
+fn raised_sine_ramp(u: f32) -> f32 {
+    let x = u.clamp(0.0, 1.0);
+    0.5 - 0.5 * (x * PI).cos()
+}
+
+/// `C¹`-smooth raised-sine bell (`sin²(pi * u)`) on `[0.0, 1.0]`, peaking at `u = 0.5` with zero
+/// value and zero slope at both boundaries.
+#[inline]
+fn raised_sine_bell(u: f32) -> f32 {
+    let s = (u.clamp(0.0, 1.0) * PI).sin();
+    s * s
+}
+
+/// `C¹`-smooth asymmetric attack-release envelope peaking at `peak_p` with zero slope at
+/// `p = 0.0`, `p = peak_p`, and `p = 1.0`.
+#[inline]
+fn raised_sine_attack_release(p: f32, peak_p: f32, decay_pow: f32) -> f32 {
+    let pk = peak_p.clamp(0.02, 0.98);
+    if p <= pk {
+        raised_sine_ramp(p / pk)
+    } else {
+        let tail_u = (1.0 - p) / (1.0 - pk);
+        raised_sine_ramp(tail_u).powf(decay_pow.max(1.0))
+    }
+}
+
+/// Evaluates a subtle, `C¹`-smooth pre-speech respiratory breath and laryngeal-settle trajectory
+/// at normalized progress `u` in `[0.0, 1.0]` for physical exertion level `exertion` in
+/// `[0.0, 1.0]`.
+///
+/// Models a natural calm inspiratory intake peaking around `u = 0.34` and tapering smoothly into
+/// a quiet pre-phonatory laryngeal settle before `u = 1.0` with strictly abducted (`voicing = 0`)
+/// vocal folds and zero click discontinuities at either boundary.
+#[must_use]
+pub fn evaluate_pre_speech_breath(u: f32, exertion: f32) -> NonSpeechFrame {
+    let progress = if u.is_finite() {
+        u.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let ex = if exertion.is_finite() {
+        exertion.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    // Asymmetric C¹ raised-sine intake peaking early (~34%) and settling gently into speech onset.
+    let env = raised_sine_attack_release(progress, 0.34, 1.45);
+
+    NonSpeechFrame {
+        f0_scale: (1.0 + 0.04 * ex * env).clamp(0.95, 1.10),
+        lung_pressure_pa: (95.0 + 260.0 * ex) * env,
+        voicing: 0.0,
+        breathiness_boost: ((0.36 + 0.42 * ex) * env).clamp(0.0, 1.0),
+        gravel_boost: (0.04 * ex * env).clamp(0.0, 1.0),
+        jaw_open: (0.14 + (0.18 + 0.24 * ex) * env).clamp(0.0, 1.0),
+    }
+}
+
 /// Evaluates the physical control trajectory for a non-speech gesture of type `kind` at
 /// normalized time `progress` in `[0.0, 1.0]` for a speaker with habitual pitch `base_f0_hz`.
 #[must_use]
@@ -293,10 +355,8 @@ pub fn evaluate_non_speech(
 
     match kind {
         NonSpeechKind::Sigh => {
-            // Soft exhale swell peaking near 22% progress, then gently trailing off.
-            let rise = (p / 0.22).min(1.0);
-            let fall = ((1.0 - p) / 0.78).clamp(0.0, 1.0);
-            let env = (rise * PI * 0.5).sin() * fall.powf(1.3);
+            // C¹ raised-sine exhale swell peaking near 22% progress, then gently trailing off.
+            let env = raised_sine_attack_release(p, 0.22, 1.25);
 
             NonSpeechFrame {
                 f0_scale: (1.12 - 0.38 * p.powf(0.85)).clamp(0.70, 1.15),
@@ -308,18 +368,20 @@ pub fn evaluate_non_speech(
             }
         }
         NonSpeechKind::Laugh => {
-            // 4.5–5.5 Hz rhythmic abdominal "ha-ha-ha" pulses modulated by natural bout taper.
+            // 4.6–5.4 Hz rhythmic abdominal "ha-ha-ha" pulses with C¹ raised-sine bout and
+            // syllable envelopes (zero onset/offset or pulse-boundary clicks).
             let pitch_norm = ((f0 - 90.0) / 220.0).clamp(0.0, 1.0);
-            let pulses = 4.6 + 0.8 * pitch_norm; // 4.6..5.4 Hz over ~1 s bout
-            let bout_env = ((p * PI).sin().max(0.0)).powf(0.35) * (1.0 - 0.42 * p);
+            let pulses = 4.6 + 0.8 * pitch_norm;
+            let bout_in = raised_sine_ramp(p / 0.12);
+            let bout_out = raised_sine_ramp((1.0 - p) / 0.18);
+            let bout_env = bout_in * bout_out * (1.0 - 0.38 * p);
             let pulse_u = (p * pulses).fract();
-            let pulse_env = (pulse_u * PI).sin().max(0.0);
-            // Each syllable begins aspirated ("h") then rises into a voiced burst ("a") and drops.
-            let voiced_u = ((pulse_u - 0.18) / 0.64).clamp(0.0, 1.0);
-            let voiced_burst = (voiced_u * PI).sin().max(0.0);
-            let asp_burst = ((1.0 - (pulse_u / 0.35).min(1.0)) * PI * 0.5)
-                .sin()
-                .max(0.0);
+            let pulse_env = raised_sine_bell(pulse_u);
+            // Each syllable opens with a C¹ aspirated "h" bell then rises smoothly into "a".
+            let voiced_u = ((pulse_u - 0.18) / 0.66).clamp(0.0, 1.0);
+            let voiced_burst = raised_sine_bell(voiced_u);
+            let asp_u = (pulse_u / 0.38).clamp(0.0, 1.0);
+            let asp_burst = raised_sine_bell(asp_u);
 
             NonSpeechFrame {
                 f0_scale: (1.28 - 0.30 * p + 0.12 * voiced_burst).clamp(0.85, 1.50),
@@ -364,10 +426,8 @@ pub fn evaluate_non_speech(
             }
         }
         NonSpeechKind::Gasp => {
-            // Sharp high-aspiration abducted startle burst.
-            let rise = (p / 0.12).min(1.0);
-            let tail = ((1.0 - p) / 0.88).clamp(0.0, 1.0).powf(1.6);
-            let env = (rise * PI * 0.5).sin() * tail;
+            // Sharp high-aspiration abducted startle burst with C¹ raised-sine onset and tail.
+            let env = raised_sine_attack_release(p, 0.14, 1.35);
 
             NonSpeechFrame {
                 f0_scale: (1.28 + 0.20 * env).clamp(1.15, 1.60),
@@ -553,6 +613,77 @@ mod tests {
                 assert!(f.breathiness_boost.is_finite());
                 assert!(f.gravel_boost.is_finite());
                 assert!(f.jaw_open.is_finite());
+            }
+        }
+    }
+
+    #[test]
+    fn pre_speech_breath_has_smooth_c1_settle_and_scales_with_exertion() {
+        let start = evaluate_pre_speech_breath(0.0, 0.0);
+        let peak_calm = evaluate_pre_speech_breath(0.34, 0.0);
+        let peak_winded = evaluate_pre_speech_breath(0.34, 0.85);
+        let settle = evaluate_pre_speech_breath(0.88, 0.0);
+        let end = evaluate_pre_speech_breath(1.0, 0.85);
+
+        assert!(start.lung_pressure_pa.abs() < 1e-6);
+        assert!(end.lung_pressure_pa.abs() < 1e-6);
+        assert!(peak_calm.voicing.abs() < 1e-6 && peak_winded.voicing.abs() < 1e-6);
+        assert!(
+            peak_calm.lung_pressure_pa > 80.0 && peak_calm.lung_pressure_pa < 120.0,
+            "calm pre-speech breath should be subtle, got {:.1} Pa",
+            peak_calm.lung_pressure_pa
+        );
+        assert!(
+            peak_winded.lung_pressure_pa > peak_calm.lung_pressure_pa * 2.5
+                && peak_winded.breathiness_boost > peak_calm.breathiness_boost + 0.25
+                && peak_winded.jaw_open > peak_calm.jaw_open + 0.15,
+            "exertion must elevate pre-speech breath pressure, breathiness, and jaw opening"
+        );
+        assert!(
+            settle.lung_pressure_pa < peak_calm.lung_pressure_pa * 0.08,
+            "pre-speech breath should settle softly before speech onset: settle={:.2} Pa",
+            settle.lung_pressure_pa
+        );
+
+        // Non-finite and out-of-range inputs remain finite and bounded.
+        for &u in &[-0.5, f32::NAN, 1.5] {
+            let f = evaluate_pre_speech_breath(u, f32::NAN);
+            assert!(f.f0_scale.is_finite() && f.lung_pressure_pa.is_finite());
+            assert!(f.breathiness_boost.is_finite() && f.jaw_open.is_finite());
+        }
+    }
+
+    #[test]
+    fn sigh_gasp_and_laugh_envelopes_are_c1_smooth_without_abrupt_clicks() {
+        let steps = 1_000usize;
+        for kind in [NonSpeechKind::Sigh, NonSpeechKind::Gasp, NonSpeechKind::Laugh] {
+            let frames: Vec<NonSpeechFrame> = (0..=steps)
+                .map(|i| evaluate_non_speech(kind, (i as f32) / (steps as f32), 145.0))
+                .collect();
+
+            // Exact zero boundary energy at onset and offset.
+            assert!(frames[0].lung_pressure_pa.abs() < 1e-5);
+            assert!(frames[steps].lung_pressure_pa.abs() < 1e-5);
+            assert!(frames[0].breathiness_boost.abs() < 1e-5);
+            assert!(frames[steps].breathiness_boost.abs() < 1e-5);
+
+            // C¹ zero-slope entry and exit: first/last 0.1% step changes are tiny.
+            assert!(
+                frames[1].lung_pressure_pa < 2.0 && frames[steps - 1].lung_pressure_pa < 2.0,
+                "{kind:?} had abrupt edge click: p[1]={:.3}, p[N-1]={:.3}",
+                frames[1].lung_pressure_pa,
+                frames[steps - 1].lung_pressure_pa
+            );
+
+            // No step-to-step discontinuities anywhere across the entire gesture.
+            for w in frames.windows(2) {
+                let dp = (w[1].lung_pressure_pa - w[0].lung_pressure_pa).abs();
+                let db = (w[1].breathiness_boost - w[0].breathiness_boost).abs();
+                let dv = (w[1].voicing - w[0].voicing).abs();
+                assert!(
+                    dp < 40.0 && db < 0.04 && dv < 0.04,
+                    "{kind:?} discontinuity: dp={dp:.2}, db={db:.4}, dv={dv:.4}"
+                );
             }
         }
     }

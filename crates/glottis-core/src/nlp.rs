@@ -137,6 +137,8 @@ pub struct TokenAnalysis {
     pub is_nuclear_focus: bool,
     /// Whether this token acts as a mid-utterance contrastive discourse pivot.
     pub is_contrast_pivot: bool,
+    /// Whether this token's normalized content lemma was previously introduced in discourse memory.
+    pub is_given_info: bool,
     /// Subtle rhetorical pre-word pause in milliseconds (`0.0..=120.0`).
     pub pre_pause_ms: f32,
     /// Local speaking-rate multiplier (`0.78..=1.25`: `< 1.0` slower/grave, `> 1.0` brisker aside).
@@ -243,6 +245,28 @@ const KNOWN_COMPOUNDS: &[(&str, &str)] = &[
     ("voice", "engine"),
     ("voice", "quality"),
     ("white", "noise"),
+];
+
+/// Compact built-in zero-LLM contrastive antonym pairs for discourse-level focus boosting.
+const ANTONYM_PAIRS: &[(&str, &str)] = &[
+    ("cold", "warm"),
+    ("dark", "bright"),
+    ("quiet", "loud"),
+    ("simple", "real"),
+    ("soft", "sharp"),
+    ("old", "new"),
+    ("high", "low"),
+    ("fast", "slow"),
+    ("light", "heavy"),
+    ("open", "closed"),
+    ("near", "far"),
+    ("true", "false"),
+    ("in", "out"),
+    ("up", "down"),
+    ("live", "die"),
+    ("start", "end"),
+    ("first", "last"),
+    ("speak", "silence"),
 ];
 
 /// Curated zero-LLM affective lexicon: `(word, valence_x100, arousal_x100, dominance_x100)`.
@@ -779,6 +803,7 @@ pub fn analyze_discourse(text: &str) -> DiscourseAnalysis {
             prominence: base_prominence(pos[i]),
             is_nuclear_focus: false,
             is_contrast_pivot: false,
+            is_given_info: false,
             pre_pause_ms: 0.0,
             rate_mult: 1.0,
             pitch_bias_st: 0.0,
@@ -801,6 +826,7 @@ pub fn analyze_discourse(text: &str) -> DiscourseAnalysis {
     detect_phrasal_verbs(&raw, &mut tokens);
     detect_contrast_pivots(&raw, &mut tokens);
     detect_negation_and_intensifier_focus(&raw, &mut tokens);
+    detect_antonym_contrasts(&raw, &mut tokens);
     apply_given_new_deaccenting(&raw, &mut tokens);
     ensure_clause_nuclear_focus(&raw, &mut tokens);
     shape_clause_anchor_hierarchy(&raw, &mut tokens);
@@ -2348,17 +2374,32 @@ fn detect_lists(raw: &[RawToken], tokens: &mut [TokenAnalysis]) {
             continue;
         }
 
-        // Apply ListItem intonation to earlier items and ListFinal to the closing item.
+        // Escalating tricolon / multi-item coordinate list progression: item 1 -> item 2 -> ...
+        // builds rising focus and continuation lift, followed by a subtle rhythmic lift on the
+        // coordinating conjunction and a decisive nuclear peak on the closing item C.
         for (item_num, &(s, e)) in items.iter().enumerate() {
-            let lift = (1.50 - 0.10 * (item_num as f32)).clamp(1.25, 1.55);
+            let step = item_num as f32;
+            let lift = (1.26 + 0.26 * step).clamp(1.25, 1.78);
+            let item_prom = (0.96 + 0.09 * step).clamp(0.96, 1.14);
+            let item_effort = (0.01 + 0.02 * step).min(0.05);
             for tok in &mut tokens[s..e] {
                 if is_content_pos(tok.pos) && tok.role == DiscourseRole::Normal {
                     tok.role = DiscourseRole::ListItem;
                     tok.pitch_bias_st += lift;
-                    tok.prominence = tok.prominence.max(0.96);
+                    tok.prominence = tok.prominence.max(item_prom);
+                    tok.effort_delta += item_effort;
+                    if item_num >= 1 {
+                        tok.rate_mult = (tok.rate_mult * 0.98).clamp(0.78, 1.25);
+                    }
                 }
             }
         }
+        tokens[conj_idx].pitch_bias_st += 0.35;
+        tokens[conj_idx].rate_mult = (tokens[conj_idx].rate_mult * 0.96).clamp(0.78, 1.25);
+        if raw[conj_idx - 1].trailing_punct != Some(',') {
+            tokens[conj_idx].pre_pause_ms = tokens[conj_idx].pre_pause_ms.max(35.0);
+        }
+
         let final_head = (final_start..final_end)
             .rev()
             .find(|&idx| is_content_pos(tokens[idx].pos));
@@ -2370,7 +2411,8 @@ fn detect_lists(raw: &[RawToken], tokens: &mut [TokenAnalysis]) {
         if let Some(head_idx) = final_head {
             tokens[head_idx].role = DiscourseRole::ListFinal;
             tokens[head_idx].is_nuclear_focus = true;
-            tokens[head_idx].prominence = tokens[head_idx].prominence.max(1.14);
+            tokens[head_idx].prominence = tokens[head_idx].prominence.max(1.22);
+            tokens[head_idx].effort_delta += 0.05;
             tokens[head_idx].pitch_bias_st -= 0.45;
         }
     }
@@ -2753,6 +2795,96 @@ fn detect_negation_and_intensifier_focus(raw: &[RawToken], tokens: &mut [TokenAn
     }
 }
 
+fn antonym_lookup_key(word: &str) -> String {
+    match word {
+        "closed" => String::from("closed"),
+        "silent" | "silenced" => String::from("silence"),
+        "lived" | "living" | "lives" => String::from("live"),
+        "died" | "dying" | "dies" => String::from("die"),
+        "quietly" => String::from("quiet"),
+        "loudly" => String::from("loud"),
+        "softly" => String::from("soft"),
+        "sharply" => String::from("sharp"),
+        "slowly" => String::from("slow"),
+        "warmly" => String::from("warm"),
+        "coldly" => String::from("cold"),
+        "brightly" => String::from("bright"),
+        "darkly" => String::from("dark"),
+        "spoken" | "spoke" | "speaking" | "speaks" => String::from("speak"),
+        _ => stem_lemma(word),
+    }
+}
+
+fn are_antonyms(a: &str, b: &str) -> bool {
+    ANTONYM_PAIRS
+        .iter()
+        .any(|&(x, y)| (a == x && b == y) || (a == y && b == x))
+}
+
+fn is_antonym_member(key: &str) -> bool {
+    ANTONYM_PAIRS.iter().any(|&(x, y)| key == x || key == y)
+}
+
+fn is_unstressed_locative_prep(raw: &[RawToken], tokens: &[TokenAnalysis], idx: usize) -> bool {
+    tokens[idx].pos == PosTag::Preposition
+        && tokens[idx].role != DiscourseRole::PhrasalParticle
+        && matches!(raw[idx].word.as_str(), "in" | "out" | "up" | "down")
+        && raw.get(idx + 1).is_some_and(|nx| {
+            nx.clause_id == raw[idx].clause_id
+                && matches!(tokens[idx + 1].pos, PosTag::Determiner | PosTag::Pronoun)
+        })
+}
+
+/// Detects contrastive antonym pairs across a passage (within the same or adjacent sentence)
+/// and elevates contrastive focus cleanly on the second member of the pair.
+fn detect_antonym_contrasts(raw: &[RawToken], tokens: &mut [TokenAnalysis]) {
+    let mut prior_keys: Vec<(usize, String)> = Vec::new();
+    for j in 0..raw.len() {
+        let key_j = antonym_lookup_key(&raw[j].word);
+        if !is_antonym_member(&key_j) || is_unstressed_locative_prep(raw, tokens, j) {
+            continue;
+        }
+        let sid_j = raw[j].sentence_id;
+        let has_prior_antonym = prior_keys
+            .iter()
+            .rev()
+            .any(|(sid_i, key_i)| sid_j <= sid_i + 1 && are_antonyms(key_i, &key_j));
+
+        if has_prior_antonym
+            && !matches!(
+                tokens[j].role,
+                DiscourseRole::Parenthetical | DiscourseRole::TagQuestion | DiscourseRole::Vocative
+            )
+        {
+            match tokens[j].role {
+                DiscourseRole::ListItem => {
+                    // Preserve list structure while adding a subtle contrastive lift.
+                    tokens[j].prominence = (tokens[j].prominence + 0.05).min(1.14);
+                    tokens[j].pitch_bias_st += 0.20;
+                }
+                DiscourseRole::ListFinal => {
+                    tokens[j].is_nuclear_focus = true;
+                    tokens[j].prominence = (tokens[j].prominence + 0.10).clamp(1.22, 1.45);
+                }
+                _ => {
+                    if matches!(
+                        tokens[j].role,
+                        DiscourseRole::Normal | DiscourseRole::ContentFocus
+                    ) {
+                        tokens[j].role = DiscourseRole::ContrastTarget;
+                    }
+                    tokens[j].is_nuclear_focus = true;
+                    tokens[j].prominence = (tokens[j].prominence + 0.22).clamp(1.22, 1.45);
+                    tokens[j].pitch_bias_st += 0.80;
+                    tokens[j].effort_delta += 0.05;
+                    tokens[j].rate_mult = (tokens[j].rate_mult * 0.94).clamp(0.78, 1.25);
+                }
+            }
+        }
+        prior_keys.push((sid_j, key_j));
+    }
+}
+
 fn apply_given_new_deaccenting(raw: &[RawToken], tokens: &mut [TokenAnalysis]) {
     let mut seen_lemmas: HashSet<String> = HashSet::new();
     for (raw_tok, tok) in raw.iter().zip(tokens.iter_mut()) {
@@ -2774,12 +2906,29 @@ fn apply_given_new_deaccenting(raw: &[RawToken], tokens: &mut [TokenAnalysis]) {
                     | DiscourseRole::ListFinal
                     | DiscourseRole::PhrasalParticle
             );
-        if !seen_lemmas.insert(lemma) && !protected {
-            tok.role = DiscourseRole::GivenDeaccented;
-            tok.prominence = (tok.prominence * 0.68).clamp(0.22, 0.72);
-            tok.rate_mult = (tok.rate_mult * 1.04).clamp(0.78, 1.25);
+        if !seen_lemmas.insert(lemma) {
+            tok.is_given_info = true;
+            if !protected {
+                tok.role = DiscourseRole::GivenDeaccented;
+                tok.prominence = (tok.prominence - 0.14)
+                    .min(tok.prominence * 0.68)
+                    .clamp(0.22, 0.72);
+                tok.rate_mult = (tok.rate_mult * 1.04).clamp(0.78, 1.25);
+            }
         }
     }
+}
+
+fn trim_doubled_consonant(stem: &str) -> &str {
+    let bytes = stem.as_bytes();
+    if bytes.len() >= 4 {
+        let last = bytes[bytes.len() - 1];
+        let prev = bytes[bytes.len() - 2];
+        if last == prev && !matches!(last, b'l' | b's' | b'z' | b'a' | b'e' | b'i' | b'o' | b'u') {
+            return &stem[..bytes.len() - 1];
+        }
+    }
+    stem
 }
 
 fn stem_lemma(word: &str) -> String {
@@ -2793,13 +2942,24 @@ fn stem_lemma(word: &str) -> String {
     }
     if let Some(stem) = word.strip_suffix("ing")
         && stem.len() >= 3
+        && !NON_VERB_ING.contains(&word)
+        && !matches!(
+            word,
+            "bring" | "cling" | "fling" | "king" | "ring" | "sing" | "sling" | "sting" | "swing"
+                | "wing" | "wring"
+        )
     {
-        return stem.to_string();
+        return trim_doubled_consonant(stem).to_string();
     }
     if let Some(stem) = word.strip_suffix("ed")
         && stem.len() >= 3
+        && !matches!(
+            word,
+            "bleed" | "breed" | "creed" | "feed" | "hundred" | "need" | "sacred" | "seed"
+                | "shed" | "sled" | "speed" | "steed" | "weed"
+        )
     {
-        return stem.to_string();
+        return trim_doubled_consonant(stem).to_string();
     }
     if let Some(stem) = word.strip_suffix("es")
         && stem.len() >= 3
@@ -2814,7 +2974,7 @@ fn stem_lemma(word: &str) -> String {
     if let Some(stem) = word.strip_suffix('s')
         && stem.len() >= 3
         && !stem.ends_with('s')
-        && !matches!(word, "this" | "physics" | "news" | "lens")
+        && !matches!(word, "this" | "physics" | "news" | "lens" | "focus" | "plus" | "thus")
     {
         return stem.to_string();
     }
@@ -2848,6 +3008,22 @@ fn ensure_clause_nuclear_focus(raw: &[RawToken], tokens: &mut [TokenAnalysis]) {
                 tokens[idx].prominence = tokens[idx].prominence.max(1.10);
                 if tokens[idx].role == DiscourseRole::Normal {
                     tokens[idx].role = DiscourseRole::ContentFocus;
+                }
+            }
+        }
+        // Boost newly introduced focal content words (`!is_given_info`) across multi-word discourse
+        // without altering isolated single-word lexical stress calibration probes.
+        if raw.len() >= 4 {
+            for tok in &mut tokens[s_start..s_end] {
+                if tok.is_nuclear_focus
+                    && !tok.is_given_info
+                    && is_content_pos(tok.pos)
+                    && !matches!(
+                        tok.role,
+                        DiscourseRole::Parenthetical | DiscourseRole::ContrastTarget
+                    )
+                {
+                    tok.prominence = tok.prominence.max((tok.prominence + 0.06).min(1.24));
                 }
             }
         }
@@ -3824,5 +4000,93 @@ mod tests {
         assert!((1.02..=1.18).contains(&find_tok(&morning_script, "quiet").prominence));
         assert!((1.02..=1.18).contains(&find_tok(&morning_script, "blue").prominence));
         assert!((0.56..=0.70).contains(&find_tok(&morning_script, "moving").prominence));
+    }
+
+    #[test]
+    fn discourse_memory_tracks_given_vs_new_lemmas_across_inflections() {
+        let passage = analyze_discourse(
+            "The travelers reached a quiet valley. Soon the traveler crossed the valleys toward a bright lantern.",
+        );
+        let first_trav = find_tok(&passage, "travelers");
+        let second_trav = find_tok(&passage, "traveler");
+        let first_val = find_tok(&passage, "valley");
+        let second_val = find_tok(&passage, "valleys");
+        let lantern = find_tok(&passage, "lantern");
+
+        assert!(!first_trav.is_given_info);
+        assert!(second_trav.is_given_info);
+        assert_eq!(second_trav.role, DiscourseRole::GivenDeaccented);
+        assert!(second_trav.prominence <= first_trav.prominence - 0.14);
+
+        assert!(!first_val.is_given_info);
+        assert!(second_val.is_given_info);
+        assert_eq!(second_val.role, DiscourseRole::GivenDeaccented);
+        assert!(second_val.prominence < first_val.prominence - 0.20);
+
+        // Newly introduced focal noun in the second sentence gets new-information boost.
+        assert!(!lantern.is_given_info);
+        assert!(lantern.is_nuclear_focus);
+        assert!(lantern.prominence >= 1.16);
+    }
+
+    #[test]
+    fn tricolon_lists_escalate_progression_and_peak_on_closing_item() {
+        let steady = analyze_discourse("The voice feels clear, warm, and steady.");
+        let clear = find_tok(&steady, "clear");
+        let warm = find_tok(&steady, "warm");
+        let and_tok = find_tok(&steady, "and");
+        let closing = find_tok(&steady, "steady");
+
+        assert_eq!(clear.role, DiscourseRole::ListItem);
+        assert_eq!(warm.role, DiscourseRole::ListItem);
+        assert_eq!(closing.role, DiscourseRole::ListFinal);
+        assert!(
+            clear.prominence < warm.prominence && warm.prominence < closing.prominence,
+            "tricolon prominence must escalate: clear={:.2}, warm={:.2}, steady={:.2}",
+            clear.prominence,
+            warm.prominence,
+            closing.prominence
+        );
+        assert!(
+            warm.pitch_bias_st > clear.pitch_bias_st && closing.pitch_bias_st < warm.pitch_bias_st,
+            "tricolon pitch must rise item1->item2 then close decisively: {:.2}, {:.2}, {:.2}",
+            clear.pitch_bias_st,
+            warm.pitch_bias_st,
+            closing.pitch_bias_st
+        );
+        assert!(and_tok.pitch_bias_st >= 0.30);
+
+        let alive = analyze_discourse("You let the sound ring out bright, sharp, and alive!");
+        let bright = find_tok(&alive, "bright");
+        let sharp = find_tok(&alive, "sharp");
+        let climax = find_tok(&alive, "alive");
+        assert!(bright.prominence < sharp.prominence && sharp.prominence < climax.prominence);
+        assert!(climax.is_nuclear_focus);
+    }
+
+    #[test]
+    fn detects_contrastive_antonym_pairs_and_boosts_second_member() {
+        let thermal = analyze_discourse("The wind felt cold. Soon the room grew warm.");
+        let cold = find_tok(&thermal, "cold");
+        let warm = find_tok(&thermal, "warm");
+        assert_ne!(cold.role, DiscourseRole::ContrastTarget);
+        assert_eq!(warm.role, DiscourseRole::ContrastTarget);
+        assert!(warm.is_nuclear_focus);
+        assert!(
+            warm.prominence >= 1.20 && warm.pitch_bias_st >= 0.70,
+            "second antonym `warm` must receive contrastive focus: prom={:.2}, pitch={:.2}",
+            warm.prominence,
+            warm.pitch_bias_st
+        );
+
+        let light_dark = analyze_discourse("The hall was dark before the dawn turned bright.");
+        let bright = find_tok(&light_dark, "bright");
+        assert_eq!(bright.role, DiscourseRole::ContrastTarget);
+        assert!(bright.is_nuclear_focus && bright.prominence >= 1.20);
+
+        let speech = analyze_discourse("First they kept silence, then they began to speak.");
+        let speak = find_tok(&speech, "speak");
+        assert_eq!(speak.role, DiscourseRole::ContrastTarget);
+        assert!(speak.is_nuclear_focus && speak.prominence >= 1.20);
     }
 }

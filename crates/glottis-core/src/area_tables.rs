@@ -1358,6 +1358,469 @@ impl VowelSubstrate {
     }
 }
 
+/// Minimum allowed area (cm²) during Story–Titze sensitivity-locked formant inversion.
+pub const SENSITIVITY_MIN_AREA_CM2: f32 = 0.08;
+
+/// Maximum allowed area (cm²) during Story–Titze sensitivity-locked formant inversion.
+const SENSITIVITY_MAX_AREA_CM2: f32 = 14.0;
+
+/// Nominal adult male vocal-tract length (cm) used as fallback for non-finite geometry inputs.
+const DEFAULT_TRACT_LEN_CM: f32 = 17.5;
+
+/// Nominal warm humid air speed of sound (cm/s) used as fallback for non-finite gas inputs.
+const DEFAULT_GAS_C_CM_S: f32 = 35_000.0;
+
+/// Sanitizes vocal-tract length (`cm`) and gas speed of sound (`cm/s`) into safe physical bounds.
+#[inline]
+fn sanitize_acoustic_geometry(tract_len_cm: f32, gas_c_cm_s: f32) -> (f64, f64) {
+    let len_cm = if tract_len_cm.is_finite() {
+        f64::from(tract_len_cm.clamp(6.0, 45.0))
+    } else {
+        f64::from(DEFAULT_TRACT_LEN_CM)
+    };
+    let gas_c = if gas_c_cm_s.is_finite() {
+        f64::from(gas_c_cm_s.clamp(8_000.0, 150_000.0))
+    } else {
+        f64::from(DEFAULT_GAS_C_CM_S)
+    };
+    (len_cm, gas_c)
+}
+
+/// Zero-allocation log-area resampler mapping an arbitrary slice onto a fixed-size stack array.
+fn resample_slice_to_fixed<const N: usize>(src: &[f32]) -> [f32; N] {
+    let mut out = [NEUTRAL_AREA_CM2; N];
+    if src.is_empty() || N == 0 {
+        return out;
+    }
+    if src.len() == N {
+        for (dst, &raw) in out.iter_mut().zip(src.iter()) {
+            *dst = if raw.is_finite() {
+                raw.clamp(MIN_AREA_CM2, SENSITIVITY_MAX_AREA_CM2)
+            } else {
+                NEUTRAL_AREA_CM2
+            };
+        }
+        return out;
+    }
+    if src.len() == 1 {
+        let val = if src[0].is_finite() {
+            src[0].clamp(MIN_AREA_CM2, SENSITIVITY_MAX_AREA_CM2)
+        } else {
+            NEUTRAL_AREA_CM2
+        };
+        out.fill(val);
+        return out;
+    }
+
+    let last_src = (src.len() - 1) as f32;
+    let last_dst = (N - 1).max(1) as f32;
+    for (idx, dst) in out.iter_mut().enumerate() {
+        let pos = ((idx as f32) / last_dst) * last_src;
+        let i0 = (pos as usize).min(src.len() - 2);
+        let i1 = i0 + 1;
+        let frac = pos - (i0 as f32);
+        let a0 = if src[i0].is_finite() {
+            src[i0].clamp(MIN_AREA_CM2, SENSITIVITY_MAX_AREA_CM2)
+        } else {
+            NEUTRAL_AREA_CM2
+        };
+        let a1 = if src[i1].is_finite() {
+            src[i1].clamp(MIN_AREA_CM2, SENSITIVITY_MAX_AREA_CM2)
+        } else {
+            NEUTRAL_AREA_CM2
+        };
+        let log_a = a0.ln() + (a1.ln() - a0.ln()) * frac;
+        *dst = log_a.exp().clamp(MIN_AREA_CM2, SENSITIVITY_MAX_AREA_CM2);
+    }
+    out
+}
+
+/// Integrates the lossless 1D Webster horn transfer matrix across `count` uniform-length
+/// cylindrical tubelets from a rigid glottis (`P(0) = 1, U(0) = 0`) to the lips, returning the
+/// real standing-wave lip pressure `P(L; freq_hz)`.
+fn webster_lip_pressure(
+    areas: &[f32],
+    count: usize,
+    dx_cm: f64,
+    gas_c_cm_s: f64,
+    freq_hz: f64,
+) -> f64 {
+    let theta = (std::f64::consts::TAU * freq_hz * dx_cm) / gas_c_cm_s;
+    let (sin_t, cos_t) = theta.sin_cos();
+    let mut pressure = 1.0_f64;
+    let mut flow_v = 0.0_f64;
+
+    for &raw_a in &areas[..count] {
+        let area = f64::from(if raw_a.is_finite() {
+            raw_a.clamp(MIN_AREA_CM2, SENSITIVITY_MAX_AREA_CM2)
+        } else {
+            NEUTRAL_AREA_CM2
+        });
+        let next_p = cos_t * pressure + (sin_t / area) * flow_v;
+        let next_v = -area * sin_t * pressure + cos_t * flow_v;
+        pressure = next_p;
+        flow_v = next_v;
+    }
+    pressure
+}
+
+/// Locates the first three lossless 1D Webster horn eigenfrequencies `[F1, F2, F3]` (Hz) via
+/// Sturm–Liouville sign-change bracketing and 24-step bisection on `P(L; f) = 0`.
+fn find_webster_formants(
+    areas: &[f32],
+    count: usize,
+    tract_len_cm: f64,
+    gas_c_cm_s: f64,
+) -> [f64; 3] {
+    let f_quarter = gas_c_cm_s / (4.0 * tract_len_cm);
+    let mut roots = [f_quarter, 3.0 * f_quarter, 5.0 * f_quarter];
+    if count == 0 {
+        return roots;
+    }
+    let dx_cm = tract_len_cm / (count as f64);
+    let df = 0.025 * f_quarter;
+    let mut f_prev = 0.0_f64;
+    let mut p_prev = 1.0_f64;
+    let mut found = 0usize;
+
+    for step in 1..=640_u32 {
+        let f_cur = f64::from(step) * df;
+        let p_cur = webster_lip_pressure(areas, count, dx_cm, gas_c_cm_s, f_cur);
+        if !p_cur.is_finite() {
+            break;
+        }
+        if p_cur.abs() <= 1e-14 {
+            roots[found] = f_cur;
+            found += 1;
+            p_prev = 0.0;
+            f_prev = f_cur;
+        } else {
+            let sign_flip = (p_prev > 0.0 && p_cur < 0.0) || (p_prev < 0.0 && p_cur > 0.0);
+            if sign_flip {
+                let mut lo = f_prev;
+                let mut hi = f_cur;
+                let mut p_lo = p_prev;
+                for _ in 0..24 {
+                    let mid = f64::midpoint(lo, hi);
+                    let p_mid = webster_lip_pressure(areas, count, dx_cm, gas_c_cm_s, mid);
+                    if p_mid.abs() <= 1e-14 {
+                        lo = mid;
+                        hi = mid;
+                        break;
+                    }
+                    if (p_lo > 0.0) == (p_mid > 0.0) {
+                        lo = mid;
+                        p_lo = p_mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                roots[found] = f64::midpoint(lo, hi);
+                found += 1;
+            }
+            p_prev = p_cur;
+            f_prev = f_cur;
+        }
+        if found == 3 {
+            break;
+        }
+    }
+    roots
+}
+
+/// Evaluates the exact tubelet-integrated Story & Titze (1998/2006) acoustic sensitivity function
+/// `S_n(i) = (KE_n(i) - PE_n(i)) / E_total` across `areas[..count]` at eigenfrequency `freq_hz`.
+fn webster_sensitivity_at_mode(
+    areas: &[f32],
+    count: usize,
+    dx_cm: f64,
+    gas_c_cm_s: f64,
+    freq_hz: f64,
+    out: &mut [f32],
+) {
+    let theta = (std::f64::consts::TAU * freq_hz * dx_cm) / gas_c_cm_s;
+    let (sin_t, cos_t) = theta.sin_cos();
+    let sinc_factor = if theta.abs() < 1e-6 {
+        1.0 - (theta * theta) / 6.0
+    } else {
+        sin_t / theta
+    };
+
+    let mut pressure = 1.0_f64;
+    let mut flow_v = 0.0_f64;
+    let mut diff_buf = [0.0_f64; MAX_SPRING_SEGMENTS];
+    let mut e_total = 0.0_f64;
+    let limit = count.min(MAX_SPRING_SEGMENTS).min(out.len());
+
+    for idx in 0..limit {
+        let raw_a = areas[idx];
+        let area = f64::from(if raw_a.is_finite() {
+            raw_a.clamp(MIN_AREA_CM2, SENSITIVITY_MAX_AREA_CM2)
+        } else {
+            NEUTRAL_AREA_CM2
+        });
+        let ke_start = (flow_v * flow_v) / area;
+        let pe_start = area * pressure * pressure;
+        e_total += ke_start + pe_start;
+        diff_buf[idx] =
+            sinc_factor * ((ke_start - pe_start) * cos_t - 2.0 * pressure * flow_v * sin_t);
+
+        let next_p = cos_t * pressure + (sin_t / area) * flow_v;
+        let next_v = -area * sin_t * pressure + cos_t * flow_v;
+        pressure = next_p;
+        flow_v = next_v;
+    }
+
+    let inv_e = if e_total > 1e-18 && e_total.is_finite() {
+        1.0 / e_total
+    } else {
+        0.0
+    };
+    for idx in 0..limit {
+        out[idx] = (diff_buf[idx] * inv_e) as f32;
+    }
+}
+
+/// Solves a small 3×3 linear system `mat * x = rhs` analytically via cofactors in `f64` precision.
+fn solve_3x3_system(mat: [[f64; 3]; 3], rhs: [f64; 3]) -> [f64; 3] {
+    let c00 = mat[1][1] * mat[2][2] - mat[1][2] * mat[2][1];
+    let c01 = -(mat[1][0] * mat[2][2] - mat[1][2] * mat[2][0]);
+    let c02 = mat[1][0] * mat[2][1] - mat[1][1] * mat[2][0];
+    let det = mat[0][0] * c00 + mat[0][1] * c01 + mat[0][2] * c02;
+    if det.abs() < 1e-18 || !det.is_finite() {
+        return [0.0; 3];
+    }
+    let c10 = -(mat[0][1] * mat[2][2] - mat[0][2] * mat[2][1]);
+    let c11 = mat[0][0] * mat[2][2] - mat[0][2] * mat[2][0];
+    let c12 = -(mat[0][0] * mat[2][1] - mat[0][1] * mat[2][0]);
+    let c20 = mat[0][1] * mat[1][2] - mat[0][2] * mat[1][1];
+    let c21 = -(mat[0][0] * mat[1][2] - mat[0][2] * mat[1][0]);
+    let c22 = mat[0][0] * mat[1][1] - mat[0][1] * mat[1][0];
+    let inv_det = 1.0 / det;
+    [
+        (c00 * rhs[0] + c10 * rhs[1] + c20 * rhs[2]) * inv_det,
+        (c01 * rhs[0] + c11 * rhs[1] + c21 * rhs[2]) * inv_det,
+        (c02 * rhs[0] + c12 * rhs[1] + c22 * rhs[2]) * inv_det,
+    ]
+}
+
+/// Computes the first three lossless 1D Webster horn formant frequencies `[F1, F2, F3]` (Hz) and
+/// their Story & Titze (1998/2006) acoustic sensitivity functions
+/// `S_n(x) = (KE_n(x) - PE_n(x)) / E_total` across the 44-segment vocal tract with zero heap
+/// allocations.
+///
+/// Positive `S_n(i)` means expanding segment `i` raises `F_n`; negative `S_n(i)` means expanding
+/// segment `i` lowers `F_n`, obeying `ΔF_n / F_n = Σ_i S_n(i) * Δ(ln A_i)`.
+#[must_use]
+pub fn compute_formant_sensitivities(
+    areas: &[f32],
+    tract_len_cm: f32,
+    gas_c_cm_s: f32,
+) -> ([f32; 3], [[f32; MRI_SEGMENTS]; 3]) {
+    let (len_cm, gas_c) = sanitize_acoustic_geometry(tract_len_cm, gas_c_cm_s);
+    let fixed_areas = resample_slice_to_fixed::<MRI_SEGMENTS>(areas);
+    let formants = find_webster_formants(&fixed_areas, MRI_SEGMENTS, len_cm, gas_c);
+    let dx_cm = len_cm / (MRI_SEGMENTS as f64);
+
+    let mut sens = [[0.0_f32; MRI_SEGMENTS]; 3];
+    for mode in 0..3 {
+        webster_sensitivity_at_mode(
+            &fixed_areas,
+            MRI_SEGMENTS,
+            dx_cm,
+            gas_c,
+            formants[mode],
+            &mut sens[mode],
+        );
+    }
+    (
+        [formants[0] as f32, formants[1] as f32, formants[2] as f32],
+        sens,
+    )
+}
+
+/// Iteratively perturbs `areas` in log-area space using Story & Titze (1998/2006) acoustic
+/// sensitivity functions `S_n(x)` and a Tikhonov-regularized 3×3 Gram normal-equations solver
+/// with backtracking line search so the physical scattering tube converges smoothly onto
+/// `target_f` (`[F1, F2, F3]` in Hz) while keeping every cross-sectional area physically positive
+/// (`>= 0.08 cm²`).
+///
+/// Returns the final lossless Webster horn `[F1, F2, F3]` frequencies (Hz) achieved after up to
+/// `max_iters` iterations.
+#[allow(clippy::too_many_lines)]
+pub fn lock_area_to_formants(
+    areas: &mut [f32],
+    target_f: [f32; 3],
+    tract_len_cm: f32,
+    gas_c_cm_s: f32,
+    max_iters: usize,
+) -> [f32; 3] {
+    let (len_cm, gas_c) = sanitize_acoustic_geometry(tract_len_cm, gas_c_cm_s);
+    let f_quarter = gas_c / (4.0 * len_cm);
+    if areas.is_empty() {
+        return [
+            f_quarter as f32,
+            (3.0 * f_quarter) as f32,
+            (5.0 * f_quarter) as f32,
+        ];
+    }
+
+    // Sanitize and enforce strictly increasing target formant frequencies scaled to gas/length.
+    let freq_scale = (f_quarter / 500.0).clamp(0.25, 4.0);
+    let min_gap = 80.0 * freq_scale;
+    let t0 = if target_f[0].is_finite() && target_f[0] > 0.0 {
+        f64::from(target_f[0]).clamp(80.0 * freq_scale, 2_400.0 * freq_scale)
+    } else {
+        f_quarter
+    };
+    let t1 = if target_f[1].is_finite() && target_f[1] > 0.0 {
+        f64::from(target_f[1]).clamp(t0 + min_gap, 4_800.0 * freq_scale)
+    } else {
+        (3.0 * f_quarter).max(t0 + min_gap)
+    };
+    let t2 = if target_f[2].is_finite() && target_f[2] > 0.0 {
+        f64::from(target_f[2]).clamp(t1 + min_gap, 7_500.0 * freq_scale)
+    } else {
+        (5.0 * f_quarter).max(t1 + min_gap)
+    };
+    let targets = [t0, t1, t2];
+
+    let direct_mode = areas.len() <= MAX_SPRING_SEGMENTS;
+    let count = if direct_mode {
+        areas.len()
+    } else {
+        MRI_SEGMENTS
+    };
+    let mut work = [NEUTRAL_AREA_CM2; MAX_SPRING_SEGMENTS];
+    if direct_mode {
+        for (dst, &raw) in work[..count].iter_mut().zip(areas.iter()) {
+            *dst = if raw.is_finite() {
+                raw.clamp(SENSITIVITY_MIN_AREA_CM2, SENSITIVITY_MAX_AREA_CM2)
+            } else {
+                NEUTRAL_AREA_CM2
+            };
+        }
+    } else {
+        let resampled = resample_slice_to_fixed::<MRI_SEGMENTS>(areas);
+        for (dst, &val) in work[..MRI_SEGMENTS].iter_mut().zip(resampled.iter()) {
+            *dst = val.clamp(SENSITIVITY_MIN_AREA_CM2, SENSITIVITY_MAX_AREA_CM2);
+        }
+    }
+
+    let dx_cm = len_cm / (count as f64);
+    let rel_err = |f_est: [f64; 3]| -> f64 {
+        let e0 = (f_est[0] - targets[0]) / targets[0];
+        let e1 = (f_est[1] - targets[1]) / targets[1];
+        let e2 = (f_est[2] - targets[2]) / targets[2];
+        (e0 * e0 + e1 * e1 + e2 * e2).sqrt()
+    };
+
+    let mut f_cur = find_webster_formants(&work, count, len_cm, gas_c);
+    let mut sens = [[0.0_f32; MAX_SPRING_SEGMENTS]; 3];
+    let mut raw_delta = [0.0_f64; MAX_SPRING_SEGMENTS];
+    let mut smooth_delta = [0.0_f64; MAX_SPRING_SEGMENTS];
+    let mut cand = [NEUTRAL_AREA_CM2; MAX_SPRING_SEGMENTS];
+
+    for _ in 0..max_iters {
+        let err_cur = rel_err(f_cur);
+        if err_cur < 0.002 {
+            break;
+        }
+
+        for mode in 0..3 {
+            webster_sensitivity_at_mode(
+                &work,
+                count,
+                dx_cm,
+                gas_c,
+                f_cur[mode],
+                &mut sens[mode][..count],
+            );
+        }
+
+        let rhs = [
+            ((targets[0] - f_cur[0]) / f_cur[0].max(40.0)).clamp(-0.55, 0.55),
+            ((targets[1] - f_cur[1]) / f_cur[1].max(40.0)).clamp(-0.55, 0.55),
+            ((targets[2] - f_cur[2]) / f_cur[2].max(40.0)).clamp(-0.55, 0.55),
+        ];
+
+        let mut gram = [[0.0_f64; 3]; 3];
+        for r in 0..3 {
+            for c in 0..3 {
+                let mut dot = 0.0_f64;
+                for idx in 0..count {
+                    dot += f64::from(sens[r][idx]) * f64::from(sens[c][idx]);
+                }
+                gram[r][c] = dot;
+            }
+        }
+        let ridge = 0.03 * ((gram[0][0] + gram[1][1] + gram[2][2]) / 3.0).max(1e-8);
+        gram[0][0] += ridge;
+        gram[1][1] += ridge;
+        gram[2][2] += ridge;
+
+        let alpha = solve_3x3_system(gram, rhs);
+        for idx in 0..count {
+            raw_delta[idx] = alpha[0] * f64::from(sens[0][idx])
+                + alpha[1] * f64::from(sens[1][idx])
+                + alpha[2] * f64::from(sens[2][idx]);
+        }
+
+        // Gentle 3-point spatial smoothing keeps perturbed vocal-tract area profiles smooth.
+        let mut max_abs = 0.0_f64;
+        for idx in 0..count {
+            let val = if count == 1 {
+                raw_delta[0]
+            } else if idx == 0 {
+                0.85 * raw_delta[0] + 0.15 * raw_delta[1]
+            } else if idx + 1 == count {
+                0.15 * raw_delta[count - 2] + 0.85 * raw_delta[count - 1]
+            } else {
+                0.15 * raw_delta[idx - 1] + 0.70 * raw_delta[idx] + 0.15 * raw_delta[idx + 1]
+            };
+            smooth_delta[idx] = val;
+            max_abs = max_abs.max(val.abs());
+        }
+        if max_abs < 1e-6 {
+            break;
+        }
+        let trust_scale = if max_abs > 0.35 { 0.35 / max_abs } else { 1.0 };
+
+        // Backtracking line search guarantees strictly monotonic relative formant-error reduction.
+        let mut accepted = false;
+        for step in [1.0_f64, 0.5, 0.25, 0.125] {
+            let gain = step * trust_scale;
+            for idx in 0..count {
+                let updated = f64::from(work[idx]) * (gain * smooth_delta[idx]).exp();
+                cand[idx] = (updated as f32).clamp(SENSITIVITY_MIN_AREA_CM2, SENSITIVITY_MAX_AREA_CM2);
+            }
+            let f_cand = find_webster_formants(&cand, count, len_cm, gas_c);
+            if rel_err(f_cand) < err_cur {
+                work[..count].copy_from_slice(&cand[..count]);
+                f_cur = f_cand;
+                accepted = true;
+                break;
+            }
+        }
+        if !accepted {
+            break;
+        }
+    }
+
+    if direct_mode {
+        areas.copy_from_slice(&work[..count]);
+    } else {
+        let mut fixed_out = [NEUTRAL_AREA_CM2; MRI_SEGMENTS];
+        fixed_out.copy_from_slice(&work[..MRI_SEGMENTS]);
+        resample_area_table(&fixed_out, NOMINAL_PHARYNX_RATIO, areas);
+        for slot in &mut *areas {
+            *slot = slot.clamp(SENSITIVITY_MIN_AREA_CM2, SENSITIVITY_MAX_AREA_CM2);
+        }
+    }
+
+    [f_cur[0] as f32, f_cur[1] as f32, f_cur[2] as f32]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1850,6 +2313,65 @@ mod tests {
         substrate.reset(ah);
         for (i, &expected) in ah.iter().enumerate() {
             assert!((substrate.current()[i] - expected).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn story_titze_sensitivity_functions_match_uniform_tube_physics() {
+        let uniform = [2.0_f32; MRI_SEGMENTS];
+        let (f_modes, sens) = compute_formant_sensitivities(&uniform, 17.5, 35_000.0);
+
+        // Lossless 17.5 cm air uniform tube quarter-wave modes: 500, 1500, 2500 Hz.
+        assert!(
+            (f_modes[0] - 500.0).abs() < 1.0
+                && (f_modes[1] - 1_500.0).abs() < 2.0
+                && (f_modes[2] - 2_500.0).abs() < 3.0,
+            "uniform tube modes must match 500/1500/2500 Hz, got {f_modes:?}"
+        );
+        // S1(x): expanding glottis lowers F1 (< 0), expanding lips raises F1 (> 0).
+        assert!(
+            sens[0][0] < -0.015 && sens[0][MRI_SEGMENTS - 1] > 0.015,
+            "S1 sign mismatch: glottis={}, lips={}",
+            sens[0][0],
+            sens[0][MRI_SEGMENTS - 1]
+        );
+        // Uniform area scaling cannot shift formant frequencies: Σ S_n(i) ≈ 0.
+        for (mode, curve) in sens.iter().enumerate() {
+            let sum: f32 = curve.iter().sum();
+            assert!(
+                sum.abs() < 1e-3,
+                "mode {} sensitivity integral must vanish on uniform tube, got {sum}",
+                mode + 1
+            );
+        }
+    }
+
+    #[test]
+    fn lock_area_to_formants_converges_cardinal_vowels_while_keeping_areas_positive() {
+        let targets = [
+            ("/a/", [730.0_f32, 1_090.0, 2_440.0]),
+            ("/i/", [270.0_f32, 2_290.0, 3_010.0]),
+            ("/u/", [300.0_f32, 870.0, 2_240.0]),
+        ];
+
+        for (label, target) in targets {
+            let mut areas = [2.0_f32; MRI_SEGMENTS];
+            let (f_init, _) = compute_formant_sensitivities(&areas, 17.5, 35_000.0);
+            let init_err: f32 = (0..3).map(|k| (f_init[k] - target[k]).abs()).sum();
+
+            let f_locked = lock_area_to_formants(&mut areas, target, 17.5, 35_000.0, 28);
+            let final_err: f32 = (0..3).map(|k| (f_locked[k] - target[k]).abs()).sum();
+
+            assert!(
+                final_err < init_err * 0.12 && final_err < 65.0,
+                "{label} sensitivity locking failed to converge: init={f_init:?} (err={init_err:.1}), locked={f_locked:?} (err={final_err:.1}), target={target:?}"
+            );
+            for (seg, &area) in areas.iter().enumerate() {
+                assert!(
+                    area.is_finite() && (SENSITIVITY_MIN_AREA_CM2..=SENSITIVITY_MAX_AREA_CM2).contains(&area),
+                    "{label} seg {seg} area out of physical bounds: {area}"
+                );
+            }
         }
     }
 }

@@ -206,7 +206,18 @@ pub fn build_tract_areas(state: &ArticulatorTarget, anatomy: &Anatomy, areas_cm2
     }
 }
 
-/// ARKit-compatible facial `BlendShape` rig for live zero-latency vocal-tract puppeteering.
+/// Sanitizes a normalized `BlendShape` weight into `0.0..=1.0`, falling back to `0.0` on
+/// non-finite (`NaN`/`Inf`) inputs.
+#[inline]
+fn sanitize01(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// `ARKit`-compatible facial `BlendShape` rig for live zero-latency vocal-tract puppeteering.
 ///
 /// All oral `BlendShape` weights are normalized in `[0.0, 1.0]`; [`Self::larynx_height`] is
 /// normalized in `[-1.0, 1.0]` (`-1.0` = deeply lowered/dark, `0.0` = neutral, `+1.0` = raised).
@@ -226,6 +237,248 @@ pub struct FacialRig {
     pub tongue_out: f32,
     /// Vertical larynx height (`-1.0` = lowered/dark, `0.0` = neutral, `+1.0` = raised/bright).
     pub larynx_height: f32,
+}
+
+impl FacialRig {
+    /// Converts a full `ARKit` speech/expression [`ArkitFaceFrame`] into a physical [`FacialRig`].
+    #[must_use]
+    pub fn from_arkit(frame: ArkitFaceFrame) -> Self {
+        frame.to_facial_rig()
+    }
+
+    /// Applies this [`FacialRig`] onto vocal-tract cross-sectional `areas` (in cm², glottis -> lips)
+    /// and returns the effective vocal-tract length multiplier in `0.94..=1.05`.
+    #[must_use]
+    pub fn apply_to_areas(&self, areas: &mut [f32]) -> f32 {
+        apply_facial_rig_to_areas(self, areas)
+    }
+
+    /// Smoothly linearly interpolates between `self` and `other` (`t` clamped to `0.0..=1.0`).
+    #[must_use]
+    pub fn lerp(&self, other: &Self, t: f32) -> Self {
+        let mix_t = sanitize01(t);
+        let mix = |a: f32, b: f32| a + (b - a) * mix_t;
+        let clamp_lh = |v: f32| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
+        Self {
+            jaw_open: mix(sanitize01(self.jaw_open), sanitize01(other.jaw_open)),
+            lip_funnel: mix(sanitize01(self.lip_funnel), sanitize01(other.lip_funnel)),
+            lip_pucker: mix(sanitize01(self.lip_pucker), sanitize01(other.lip_pucker)),
+            lip_close: mix(sanitize01(self.lip_close), sanitize01(other.lip_close)),
+            mouth_smile: mix(sanitize01(self.mouth_smile), sanitize01(other.mouth_smile)),
+            tongue_out: mix(sanitize01(self.tongue_out), sanitize01(other.tongue_out)),
+            larynx_height: mix(clamp_lh(self.larynx_height), clamp_lh(other.larynx_height)),
+        }
+    }
+}
+
+/// Full `ARKit`-compatible speech and expression facial-mocap `BlendShape` frame.
+///
+/// Every `BlendShape` weight is normalized in `0.0..=1.0` with `0.0` denoting the neutral
+/// resting face. Maps physically onto [`FacialRig`] plus oral cheek-wall compliance, soft-palate
+/// sneer nasality, and anterior tongue-tip fronting via [`Self::to_facial_rig`] and
+/// [`apply_arkit_to_areas`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ArkitFaceFrame {
+    /// Mandibular jaw opening (`jawOpen`, `0.0..=1.0`).
+    pub jaw_open: f32,
+    /// Bilabial lip closure (`mouthClose`, `0.0..=1.0`).
+    pub mouth_close: f32,
+    /// Open rounded lip funneling (`mouthFunnel`, `0.0..=1.0`).
+    pub mouth_funnel: f32,
+    /// Tight protruded lip puckering (`mouthPucker`, `0.0..=1.0`).
+    pub mouth_pucker: f32,
+    /// Left lip-corner smile retraction (`mouthSmileLeft`, `0.0..=1.0`).
+    pub mouth_smile_left: f32,
+    /// Right lip-corner smile retraction (`mouthSmileRight`, `0.0..=1.0`).
+    pub mouth_smile_right: f32,
+    /// Left horizontal lip-corner stretch (`mouthStretchLeft`, `0.0..=1.0`).
+    pub mouth_stretch_left: f32,
+    /// Right horizontal lip-corner stretch (`mouthStretchRight`, `0.0..=1.0`).
+    pub mouth_stretch_right: f32,
+    /// Bilateral buccal cheek inflation (`cheekPuff`, `0.0..=1.0`).
+    pub cheek_puff: f32,
+    /// Anterior tongue protrusion (`tongueOut`, `0.0..=1.0`).
+    pub tongue_out: f32,
+    /// Upper-lip upward shrug/eversion (`mouthShrugUpper`, `0.0..=1.0`).
+    pub mouth_shrug_upper: f32,
+    /// Lower-lip upward shrug/eversion (`mouthShrugLower`, `0.0..=1.0`).
+    pub mouth_shrug_lower: f32,
+    /// Left alar/nasal sneer lift (`noseSneerLeft`, `0.0..=1.0`).
+    pub nose_sneer_left: f32,
+    /// Right alar/nasal sneer lift (`noseSneerRight`, `0.0..=1.0`).
+    pub nose_sneer_right: f32,
+    /// Inner brow elevation expressive tension cue (`browInnerUp`, `0.0..=1.0`).
+    pub brow_inner_up: f32,
+}
+
+impl ArkitFaceFrame {
+    /// Clamps every `BlendShape` weight to `0.0..=1.0`, replacing non-finite values with `0.0`.
+    #[must_use]
+    pub fn clamped(self) -> Self {
+        Self {
+            jaw_open: sanitize01(self.jaw_open),
+            mouth_close: sanitize01(self.mouth_close),
+            mouth_funnel: sanitize01(self.mouth_funnel),
+            mouth_pucker: sanitize01(self.mouth_pucker),
+            mouth_smile_left: sanitize01(self.mouth_smile_left),
+            mouth_smile_right: sanitize01(self.mouth_smile_right),
+            mouth_stretch_left: sanitize01(self.mouth_stretch_left),
+            mouth_stretch_right: sanitize01(self.mouth_stretch_right),
+            cheek_puff: sanitize01(self.cheek_puff),
+            tongue_out: sanitize01(self.tongue_out),
+            mouth_shrug_upper: sanitize01(self.mouth_shrug_upper),
+            mouth_shrug_lower: sanitize01(self.mouth_shrug_lower),
+            nose_sneer_left: sanitize01(self.nose_sneer_left),
+            nose_sneer_right: sanitize01(self.nose_sneer_right),
+            brow_inner_up: sanitize01(self.brow_inner_up),
+        }
+    }
+
+    /// Smoothly linearly interpolates all `BlendShape` weights between `self` and `other`
+    /// (`t` clamped to `0.0..=1.0`).
+    #[must_use]
+    pub fn lerp(&self, other: &Self, t: f32) -> Self {
+        let mix_t = sanitize01(t);
+        let a = self.clamped();
+        let b = other.clamped();
+        let mix = |x: f32, y: f32| x + (y - x) * mix_t;
+        Self {
+            jaw_open: mix(a.jaw_open, b.jaw_open),
+            mouth_close: mix(a.mouth_close, b.mouth_close),
+            mouth_funnel: mix(a.mouth_funnel, b.mouth_funnel),
+            mouth_pucker: mix(a.mouth_pucker, b.mouth_pucker),
+            mouth_smile_left: mix(a.mouth_smile_left, b.mouth_smile_left),
+            mouth_smile_right: mix(a.mouth_smile_right, b.mouth_smile_right),
+            mouth_stretch_left: mix(a.mouth_stretch_left, b.mouth_stretch_left),
+            mouth_stretch_right: mix(a.mouth_stretch_right, b.mouth_stretch_right),
+            cheek_puff: mix(a.cheek_puff, b.cheek_puff),
+            tongue_out: mix(a.tongue_out, b.tongue_out),
+            mouth_shrug_upper: mix(a.mouth_shrug_upper, b.mouth_shrug_upper),
+            mouth_shrug_lower: mix(a.mouth_shrug_lower, b.mouth_shrug_lower),
+            nose_sneer_left: mix(a.nose_sneer_left, b.nose_sneer_left),
+            nose_sneer_right: mix(a.nose_sneer_right, b.nose_sneer_right),
+            brow_inner_up: mix(a.brow_inner_up, b.brow_inner_up),
+        }
+    }
+
+    /// Returns the combined lip-rounding index (`0.60 * mouth_pucker + 0.45 * mouth_funnel`,
+    /// clamped to `0.0..=1.0`).
+    #[must_use]
+    pub fn lip_rounding(self) -> f32 {
+        let f = self.clamped();
+        (0.60 * f.mouth_pucker + 0.45 * f.mouth_funnel).clamp(0.0, 1.0)
+    }
+
+    /// Maps this `ARKit` `BlendShape` frame physically onto a [`FacialRig`].
+    ///
+    /// - `jaw_open`: `jaw_open - 0.65 * mouth_close`
+    /// - `lip_pucker`: `0.60 * mouth_pucker + 0.45 * mouth_funnel` (combined lip rounding)
+    /// - `lip_funnel`: `0.75 * mouth_funnel + 0.25 * midpoint(mouth_shrug_upper, mouth_shrug_lower)`
+    /// - `mouth_smile`: `midpoint(smile_l, smile_r) + 0.35 * midpoint(stretch_l, stretch_r)`
+    /// - `lip_close`: `mouth_close * (1.0 - 0.7 * jaw_open)`
+    /// - `tongue_out`: `tongue_out`
+    /// - `larynx_height`: `0.25 * brow_inner_up - 0.20 * mouth_pucker`
+    #[must_use]
+    pub fn to_facial_rig(self) -> FacialRig {
+        let f = self.clamped();
+        let smile_avg = f32::midpoint(f.mouth_smile_left, f.mouth_smile_right);
+        let stretch_avg = f32::midpoint(f.mouth_stretch_left, f.mouth_stretch_right);
+        let shrug_avg = f32::midpoint(f.mouth_shrug_upper, f.mouth_shrug_lower);
+
+        FacialRig {
+            jaw_open: (f.jaw_open - 0.65 * f.mouth_close).clamp(0.0, 1.0),
+            lip_funnel: (0.75 * f.mouth_funnel + 0.25 * shrug_avg).clamp(0.0, 1.0),
+            lip_pucker: (0.60 * f.mouth_pucker + 0.45 * f.mouth_funnel).clamp(0.0, 1.0),
+            lip_close: (f.mouth_close * (1.0 - 0.7 * f.jaw_open)).clamp(0.0, 1.0),
+            mouth_smile: (smile_avg + 0.35 * stretch_avg).clamp(0.0, 1.0),
+            tongue_out: f.tongue_out,
+            larynx_height: (0.25 * f.brow_inner_up - 0.20 * f.mouth_pucker).clamp(-1.0, 1.0),
+        }
+    }
+
+    /// Returns the fractional oral cheek-wall compliance boost (`0.0..=0.85`) driven by
+    /// `cheek_puff`, increasing yielding-wall warmth and lowering `F1`/`F2`.
+    #[must_use]
+    pub fn cheek_compliance_boost(self) -> f32 {
+        (0.85 * sanitize01(self.cheek_puff)).clamp(0.0, 0.85)
+    }
+
+    /// Returns the velopharyngeal / nasal-sheen opening bias (`0.0..=0.40`) induced by
+    /// `nose_sneer_left`, `nose_sneer_right`, and subtle upper-lip levator lift.
+    #[must_use]
+    pub fn velum_sneer_bias(self) -> f32 {
+        let sneer = f32::midpoint(
+            sanitize01(self.nose_sneer_left),
+            sanitize01(self.nose_sneer_right),
+        );
+        let shrug_upper = sanitize01(self.mouth_shrug_upper);
+        (0.32 * sneer + 0.06 * shrug_upper).clamp(0.0, 0.40)
+    }
+
+    /// Returns the normalized anterior tongue-body fronting shift (`0.0..=1.0`) driven by
+    /// `tongue_out`, fronting oral resonance and narrowing anterior dental clearance.
+    #[must_use]
+    pub fn tongue_front_shift(self) -> f32 {
+        sanitize01(self.tongue_out)
+    }
+}
+
+/// Applies a full `ARKit` [`ArkitFaceFrame`] directly onto vocal-tract cross-sectional `areas`
+/// (in cm², glottis -> lips) on top of [`FacialRig::apply_to_areas`], expanding oral/buccal cheek
+/// segments under `cheek_puff` and narrowing the anterior dental tip under `tongue_out`.
+///
+/// Returns the effective vocal-tract length multiplier in `0.94..=1.05`. A default zeroed
+/// [`ArkitFaceFrame`] leaves `areas` unchanged and returns `1.0`.
+#[must_use]
+pub fn apply_arkit_to_areas(areas: &mut [f32], frame: ArkitFaceFrame) -> f32 {
+    let clean = frame.clamped();
+    let rig = FacialRig::from_arkit(clean);
+    let length_factor = rig.apply_to_areas(areas);
+
+    let len = areas.len();
+    if len == 0 || (clean.cheek_puff == 0.0 && clean.tongue_out == 0.0) {
+        return length_factor;
+    }
+
+    let pi = std::f32::consts::PI;
+    let last_f = (len - 1).max(1) as f32;
+
+    for (i, slot) in areas.iter_mut().enumerate() {
+        let u = (i as f32) / last_f;
+        let base = if slot.is_finite() {
+            slot.max(0.01)
+        } else {
+            2.0
+        };
+        // Preserve tight bilabial lip seals (< 0.04 cm²) when puffing cheeks behind closed lips.
+        let open_mask = ((base - 0.04) / 0.16).clamp(0.0, 1.0);
+        if open_mask <= 0.0 {
+            continue;
+        }
+        let mut log_a = base.ln();
+
+        // 1. Buccal / cheek puff inflates the mid-to-anterior oral cavity (`u in 0.52..0.96`).
+        if clean.cheek_puff > 0.0 {
+            let cheek_dist = ((u - 0.74) / 0.22).abs();
+            if cheek_dist < 1.0 {
+                let w = f32::midpoint(1.0, (pi * cheek_dist).cos());
+                log_a += 0.58 * clean.cheek_puff * w * open_mask;
+            }
+        }
+
+        // 2. Protruded tongue tip narrows anterior interdental/alveolar clearance (`u in 0.78..0.96`).
+        if clean.tongue_out > 0.0 {
+            let dental_dist = ((u - 0.87) / 0.09).abs();
+            if dental_dist < 1.0 {
+                let w = f32::midpoint(1.0, (pi * dental_dist).cos());
+                log_a -= 0.48 * clean.tongue_out * w * open_mask;
+            }
+        }
+
+        *slot = log_a.exp().clamp(0.01, 14.0);
+    }
+
+    length_factor
 }
 
 /// Applies live ARKit-compatible [`FacialRig`] `BlendShapes` directly onto vocal-tract
@@ -460,5 +713,146 @@ mod tests {
         assert!(tongue_areas[15] > base[15] * 1.25);
         assert!(tongue_areas[34] < base[34] * 0.65);
         assert!(tongue_areas.iter().all(|&a| a.is_finite() && a >= 0.01));
+    }
+
+    #[test]
+    fn arkit_frame_maps_to_facial_rig_and_acoustic_side_effects() {
+        // Default ARKit frame is an exact neutral no-op.
+        let def = ArkitFaceFrame::default();
+        assert_eq!(def.to_facial_rig(), FacialRig::default());
+        assert_eq!(FacialRig::from_arkit(def), FacialRig::default());
+        assert!(def.cheek_compliance_boost().abs() < 1e-6);
+        assert!(def.velum_sneer_bias().abs() < 1e-6);
+        assert!(def.tongue_front_shift().abs() < 1e-6);
+        assert!(def.lip_rounding().abs() < 1e-6);
+
+        // Non-finite and out-of-range values sanitize cleanly.
+        let dirty = ArkitFaceFrame {
+            jaw_open: 2.5,
+            mouth_close: -0.4,
+            mouth_pucker: f32::NAN,
+            cheek_puff: f32::INFINITY,
+            tongue_out: 1.8,
+            ..ArkitFaceFrame::default()
+        }
+        .clamped();
+        assert!((dirty.jaw_open - 1.0).abs() < 1e-6);
+        assert!(dirty.mouth_close.abs() < 1e-6);
+        assert!(dirty.mouth_pucker.abs() < 1e-6);
+        assert!(dirty.cheek_puff.abs() < 1e-6);
+        assert!((dirty.tongue_out - 1.0).abs() < 1e-6);
+
+        // Verify exact physical ARKit -> FacialRig equations.
+        let frame = ArkitFaceFrame {
+            jaw_open: 0.80,
+            mouth_close: 0.40,
+            mouth_funnel: 0.50,
+            mouth_pucker: 0.50,
+            mouth_smile_left: 0.60,
+            mouth_smile_right: 0.80,
+            mouth_stretch_left: 0.40,
+            mouth_stretch_right: 0.40,
+            cheek_puff: 0.90,
+            tongue_out: 0.70,
+            mouth_shrug_upper: 0.20,
+            mouth_shrug_lower: 0.20,
+            nose_sneer_left: 0.80,
+            nose_sneer_right: 0.60,
+            brow_inner_up: 1.0,
+        };
+        let rig = frame.to_facial_rig();
+        assert!((rig.jaw_open - (0.80 - 0.65 * 0.40)).abs() < 1e-5);
+        assert!((rig.lip_pucker - (0.60 * 0.50 + 0.45 * 0.50)).abs() < 1e-5);
+        assert!((rig.mouth_smile - (0.70 + 0.35 * 0.40)).abs() < 1e-5);
+        assert!((rig.lip_close - (0.40 * (1.0 - 0.7 * 0.80))).abs() < 1e-5);
+        assert!((rig.larynx_height - (0.25 * 1.0 - 0.20 * 0.50)).abs() < 1e-5);
+        assert!((rig.tongue_out - 0.70).abs() < 1e-5);
+        assert!(frame.cheek_compliance_boost() > 0.70);
+        assert!(frame.velum_sneer_bias() > 0.20);
+        assert!((frame.tongue_front_shift() - 0.70).abs() < 1e-5);
+    }
+
+    #[test]
+    fn arkit_areas_modulate_cheek_puff_tongue_out_smile_and_jaw() {
+        let base = [2.5_f32; 44];
+
+        // Default ARKit frame leaves areas bit-exact unchanged with length multiplier 1.0.
+        let mut neutral = base;
+        let len_neutral = apply_arkit_to_areas(&mut neutral, ArkitFaceFrame::default());
+        assert!((len_neutral - 1.0).abs() < 1e-6);
+        assert_eq!(neutral, base);
+
+        // Cheek puff expands mid-to-anterior oral/cheek segments (seg ~32) significantly.
+        let mut cheek_areas = base;
+        let _ = apply_arkit_to_areas(
+            &mut cheek_areas,
+            ArkitFaceFrame {
+                cheek_puff: 1.0,
+                ..ArkitFaceFrame::default()
+            },
+        );
+        assert!(
+            cheek_areas[32] > base[32] * 1.5,
+            "cheek_puff did not expand oral cavity: {}",
+            cheek_areas[32]
+        );
+
+        // Tongue out narrows anterior dental tip (seg ~37) even further than FacialRig alone.
+        let tongue_frame = ArkitFaceFrame {
+            tongue_out: 1.0,
+            ..ArkitFaceFrame::default()
+        };
+        let mut rig_only = base;
+        let _ = FacialRig::from_arkit(tongue_frame).apply_to_areas(&mut rig_only);
+        let mut arkit_tongue = base;
+        let _ = apply_arkit_to_areas(&mut arkit_tongue, tongue_frame);
+        assert!(
+            arkit_tongue[37] < rig_only[37] * 0.75,
+            "tongue_out did not narrow anterior dental tip: arkit={} rig={}",
+            arkit_tongue[37],
+            rig_only[37]
+        );
+        assert!(arkit_tongue[15] > base[15] * 1.25);
+
+        // Symmetric smile shortens vocal tract (< 1.0) and spreads lips.
+        let mut smile_areas = base;
+        let len_smile = apply_arkit_to_areas(
+            &mut smile_areas,
+            ArkitFaceFrame {
+                mouth_smile_left: 1.0,
+                mouth_smile_right: 1.0,
+                ..ArkitFaceFrame::default()
+            },
+        );
+        assert!(
+            (0.94..0.98).contains(&len_smile),
+            "expected ARKit smile to shorten tract: {len_smile}"
+        );
+        assert!(smile_areas[43] > base[43] * 1.25);
+
+        // Jaw open widens mid-oral cavity.
+        let mut jaw_areas = base;
+        let _ = apply_arkit_to_areas(
+            &mut jaw_areas,
+            ArkitFaceFrame {
+                jaw_open: 1.0,
+                ..ArkitFaceFrame::default()
+            },
+        );
+        assert!(jaw_areas[31] > base[31] * 1.5);
+
+        // Puffed cheeks with closed lips preserve the bilabial lip seal while inflating behind it.
+        let mut sealed_puff = base;
+        let _ = apply_arkit_to_areas(
+            &mut sealed_puff,
+            ArkitFaceFrame {
+                mouth_close: 1.0,
+                cheek_puff: 1.0,
+                ..ArkitFaceFrame::default()
+            },
+        );
+        assert!(sealed_puff[43] < 0.02, "lip seal broken: {}", sealed_puff[43]);
+        assert!(sealed_puff[32] > base[32] * 1.5);
+        assert!(sealed_puff.iter().all(|&a| a.is_finite() && a >= 0.01));
     }
 }

@@ -26,6 +26,42 @@ pub enum GasMedium {
 }
 
 impl GasMedium {
+    /// Thick, dense resonant exoplanet atmosphere (`c = 22_000 cm/s`, `ρ = 0.0045 g/cm³`).
+    #[must_use]
+    pub const fn alien_dense() -> Self {
+        Self::Custom {
+            sound_speed_cm_s: 22_000.0,
+            density_g_cm3: 0.0045,
+        }
+    }
+
+    /// Thin eerie resonant Martian `CO₂` atmosphere (`c = 24_000 cm/s`, `ρ = 0.000_08 g/cm³`).
+    #[must_use]
+    pub const fn martian_co2() -> Self {
+        Self::Custom {
+            sound_speed_cm_s: 24_000.0,
+            density_g_cm3: 0.000_08,
+        }
+    }
+
+    /// Crisp cryogenic Titan-like methane atmosphere (`c = 44_500 cm/s`, `ρ = 0.0018 g/cm³`).
+    #[must_use]
+    pub const fn cryo_methane() -> Self {
+        Self::Custom {
+            sound_speed_cm_s: 44_500.0,
+            density_g_cm3: 0.0018,
+        }
+    }
+
+    /// Ultra-bright hydrogen–helium gas-giant atmosphere (`c = 118_000 cm/s`, `ρ = 0.000_09 g/cm³`).
+    #[must_use]
+    pub const fn hydrogen_helium() -> Self {
+        Self::Custom {
+            sound_speed_cm_s: 118_000.0,
+            density_g_cm3: 0.000_09,
+        }
+    }
+
     /// Returns `(sound_speed_cm_s, density_g_cm3)` for this gas medium.
     #[must_use]
     pub const fn physical_constants(self) -> (f32, f32) {
@@ -45,7 +81,8 @@ impl GasMedium {
         }
     }
 
-    /// Parses a gas name (`air`, `helium`, `sf6`, `trimix`, `alpine`).
+    /// Parses a gas name (`air`, `helium`, `sf6`, `trimix`, `alpine`, `alien-dense`, `martian`,
+    /// `cryo-methane`, `hydrogen-helium`).
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
@@ -54,6 +91,10 @@ impl GasMedium {
             "sf6" | "sulfur" => Some(Self::Sf6),
             "trimix" | "heliox" | "diving" => Some(Self::Trimix),
             "alpine" | "cold" | "cold-alpine" => Some(Self::ColdAlpine),
+            "alien-dense" | "alien_dense" | "alien" => Some(Self::alien_dense()),
+            "martian" | "martian-co2" | "martian_co2" | "mars" | "co2" => Some(Self::martian_co2()),
+            "cryo-methane" | "cryo_methane" | "titan" | "methane" => Some(Self::cryo_methane()),
+            "hydrogen-helium" | "hydrogen_helium" | "h2he" => Some(Self::hydrogen_helium()),
             _ => None,
         }
     }
@@ -478,6 +519,56 @@ pub struct SpeakerProfile {
     pub anatomy: Anatomy,
     /// Prosodic and articulatory control habits.
     pub habits: SpeakingHabits,
+}
+
+/// 4-way orthogonal **Voice Algebra** composition recipe consumed by
+/// [`SpeakerProfile::compose_algebra`].
+///
+/// Independently combines skull/vocal-tract geometry, vocal-fold source biomechanics, prosodic
+/// motor habits, and acoustic wall/gas/microphone environment, followed by optional physiological
+/// aging, proportional linear size scaling, and log-frequency pitch transposition.
+#[derive(Debug, Clone, Copy)]
+pub struct VoiceAlgebraSpec<'a> {
+    /// Skull & cavity geometry source (tract length, pharynx/nasal/piriform/vallecula/trachea
+    /// dimensions, tract eigenmodes, palatal vault, dentition/sibilants, lips, maxillary sinus).
+    pub skull_tract: &'a SpeakerProfile,
+    /// Vocal-fold oscillator & phonation source (fold mass/stiffness, rest chink area, `glottal_rd`,
+    /// `asymmetry`, `mucosal_ripple`, `glottal_skew_bias`, `gravel`, `subharmonic`, `fry_tendency`,
+    /// `breathiness`, `phonation_tension`, `jitter`/`shimmer`).
+    pub vocal_folds: &'a SpeakerProfile,
+    /// Motor control & prosodic habits source (`base_f0_hz`, `F0` range, speaking rate, articulator
+    /// stiffness, vowel-space expansion, tongue fronting, prosodic dynamics, neuromuscular drift).
+    pub motor_habits: &'a SpeakerProfile,
+    /// Acoustic environment & resonator lining source (`wall_material`, gas medium `c`/`ρ`,
+    /// `mic_profile`, `room_mix`, `timbre_eq_db`, `chest_resonance`, `epilarynx_twang`).
+    pub acoustic_space: &'a SpeakerProfile,
+    /// Optional physiological age override in years (`5.0..=95.0`) applied via
+    /// [`SpeakerProfile::with_age`] prior to scaling and pitch transposition.
+    pub age_override: Option<f32>,
+    /// Proportional linear anatomical scale factor (`0.65..=1.80`, `1.0` = neutral) scaling all
+    /// vocal-tract, nasal, piriform, vallecula, trachea, and incisor dimensions and inversely
+    /// scaling `maxillary_sinus_hz`.
+    pub size_scale: f32,
+    /// Clean log-frequency transposition applied to `base_f0_hz` in semitones (`-18.0..=18.0`,
+    /// `0.0` = neutral).
+    pub pitch_shift_semitones: f32,
+}
+
+impl<'a> VoiceAlgebraSpec<'a> {
+    /// Builds a neutral 4-way specification where all four orthogonal axes inherit from `base`
+    /// with no age override, `size_scale = 1.0`, and `pitch_shift_semitones = 0.0`.
+    #[must_use]
+    pub const fn uniform(base: &'a SpeakerProfile) -> Self {
+        Self {
+            skull_tract: base,
+            vocal_folds: base,
+            motor_habits: base,
+            acoustic_space: base,
+            age_override: None,
+            size_scale: 1.0,
+            pitch_shift_semitones: 0.0,
+        }
+    }
 }
 
 /// Biological vocal-tract sex category for base speaker characters.
@@ -970,6 +1061,140 @@ impl SpeakerProfile {
         }
     }
 
+    /// Full 4-way orthogonal **Voice Algebra** composition: independently combines
+    /// `spec.skull_tract`, `spec.vocal_folds`, `spec.motor_habits`, and `spec.acoustic_space`,
+    /// then applies optional `age_override`, proportional linear `size_scale` (`0.65..=1.80`),
+    /// and log-frequency `pitch_shift_semitones` (`-18.0..=18.0`).
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn compose_algebra(spec: VoiceAlgebraSpec<'_>, name: impl Into<String>) -> Self {
+        let skull = &spec.skull_tract.anatomy;
+        let folds_a = &spec.vocal_folds.anatomy;
+        let folds_h = &spec.vocal_folds.habits;
+        let motor_a = &spec.motor_habits.anatomy;
+        let motor_h = &spec.motor_habits.habits;
+        let space = &spec.acoustic_space.anatomy;
+        let label = name.into();
+
+        let mut out = Self {
+            name: label.clone(),
+            anatomy: Anatomy {
+                // 1. Skull & vocal-tract cavity geometry
+                tract_length_cm: skull.tract_length_cm,
+                pharynx_ratio: skull.pharynx_ratio,
+                nasal_length_cm: skull.nasal_length_cm,
+                wall_damping: skull.wall_damping,
+                piriform_length_cm: skull.piriform_length_cm,
+                piriform_asymmetry_cm: skull.piriform_asymmetry_cm,
+                vallecula_depth_cm: skull.vallecula_depth_cm,
+                palatal_vault: skull.palatal_vault,
+                sibilant_sharpness: skull.sibilant_sharpness,
+                nasal_coupling_bias: skull.nasal_coupling_bias,
+                lip_protrusion_bias: skull.lip_protrusion_bias,
+                tract_eigenmodes: skull.tract_eigenmodes,
+                larynx_height: skull.larynx_height,
+                trachea_length_cm: skull.trachea_length_cm,
+                subglottal_coupling: skull.subglottal_coupling,
+                maxillary_sinus_hz: skull.maxillary_sinus_hz,
+                nasal_tract_damping: skull.nasal_tract_damping,
+                incisor_gap_mm: skull.incisor_gap_mm,
+                // 2. Vocal-fold anatomy
+                fold_mass_scale: folds_a.fold_mass_scale,
+                fold_stiffness_scale: folds_a.fold_stiffness_scale,
+                glottal_rest_area_cm2: folds_a.glottal_rest_area_cm2,
+                asymmetry: folds_a.asymmetry,
+                age_years: folds_a.age_years,
+                syrinx_ratio: folds_a.syrinx_ratio,
+                mucosal_ripple: folds_a.mucosal_ripple,
+                glottal_skew_bias: folds_a.glottal_skew_bias,
+                // 3. Articulatory motor-posture fields
+                vowel_space_expansion: motor_a.vowel_space_expansion,
+                tongue_fronting_bias: motor_a.tongue_fronting_bias,
+                // 4. Acoustic space, wall material, gas medium & studio voicing
+                wall_material: space.wall_material,
+                gas_sound_speed_cm_s: space.gas_sound_speed_cm_s,
+                gas_density_g_cm3: space.gas_density_g_cm3,
+                mic_profile: space.mic_profile,
+                room_mix: space.room_mix,
+                timbre_eq_db: space.timbre_eq_db,
+                chest_resonance: space.chest_resonance,
+                epilarynx_twang: space.epilarynx_twang,
+            },
+            habits: SpeakingHabits {
+                // Vocal-fold phonation habits
+                glottal_rd: folds_h.glottal_rd,
+                gravel: folds_h.gravel,
+                subharmonic: folds_h.subharmonic,
+                fry_tendency: folds_h.fry_tendency,
+                breathiness: folds_h.breathiness,
+                phonation_tension: folds_h.phonation_tension,
+                jitter_amount: folds_h.jitter_amount,
+                shimmer_amount: folds_h.shimmer_amount,
+                fatigue_rate: folds_h.fatigue_rate,
+                voicing_onset_softness: folds_h.voicing_onset_softness,
+                abduction_anticipation: folds_h.abduction_anticipation,
+                aspiration_softness: folds_h.aspiration_softness,
+                // Motor & prosodic control habits
+                base_f0_hz: motor_h.base_f0_hz,
+                f0_range_semitones: motor_h.f0_range_semitones,
+                speaking_rate: motor_h.speaking_rate,
+                articulator_stiffness_hz: motor_h.articulator_stiffness_hz,
+                prosodic_dynamics: motor_h.prosodic_dynamics,
+                neuromuscular_drift: motor_h.neuromuscular_drift,
+                vocal_effort: motor_h.vocal_effort,
+                tremor_amount: motor_h.tremor_amount,
+                vibrato_depth: motor_h.vibrato_depth,
+                phrase_final_creak_onset: motor_h.phrase_final_creak_onset,
+                breath_intake_level: motor_h.breath_intake_level,
+                declination_slope: motor_h.declination_slope,
+                accent_peak_alignment: motor_h.accent_peak_alignment,
+                tempo_elasticity: motor_h.tempo_elasticity,
+            },
+        };
+
+        if let Some(age) = spec.age_override
+            && age.is_finite()
+        {
+            out = out.with_age(age);
+            out.name = label;
+        }
+
+        let scale = if spec.size_scale.is_finite() {
+            spec.size_scale.clamp(0.65, 1.80)
+        } else {
+            1.0
+        };
+        if (scale - 1.0).abs() > 1e-6 {
+            out.anatomy.tract_length_cm = (out.anatomy.tract_length_cm * scale).clamp(8.5, 42.0);
+            out.anatomy.nasal_length_cm = (out.anatomy.nasal_length_cm * scale).clamp(6.0, 28.0);
+            out.anatomy.piriform_length_cm =
+                (out.anatomy.piriform_length_cm * scale).clamp(0.9, 5.0);
+            out.anatomy.piriform_asymmetry_cm =
+                (out.anatomy.piriform_asymmetry_cm * scale).clamp(0.0, 1.5);
+            out.anatomy.vallecula_depth_cm =
+                (out.anatomy.vallecula_depth_cm * scale).clamp(0.4, 4.2);
+            out.anatomy.trachea_length_cm =
+                (out.anatomy.trachea_length_cm * scale).clamp(9.0, 18.0);
+            out.anatomy.incisor_gap_mm = (out.anatomy.incisor_gap_mm * scale).clamp(0.5, 4.0);
+            out.anatomy.maxillary_sinus_hz =
+                (out.anatomy.maxillary_sinus_hz / scale).clamp(500.0, 1_100.0);
+        }
+
+        let semitones = if spec.pitch_shift_semitones.is_finite() {
+            spec.pitch_shift_semitones.clamp(-18.0, 18.0)
+        } else {
+            0.0
+        };
+        if semitones.abs() > 1e-6 {
+            out.habits.base_f0_hz =
+                (out.habits.base_f0_hz * 2.0_f32.powf(semitones / 12.0)).clamp(35.0, 600.0);
+        }
+
+        out.anatomy.clamp_dna();
+        out.habits.clamp_dna();
+        out
+    }
+
     /// Returns a copy of this profile physiologically aged to `target_age_years` (`5.0..=95.0`).
     ///
     /// Models pediatric vocal-tract growth (`5..20`), adult stability, and presbyphonia
@@ -1252,6 +1477,94 @@ impl SpeakerProfile {
                 .clamp(0.0, 1.0),
             },
         }
+    }
+
+    /// Perceptually uniform mid-phoneme voice metamorphosis (`t` in `[0.0, 1.0]`).
+    ///
+    /// Interpolates positive frequency, vocal-tract geometry, and gas-medium acoustic dimensions
+    /// (`base_f0_hz`, `tract_length_cm`, `nasal_length_cm`, `piriform_length_cm`,
+    /// `vallecula_depth_cm`, `trachea_length_cm`, `maxillary_sinus_hz`, `gas_sound_speed_cm_s`,
+    /// `gas_density_g_cm3`, fold mass/stiffness, `glottal_rd`, speaking rate, and articulator
+    /// stiffness) in **log-space** so sweeping across extreme voices (e.g., child `260 Hz / 12.5 cm`
+    /// -> giant `58 Hz / 30 cm`) moves evenly in musical octaves and perceptual formant barks.
+    #[must_use]
+    pub fn morph_perceptual(&self, target: &Self, t: f32) -> Self {
+        let u = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let log_mix = |a: f32, b: f32, floor: f32| -> f32 {
+            if u <= 0.0 {
+                return a;
+            }
+            if u >= 1.0 {
+                return b;
+            }
+            let la = a.max(floor).ln();
+            let lb = b.max(floor).ln();
+            (la + (lb - la) * u).exp()
+        };
+
+        let mut out = self.lerp(target, u);
+        out.name = format!("morph-perceptual({},{},{u:.2})", self.name, target.name);
+
+        out.habits.base_f0_hz = log_mix(self.habits.base_f0_hz, target.habits.base_f0_hz, 20.0);
+        out.habits.glottal_rd = log_mix(self.habits.glottal_rd, target.habits.glottal_rd, 0.2);
+        out.habits.speaking_rate =
+            log_mix(self.habits.speaking_rate, target.habits.speaking_rate, 0.3);
+        out.habits.articulator_stiffness_hz = log_mix(
+            self.habits.articulator_stiffness_hz,
+            target.habits.articulator_stiffness_hz,
+            5.0,
+        );
+
+        out.anatomy.tract_length_cm =
+            log_mix(self.anatomy.tract_length_cm, target.anatomy.tract_length_cm, 5.0);
+        out.anatomy.nasal_length_cm =
+            log_mix(self.anatomy.nasal_length_cm, target.anatomy.nasal_length_cm, 4.0);
+        out.anatomy.piriform_length_cm = log_mix(
+            self.anatomy.piriform_length_cm,
+            target.anatomy.piriform_length_cm,
+            0.5,
+        );
+        out.anatomy.vallecula_depth_cm = log_mix(
+            self.anatomy.vallecula_depth_cm,
+            target.anatomy.vallecula_depth_cm,
+            0.3,
+        );
+        out.anatomy.trachea_length_cm = log_mix(
+            self.anatomy.trachea_length_cm,
+            target.anatomy.trachea_length_cm,
+            5.0,
+        )
+        .clamp(9.0, 18.0);
+        out.anatomy.maxillary_sinus_hz = log_mix(
+            self.anatomy.maxillary_sinus_hz,
+            target.anatomy.maxillary_sinus_hz,
+            200.0,
+        )
+        .clamp(500.0, 1_100.0);
+        out.anatomy.gas_sound_speed_cm_s = log_mix(
+            self.anatomy.gas_sound_speed_cm_s,
+            target.anatomy.gas_sound_speed_cm_s,
+            5_000.0,
+        )
+        .clamp(8_000.0, 150_000.0);
+        out.anatomy.gas_density_g_cm3 = log_mix(
+            self.anatomy.gas_density_g_cm3,
+            target.anatomy.gas_density_g_cm3,
+            0.000_01,
+        )
+        .clamp(0.000_05, 0.02);
+        out.anatomy.fold_mass_scale =
+            log_mix(self.anatomy.fold_mass_scale, target.anatomy.fold_mass_scale, 0.1);
+        out.anatomy.fold_stiffness_scale = log_mix(
+            self.anatomy.fold_stiffness_scale,
+            target.anatomy.fold_stiffness_scale,
+            0.1,
+        );
+        out
     }
 
     /// Serializes this profile into a compact (`< 2 KB`), human-readable, zero-dependency
@@ -3656,5 +3969,232 @@ mod tests {
         assert!((0.0070..=0.0092).contains(&vet.habits.jitter_amount));
         assert!((0.022..=0.029).contains(&vet.habits.shimmer_amount));
         assert!((0.38..=0.48).contains(&vet.habits.neuromuscular_drift));
+    }
+
+    #[test]
+    fn exotic_gas_medium_presets_and_name_parsing() {
+        let cases: [(&[&str], GasMedium, f32, f32); 4] = [
+            (
+                &["alien-dense", "alien", "  ALIEN-DENSE  "],
+                GasMedium::alien_dense(),
+                22_000.0,
+                0.0045,
+            ),
+            (
+                &["martian", "mars", "co2", "CO2"],
+                GasMedium::martian_co2(),
+                24_000.0,
+                0.000_08,
+            ),
+            (
+                &["cryo-methane", "titan", "methane"],
+                GasMedium::cryo_methane(),
+                44_500.0,
+                0.0018,
+            ),
+            (
+                &["hydrogen-helium", "h2he", "H2HE"],
+                GasMedium::hydrogen_helium(),
+                118_000.0,
+                0.000_09,
+            ),
+        ];
+
+        for (names, expected_gas, expected_c, expected_rho) in cases {
+            assert!(matches!(expected_gas, GasMedium::Custom { .. }));
+            let (c, rho) = expected_gas.physical_constants();
+            assert!((c - expected_c).abs() < 1e-3);
+            assert!((rho - expected_rho).abs() < 1e-7);
+
+            for &alias in names {
+                assert_eq!(GasMedium::from_name(alias), Some(expected_gas));
+            }
+
+            let voiced = SpeakerProfile::neutral_male().with_gas(expected_gas);
+            assert!((voiced.anatomy.gas_sound_speed_cm_s - expected_c).abs() < 1e-3);
+            assert!((voiced.anatomy.gas_density_g_cm3 - expected_rho).abs() < 1e-7);
+        }
+        assert_eq!(GasMedium::from_name("unobtainium"), None);
+    }
+
+    #[test]
+    fn voice_algebra_four_way_composition_scaling_and_pitch_shift() {
+        let chloe = SpeakerProfile::by_name("chloe").expect("chloe");
+        let walter = SpeakerProfile::by_name("walter").expect("walter");
+        let aria = SpeakerProfile::by_name("aria").expect("aria");
+        let mut space = SpeakerProfile::neutral_male()
+            .with_wall_material(WallMaterial::BrassHorn)
+            .with_gas(GasMedium::cryo_methane())
+            .with_mic_profile(MicProfile::StageRoom);
+        space.anatomy.room_mix = 0.24;
+        space.anatomy.chest_resonance = 0.61;
+        space.anatomy.epilarynx_twang = 0.72;
+        space.anatomy.timbre_eq_db = [1.5, -0.5, 0.2, 2.0, -1.2, 0.8, 0.4, -0.9];
+
+        // 1. Neutral scale & pitch verifies exact 4-way orthogonal field routing.
+        let composite = SpeakerProfile::compose_algebra(
+            VoiceAlgebraSpec {
+                skull_tract: &chloe,
+                vocal_folds: &walter,
+                motor_habits: &aria,
+                acoustic_space: &space,
+                age_override: None,
+                size_scale: 1.0,
+                pitch_shift_semitones: 0.0,
+            },
+            "hybrid-4way",
+        );
+        assert_eq!(composite.name, "hybrid-4way");
+        // Axis 1: skull_tract
+        assert!((composite.anatomy.tract_length_cm - chloe.anatomy.tract_length_cm).abs() < 1e-6);
+        assert!((composite.anatomy.nasal_length_cm - chloe.anatomy.nasal_length_cm).abs() < 1e-6);
+        assert!((composite.anatomy.trachea_length_cm - chloe.anatomy.trachea_length_cm).abs() < 1e-6);
+        assert!((composite.anatomy.maxillary_sinus_hz - chloe.anatomy.maxillary_sinus_hz).abs() < 1e-6);
+        assert_eq!(
+            composite.anatomy.tract_eigenmodes.map(f32::to_bits),
+            chloe.anatomy.tract_eigenmodes.map(f32::to_bits)
+        );
+        // Axis 2: vocal_folds
+        assert!((composite.anatomy.fold_mass_scale - walter.anatomy.fold_mass_scale).abs() < 1e-6);
+        assert!((composite.anatomy.mucosal_ripple - walter.anatomy.mucosal_ripple).abs() < 1e-6);
+        assert!((composite.habits.glottal_rd - walter.habits.glottal_rd).abs() < 1e-6);
+        assert!((composite.habits.gravel - walter.habits.gravel).abs() < 1e-6);
+        assert!((composite.habits.subharmonic - walter.habits.subharmonic).abs() < 1e-6);
+        assert!((composite.habits.breathiness - walter.habits.breathiness).abs() < 1e-6);
+        // Axis 3: motor_habits
+        assert!((composite.habits.base_f0_hz - aria.habits.base_f0_hz).abs() < 1e-6);
+        assert!((composite.habits.speaking_rate - aria.habits.speaking_rate).abs() < 1e-6);
+        assert!(
+            (composite.anatomy.vowel_space_expansion - aria.anatomy.vowel_space_expansion).abs()
+                < 1e-6
+        );
+        assert!(
+            (composite.anatomy.tongue_fronting_bias - aria.anatomy.tongue_fronting_bias).abs()
+                < 1e-6
+        );
+        assert!(
+            (composite.habits.neuromuscular_drift - aria.habits.neuromuscular_drift).abs() < 1e-6
+        );
+        // Axis 4: acoustic_space
+        assert_eq!(composite.anatomy.wall_material, WallMaterial::BrassHorn);
+        assert_eq!(composite.anatomy.mic_profile, MicProfile::StageRoom);
+        assert!((composite.anatomy.gas_sound_speed_cm_s - 44_500.0).abs() < 1e-3);
+        assert!((composite.anatomy.room_mix - 0.24).abs() < 1e-6);
+        assert!((composite.anatomy.chest_resonance - 0.61).abs() < 1e-6);
+        assert!((composite.anatomy.epilarynx_twang - 0.72).abs() < 1e-6);
+        assert_eq!(
+            composite.anatomy.timbre_eq_db.map(f32::to_bits),
+            space.anatomy.timbre_eq_db.map(f32::to_bits)
+        );
+    }
+
+    #[test]
+    fn voice_algebra_size_scale_pitch_shift_and_age_override() {
+        let chloe = SpeakerProfile::by_name("chloe").expect("chloe");
+        let walter = SpeakerProfile::by_name("walter").expect("walter");
+
+        // Proportional size_scale (1.25x) and log-frequency pitch shift (-12 st = octave down).
+        let scaled = SpeakerProfile::compose_algebra(
+            VoiceAlgebraSpec {
+                size_scale: 1.25,
+                pitch_shift_semitones: -12.0,
+                ..VoiceAlgebraSpec::uniform(&chloe)
+            },
+            "scaled-chloe",
+        );
+        assert!((scaled.anatomy.tract_length_cm - chloe.anatomy.tract_length_cm * 1.25).abs() < 1e-4);
+        assert!((scaled.anatomy.nasal_length_cm - chloe.anatomy.nasal_length_cm * 1.25).abs() < 1e-4);
+        assert!(
+            (scaled.anatomy.piriform_length_cm - chloe.anatomy.piriform_length_cm * 1.25).abs()
+                < 1e-4
+        );
+        assert!(
+            (scaled.anatomy.trachea_length_cm - chloe.anatomy.trachea_length_cm * 1.25).abs()
+                < 1e-4
+        );
+        assert!(
+            (scaled.anatomy.maxillary_sinus_hz - chloe.anatomy.maxillary_sinus_hz / 1.25).abs()
+                < 1e-2
+        );
+        assert!((scaled.habits.base_f0_hz - chloe.habits.base_f0_hz * 0.5).abs() < 1e-3);
+
+        // age_override applies physiological aging while preserving caller profile name.
+        let young = SpeakerProfile::compose_algebra(
+            VoiceAlgebraSpec {
+                age_override: Some(10.0),
+                ..VoiceAlgebraSpec::uniform(&walter)
+            },
+            "young-walter",
+        );
+        assert_eq!(young.name, "young-walter");
+        assert!((young.anatomy.age_years - 10.0).abs() < 1e-4);
+        assert!(young.anatomy.tract_length_cm < walter.anatomy.tract_length_cm * 0.85);
+        assert!(young.habits.base_f0_hz > walter.habits.base_f0_hz * 1.35);
+    }
+
+    #[test]
+    fn morph_perceptual_interpolates_frequency_geometry_and_gas_in_log_space() {
+        let mut child = SpeakerProfile::neutral_female().with_gas(GasMedium::Air);
+        child.name = String::from("child");
+        child.habits.base_f0_hz = 260.0;
+        child.anatomy.tract_length_cm = 12.5;
+        child.anatomy.nasal_length_cm = 9.5;
+        child.anatomy.piriform_length_cm = 1.4;
+        child.anatomy.trachea_length_cm = 9.2;
+        child.anatomy.maxillary_sinus_hz = 1_000.0;
+
+        let mut giant = SpeakerProfile::giant_titan().with_gas(GasMedium::Sf6);
+        giant.name = String::from("giant");
+        giant.habits.base_f0_hz = 58.0;
+        giant.anatomy.tract_length_cm = 30.0;
+        giant.anatomy.nasal_length_cm = 20.0;
+        giant.anatomy.piriform_length_cm = 2.8;
+        giant.anatomy.trachea_length_cm = 18.0;
+        giant.anatomy.maxillary_sinus_hz = 520.0;
+
+        // Exact endpoint preservation.
+        let at_0 = child.morph_perceptual(&giant, 0.0);
+        let at_1 = child.morph_perceptual(&giant, 1.0);
+        assert!((at_0.habits.base_f0_hz - 260.0).abs() < 1e-5);
+        assert!((at_1.habits.base_f0_hz - 58.0).abs() < 1e-5);
+        assert!((at_0.anatomy.tract_length_cm - 12.5).abs() < 1e-5);
+        assert!((at_1.anatomy.tract_length_cm - 30.0).abs() < 1e-5);
+
+        // Midpoint t = 0.5 equals exact geometric mean sqrt(a * b) across all log-space axes.
+        let mid = child.morph_perceptual(&giant, 0.5);
+        let lin_mid = child.lerp(&giant, 0.5);
+        assert!(
+            (mid.habits.base_f0_hz - (260.0_f32 * 58.0).sqrt()).abs() < 1e-3,
+            "expected log midpoint ~122.8 Hz, got {}",
+            mid.habits.base_f0_hz
+        );
+        assert!(
+            mid.habits.base_f0_hz < lin_mid.habits.base_f0_hz - 30.0,
+            "log morph midpoint must avoid high-end linear bunching"
+        );
+        assert!((mid.anatomy.tract_length_cm - (12.5_f32 * 30.0).sqrt()).abs() < 1e-3);
+        assert!((mid.anatomy.nasal_length_cm - (9.5_f32 * 20.0).sqrt()).abs() < 1e-3);
+        assert!((mid.anatomy.piriform_length_cm - (1.4_f32 * 2.8).sqrt()).abs() < 1e-3);
+        assert!((mid.anatomy.trachea_length_cm - (9.2_f32 * 18.0).sqrt()).abs() < 1e-3);
+        assert!((mid.anatomy.maxillary_sinus_hz - (1_000.0_f32 * 520.0).sqrt()).abs() < 1e-1);
+        assert!(
+            (mid.anatomy.gas_sound_speed_cm_s - (35_000.0_f32 * 13_400.0).sqrt()).abs() < 1.0
+        );
+        assert!(
+            (mid.anatomy.gas_density_g_cm3 - (0.001_14_f32 * 0.006_17).sqrt()).abs() < 1e-6
+        );
+
+        // Equal musical octave / formant-ratio increments across quarters t = 0, 0.25, 0.5, 0.75, 1.0.
+        let q1 = child.morph_perceptual(&giant, 0.25);
+        let q3 = child.morph_perceptual(&giant, 0.75);
+        let r01 = q1.habits.base_f0_hz / at_0.habits.base_f0_hz;
+        let r12 = mid.habits.base_f0_hz / q1.habits.base_f0_hz;
+        let r23 = q3.habits.base_f0_hz / mid.habits.base_f0_hz;
+        let r34 = at_1.habits.base_f0_hz / q3.habits.base_f0_hz;
+        assert!((r01 - r12).abs() < 1e-4 && (r12 - r23).abs() < 1e-4 && (r23 - r34).abs() < 1e-4);
+
+        let l01 = q1.anatomy.tract_length_cm / at_0.anatomy.tract_length_cm;
+        let l12 = mid.anatomy.tract_length_cm / q1.anatomy.tract_length_cm;
+        assert!((l01 - l12).abs() < 1e-4);
     }
 }

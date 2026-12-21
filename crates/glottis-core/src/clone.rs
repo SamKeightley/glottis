@@ -6,7 +6,7 @@
 
 use std::f64::consts::{PI, TAU};
 
-use crate::lf_glottis::GlottalWavetable;
+use crate::lf_glottis::{GlottalManifold, GlottalWavetable};
 use crate::profile::{Anatomy, SpeakerProfile, SpeakingHabits};
 use crate::prosody::{Phoneme, PhonemeEvent, Utterance};
 use crate::rng::Rng;
@@ -66,6 +66,9 @@ pub struct CloneReport {
     /// Effort-indexed pitch-synchronous glottal wavetables `[soft, modal, pressed]` extracted
     /// from low-, mid-, and high-RMS voiced frame terciles.
     pub effort_wavetables: [Option<GlottalWavetable>; 3],
+    /// Optional living multi-cycle `QCP-WLP` glottal residual manifold (up to 32 distinct cycles)
+    /// harvested from the strongest voiced frames of the reference audio.
+    pub glottal_manifold: Option<GlottalManifold>,
 }
 
 /// Analyzes a mono voice recording and fits an anatomical [`SpeakerProfile`].
@@ -102,6 +105,7 @@ fn clone_voice_internal(
             speaking_rate: 1.0,
             glottal_wavetable: None,
             effort_wavetables: [None, None, None],
+            glottal_manifold: None,
         };
     }
 
@@ -273,14 +277,16 @@ fn clone_voice_internal(
 
     // Harvest direct QCP-WLP glottal flow derivatives & stochastic turbulence envelopes first so
     // the measured glottal return-phase width (`ret_width`) informs `glottal_rd` estimation.
-    let (glottal_wavetable, effort_wavetables) = if extract_wavetables && voiced_frames >= 3 {
-        let table = extract_glottal_wavetable(&lpc_audio, lpc_sr, median_f0);
-        let main_table = (table.blend > 0.0).then_some(table);
-        let effort_tables = extract_effort_glottal_wavetables(&lpc_audio, lpc_sr, median_f0);
-        (main_table, effort_tables)
-    } else {
-        (None, [None, None, None])
-    };
+    let (glottal_wavetable, effort_wavetables, glottal_manifold) =
+        if extract_wavetables && voiced_frames >= 3 {
+            let table = extract_glottal_wavetable(&lpc_audio, lpc_sr, median_f0);
+            let main_table = (table.blend > 0.0).then_some(table);
+            let effort_tables = extract_effort_glottal_wavetables(&lpc_audio, lpc_sr, median_f0);
+            let manifold = extract_glottal_manifold(&lpc_audio, lpc_sr, median_f0);
+            (main_table, effort_tables, manifold)
+        } else {
+            (None, [None, None, None], None)
+        };
 
     // Estimate 8-band LTAS spectral tilt -> Fant's Rd voice quality (fusing HF spectral tilt with
     // harvested QCP return-phase width) & differential timbre EQ relative to canonical speech LTAS.
@@ -379,6 +385,7 @@ fn clone_voice_internal(
         speaking_rate,
         glottal_wavetable,
         effort_wavetables,
+        glottal_manifold,
     }
 }
 
@@ -807,6 +814,208 @@ pub fn extract_glottal_wavetable(
     }
 
     finalize_glottal_wavetable(&cycles).unwrap_or_default()
+}
+
+/// Normalizes a single 128-bin `QCP-WLP` flow-derivative cycle with mild cyclic 3-point
+/// smoothing (`[0.15, 0.70, 0.15]`), exact zero DC offset, and closure peak `min == -1.0`.
+fn normalize_manifold_derivative_cycle(raw_cycle: &[f64; 128]) -> Option<[f32; 128]> {
+    let dc0 = raw_cycle.iter().sum::<f64>() / 128.0;
+    let mut centered = [0.0_f64; 128];
+    for (dst, &val) in centered.iter_mut().zip(raw_cycle.iter()) {
+        *dst = val - dc0;
+    }
+
+    let mut smoothed = [0.0_f64; 128];
+    for (k, slot) in smoothed.iter_mut().enumerate() {
+        *slot = 0.15 * centered[(k + 127) & 127]
+            + 0.70 * centered[k]
+            + 0.15 * centered[(k + 1) & 127];
+    }
+
+    for _ in 0..2 {
+        let dc = smoothed.iter().sum::<f64>() / 128.0;
+        let mut min_d = 0.0_f64;
+        for val in &mut smoothed {
+            *val -= dc;
+            min_d = min_d.min(*val);
+        }
+        if !min_d.is_finite() || min_d >= -1e-6 {
+            return None;
+        }
+        let inv_neg_min = 1.0 / (-min_d);
+        let mut clamped_upper = false;
+        for val in &mut smoothed {
+            let scaled = *val * inv_neg_min;
+            if scaled > 1.25 {
+                *val = 1.25;
+                clamped_upper = true;
+            } else {
+                *val = scaled.max(-1.0);
+            }
+        }
+        if !clamped_upper {
+            break;
+        }
+    }
+
+    let mut derivative = [0.0_f32; 128];
+    for (dst, &val) in derivative.iter_mut().zip(&smoothed) {
+        *dst = val.clamp(-1.0, 1.25) as f32;
+    }
+    let f32_dc = (derivative.iter().map(|&v| f64::from(v)).sum::<f64>() / 128.0) as f32;
+    for val in &mut derivative {
+        *val -= f32_dc;
+    }
+    let f32_min = derivative.iter().copied().fold(0.0_f32, f32::min);
+    if !f32_min.is_finite() || f32_min >= -1e-6 {
+        return None;
+    }
+    let inv_f32_min = 1.0 / (-f32_min);
+    for val in &mut derivative {
+        *val = (*val * inv_f32_min).clamp(-1.0, 1.25);
+    }
+    Some(derivative)
+}
+
+/// Computes a smooth, unit-mean per-cycle stochastic turbulence envelope blending the ensemble
+/// Drugman DSM envelope `shared_env` (`75%`) with the cycle's smoothed residual magnitude (`25%`).
+fn build_cycle_stochastic_env(
+    raw_cycle: &[f64; 128],
+    raw_mean: &[f64; 128],
+    shared_env: &[f32; 128],
+) -> [f32; 128] {
+    let mut local = [0.0_f64; 128];
+    for ((dst, &val), &mean_val) in local.iter_mut().zip(raw_cycle).zip(raw_mean) {
+        *dst = (val - mean_val).abs();
+    }
+    let local_mean = local.iter().sum::<f64>() / 128.0;
+    if !local_mean.is_finite() || local_mean <= 1e-5 {
+        return *shared_env;
+    }
+
+    for _ in 0..2 {
+        let mut next = [0.0_f64; 128];
+        for (k, slot) in next.iter_mut().enumerate() {
+            *slot = 0.0625 * local[(k + 126) & 127]
+                + 0.25 * local[(k + 127) & 127]
+                + 0.375 * local[k]
+                + 0.25 * local[(k + 1) & 127]
+                + 0.0625 * local[(k + 2) & 127];
+        }
+        local = next;
+    }
+    let smooth_mean = local.iter().sum::<f64>() / 128.0;
+    if !smooth_mean.is_finite() || smooth_mean <= 1e-9 {
+        return *shared_env;
+    }
+
+    let mut blended = [0.0_f64; 128];
+    let mut sum = 0.0_f64;
+    for ((dst, &loc), &shared) in blended.iter_mut().zip(&local).zip(shared_env) {
+        let loc_norm = (loc / smooth_mean).clamp(0.45, 1.95);
+        let val = (0.75 * f64::from(shared) + 0.25 * loc_norm).clamp(0.45, 1.95);
+        *dst = val;
+        sum += val;
+    }
+    let inv_mean = 128.0 / sum.max(1e-9);
+    std::array::from_fn(|bin| (blended[bin] * inv_mean).clamp(0.45, 1.95) as f32)
+}
+
+/// Harvests up to 32 distinct phase-aligned `QCP-WLP` glottal flow-derivative cycles from the
+/// strongest voiced frames of `samples` (`16 kHz` `QCP-WLP` inverse filtering anchored at
+/// `GCI = bin 77`, `φ ≈ 0.60`), returning a living multi-cycle [`GlottalManifold`] (`blend = 0.36`).
+///
+/// Each cycle is normalized to exact zero DC with closure peak `min == -1.0` and paired with a
+/// smooth unit-mean post-GCI stochastic turbulence envelope. Returns `None` when insufficient
+/// voiced speech is present.
+#[must_use]
+pub fn extract_glottal_manifold(
+    samples: &[f32],
+    sample_rate_hz: f32,
+    median_f0_hz: f32,
+) -> Option<GlottalManifold> {
+    const MAX_CYCLES: usize = 32;
+
+    if samples.len() < 256
+        || !sample_rate_hz.is_finite()
+        || !median_f0_hz.is_finite()
+        || sample_rate_hz < 8_000.0
+        || !(45.0..=500.0).contains(&median_f0_hz)
+    {
+        return None;
+    }
+
+    let (audio, sr) = downsample_linear(samples, sample_rate_hz, LPC_TARGET_SR);
+    let period_nom = sr / median_f0_hz;
+    let frame_len = ((sr * 0.045).round() as usize)
+        .max((period_nom * 3.5).ceil() as usize)
+        .clamp(256, 2048);
+    if audio.len() < frame_len {
+        return None;
+    }
+    let hop_len = (frame_len / 2).max(32);
+
+    let mut candidates = Vec::new();
+    let mut pos = 0usize;
+    while pos + frame_len <= audio.len() {
+        let rms = compute_rms(&audio[pos..pos + frame_len]);
+        if rms.is_finite() && rms > 1e-5 {
+            candidates.push((pos, rms));
+        }
+        pos += hop_len;
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let min_f0 = (median_f0_hz * 0.72).max(45.0);
+    let max_f0 = (median_f0_hz * 1.28).min(480.0);
+    let mut raw_cycles: Vec<[f64; 128]> = Vec::with_capacity(MAX_CYCLES);
+
+    for &(start, _) in candidates.iter().take(48) {
+        if raw_cycles.len() >= MAX_CYCLES {
+            break;
+        }
+        let frame = &audio[start..start + frame_len];
+        let Some((local_f0, aperiodicity)) = estimate_pitch_yin(frame, sr, min_f0, max_f0) else {
+            continue;
+        };
+        if aperiodicity > 0.25 {
+            continue;
+        }
+        let _ = collect_frame_derivative_cycles(frame, sr, local_f0, &mut raw_cycles);
+    }
+
+    if raw_cycles.is_empty() {
+        return None;
+    }
+    raw_cycles.truncate(MAX_CYCLES);
+
+    let inv_count = 1.0 / (raw_cycles.len() as f64);
+    let mut raw_mean = [0.0_f64; 128];
+    for cyc in &raw_cycles {
+        for (dst, &val) in raw_mean.iter_mut().zip(cyc.iter()) {
+            *dst += val * inv_count;
+        }
+    }
+    let shared_stoch = compute_stochastic_envelope(&raw_cycles, &raw_mean);
+
+    let mut cycles: Vec<[f32; 128]> = Vec::with_capacity(raw_cycles.len());
+    let mut stochs: Vec<[f32; 128]> = Vec::with_capacity(raw_cycles.len());
+    for cyc in &raw_cycles {
+        if let Some(norm_deriv) = normalize_manifold_derivative_cycle(cyc) {
+            let local_stoch = if raw_cycles.len() >= 4 {
+                build_cycle_stochastic_env(cyc, &raw_mean, &shared_stoch)
+            } else {
+                shared_stoch
+            };
+            cycles.push(norm_deriv);
+            stochs.push(local_stoch);
+        }
+    }
+
+    GlottalManifold::from_cycles(&cycles, &stochs, 0.36)
 }
 
 /// Extracts effort-indexed pitch-synchronous glottal wavetables `[soft, modal, pressed]` by
@@ -2998,6 +3207,78 @@ mod tests {
         assert!(
             (1.35..=2.10).contains(&rd_breathy),
             "expected breathy Rd in 1.35..=2.10, got {rd_breathy:.2}"
+        );
+    }
+
+    #[test]
+    fn extract_glottal_manifold_harvests_multicycle_residual_and_populates_clone_report() {
+        let config = SynthConfig::default();
+        let utt = Utterance::demo_phrase();
+        let audio = Synthesizer::new(SpeakerProfile::crisp_narrator(), config).synthesize(&utt);
+
+        let direct = extract_glottal_manifold(&audio, config.sample_rate as f32, 96.0)
+            .expect("expected harvested multi-cycle glottal manifold");
+        assert!(
+            (2..=32).contains(&direct.cycles.len()),
+            "expected 2..=32 harvested manifold cycles, got {}",
+            direct.cycles.len()
+        );
+        assert_eq!(direct.cycles.len(), direct.stochastic_envs.len());
+        assert!(
+            (direct.blend - 0.36).abs() < 1e-6,
+            "expected manifold blend 0.36, got {}",
+            direct.blend
+        );
+
+        for (idx, (cyc, env)) in direct
+            .cycles
+            .iter()
+            .zip(&direct.stochastic_envs)
+            .enumerate()
+        {
+            let c_mean = cyc.iter().copied().sum::<f32>() / 128.0;
+            let c_min = cyc.iter().copied().fold(f32::INFINITY, f32::min);
+            assert!(
+                cyc.iter().all(|v| v.is_finite()),
+                "manifold cycle {idx} contained non-finite samples"
+            );
+            assert!(
+                c_mean.abs() < 1e-4,
+                "manifold cycle {idx} must be zero-DC, got mean={c_mean}"
+            );
+            assert!(
+                (c_min + 1.0).abs() < 1e-4,
+                "manifold cycle {idx} must have min == -1.0, got {c_min}"
+            );
+
+            let e_mean = env.iter().copied().sum::<f32>() / 128.0;
+            assert!(
+                env.iter().all(|&v| v.is_finite() && v > 0.0),
+                "manifold stochastic_env {idx} must be strictly positive & finite"
+            );
+            assert!(
+                (e_mean - 1.0).abs() < 1e-3,
+                "manifold stochastic_env {idx} must be unit-mean, got {e_mean}"
+            );
+        }
+
+        // Silent audio returns None gracefully.
+        let silent = vec![0.0_f32; 4_000];
+        assert!(extract_glottal_manifold(&silent, 16_000.0, 120.0).is_none());
+
+        // CloneReport populates `glottal_manifold` and `optimize_cloned_profile` preserves it.
+        let report = clone_voice_from_samples(&audio, config.sample_rate, "manifold-narrator");
+        let report_manifold = report
+            .glottal_manifold
+            .clone()
+            .expect("expected CloneReport.glottal_manifold to be populated");
+        assert!((2..=32).contains(&report_manifold.cycles.len()));
+
+        let optimized = optimize_cloned_profile(report, &audio, config.sample_rate, 4);
+        assert_eq!(
+            optimized.glottal_manifold,
+            Some(report_manifold),
+            "optimize_cloned_profile must preserve CloneReport.glottal_manifold"
         );
     }
 }

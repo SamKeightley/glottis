@@ -5,7 +5,7 @@
 //! (bilabial lip-parting clicks, alveolar moisture ticks, and warm nostril pause airflow), and
 //! studio microphone capsule voicing ([`MicProfileFilter`]).
 
-use std::f32::consts::{FRAC_PI_2, SQRT_2, TAU};
+use std::f32::consts::{FRAC_PI_2, PI, SQRT_2, TAU};
 
 use crate::profile::MicProfile;
 use crate::rng::Rng;
@@ -25,6 +25,10 @@ const PAUSE_AIRFLOW_MAX_DISTANCE_M: f32 = 0.35;
 const LIP_PART_DURATION_S: f32 = 0.006;
 /// Duration (seconds) of the damped alveolar tongue-release moisture tick.
 const TONGUE_RELEASE_DURATION_S: f32 = 0.004;
+/// Default physiological oral-mucosa hydration level (`0.0` = parched, `1.0` = well hydrated).
+const DEFAULT_ORAL_HYDRATION: f32 = 0.80;
+/// Subtle moving desk / pop-filter micro-reflection mix at full head-motion depth.
+const HEAD_MOTION_DESK_REFL_MIX: f32 = 0.015;
 /// Fixed power-of-two ring buffer length for fractional propagation delay lines
 /// (256 samples ≈ 5.8 ms at 44.1 kHz, 1.33 ms at 192 kHz).
 const DELAY_BUF_LEN: usize = 256;
@@ -447,6 +451,81 @@ impl ButterworthLpf2 {
     }
 }
 
+/// Constant-0-dB-peak-gain RBJ bandpass biquad (Transposed Direct Form II) used to shape
+/// pharyngeal and nasal-turbinate inhalation bands.
+#[derive(Debug, Clone, Copy)]
+struct BandpassBiquad {
+    b0: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+    cached_fc: f32,
+    cached_q: f32,
+    cached_sr: f32,
+}
+
+impl BandpassBiquad {
+    const fn new() -> Self {
+        Self {
+            b0: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: 0.0,
+            z2: 0.0,
+            cached_fc: 0.0,
+            cached_q: 0.0,
+            cached_sr: 0.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
+    fn configure(&mut self, center_hz: f32, q: f32, sample_rate_hz: f32) {
+        let sr = sample_rate_hz.max(8_000.0);
+        let fc = center_hz.clamp(40.0, sr * 0.45);
+        let q_safe = q.clamp(0.3, 16.0);
+        if (self.cached_fc - fc).abs() < 0.25
+            && (self.cached_q - q_safe).abs() < 1e-3
+            && (self.cached_sr - sr).abs() < 0.5
+        {
+            return;
+        }
+        let w0 = TAU * fc / sr;
+        let (sin_w0, cos_w0) = w0.sin_cos();
+        let alpha = sin_w0 / (2.0 * q_safe);
+        let inv_a0 = 1.0 / (1.0 + alpha);
+
+        self.b0 = alpha * inv_a0;
+        self.b2 = -alpha * inv_a0;
+        self.a1 = (-2.0 * cos_w0) * inv_a0;
+        self.a2 = (1.0 - alpha) * inv_a0;
+        self.cached_fc = fc;
+        self.cached_q = q_safe;
+        self.cached_sr = sr;
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32, center_hz: f32, q: f32, sample_rate_hz: f32) -> f32 {
+        self.configure(center_hz, q, sample_rate_hz);
+        let out = self.b0 * input + self.z1;
+        self.z1 = -self.a1 * out + self.z2;
+        self.z2 = self.b2 * input - self.a2 * out;
+        if self.z1.abs() < 1e-20 {
+            self.z1 = 0.0;
+        }
+        if self.z2.abs() < 1e-20 {
+            self.z2 = 0.0;
+        }
+        out
+    }
+}
+
 /// Sanitizes an `f32` audio/parameter value, substituting `fallback` when non-finite.
 #[inline]
 fn finite_or(value: f32, fallback: f32) -> f32 {
@@ -528,9 +607,186 @@ impl BoneConductionFilter {
     }
 }
 
+/// Instantaneous 6-DOF involuntary speaker head-motion offsets produced by
+/// [`HeadMotionModel::step`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeadPoseOffset {
+    /// Axial mouth-to-microphone distance sway in meters (`±0.014 m` at full depth; negative
+    /// leans closer to the microphone on stressed syllables).
+    pub distance_delta_m: f32,
+    /// Horizontal head yaw sway in degrees (`±3.8°` at full depth).
+    pub yaw_deg: f32,
+    /// Vertical head pitch nod in degrees (`±2.5°` at full depth; negative nods downward on
+    /// phrase emphasis).
+    pub pitch_deg: f32,
+    /// Subtle lateral head roll sway in degrees (`±1.4°` at full depth).
+    pub roll_deg: f32,
+    /// Moving desk / pop-filter micro-reflection delay in seconds (`0.000_80..=0.001_40 s`).
+    pub reflection_delay_s: f32,
+}
+
+impl Default for HeadPoseOffset {
+    fn default() -> Self {
+        Self::neutral()
+    }
+}
+
+impl HeadPoseOffset {
+    /// Returns a zero-offset stationary head pose with nominal `1.1 ms` reflection path.
+    #[must_use]
+    pub const fn neutral() -> Self {
+        Self {
+            distance_delta_m: 0.0,
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            roll_deg: 0.0,
+            reflection_delay_s: 0.001_10,
+        }
+    }
+}
+
+/// 6-DOF physical involuntary speaker head-motion model coupled to slow respiratory rhythm and
+/// instantaneous speech-energy emphasis.
+///
+/// Combines incommensurate postural oscillators (`0.42 Hz` respiratory sway + `1.15 Hz` subtle
+/// micro-drift + `0.29 Hz` yaw + `0.37 Hz` roll) with critically damped biomechanical spring-mass
+/// nod and forward-lean dynamics driven by syllable emphasis, producing subtle near-field
+/// proximity breathing (`±0.014 m`), off-axis yaw (`±3.8°`) and pitch nods (`±2.5°`), and a
+/// smoothly drifting `0.8–1.4 ms` desk/pop-filter reflection phase.
+#[derive(Debug, Clone)]
+pub struct HeadMotionModel {
+    phase_slow: f32,
+    phase_mid: f32,
+    phase_yaw: f32,
+    phase_roll: f32,
+    energy_env: f32,
+    emphasis_env: f32,
+    nod_pos: f32,
+    nod_vel: f32,
+    lean_pos: f32,
+    lean_vel: f32,
+    last_pose: HeadPoseOffset,
+}
+
+impl Default for HeadMotionModel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HeadMotionModel {
+    /// Creates a new zero-initialized 6-DOF dynamic head-motion model.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            phase_slow: 0.0,
+            phase_mid: 0.17,
+            phase_yaw: 0.31,
+            phase_roll: 0.53,
+            energy_env: 0.0,
+            emphasis_env: 0.0,
+            nod_pos: 0.0,
+            nod_vel: 0.0,
+            lean_pos: 0.0,
+            lean_vel: 0.0,
+            last_pose: HeadPoseOffset::neutral(),
+        }
+    }
+
+    /// Resets oscillator phases, energy trackers, and spring-mass head kinematics to rest.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Returns the most recently computed [`HeadPoseOffset`].
+    #[must_use]
+    pub const fn last_pose(&self) -> HeadPoseOffset {
+        self.last_pose
+    }
+
+    /// Advances the 6-DOF head-motion oscillators and emphasis-coupled spring-mass kinematics by
+    /// one audio sample at `sample_rate_hz`, scaled by `depth` in `[0.0, 1.0]`.
+    pub fn step(
+        &mut self,
+        speech_amplitude: f32,
+        depth: f32,
+        sample_rate_hz: f32,
+    ) -> HeadPoseOffset {
+        let sr = finite_or(sample_rate_hz, NOMINAL_SAMPLE_RATE_HZ).max(8_000.0);
+        let dt = 1.0 / sr;
+        let scale = finite_or(depth, 0.0).clamp(0.0, 1.0);
+        let amp = finite_or(speech_amplitude, 0.0).abs().min(8.0);
+
+        // Incommensurate postural & respiratory sway phases (zero periodic loop lock).
+        self.phase_slow = (self.phase_slow + 0.42 * dt).fract();
+        self.phase_mid = (self.phase_mid + 1.15 * dt).fract();
+        self.phase_yaw = (self.phase_yaw + 0.29 * dt).fract();
+        self.phase_roll = (self.phase_roll + 0.37 * dt).fract();
+
+        // Fast/slow speech-energy followers isolate stressed syllables and phrase emphasis.
+        let fast_tau = if amp > self.energy_env { 0.025 } else { 0.140 };
+        let fast_alpha = (dt / (fast_tau + dt)).clamp(1e-5, 1.0);
+        self.energy_env += (amp - self.energy_env) * fast_alpha;
+        let slow_alpha = (dt / (0.450 + dt)).clamp(1e-5, 1.0);
+        self.emphasis_env += (self.energy_env - self.emphasis_env) * slow_alpha;
+
+        let stress_drive = ((self.energy_env - self.emphasis_env * 0.85) * 2.4).clamp(0.0, 1.0);
+
+        // Critically damped inertial head-nod (wn = 11.0 rad/s, zeta = 0.85) and forward-lean
+        // (wn = 7.5 rad/s, zeta = 0.90) springs nudged by syllable/phrase emphasis.
+        let nod_acc = 121.0 * (stress_drive - self.nod_pos) - 18.7 * self.nod_vel;
+        self.nod_vel = (self.nod_vel + nod_acc * dt).clamp(-10.0, 10.0);
+        self.nod_pos = (self.nod_pos + self.nod_vel * dt).clamp(-1.0, 1.0);
+
+        let lean_acc = 56.25 * (stress_drive - self.lean_pos) - 13.5 * self.lean_vel;
+        self.lean_vel = (self.lean_vel + lean_acc * dt).clamp(-10.0, 10.0);
+        self.lean_pos = (self.lean_pos + self.lean_vel * dt).clamp(-1.0, 1.0);
+
+        for state in [
+            &mut self.energy_env,
+            &mut self.emphasis_env,
+            &mut self.nod_pos,
+            &mut self.nod_vel,
+            &mut self.lean_pos,
+            &mut self.lean_vel,
+        ] {
+            if state.abs() < 1e-20 {
+                *state = 0.0;
+            }
+        }
+
+        let osc_dist =
+            0.68 * (self.phase_slow * TAU).sin() + 0.32 * (self.phase_mid * TAU).sin();
+        let osc_yaw =
+            0.72 * (self.phase_yaw * TAU).sin() + 0.28 * (self.phase_mid * TAU + 1.1).sin();
+        let osc_pitch = 0.50 * (self.phase_slow * TAU + 0.7).sin() - 0.65 * self.nod_pos;
+        let osc_roll = (self.phase_roll * TAU + 0.4).sin();
+
+        let distance_delta_m =
+            (0.0105 * osc_dist - 0.0035 * self.lean_pos.max(0.0)).clamp(-0.014, 0.014) * scale;
+        let yaw_deg = (3.8 * osc_yaw).clamp(-3.8, 3.8) * scale;
+        let pitch_deg = (2.5 * osc_pitch).clamp(-2.5, 2.5) * scale;
+        let roll_deg = (1.4 * osc_roll).clamp(-1.4, 1.4) * scale;
+        let refl_norm = (osc_dist * 0.6 + osc_pitch * 0.4).clamp(-1.0, 1.0);
+        let reflection_delay_s =
+            (0.001_10 + 0.000_30 * refl_norm * scale).clamp(0.000_80, 0.001_40);
+
+        let pose = HeadPoseOffset {
+            distance_delta_m,
+            yaw_deg,
+            pitch_deg,
+            roll_deg,
+            reflection_delay_s,
+        };
+        self.last_pose = pose;
+        pose
+    }
+}
+
 /// 4-radiator physical spatial processor combining directional lip beaming, subtle nostril
 /// directivity, omnidirectional throat/chest warmth, cardioid near-field proximity boost,
-/// gentle far-field air damping, and optional cranial bone-conduction self-voice blending.
+/// gentle far-field air damping, opt-in 6-DOF dynamic head-sway near-field studio physics, and
+/// optional cranial bone-conduction self-voice blending.
 #[derive(Debug, Clone)]
 pub struct SpatialRadiator {
     lip_dir_lpf: OnePoleLpf,
@@ -538,6 +794,11 @@ pub struct SpatialRadiator {
     proximity_shelf: ProximityShelf,
     air_abs_lpf: OnePoleLpf,
     bone_conduction: BoneConductionFilter,
+    head_motion: HeadMotionModel,
+    head_motion_depth: f32,
+    motion_hf_lpf: OnePoleLpf,
+    desk_refl_delay: FracDelayLine,
+    desk_refl_lpf: OnePoleLpf,
 }
 
 impl Default for SpatialRadiator {
@@ -547,7 +808,8 @@ impl Default for SpatialRadiator {
 }
 
 impl SpatialRadiator {
-    /// Creates a new zero-initialized 4-radiator spatial processor.
+    /// Creates a new zero-initialized 4-radiator spatial processor with static microphone
+    /// geometry (`head_motion_depth = 0.0` by default for exact static invariance).
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -556,16 +818,47 @@ impl SpatialRadiator {
             proximity_shelf: ProximityShelf::new(),
             air_abs_lpf: OnePoleLpf::new(),
             bone_conduction: BoneConductionFilter::new(),
+            head_motion: HeadMotionModel::new(),
+            head_motion_depth: 0.0,
+            motion_hf_lpf: OnePoleLpf::new(),
+            desk_refl_delay: FracDelayLine::new(),
+            desk_refl_lpf: OnePoleLpf::new(),
         }
     }
 
-    /// Clears all internal spatial and bone-conduction filter states.
+    /// Sets the opt-in 6-DOF dynamic head-motion depth in `[0.0, 1.0]`.
+    ///
+    /// - `0.0` (default): strictly static angle/distance geometry (zero modulation).
+    /// - `0.45..=0.70`: natural living studio speaker micro-sway, emphasis nods, and moving
+    ///   near-field proximity/reflection physics.
+    pub fn set_head_motion_depth(&mut self, depth: f32) {
+        self.head_motion_depth = finite_or(depth, 0.0).clamp(0.0, 1.0);
+    }
+
+    /// Returns the active 6-DOF dynamic head-motion depth in `[0.0, 1.0]`.
+    #[must_use]
+    pub const fn head_motion_depth(&self) -> f32 {
+        self.head_motion_depth
+    }
+
+    /// Returns the most recent instantaneous 6-DOF [`HeadPoseOffset`].
+    #[must_use]
+    pub const fn head_motion_pose(&self) -> HeadPoseOffset {
+        self.head_motion.last_pose()
+    }
+
+    /// Clears all internal spatial, dynamic head-motion, micro-reflection, and bone-conduction
+    /// filter states (preserving configured `head_motion_depth`).
     pub fn reset(&mut self) {
         self.lip_dir_lpf.reset();
         self.nostril_dir_lpf.reset();
         self.proximity_shelf.reset();
         self.air_abs_lpf.reset();
         self.bone_conduction.reset();
+        self.head_motion.reset();
+        self.motion_hf_lpf.reset();
+        self.desk_refl_delay.reset();
+        self.desk_refl_lpf.reset();
     }
 
     /// Convenience wrapper around [`lombard_effort_offsets`].
@@ -574,26 +867,13 @@ impl SpatialRadiator {
         lombard_effort_offsets(mic_distance_m)
     }
 
-    /// Renders a spatially positioned audio sample from the 4 physical radiators in `rad`
-    /// according to `config` at `sample_rate_hz`.
-    ///
-    /// - **Directional beaming**: oral `lip` radiation beams high frequencies forward via a
-    ///   cardioid-like `cos(theta)` directivity filter (`~950 Hz` cutoff at 180° behind the head,
-    ///   `~2.9 kHz` at 90°, transparent on-axis at 0°), while `throat` and `chest` remain
-    ///   omnidirectional and warm.
-    /// - **Cardioid near-field proximity**: when `config.proximity_enable` is `true` and
-    ///   `mic_distance_m < 0.30`, applies a physical $1/r$ low-shelf warmth boost at `140 Hz`.
-    pub fn process(
+    /// Static 4-radiator acoustic projection without dynamic head-motion modulation.
+    fn process_air_static(
         &mut self,
         rad: TractRadiation,
         config: SpatialConfig,
-        sample_rate_hz: f32,
+        sr: f32,
     ) -> f32 {
-        let sr = if sample_rate_hz.is_finite() {
-            sample_rate_hz.max(8000.0)
-        } else {
-            NOMINAL_SAMPLE_RATE_HZ
-        };
         let angle_deg = if config.head_angle_deg.is_finite() {
             config.head_angle_deg
         } else {
@@ -656,11 +936,87 @@ impl SpatialRadiator {
         }
     }
 
+    /// Renders a spatially positioned audio sample from the 4 physical radiators in `rad`
+    /// according to `config` at `sample_rate_hz`.
+    ///
+    /// - **Directional beaming**: oral `lip` radiation beams high frequencies forward via a
+    ///   cardioid-like `cos(theta)` directivity filter (`~950 Hz` cutoff at 180° behind the head,
+    ///   `~2.9 kHz` at 90°, transparent on-axis at 0°), while `throat` and `chest` remain
+    ///   omnidirectional and warm.
+    /// - **Cardioid near-field proximity**: when `config.proximity_enable` is `true` and
+    ///   `mic_distance_m < 0.30`, applies a physical $1/r$ low-shelf warmth boost at `140 Hz`.
+    /// - **6-DOF dynamic head-sway**: when `head_motion_depth > 1e-4`, modulates effective
+    ///   `mic_distance_m`, 3D off-axis `head_angle_deg`, subtle HF directivity shimmer, and a
+    ///   moving `0.8–1.4 ms` desk/pop-filter micro-reflection (`0.015` subtle mix).
+    pub fn process(
+        &mut self,
+        rad: TractRadiation,
+        config: SpatialConfig,
+        sample_rate_hz: f32,
+    ) -> f32 {
+        let sr = if sample_rate_hz.is_finite() {
+            sample_rate_hz.max(8000.0)
+        } else {
+            NOMINAL_SAMPLE_RATE_HZ
+        };
+        if self.head_motion_depth <= 1e-4 {
+            return self.process_air_static(rad, config, sr);
+        }
+
+        let speech_amp = finite_or(rad.lip, 0.0).abs()
+            + 0.5 * finite_or(rad.nostril, 0.0).abs()
+            + 0.35 * (finite_or(rad.throat, 0.0).abs() + finite_or(rad.chest, 0.0).abs());
+        let pose = self
+            .head_motion
+            .step(speech_amp, self.head_motion_depth, sr);
+
+        let base_dist = if config.mic_distance_m.is_finite() {
+            config.mic_distance_m.clamp(0.03, 25.0)
+        } else {
+            0.25
+        };
+        let base_angle = if config.head_angle_deg.is_finite() {
+            config.head_angle_deg
+        } else {
+            0.0
+        };
+
+        // Combine horizontal yaw and vertical pitch nod into 3D spherical off-axis angle.
+        let yaw_rad = (base_angle + pose.yaw_deg).to_radians();
+        let pitch_rad = pose.pitch_deg.to_radians();
+        let eff_angle_deg = (yaw_rad.cos() * pitch_rad.cos())
+            .clamp(-1.0, 1.0)
+            .acos()
+            .to_degrees();
+        let mod_cfg = SpatialConfig {
+            head_angle_deg: eff_angle_deg,
+            mic_distance_m: (base_dist + pose.distance_delta_m).clamp(0.03, 25.0),
+            proximity_enable: config.proximity_enable,
+            oral_micro_transients: config.oral_micro_transients,
+        };
+
+        let air_core = self.process_air_static(rad, mod_cfg, sr);
+
+        // Smooth continuous off-axis HF directivity shift even around 0° studio on-axis placement.
+        let micro_off_axis = (pose.yaw_deg.hypot(pose.pitch_deg) / 4.6).clamp(0.0, 1.0);
+        let hf_fc = 18_000.0 * (11_200.0_f32 / 18_000.0).powf(micro_off_axis);
+        let air_swayed = self.motion_hf_lpf.process(air_core, hf_fc, sr);
+
+        // Subtle moving 0.8–1.4 ms desk / pop-filter micro-reflection (0.015 mix, zero comb glare).
+        let refl_samples = pose.reflection_delay_s * sr;
+        let delayed_refl = self.desk_refl_delay.process(air_swayed, refl_samples);
+        let warm_refl = self.desk_refl_lpf.process(delayed_refl, 4_500.0, sr);
+        air_swayed + warm_refl * (HEAD_MOTION_DESK_REFL_MIX * self.head_motion_depth)
+    }
+
     /// Renders a spatially positioned audio sample blended with internal cranial bone-conduction
     /// "self-voice" coloration.
     ///
     /// - `self_voice_mix = 0.0`: pure external air-conducted spatial voice (matches [`Self::process`]).
     /// - `self_voice_mix = 1.0`: pure internal cranial bone-conducted voice.
+    /// - When `head_motion_depth > 1e-4`, dynamically modulates effective `mic_distance_m`,
+    ///   `head_angle_deg`, subtle off-axis HF directivity, and the moving `0.8–1.4 ms` desk/pop-filter
+    ///   micro-reflection on the air-conducted path.
     pub fn process_with_self_voice(
         &mut self,
         rad: TractRadiation,
@@ -968,10 +1324,16 @@ impl BinauralSpatializer {
     }
 }
 
-/// Generates tactile close-mic oral micro-acoustics:
-/// - **Bilabial lip parting** (`6 ms` damped wet micro-click at `~1.8–3.5 kHz`),
-/// - **Alveolar tongue release** (`4 ms` subtle moisture tick at `~3.2 kHz`),
-/// - **Warm nostril pause airflow** when close-mic'd (`< 0.35 m`).
+/// Generates tactile close-mic oral micro-acoustics modulated by physiological saliva hydration:
+/// - **Hydration-modulated bilabial saliva meniscus snap**: ultra-subtle silky capillary damped
+///   impulse (`~1.2 ms`, `~2.4 kHz`, around `-46 dB` close-up) at healthy hydration (`0.75..=1.0`),
+///   shifting into a crisper, stickier 2-stage meniscus double-snap (`~1.8 ms`, `~3.6 kHz`) at
+///   dry/parched hydration (`< 0.45`),
+/// - **Alveolar tongue release** (`4 ms` subtle moisture tick at `~3.2 kHz`, brightening slightly
+///   when parched),
+/// - **2-stage nasal-turbinate + soft-pharyngeal inhalation** (`680 Hz` warm pharyngeal swell
+///   with subtle velar flutter + `1.9 kHz` nasal-turbinate whisper) and warm close-mic nostril
+///   pause airflow (`< 0.35 m`).
 #[derive(Debug, Clone)]
 pub struct OralMicroAcoustics {
     /// Active lip-parting transient envelope (`0.0` = inactive).
@@ -982,12 +1344,23 @@ pub struct OralMicroAcoustics {
     tongue_env: f32,
     /// Elapsed time (s) since tongue-release trigger.
     tongue_t: f32,
+    /// Physiological oral-mucosa hydration (`0.0` = parched/sticky, `0.80` = healthy default,
+    /// `1.0` = well hydrated).
+    hydration: f32,
+    /// Total duration (s) of an active 2-stage inhalation gesture (`0.0` = inactive).
+    inhale_duration_s: f32,
+    /// Elapsed time (s) since inhalation trigger.
+    inhale_t: f32,
     /// Smooth gate (`0.0..=1.0`) for warm close-mic nostril pause airflow.
     pause_gate: f32,
-    /// Low-pass filter shaping warm nostril airflow (~1100 Hz).
+    /// Low-pass filter shaping warm nostril airflow (~1150 Hz).
     air_lpf: OnePoleLpf,
-    /// High-pass baseline removing sub-320 Hz rumble from nostril airflow.
+    /// High-pass baseline removing sub-300 Hz rumble from nostril airflow.
     air_hpf_lpf: OnePoleLpf,
+    /// Warm soft-pharyngeal cavity bandpass resonator (`680 Hz`, `Q = 2.2`).
+    pharynx_bp: BandpassBiquad,
+    /// Delicate nasal-turbinate airflow bandpass resonator (`1.9 kHz`, `Q = 2.8`).
+    turbinate_bp: BandpassBiquad,
 }
 
 impl Default for OralMicroAcoustics {
@@ -997,7 +1370,7 @@ impl Default for OralMicroAcoustics {
 }
 
 impl OralMicroAcoustics {
-    /// Creates a new idle oral micro-acoustics generator.
+    /// Creates a new idle oral micro-acoustics generator initialized at healthy hydration (`0.80`).
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -1005,13 +1378,47 @@ impl OralMicroAcoustics {
             lip_t: 0.0,
             tongue_env: 0.0,
             tongue_t: 0.0,
+            hydration: DEFAULT_ORAL_HYDRATION,
+            inhale_duration_s: 0.0,
+            inhale_t: 0.0,
             pause_gate: 0.0,
             air_lpf: OnePoleLpf::new(),
             air_hpf_lpf: OnePoleLpf::new(),
+            pharynx_bp: BandpassBiquad::new(),
+            turbinate_bp: BandpassBiquad::new(),
         }
     }
 
-    /// Triggers a `6 ms` damped wet bilabial lip-parting micro-click (`~1.8–3.5 kHz`), typically
+    /// Clears active transients, inhalation timers, and filter memory (preserving `hydration`).
+    pub fn reset(&mut self) {
+        self.lip_env = 0.0;
+        self.lip_t = 0.0;
+        self.tongue_env = 0.0;
+        self.tongue_t = 0.0;
+        self.inhale_duration_s = 0.0;
+        self.inhale_t = 0.0;
+        self.pause_gate = 0.0;
+        self.air_lpf.reset();
+        self.air_hpf_lpf.reset();
+        self.pharynx_bp.reset();
+        self.turbinate_bp.reset();
+    }
+
+    /// Sets physiological oral hydration in `[0.0, 1.0]` (`0.80` default).
+    ///
+    /// Lower hydration (`< 0.45`) raises saliva viscosity, shifting bilabial lip-parting clicks
+    /// upward toward `3.6 kHz` and adding a realistic sticky 2-stage meniscus double-snap (`~1.8 ms`).
+    pub fn set_hydration(&mut self, hydration: f32) {
+        self.hydration = finite_or(hydration, DEFAULT_ORAL_HYDRATION).clamp(0.0, 1.0);
+    }
+
+    /// Returns the active oral-mucosa hydration level in `[0.0, 1.0]`.
+    #[must_use]
+    pub const fn hydration(&self) -> f32 {
+        self.hydration
+    }
+
+    /// Triggers a `6 ms` hydration-modulated bilabial lip-parting saliva meniscus snap, typically
     /// fired right before phrase or bilabial onset.
     pub fn trigger_lip_part(&mut self) {
         self.lip_env = 1.0;
@@ -1024,11 +1431,109 @@ impl OralMicroAcoustics {
         self.tongue_t = 0.0;
     }
 
-    /// Advances active tactile transients and close-mic nostril pause airflow by one audio sample
-    /// at sample rate `sr` (Hz).
+    /// Triggers a **2-stage nasal-turbinate + soft-pharyngeal inhalation** lasting `duration_s`
+    /// seconds (`0.04..=2.5 s`).
+    ///
+    /// Stage 1 draws a subtle `1.9 kHz` nasal-turbinate whisper; Stage 2 blooms into a warm
+    /// `680 Hz` soft-pharyngeal swell with delicate `28 Hz` velar-flutter modulation.
+    pub fn trigger_inhalation(&mut self, duration_s: f32) {
+        if duration_s.is_finite() && duration_s > 0.0 {
+            self.inhale_duration_s = duration_s.clamp(0.04, 2.5);
+            self.inhale_t = 0.0;
+        } else {
+            self.inhale_duration_s = 0.0;
+            self.inhale_t = 0.0;
+        }
+    }
+
+    /// Evaluates one sample of the 2-stage nasal-turbinate (`1.9 kHz`) + warm soft-pharyngeal
+    /// (`680 Hz`) inhalation and close-mic pause airflow stage at sample rate `sr` (Hz).
+    pub fn process_breath_stage(
+        &mut self,
+        is_pause: bool,
+        mic_distance_m: f32,
+        rng: &mut Rng,
+        sr: f32,
+    ) -> f32 {
+        let sr_safe = if sr.is_finite() {
+            sr.max(8_000.0)
+        } else {
+            NOMINAL_SAMPLE_RATE_HZ
+        };
+        let dt = 1.0 / sr_safe;
+        let dist = if mic_distance_m.is_finite() {
+            mic_distance_m.clamp(0.03, 25.0)
+        } else {
+            0.25
+        };
+
+        let mut breath_out = 0.0_f32;
+
+        // 1. Triggered 2-stage nasal-turbinate (1.9 kHz) + soft-pharyngeal (680 Hz) inhalation.
+        if self.inhale_duration_s > 0.0 {
+            if self.inhale_t < self.inhale_duration_s {
+                let u = (self.inhale_t / self.inhale_duration_s).clamp(0.0, 1.0);
+                // Stage 1: early nasal-turbinate air whisper peaking near u = 0.34.
+                let nasal_u = (u / 0.68).clamp(0.0, 1.0);
+                let nasal_s = (nasal_u * PI).sin();
+                let nasal_env = nasal_s * nasal_s;
+
+                // Stage 2: warm soft-pharyngeal swell peaking near u = 0.58 + gentle velar flutter.
+                let phar_u = ((u - 0.16) / 0.84).clamp(0.0, 1.0);
+                let phar_s = (phar_u * PI).sin();
+                let velar_flutter = 1.0 + 0.07 * (TAU * 28.0 * self.inhale_t).sin();
+                let phar_env = phar_s * phar_s * velar_flutter;
+
+                let white_p = rng.next_bipolar();
+                let white_n = rng.next_bipolar();
+                let pharynx_band = self.pharynx_bp.process(white_p, 680.0, 2.2, sr_safe);
+                let turbinate_band = self.turbinate_bp.process(white_n, 1_900.0, 2.8, sr_safe);
+
+                let inhale_dist_scale = (0.30 / dist.max(0.10)).clamp(0.0, 1.5)
+                    * ((1.8 - dist) / 1.5).clamp(0.0, 1.0);
+                breath_out += (pharynx_band * phar_env * 0.0085
+                    + turbinate_band * nasal_env * 0.0042)
+                    * inhale_dist_scale;
+                self.inhale_t += dt;
+            } else {
+                self.inhale_duration_s = 0.0;
+                self.inhale_t = 0.0;
+            }
+        }
+
+        // 2. Ultra-subtle warm close-mic nostril pause airflow (< 0.35 m).
+        let target_pause = if is_pause && dist < PAUSE_AIRFLOW_MAX_DISTANCE_M {
+            let prox = (1.0 - dist / PAUSE_AIRFLOW_MAX_DISTANCE_M).clamp(0.0, 1.0);
+            prox * prox
+        } else {
+            0.0
+        };
+        let gate_alpha = (dt / (0.022 + dt)).clamp(1e-4, 1.0);
+        self.pause_gate += (target_pause - self.pause_gate) * gate_alpha;
+
+        if self.pause_gate > 1e-4 {
+            let white = rng.next_bipolar();
+            let lp = self.air_lpf.process(white, 1_150.0, sr_safe);
+            let sub = self.air_hpf_lpf.process(lp, 300.0, sr_safe);
+            let band_air = lp - sub;
+            let pause_color = if self.inhale_duration_s <= 0.0 {
+                let warm_pharynx = self.pharynx_bp.process(white, 680.0, 2.2, sr_safe);
+                let nasal_whisper = self.turbinate_bp.process(white, 1_900.0, 2.8, sr_safe);
+                band_air * 0.0026 + warm_pharynx * 0.0014 + nasal_whisper * 0.0005
+            } else {
+                band_air * 0.0026
+            };
+            breath_out += pause_color * self.pause_gate;
+        }
+
+        breath_out
+    }
+
+    /// Advances active hydration-modulated oral micro-transients and 2-stage breath/pause airflow
+    /// by one audio sample at sample rate `sr` (Hz).
     pub fn step(&mut self, is_pause: bool, mic_distance_m: f32, rng: &mut Rng, sr: f32) -> f32 {
         let sr_safe = if sr.is_finite() {
-            sr.max(8000.0)
+            sr.max(8_000.0)
         } else {
             NOMINAL_SAMPLE_RATE_HZ
         };
@@ -1045,18 +1550,37 @@ impl OralMicroAcoustics {
         let near_fade = ((0.24 - dist) / 0.19).clamp(0.0, 1.0);
         let near_scale = (0.12 / dist.max(0.05)).clamp(0.0, 1.8) * near_fade * near_fade;
 
+        let dryness = ((0.75 - self.hydration) / 0.75).clamp(0.0, 1.0);
+        let parched = ((0.45 - self.hydration) / 0.45).clamp(0.0, 1.0);
+
         let mut out = 0.0_f32;
 
-        // 1. 6 ms damped wet bilabial lip-parting micro-click (~1.8–3.5 kHz dual-mode burst).
+        // 1. Hydration-modulated bilabial saliva meniscus snap (silky ~1.2 ms / 2.4 kHz when
+        //    hydrated; crisper sticky 2-stage ~1.8 ms / 3.6 kHz double-snap when parched < 0.45).
         if self.lip_env > 1e-5 {
             if self.lip_t < LIP_PART_DURATION_S {
-                let attack = (self.lip_t / 0.000_50).clamp(0.0, 1.0);
-                let decay = (-self.lip_t / 0.001_35).exp();
-                let env = attack * decay;
-                let osc = 0.62 * (TAU * 2150.0 * self.lip_t).sin()
-                    + 0.38 * (TAU * 3350.0 * self.lip_t).sin();
-                let micro_fizz = rng.next_bipolar() * 0.14;
-                out += (osc + micro_fizz) * env * 0.0018 * near_scale;
+                let attack = (self.lip_t / 0.000_25).clamp(0.0, 1.0);
+                let tau_primary = 0.001_20 + 0.000_30 * dryness;
+                let decay = (-self.lip_t / tau_primary).exp();
+                let f_primary = 2_400.0 + 1_200.0 * dryness;
+                let f_overtone = 3_150.0 + 1_450.0 * dryness;
+                let osc = 0.80 * (TAU * f_primary * self.lip_t).sin()
+                    + 0.20 * (TAU * f_overtone * self.lip_t).sin();
+                let micro_fizz = rng.next_bipolar() * (0.10 + 0.08 * dryness);
+                let gain_primary = 0.0022 * (1.0 + 0.65 * dryness);
+                out += (osc + micro_fizz) * attack * decay * gain_primary * near_scale;
+
+                // Secondary sticky meniscus filament rupture (~1.8 ms, ~3.6 kHz) at dry hydration.
+                if parched > 1e-4 && self.lip_t >= 0.001_80 {
+                    let t2 = self.lip_t - 0.001_80;
+                    let attack2 = (t2 / 0.000_18).clamp(0.0, 1.0);
+                    let decay2 = (-t2 / 0.000_95).exp();
+                    let osc2 = 0.72 * (TAU * (3_500.0 + 350.0 * parched) * t2).sin()
+                        + 0.28 * (TAU * 4_650.0 * t2).sin();
+                    let fizz2 = rng.next_bipolar() * 0.14;
+                    out += (osc2 + fizz2) * attack2 * decay2 * (0.0032 * parched) * near_scale;
+                }
+
                 self.lip_env = decay;
                 self.lip_t += dt;
             } else {
@@ -1064,14 +1588,15 @@ impl OralMicroAcoustics {
             }
         }
 
-        // 2. 4 ms subtle alveolar tongue-release moisture tick (~3.2 kHz damped impulse).
+        // 2. 4 ms subtle alveolar tongue-release moisture tick (~3.2 kHz, slightly brighter dry).
         if self.tongue_env > 1e-5 {
             if self.tongue_t < TONGUE_RELEASE_DURATION_S {
                 let attack = (self.tongue_t / 0.000_40).clamp(0.0, 1.0);
                 let decay = (-self.tongue_t / 0.000_85).exp();
                 let env = attack * decay;
-                let osc = (TAU * 3200.0 * self.tongue_t).sin();
-                out += osc * env * 0.0028 * near_scale;
+                let f_tongue = 3_200.0 + 600.0 * dryness;
+                let osc = (TAU * f_tongue * self.tongue_t).sin();
+                out += osc * env * (0.0028 * (1.0 + 0.45 * dryness)) * near_scale;
                 self.tongue_env = decay;
                 self.tongue_t += dt;
             } else {
@@ -1079,25 +1604,43 @@ impl OralMicroAcoustics {
             }
         }
 
-        // 3. Ultra-subtle warm nostril pause airflow when close-mic'd (< 0.35 m).
-        let target_pause = if is_pause && dist < PAUSE_AIRFLOW_MAX_DISTANCE_M {
-            let prox = (1.0 - dist / PAUSE_AIRFLOW_MAX_DISTANCE_M).clamp(0.0, 1.0);
-            prox * prox
-        } else {
-            0.0
-        };
-        let gate_alpha = (dt / (0.022 + dt)).clamp(1e-4, 1.0);
-        self.pause_gate += (target_pause - self.pause_gate) * gate_alpha;
+        // 3. 2-stage nasal-turbinate + soft-pharyngeal inhalation & close-mic pause airflow.
+        out + self.process_breath_stage(is_pause, dist, rng, sr_safe)
+    }
 
-        if self.pause_gate > 1e-4 {
-            let white = rng.next_bipolar();
-            let lp = self.air_lpf.process(white, 1150.0, sr_safe);
-            let sub = self.air_hpf_lpf.process(lp, 300.0, sr_safe);
-            let band_air = lp - sub;
-            out += band_air * self.pause_gate * 0.0032;
-        }
+    /// Updates oral hydration and advances active tactile transients and breath airflow by one
+    /// sample at sample rate `sr` (Hz).
+    #[inline]
+    pub fn step_with_hydration(
+        &mut self,
+        is_pause: bool,
+        mic_distance_m: f32,
+        hydration: f32,
+        rng: &mut Rng,
+        sr: f32,
+    ) -> f32 {
+        self.set_hydration(hydration);
+        self.step(is_pause, mic_distance_m, rng, sr)
+    }
 
-        out
+    /// Backwards-compatible alias for [`Self::step`].
+    #[inline]
+    pub fn process(&mut self, is_pause: bool, mic_distance_m: f32, rng: &mut Rng, sr: f32) -> f32 {
+        self.step(is_pause, mic_distance_m, rng, sr)
+    }
+
+    /// Updates oral hydration and processes one sample of oral micro-acoustics and breath airflow
+    /// (alias for [`Self::step_with_hydration`]).
+    #[inline]
+    pub fn process_with_hydration(
+        &mut self,
+        is_pause: bool,
+        mic_distance_m: f32,
+        hydration: f32,
+        rng: &mut Rng,
+        sr: f32,
+    ) -> f32 {
+        self.step_with_hydration(is_pause, mic_distance_m, hydration, rng, sr)
     }
 }
 
@@ -2232,5 +2775,264 @@ mod tests {
         assert!(studio_f.er_ap2_buf.iter().all(|s| s.to_bits() == 0.0_f32.to_bits()));
         let zero_out = studio_f.process(0.0, MicProfile::StudioCondenser, sr);
         assert_eq!(zero_out.to_bits(), 0.0_f32.to_bits());
+    }
+
+    #[test]
+    fn oral_micro_hydration_modulates_meniscus_spectrum_and_dry_double_snap() {
+        let sr = NOMINAL_SAMPLE_RATE_HZ;
+        let run_lip_click = |hydration: f32| -> Vec<f32> {
+            let mut micro = OralMicroAcoustics::new();
+            let mut rng = Rng::new(777);
+            micro.trigger_lip_part();
+            (0..320)
+                .map(|_| micro.process_with_hydration(false, 0.10, hydration, &mut rng, sr))
+                .collect()
+        };
+
+        let wet = run_lip_click(0.85);
+        let dry = run_lip_click(0.20);
+
+        let split_1_8ms = (sr * 0.001_80).round() as usize;
+        let end_6ms = (sr * 0.006_00).ceil() as usize;
+
+        let energy = |slice: &[f32]| -> f32 { slice.iter().map(|&v| v * v).sum() };
+        let spectral_centroid_hz = |slice: &[f32]| -> f32 {
+            let mut num = 0.0_f64;
+            let mut den = 0.0_f64;
+            for step in 0..25 {
+                let freq = 1_500.0 + f64::from(step) * 160.0;
+                let mut re = 0.0_f64;
+                let mut im = 0.0_f64;
+                for (n, &sample) in slice.iter().enumerate() {
+                    let ang = std::f64::consts::TAU * freq * (n as f64) / f64::from(sr);
+                    let (s, c) = ang.sin_cos();
+                    re += f64::from(sample) * c;
+                    im -= f64::from(sample) * s;
+                }
+                let pwr = re * re + im * im;
+                num += freq * pwr;
+                den += pwr;
+            }
+            (num / den.max(1e-24)) as f32
+        };
+
+        let wet_early = energy(&wet[..split_1_8ms]);
+        let wet_stage2 = energy(&wet[split_1_8ms..end_6ms]);
+        let dry_early = energy(&dry[..split_1_8ms]);
+        let dry_stage2 = energy(&dry[split_1_8ms..end_6ms]);
+        let wet_peak = wet.iter().fold(0.0_f32, |acc, &v| acc.max(v.abs()));
+
+        // Healthy hydration stays subtle (< -40 dB) and finishes strictly after 6 ms.
+        assert!(
+            wet_early > 1e-6 && wet_peak < 0.01,
+            "wet meniscus out of range: e={wet_early:.3e}, peak={wet_peak:.4}"
+        );
+        assert!(energy(&wet[end_6ms + 2..]) < 1e-12);
+        assert!(energy(&dry[end_6ms + 2..]) < 1e-12);
+
+        // Parched hydration (< 0.45) produces a brighter meniscus and prominent 2nd sticky snap.
+        let wet_stage2_ratio = wet_stage2 / wet_early.max(1e-12);
+        let dry_stage2_ratio = dry_stage2 / dry_early.max(1e-12);
+        assert!(
+            dry_stage2_ratio > wet_stage2_ratio * 2.5,
+            "expected dry 2-stage sticky meniscus snap after 1.8 ms: dry_ratio={dry_stage2_ratio:.3}, wet_ratio={wet_stage2_ratio:.3}"
+        );
+        let wet_centroid = spectral_centroid_hz(&wet[..end_6ms]);
+        let dry_centroid = spectral_centroid_hz(&dry[..end_6ms]);
+        assert!(
+            dry_centroid > wet_centroid + 600.0,
+            "expected dry mouth click to shift brighter (~3.6 kHz vs ~2.4 kHz): dry={dry_centroid:.0} Hz, wet={wet_centroid:.0} Hz"
+        );
+    }
+
+    #[test]
+    fn oral_micro_two_stage_inhalation_shapes_pharyngeal_and_turbinate_airflow() {
+        let sr = NOMINAL_SAMPLE_RATE_HZ;
+        let mut micro = OralMicroAcoustics::new();
+        let mut rng = Rng::new(9_001);
+        micro.trigger_inhalation(0.28);
+
+        let total = (sr * 0.36).round() as usize;
+        let active_end = (sr * 0.28).round() as usize;
+        let mut buf = Vec::with_capacity(total);
+        for _ in 0..total {
+            let s = micro.process_breath_stage(false, 0.22, &mut rng, sr);
+            assert!(s.is_finite() && s.abs() < 0.05);
+            buf.push(s);
+        }
+
+        let active_energy: f32 = buf[..active_end].iter().map(|&v| v * v).sum();
+        let after_energy: f32 = buf[active_end + 16..].iter().map(|&v| v * v).sum();
+        assert!(
+            active_energy > 1e-4,
+            "expected audible 2-stage inhalation energy, got {active_energy:.3e}"
+        );
+        assert!(
+            after_energy < 1e-12,
+            "expected inhalation to end cleanly after duration, got {after_energy:.3e}"
+        );
+
+        // Average DFT power across 5-point neighborhoods around 680 Hz, 1900 Hz, and 7000 Hz.
+        let band_avg_power = |freqs: &[f32]| -> f64 {
+            let mut sum = 0.0_f64;
+            for &freq_hz in freqs {
+                let mut re = 0.0_f64;
+                let mut im = 0.0_f64;
+                for (n, &sample) in buf[..active_end].iter().enumerate() {
+                    let ang =
+                        std::f64::consts::TAU * f64::from(freq_hz) * (n as f64) / f64::from(sr);
+                    let (s, c) = ang.sin_cos();
+                    re += f64::from(sample) * c;
+                    im -= f64::from(sample) * s;
+                }
+                sum += re * re + im * im;
+            }
+            sum / (freqs.len() as f64)
+        };
+
+        let p_680 = band_avg_power(&[620.0, 650.0, 680.0, 710.0, 740.0]);
+        let p_1900 = band_avg_power(&[1_750.0, 1_825.0, 1_900.0, 1_975.0, 2_050.0]);
+        let p_7000 = band_avg_power(&[6_600.0, 6_800.0, 7_000.0, 7_200.0, 7_400.0]);
+        assert!(
+            p_680 > p_7000 * 10.0 && p_1900 > p_7000 * 3.0,
+            "expected warm 680 Hz pharyngeal & 1.9 kHz turbinate bands above 7 kHz: 680Hz={p_680:.3e}, 1900Hz={p_1900:.3e}, 7kHz={p_7000:.3e}"
+        );
+    }
+
+    #[test]
+    fn head_motion_model_bounds_and_emphasis_coupled_lean_nod() {
+        let sr = NOMINAL_SAMPLE_RATE_HZ;
+        let mut idle_motion = HeadMotionModel::new();
+        let mut active_motion = HeadMotionModel::new();
+        let mut max_dist = 0.0_f32;
+        let mut max_yaw = 0.0_f32;
+        let mut max_pitch = 0.0_f32;
+        let mut max_roll = 0.0_f32;
+        let mut min_lean_delta = 0.0_f32;
+        let mut min_pitch_delta = 0.0_f32;
+
+        let total_samples = (sr * 3.0).round() as usize;
+        let burst_start = (sr * 0.20).round() as usize;
+        let burst_end = (sr * 0.55).round() as usize;
+        for n in 0..total_samples {
+            let p_idle = idle_motion.step(0.0, 1.0, sr);
+            let speech = if (burst_start..burst_end).contains(&n) {
+                0.80
+            } else {
+                0.0
+            };
+            let p_act = active_motion.step(speech, 1.0, sr);
+
+            for pose in [p_idle, p_act] {
+                assert!(
+                    pose.distance_delta_m.is_finite() && pose.distance_delta_m.abs() <= 0.014 + 1e-6
+                );
+                assert!(pose.yaw_deg.is_finite() && pose.yaw_deg.abs() <= 3.8 + 1e-5);
+                assert!(pose.pitch_deg.is_finite() && pose.pitch_deg.abs() <= 2.5 + 1e-5);
+                assert!(pose.roll_deg.is_finite() && pose.roll_deg.abs() <= 1.4 + 1e-5);
+                assert!((0.000_80..=0.001_40).contains(&pose.reflection_delay_s));
+            }
+            max_dist = max_dist.max(p_act.distance_delta_m.abs());
+            max_yaw = max_yaw.max(p_act.yaw_deg.abs());
+            max_pitch = max_pitch.max(p_act.pitch_deg.abs());
+            max_roll = max_roll.max(p_act.roll_deg.abs());
+
+            if (burst_start..burst_end).contains(&n) {
+                min_lean_delta = min_lean_delta.min(p_act.distance_delta_m - p_idle.distance_delta_m);
+                min_pitch_delta = min_pitch_delta.min(p_act.pitch_deg - p_idle.pitch_deg);
+            }
+        }
+        assert!(max_dist > 0.008 && max_yaw > 2.0 && max_pitch > 1.0 && max_roll > 0.8);
+        assert!(
+            min_lean_delta < -0.001 && min_pitch_delta < -0.5,
+            "expected stressed syllable to nudge forward & nod down: lean={min_lean_delta:.5} m, pitch={min_pitch_delta:.3} deg"
+        );
+    }
+
+    #[test]
+    fn spatial_radiator_head_motion_modulates_near_field_and_is_bit_exact_at_zero_depth() {
+        let sr = NOMINAL_SAMPLE_RATE_HZ;
+
+        // Default SpatialRadiator has head_motion_depth = 0.0 and stays bit-exact invariant.
+        let mut rad_default = SpatialRadiator::new();
+        let mut rad_explicit_zero = SpatialRadiator::new();
+        rad_explicit_zero.set_head_motion_depth(0.0);
+        assert_eq!(rad_default.head_motion_depth().to_bits(), 0.0_f32.to_bits());
+        let cfg = SpatialConfig {
+            head_angle_deg: 25.0,
+            mic_distance_m: 0.14,
+            proximity_enable: true,
+            oral_micro_transients: false,
+        };
+        for n in 0..1_024 {
+            let s = (TAU * 180.0 * (n as f32) / sr).sin();
+            let input = TractRadiation {
+                lip: s,
+                throat: 0.15 * s,
+                chest: 0.10 * s,
+                ..TractRadiation::default()
+            };
+            let a = rad_default.process_with_self_voice(input, cfg, 0.2, sr);
+            let b = rad_explicit_zero.process_with_self_voice(input, cfg, 0.2, sr);
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // Dynamic head motion modulates near-field proximity & HF directivity without gain blowup.
+        let mut rad_static = SpatialRadiator::new();
+        let mut rad_live = SpatialRadiator::new();
+        rad_live.set_head_motion_depth(0.75);
+        let close_cfg = SpatialConfig {
+            head_angle_deg: 0.0,
+            mic_distance_m: 0.12,
+            proximity_enable: true,
+            oral_micro_transients: false,
+        };
+        let win = (sr * 0.10).round() as usize;
+        let mut static_min = f32::INFINITY;
+        let mut static_max = 0.0_f32;
+        let mut live_min = f32::INFINITY;
+        let mut live_max = 0.0_f32;
+        let mut static_total = 0.0_f64;
+        let mut live_total = 0.0_f64;
+
+        for w in 0..24usize {
+            let mut sq_s = 0.0_f64;
+            let mut sq_l = 0.0_f64;
+            for k in 0..win {
+                let t = ((w * win + k) as f32) / sr;
+                let sig = 0.65 * (TAU * 130.0 * t).sin() + 0.35 * (TAU * 5_200.0 * t).sin();
+                let rad = TractRadiation {
+                    lip: sig,
+                    throat: 0.1 * sig,
+                    ..TractRadiation::default()
+                };
+                let ys = rad_static.process_with_self_voice(rad, close_cfg, 0.0, sr);
+                let yl = rad_live.process_with_self_voice(rad, close_cfg, 0.0, sr);
+                assert!(ys.is_finite() && yl.is_finite());
+                sq_s += f64::from(ys) * f64::from(ys);
+                sq_l += f64::from(yl) * f64::from(yl);
+            }
+            if w >= 2 {
+                let rms_s = (sq_s / (win as f64)).sqrt() as f32;
+                let rms_l = (sq_l / (win as f64)).sqrt() as f32;
+                static_min = static_min.min(rms_s);
+                static_max = static_max.max(rms_s);
+                live_min = live_min.min(rms_l);
+                live_max = live_max.max(rms_l);
+                static_total += sq_s;
+                live_total += sq_l;
+            }
+        }
+        let static_span = static_max - static_min;
+        let live_span = live_max - live_min;
+        assert!(
+            live_span > static_span + 0.006,
+            "expected dynamic head sway to modulate near-field envelope smoothly: live_span={live_span:.4}, static_span={static_span:.4}"
+        );
+        let ratio = (live_total / static_total.max(1e-12)).sqrt();
+        assert!(
+            (0.90..=1.10).contains(&ratio),
+            "dynamic head motion must stay gain-neutral without comb blowup: ratio={ratio:.4}"
+        );
     }
 }

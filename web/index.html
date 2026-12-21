@@ -264,9 +264,151 @@
       align-items: start;
     }
 
+    .workspace-col {
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+      min-width: 0;
+    }
+
+    .frontier-deck {
+      padding: 0;
+      overflow: hidden;
+    }
+
+    .frontier-summary {
+      list-style: none;
+      cursor: pointer;
+      user-select: none;
+      padding: 15px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: linear-gradient(90deg, rgba(56, 189, 248, 0.08), rgba(167, 139, 250, 0.08));
+      border-bottom: 1px solid transparent;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+
+    .frontier-summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .frontier-deck[open] > .frontier-summary {
+      border-bottom-color: var(--border);
+    }
+
+    .frontier-summary:hover {
+      background: linear-gradient(90deg, rgba(56, 189, 248, 0.14), rgba(167, 139, 250, 0.14));
+    }
+
+    .frontier-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .frontier-pill {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.68rem;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      color: #06101b;
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      padding: 2px 8px;
+      border-radius: 999px;
+    }
+
+    .frontier-chevron {
+      font-size: 0.8rem;
+      color: var(--muted);
+      transition: transform 0.18s ease;
+    }
+
+    .frontier-deck[open] .frontier-chevron {
+      transform: rotate(180deg);
+    }
+
+    .frontier-body {
+      padding: 16px 18px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .frontier-subpanel {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 12px 13px;
+      border-radius: 11px;
+      background: rgba(24, 33, 51, 0.66);
+      border: 1px solid var(--border);
+    }
+
+    .algebra-grid-4 {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    .algebra-grid-4 .select-field label {
+      font-size: 0.7rem;
+      color: var(--muted);
+    }
+
+    .algebra-grid-4 .studio-select {
+      font-size: 0.74rem;
+      padding: 6px 7px;
+    }
+
+    .frontier-inline-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .frontier-inline-row .slider-row {
+      flex: 1;
+      min-width: 150px;
+    }
+
+    .btn-frontier {
+      appearance: none;
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      background: rgba(56, 189, 248, 0.14);
+      color: #bae6fd;
+      border-radius: 8px;
+      padding: 7px 12px;
+      font-size: 0.76rem;
+      font-weight: 650;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: all 0.14s ease;
+    }
+
+    .btn-frontier:hover {
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.25);
+      color: #fff;
+    }
+
+    .arkit-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px 12px;
+    }
+
     @media (max-width: 960px) {
       .workspace {
         grid-template-columns: 1fr;
+      }
+      .algebra-grid-4,
+      .arkit-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
       }
     }
 
@@ -963,6 +1105,7 @@
     </div>
 
     <main class="workspace">
+      <div class="workspace-col">
       <section class="card">
         <div class="card-header">
           <span class="card-title">2D Sagittal Vocal-Tract Cross-Section</span>
@@ -993,6 +1136,215 @@
           <button class="btn-speak" id="ttsSpeakBtn" type="button">&#9654; Speak</button>
         </div>
       </section>
+
+      <details class="card frontier-deck" id="frontierDeck" open>
+        <summary class="frontier-summary">
+          <div class="frontier-title-wrap">
+            <span class="frontier-pill">Frontier 20 Studio</span>
+            <span class="card-title">Continuum &middot; Hybrid Tract &middot; 4-Way Algebra &middot; Tuvan/Syrinx &middot; ARKit &middot; MPE</span>
+          </div>
+          <span class="frontier-chevron">&#9662;</span>
+        </summary>
+        <div class="frontier-body">
+          <div class="frontier-subpanel">
+            <div class="card-header">
+              <span class="card-title" style="font-size:0.75rem;">Physical Solvers &amp; Mid-Utterance / Live Morphing</span>
+              <button class="btn-reset-mini" id="resetFrontierBtn" type="button" title="Reset all Frontier 20 Studio controls to neutral">Reset All</button>
+            </div>
+            <div class="select-grid">
+              <div class="select-field">
+                <label for="selGlottisKind">Glottis Engine</label>
+                <select class="studio-select" id="selGlottisKind">
+                  <option value="lf" selected>LF + Living Manifold</option>
+                  <option value="two-mass">3-Mass Story-Titze</option>
+                  <option value="continuum">2D Continuum Ribbon</option>
+                </select>
+              </div>
+              <div class="select-field">
+                <label for="selTractModel">Tract Engine</label>
+                <select class="studio-select" id="selTractModel">
+                  <option value="formant" selected>10-Pole Multi-Zero Formant</option>
+                  <option value="waveguide">1D Waveguide</option>
+                  <option value="hybrid-waveguide">Sensitivity-Locked Hybrid Waveguide</option>
+                </select>
+              </div>
+            </div>
+            <div class="frontier-inline-row">
+              <div class="select-field" style="flex:1.2;min-width:170px;">
+                <label for="selMorphTarget">Mid-Utterance / Live Morph Target</label>
+                <select class="studio-select" id="selMorphTarget">
+                  <option value="none" selected>None (Disabled)</option>
+                </select>
+              </div>
+              <div class="slider-row" style="min-width:120px;">
+                <div class="slider-label"><span>Live Morph Dur</span><span class="slider-val" id="valStreamMorphDur">1.2 s</span></div>
+                <input type="range" id="slStreamMorphDur" min="0.1" max="5.0" step="0.1" value="1.2" />
+              </div>
+              <button class="btn-frontier" id="startStreamMorphBtn" type="button" style="align-self:flex-end;">Morph Live</button>
+            </div>
+            <span class="hint" id="morphStatus">Offline mid-utterance morph disabled</span>
+          </div>
+
+          <div class="frontier-subpanel">
+            <div class="card-header">
+              <span class="card-title" style="font-size:0.75rem;">4-Way Orthogonal Voice Algebra Composer</span>
+              <span class="hint" id="algebraStatus">Skull &times; Folds &times; Habits &times; Space</span>
+            </div>
+            <div class="algebra-grid-4">
+              <div class="select-field">
+                <label for="selAlgTract">Skull / Tract</label>
+                <select class="studio-select" id="selAlgTract"></select>
+              </div>
+              <div class="select-field">
+                <label for="selAlgFolds">Vocal Folds</label>
+                <select class="studio-select" id="selAlgFolds"></select>
+              </div>
+              <div class="select-field">
+                <label for="selAlgHabits">Motor Habits</label>
+                <select class="studio-select" id="selAlgHabits"></select>
+              </div>
+              <div class="select-field">
+                <label for="selAlgSpace">Acoustic Space</label>
+                <select class="studio-select" id="selAlgSpace"></select>
+              </div>
+            </div>
+            <div class="frontier-inline-row">
+              <div class="slider-row">
+                <div class="slider-label"><span>Size Scale</span><span class="slider-val" id="valAlgSize">1.00&times;</span></div>
+                <input type="range" id="slAlgSize" min="0.65" max="1.80" step="0.01" value="1.00" />
+              </div>
+              <div class="slider-row">
+                <div class="slider-label"><span>Pitch Shift</span><span class="slider-val" id="valAlgPitch">0.0 st</span></div>
+                <input type="range" id="slAlgPitch" min="-18.0" max="18.0" step="0.5" value="0.0" />
+              </div>
+              <button class="btn-graft" id="applyAlgebraBtn" type="button" style="align-self:flex-end;padding:7px 13px;">Apply 4-Way Algebra</button>
+            </div>
+          </div>
+
+          <div class="frontier-subpanel">
+            <div class="card-header">
+              <span class="card-title" style="font-size:0.75rem;">Tuvan Throat Singing, Tri-Syrinx, 6-DOF Sway &amp; Synergy</span>
+              <span class="hint">Kargyraa F0/2 &middot; Sygyt Whistle &middot; Exertion</span>
+            </div>
+            <div class="mini-controls-grid">
+              <div class="slider-row">
+                <div class="slider-label"><span>Kargyraa (F0/2)</span><span class="slider-val" id="valKargyraa">0.00</span></div>
+                <input type="range" id="slKargyraa" min="0.00" max="1.00" step="0.01" value="0.00" />
+              </div>
+              <div class="slider-row">
+                <div class="slider-label"><span>Sygit Overtone Hz</span><span class="slider-val" id="valOvertoneHz">Off</span></div>
+                <input type="range" id="slOvertoneHz" min="0" max="4000" step="25" value="0" />
+              </div>
+              <div class="slider-row">
+                <div class="slider-label"><span>Overtone Strength</span><span class="slider-val" id="valOvertoneStrength">0.00</span></div>
+                <input type="range" id="slOvertoneStrength" min="0.00" max="1.00" step="0.01" value="0.00" />
+              </div>
+              <div class="slider-row">
+                <div class="slider-label"><span>Tri-Syrinx Ratio 2</span><span class="slider-val" id="valSyrinx2">Off</span></div>
+                <input type="range" id="slSyrinx2" min="0.00" max="3.00" step="0.01" value="0.00" />
+              </div>
+              <div class="slider-row">
+                <div class="slider-label"><span>6-DOF Head-Sway Mic</span><span class="slider-val" id="valHeadMotion">0.00</span></div>
+                <input type="range" id="slHeadMotion" min="0.00" max="1.00" step="0.01" value="0.00" />
+              </div>
+              <div class="slider-row">
+                <div class="slider-label"><span>Exertion Biometrics</span><span class="slider-val" id="valExertion">0.00</span></div>
+                <input type="range" id="slExertion" min="0.00" max="1.00" step="0.01" value="0.00" />
+              </div>
+            </div>
+            <div class="section-divider"></div>
+            <div class="arkit-grid">
+              <div class="slider-row">
+                <div class="slider-label"><span>Syn Arousal</span><span class="slider-val" id="valSynArousal">0.00</span></div>
+                <input type="range" id="slSynArousal" min="-1.00" max="1.00" step="0.02" value="0.00" />
+              </div>
+              <div class="slider-row">
+                <div class="slider-label"><span>Syn Warmth</span><span class="slider-val" id="valSynWarmth">0.00</span></div>
+                <input type="range" id="slSynWarmth" min="-1.00" max="1.00" step="0.02" value="0.00" />
+              </div>
+              <div class="slider-row">
+                <div class="slider-label"><span>Syn Dominance</span><span class="slider-val" id="valSynDominance">0.00</span></div>
+                <input type="range" id="slSynDominance" min="-1.00" max="1.00" step="0.02" value="0.00" />
+              </div>
+              <div class="slider-row">
+                <div class="slider-label"><span>Syn Vocal Grit</span><span class="slider-val" id="valSynGrit">0.00</span></div>
+                <input type="range" id="slSynGrit" min="0.00" max="1.00" step="0.02" value="0.00" />
+              </div>
+            </div>
+          </div>
+
+          <div class="frontier-subpanel">
+            <div class="card-header">
+              <span class="card-title" style="font-size:0.75rem;">Live ARKit BlendShapes &amp; MPE Playable Instrument</span>
+              <span class="hint">Sub-10 ms Mocap + MIDI/MPE</span>
+            </div>
+            <div class="arkit-grid">
+              <div class="slider-row">
+                <div class="slider-label"><span>ARKit Jaw</span><span class="slider-val" id="valArkitJaw">0.00</span></div>
+                <input type="range" id="slArkitJaw" min="0.00" max="1.00" step="0.01" value="0.00" />
+              </div>
+              <div class="slider-row">
+                <div class="slider-label"><span>Mouth Close</span><span class="slider-val" id="valArkitClose">0.00</span></div>
+                <input type="range" id="slArkitClose" min="0.00" max="1.00" step="0.01" value="0.00" />
+              </div>
+              <div class="slider-row">
+                <div class="slider-label"><span>Mouth Funnel</span><span class="slider-val" id="valArkitFunnel">0.00</span></div>
+                <input type="range" id="slArkitFunnel" min="0.00" max="1.00" step="0.01" value="0.00" />
+              </div>
+              <div class="slider-row">
+                <div class="slider-label"><span>ARKit Pucker</span><span class="slider-val" id="valArkitPucker">0.00</span></div>
+                <input type="range" id="slArkitPucker" min="0.00" max="1.00" step="0.01" value="0.00" />
+              </div>
+              <div class="slider-row">
+                <div class="slider-label"><span>ARKit Smile</span><span class="slider-val" id="valArkitSmile">0.00</span></div>
+                <input type="range" id="slArkitSmile" min="0.00" max="1.00" step="0.01" value="0.00" />
+              </div>
+              <div class="slider-row">
+                <div class="slider-label"><span>Cheek Puff</span><span class="slider-val" id="valArkitCheek">0.00</span></div>
+                <input type="range" id="slArkitCheek" min="0.00" max="1.00" step="0.01" value="0.00" />
+              </div>
+              <div class="slider-row">
+                <div class="slider-label"><span>Tongue Out</span><span class="slider-val" id="valArkitTongue">0.00</span></div>
+                <input type="range" id="slArkitTongue" min="0.00" max="1.00" step="0.01" value="0.00" />
+              </div>
+              <div class="slider-row">
+                <div class="slider-label"><span>Nose Sneer</span><span class="slider-val" id="valArkitSneer">0.00</span></div>
+                <input type="range" id="slArkitSneer" min="0.00" max="1.00" step="0.01" value="0.00" />
+              </div>
+            </div>
+            <div class="section-divider"></div>
+            <div class="mini-controls-grid">
+              <div class="slider-row">
+                <div class="slider-label"><span>MPE Note Hz</span><span class="slider-val" id="valMpeNote">Free</span></div>
+                <input type="range" id="slMpeNote" min="0" max="880" step="1" value="0" />
+              </div>
+              <div class="slider-row">
+                <div class="slider-label"><span>MPE Pitch Bend</span><span class="slider-val" id="valMpeBend">0.0 st</span></div>
+                <input type="range" id="slMpeBend" min="-12.0" max="12.0" step="0.1" value="0.0" />
+              </div>
+              <div class="slider-row">
+                <div class="slider-label"><span>MPE Pressure</span><span class="slider-val" id="valMpePressure">0.50</span></div>
+                <input type="range" id="slMpePressure" min="0.00" max="1.00" step="0.01" value="0.50" />
+              </div>
+              <div class="slider-row">
+                <div class="slider-label"><span>MPE Slide CC74</span><span class="slider-val" id="valMpeSlide">0.50</span></div>
+                <input type="range" id="slMpeSlide" min="0.00" max="1.00" step="0.01" value="0.50" />
+              </div>
+              <div class="slider-row">
+                <div class="slider-label"><span>MPE Vibrato Mod</span><span class="slider-val" id="valMpeVibrato">0.00</span></div>
+                <input type="range" id="slMpeVibrato" min="0.00" max="1.00" step="0.01" value="0.00" />
+              </div>
+              <div class="binaural-toggle-row active" id="mpeGateRow" style="align-self:end;padding:6px 10px;">
+                <label class="binaural-toggle" for="chkMpeGate">
+                  <input type="checkbox" id="chkMpeGate" checked />
+                  <span>MPE Phonation Gate</span>
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
+      </details>
+      </div>
 
       <aside class="card">
         <div class="card-header">
@@ -1078,6 +1430,10 @@
           <button class="gas-btn" data-gas="helium" type="button"><span class="g-name">Helium</span><span class="g-c">970 m/s</span></button>
           <button class="gas-btn" data-gas="sf6" type="button"><span class="g-name">SF&#8326;</span><span class="g-c">134 m/s</span></button>
           <button class="gas-btn" data-gas="trimix" type="button"><span class="g-name">Trimix</span><span class="g-c">580 m/s</span></button>
+          <button class="gas-btn" data-gas="alien-dense" type="button"><span class="g-name">Alien Dense</span><span class="g-c">220 m/s</span></button>
+          <button class="gas-btn" data-gas="martian-co2" type="button"><span class="g-name">Martian CO&#8322;</span><span class="g-c">240 m/s</span></button>
+          <button class="gas-btn" data-gas="cryo-methane" type="button"><span class="g-name">Cryo Methane</span><span class="g-c">445 m/s</span></button>
+          <button class="gas-btn" data-gas="hydrogen-helium" type="button"><span class="g-name">H&#8322;&ndash;He Giant</span><span class="g-c">1180 m/s</span></button>
         </div>
 
         <div class="clone-row">
@@ -2020,10 +2376,15 @@
 
       // --- Atmospheric gas mediums (mirrors glottis-core/src/profile.rs::GasMedium) ---
       const GASES = {
-        air:    { name: "Earth Air", soundSpeedCmS: 35000.0, density: 0.00114,  glowRgb: [56, 189, 248] },
-        helium: { name: "Helium",    soundSpeedCmS: 97000.0, density: 0.000178, glowRgb: [129, 140, 248] },
-        sf6:    { name: "SF₆",       soundSpeedCmS: 13400.0, density: 0.00617,  glowRgb: [249, 115, 22] },
-        trimix: { name: "Trimix",    soundSpeedCmS: 58000.0, density: 0.00052,  glowRgb: [52, 211, 153] }
+        air:               { name: "Earth Air",       soundSpeedCmS: 35000.0,  density: 0.00114,  glowRgb: [56, 189, 248] },
+        helium:            { name: "Helium",          soundSpeedCmS: 97000.0,  density: 0.000178, glowRgb: [129, 140, 248] },
+        sf6:               { name: "SF₆",             soundSpeedCmS: 13400.0,  density: 0.00617,  glowRgb: [249, 115, 22] },
+        trimix:            { name: "Trimix",          soundSpeedCmS: 58000.0,  density: 0.00052,  glowRgb: [52, 211, 153] },
+        alpine:            { name: "Cold Alpine",     soundSpeedCmS: 32600.0,  density: 0.00134,  glowRgb: [125, 211, 252] },
+        "alien-dense":     { name: "Alien Dense",     soundSpeedCmS: 22000.0,  density: 0.00450,  glowRgb: [192, 132, 252] },
+        "martian-co2":     { name: "Martian CO₂",     soundSpeedCmS: 24000.0,  density: 0.00008,  glowRgb: [251, 113, 133] },
+        "cryo-methane":    { name: "Cryo Methane",    soundSpeedCmS: 44500.0,  density: 0.00180,  glowRgb: [45, 212, 191] },
+        "hydrogen-helium": { name: "H₂–He Giant",     soundSpeedCmS: 118000.0, density: 0.00009,  glowRgb: [250, 204, 21] }
       };
 
       // --- Acoustic wall metamaterials (mirrors glottis-core/src/profile.rs::WallMaterial) ---
@@ -2100,7 +2461,38 @@
         tracheaLength: 12.5,
         tempoElasticity: 0.55,
         onsetSoftness: 0.35,
+        glottisKind: "lf",
+        tractModel: "formant",
+        morphTarget: "none",
+        streamMorphDur: 1.2,
+        algSize: 1.00,
+        algPitch: 0.0,
+        kargyraaDepth: 0.0,
+        overtoneHz: 0,
+        overtoneStrength: 0.0,
+        syrinxRatio2: 0.0,
+        headMotionDepth: 0.0,
+        exertion: 0.0,
+        synArousal: 0.0,
+        synWarmth: 0.0,
+        synDominance: 0.0,
+        synGrit: 0.0,
+        arkitJaw: 0.0,
+        arkitClose: 0.0,
+        arkitFunnel: 0.0,
+        arkitPucker: 0.0,
+        arkitSmile: 0.0,
+        arkitCheek: 0.0,
+        arkitTongue: 0.0,
+        arkitSneer: 0.0,
+        mpeNoteHz: 0,
+        mpeBendSt: 0.0,
+        mpePressure: 0.50,
+        mpeSlide: 0.50,
+        mpeVibrato: 0.0,
+        mpeGate: true,
         graftLabel: null,
+        algebraLabel: null,
         activePhoneme: "ah",
         presetKey: "male"
       };
@@ -2181,12 +2573,16 @@
 
         phase: 0.0,
         syrinxPhase: 0.0,
+        syrinx2Phase: 0.0,
         tremorPhase: 0.0,
+        mpeVibPhase: 0.0,
         cycleIdx: 0,
         cycleAmpMod: 1.0,
         cycleF0Mod: 1.0,
         prevGlottal: 0.0,
         prevSyrinx: 0.0,
+        prevSyrinx2: 0.0,
+        mpeGateEnv: 1.0,
         prevLipRad: 0.0,
         prevNostrilRad: 0.0,
         lipDirLp: 0.0,
@@ -2198,6 +2594,10 @@
           z1: 0.0, z2: 0.0, cachedDb: -99.0, cachedSr: 0.0
         },
         wallRes: {
+          b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0,
+          z1: 0.0, z2: 0.0, cachedHz: 0.0, cachedQ: 0.0, cachedDb: -99.0, cachedSr: 0.0
+        },
+        overtoneRes: {
           b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0,
           z1: 0.0, z2: 0.0, cachedHz: 0.0, cachedQ: 0.0, cachedDb: -99.0, cachedSr: 0.0
         },
@@ -2601,12 +3001,16 @@
             d = d * (1.0 - ws) + lipOpen * ws;
           }
 
-          // ARKit Facial Rig overlays (mirrors glottis-core::apply_facial_rig_to_areas)
-          if (jawOpen > 0.001 && x > 0.44) {
+          // ARKit Facial Rig & BlendShape overlays (mirrors glottis-core::apply_arkit_to_areas)
+          const mouthClose = rig ? Math.max(0.0, Math.min(1.0, rig.mouthClose || 0.0)) : 0.0;
+          const mouthFunnel = rig ? Math.max(0.0, Math.min(1.0, rig.mouthFunnel || 0.0)) : 0.0;
+          const tongueOut = rig ? Math.max(0.0, Math.min(1.0, rig.tongueOut || 0.0)) : 0.0;
+          const effJaw = Math.max(0.0, Math.min(1.0, jawOpen - 0.65 * mouthClose));
+          if (effJaw > 0.001 && x > 0.44) {
             const distJ = Math.abs(x - 0.72) / 0.28;
             if (distJ < 1.0) {
               const w = 0.5 * (1.0 + Math.cos(Math.PI * distJ));
-              d *= Math.exp(0.31 * jawOpen * w);
+              d *= Math.exp(0.31 * effJaw * w);
             }
           }
           if (Math.abs(smile) > 0.001 && x > 0.82) {
@@ -2614,11 +3018,27 @@
             const wS = tS * tS * (3.0 - 2.0 * tS);
             d *= Math.exp(0.18 * smile * wS);
           }
-          if (lipPucker > 0.001 && x > 0.85) {
+          const combinedPucker = Math.max(0.0, Math.min(1.0, lipPucker + 0.45 * mouthFunnel));
+          if (combinedPucker > 0.001 && x > 0.85) {
             const tP = (x - 0.85) / 0.15;
             const wP = tP * tP * (3.0 - 2.0 * tP);
-            const blendP = lipPucker * wP * 0.88;
+            const blendP = combinedPucker * wP * 0.88;
             d = d * (1.0 - blendP) + 0.68 * blendP;
+          }
+          const effClose = mouthClose * (1.0 - 0.7 * jawOpen);
+          if (effClose > 0.001 && x > 0.88) {
+            const tC = (x - 0.88) / 0.12;
+            const wC = tC * tC * (3.0 - 2.0 * tC);
+            d = d * (1.0 - effClose * wC * 0.92) + 0.06 * (effClose * wC * 0.92);
+          }
+          if (tongueOut > 0.001) {
+            if (x > 0.20 && x < 0.55) {
+              const wPh = 0.5 * (1.0 + Math.cos(Math.PI * Math.abs(x - 0.37) / 0.18));
+              d *= Math.exp(0.18 * tongueOut * wPh);
+            } else if (x > 0.70 && x < 0.94) {
+              const wAnt = 0.5 * (1.0 + Math.cos(Math.PI * Math.abs(x - 0.82) / 0.12));
+              d *= Math.exp(-0.24 * tongueOut * wAnt);
+            }
           }
 
           // Biomechanical Articulatory Setting accent posture + mandibular jaw clench
@@ -2903,24 +3323,48 @@
         const scaledTDiam = Math.max(0.18, Math.min(3.20, 1.55 + (curTDiam - 1.55) * curVowelSpace));
         const scaledLip = Math.max(0.03, Math.min(3.10, 1.85 + (curLip - 1.85) * curVowelSpace));
 
-        // Apply physiological aging + ARKit facial rig + accent larynx length + Lombard far-field reflex
+        // Apply physiological aging + ARKit facial rig/BlendShapes + MPE + Synergy + accent + Lombard reflex
         const accentObj = ACCENTS[targets.accentKey] || ACCENTS.neutral;
         const wallMat = WALL_MATERIALS[targets.materialKey] || WALL_MATERIALS.mucosa;
         const ageOff = computeAgeOffsets(curAge, targets.baseAge);
-        const rigLenFactor = Math.max(0.86, Math.min(1.16, 1.0 - 0.055 * curSmile + 0.042 * curLipPucker - 0.035 * accentObj.larynxBias));
+        const effJawOpen = Math.max(curJawOpen, targets.arkitJaw || 0.0);
+        const effSmile = Math.max(-1.0, Math.min(1.0, curSmile + (targets.arkitSmile || 0.0) * 0.85 + (targets.synWarmth || 0.0) * 0.45));
+        const effLipPucker = Math.max(curLipPucker, targets.arkitPucker || 0.0);
+        const rigLenFactor = Math.max(
+          0.86,
+          Math.min(
+            1.16,
+            1.0 - 0.055 * effSmile + 0.042 * (effLipPucker + 0.4 * (targets.arkitFunnel || 0.0))
+              - 0.035 * accentObj.larynxBias
+              + 0.03 * (targets.synDominance || 0.0)
+              - 0.025 * (targets.synArousal || 0.0)
+          )
+        );
         const effTractLenCm = Math.max(9.5, Math.min(34.0, curLen * ageOff.tractScale * rigLenFactor));
         waveguide.effectiveTractLenCm = effTractLenCm;
 
-        const lombardNorm = curMicDist > 1.5
-          ? Math.max(0.0, Math.min(1.0, Math.log(curMicDist / 1.5) / Math.log(10.0 / 1.5)))
+        const swayDepth = Math.max(0.0, Math.min(1.0, targets.headMotionDepth || 0.0));
+        const swayAngleOff = swayDepth > 0.001 ? swayDepth * (9.5 * Math.sin(waveguide.bioTimeS * 0.85) + 4.0 * Math.cos(waveguide.bioTimeS * 1.63)) : 0.0;
+        const swayDistOff = swayDepth > 0.001 ? swayDepth * 0.045 * Math.sin(waveguide.bioTimeS * 0.58 + 0.9) : 0.0;
+        const effHeadAngle = Math.max(-180.0, Math.min(180.0, curHeadAngle + swayAngleOff));
+        const effMicDist = Math.max(0.05, Math.min(5.0, curMicDist + swayDistOff));
+
+        const lombardNorm = effMicDist > 1.5
+          ? Math.max(0.0, Math.min(1.0, Math.log(effMicDist / 1.5) / Math.log(10.0 / 1.5)))
           : 0.0;
         const lombardF0Mul = Math.pow(2.0, (3.2 * lombardNorm) / 12.0);
         const dryness = Math.max(0.0, Math.min(1.0, (0.80 - curHydration) / 0.80));
-        const effTwang = Math.min(1.0, curTwang + 0.35 * lombardNorm);
-        const effGravel = Math.min(1.0, curGravel + ageOff.gravelAdd + 0.24 * dryness * dryness);
+        const mpeSlideDelta = (targets.mpeSlide != null ? targets.mpeSlide : 0.5) - 0.5;
+        const mpePressDelta = (targets.mpePressure != null ? targets.mpePressure : 0.5) - 0.5;
+        const mpePressScale = Math.max(0.30, Math.min(1.85, 1.0 + 1.15 * mpePressDelta));
+        const effTwang = Math.max(0.0, Math.min(1.0, curTwang + 0.35 * lombardNorm + 0.70 * mpeSlideDelta + 0.25 * (targets.synArousal || 0.0)));
+        const effGravel = Math.max(0.0, Math.min(1.0, curGravel + ageOff.gravelAdd + 0.24 * dryness * dryness + 0.55 * (targets.synGrit || 0.0)));
         const effBreathFinal = Math.min(0.65, curBreath + ageOff.breathAdd + 0.14 * dryness * dryness);
-        const effF0Base = Math.max(38.0, Math.min(580.0, curF0 * ageOff.f0Scale * lombardF0Mul));
-        const effVelumWithAccent = Math.max(0.0, Math.min(1.0, curVelum + accentObj.nasalBias));
+        const mpeBaseF0 = (targets.mpeNoteHz && targets.mpeNoteHz > 20.0) ? targets.mpeNoteHz : (curF0 * ageOff.f0Scale * lombardF0Mul);
+        const mpeBendMul = Math.pow(2.0, (targets.mpeBendSt || 0.0) / 12.0);
+        const effF0Base = Math.max(32.0, Math.min(1100.0, mpeBaseF0 * mpeBendMul));
+        const sneerVelum = 0.32 * Math.max(0.0, Math.min(1.0, targets.arkitSneer || 0.0));
+        const effVelumWithAccent = Math.max(0.0, Math.min(1.0, curVelum + accentObj.nasalBias + sneerVelum));
 
         const prevTractLen = waveguide.tractLen;
         const tractLen = computeTractSegments(effTractLenCm, sr, curGasSpeed);
@@ -2949,15 +3393,19 @@
         }
 
         updateTractAreas(scaledTPos, scaledTDiam, scaledLip, curPharynx, tractLen, curTipPos, curTipDiam, {
-          jawOpen: curJawOpen,
-          smile: curSmile,
-          lipPucker: curLipPucker,
+          jawOpen: effJawOpen,
+          smile: effSmile,
+          lipPucker: effLipPucker,
+          mouthClose: targets.arkitClose || 0.0,
+          mouthFunnel: targets.arkitFunnel || 0.0,
+          tongueOut: targets.arkitTongue || 0.0,
           twang: effTwang,
           clench: curClench,
           accent: accentObj
         });
 
-        const damp = Math.max(0.85, Math.min(0.999, 1.0 - curDamp * wallMat.dampScale));
+        const cheekDampBoost = 1.0 + 0.55 * Math.max(0.0, Math.min(1.0, targets.arkitCheek || 0.0));
+        const damp = Math.max(0.84, Math.min(0.999, 1.0 - curDamp * wallMat.dampScale * cheekDampBoost));
         const velum = waveguide.velumIndex;
         const areas = waveguide.areas;
         const refl = waveguide.refl;
@@ -2986,7 +3434,7 @@
         }
 
         // Spatial 4-radiator directivity + cardioid proximity + far-field air absorption coefficients
-        const front = 0.5 * (1.0 + Math.cos((curHeadAngle * Math.PI) / 180.0));
+        const front = 0.5 * (1.0 + Math.cos((effHeadAngle * Math.PI) / 180.0));
         const lipGain = 0.58 + 0.42 * front;
         const nostrilGain = 0.72 + 0.28 * front;
         const lipFc = front > 0.995 ? sr * 0.48 : 950.0 * Math.pow(18000.0 / 950.0, Math.pow(front, 1.4));
@@ -2999,9 +3447,13 @@
         const activeMicProfile = targets.micProfile || "flat-reference";
         configureMicProfileFilters(activeMicProfile, sr);
 
-        const proxDb = curMicDist < 0.30 ? Math.min(9.5, 5.0 * Math.log(0.30 / curMicDist)) : 0.0;
+        const proxDb = effMicDist < 0.30 ? Math.min(9.5, 5.0 * Math.log(0.30 / effMicDist)) : 0.0;
         configureProximityShelf(waveguide.proxShelf, proxDb, sr);
         configurePeakingEq(waveguide.wallRes, wallMat.resHz, wallMat.resQ, wallMat.resDb, sr);
+        const useOvertone = (targets.overtoneHz || 0) >= 200.0 && (targets.overtoneStrength || 0.0) > 0.01;
+        if (useOvertone) {
+          configurePeakingEq(waveguide.overtoneRes, targets.overtoneHz, 12.0, 14.0 * targets.overtoneStrength, sr);
+        }
         configurePeakingEq(waveguide.boneMandible, 185.0, 1.3, 5.5, sr);
         configurePeakingEq(waveguide.boneCranial, 520.0, 1.6, 3.5, sr);
         const boneLpAlpha = Math.max(1e-4, Math.min(1.0, dtS / (1.0 / (2.0 * Math.PI * 1150.0) + dtS)));
@@ -3016,7 +3468,7 @@
         const itdSamp = itdSec * sr;
         const leftDelaySamp = sinAz >= 0.0 ? itdSamp : 0.0;
         const rightDelaySamp = sinAz < 0.0 ? itdSamp : 0.0;
-        const nearBoost = curMicDist < 0.50 ? 1.0 + 0.55 * ((0.50 - curMicDist) / 0.45) : 1.0;
+        const nearBoost = effMicDist < 0.50 ? 1.0 + 0.55 * ((0.50 - effMicDist) / 0.45) : 1.0;
         const shadowStrength = Math.abs(sinAz);
         const contraGain = Math.pow(10.0, (-6.2 * shadowStrength * nearBoost) / 20.0);
         const leftEarGain = sinAz >= 0.0 ? contraGain : 1.0;
@@ -3030,8 +3482,8 @@
           : 1.0;
         updateWebAudioBinauralNodes(curAzimuth, curElevation);
 
-        const hasAirAbs = curMicDist > 1.0;
-        const airNorm = hasAirAbs ? Math.min(1.0, (curMicDist - 1.0) / 4.0) : 0.0;
+        const hasAirAbs = effMicDist > 1.0;
+        const airNorm = hasAirAbs ? Math.min(1.0, (effMicDist - 1.0) / 4.0) : 0.0;
         const airFc = 16000.0 * Math.pow(5200.0 / 16000.0, airNorm);
         const airAlpha = hasAirAbs
           ? Math.max(1e-4, Math.min(1.0, dtS / (1.0 / (2.0 * Math.PI * airFc) + dtS)))
@@ -3048,6 +3500,11 @@
         const nRefl = waveguide.nasalRefl;
 
         const envTarget = isAudioRunning ? 1.0 : 0.0;
+        const mpeGateTarget = targets.mpeGate === false ? 0.0 : 1.0;
+        const mpeVibDepth = Math.max(0.0, Math.min(1.0, targets.mpeVibrato || 0.0));
+        const kargyraa = Math.max(0.0, Math.min(1.0, targets.kargyraaDepth || 0.0));
+        const syrinx2Ratio = Math.max(0.0, Math.min(4.0, targets.syrinxRatio2 || 0.0));
+        const useSyrinx2 = syrinx2Ratio > 0.05;
         const voiceWeight = curVoicing * (1.0 - curWhisper);
         const noiseWeight = Math.min(1.0, effBreathFinal + curWhisper * 0.42 + (1.0 - curVoicing) * 0.24);
         const glottalOq = Math.max(0.42, Math.min(0.68, 0.60 - 0.14 * effTwang + 0.05 * dryness));
@@ -3056,11 +3513,12 @@
         const shelf = waveguide.proxShelf;
 
         for (let i = 0; i < nSamples; i++) {
-          // Smooth master fade envelope
+          // Smooth master fade envelope & MPE phonation gate
           waveguide.masterEnv += (envTarget - waveguide.masterEnv) * 0.0025;
+          waveguide.mpeGateEnv += (mpeGateTarget - waveguide.mpeGateEnv) * (mpeGateTarget > 0.5 ? 0.004 : 0.0015);
           waveguide.bioTimeS += dtS;
 
-          // Subtle 1/f jitter, shimmer, cardiac pulse, sympathetic adrenaline, and elderly tremor
+          // Subtle 1/f jitter, shimmer, cardiac pulse, sympathetic adrenaline, MPE vibrato, and elderly tremor
           const pink = nextPink();
           const bioMod = evalCardiacBiometrics(waveguide.bioTimeS, curBpm, curAdrenaline);
           let tremorF0 = bioMod.f0Ratio;
@@ -3072,16 +3530,24 @@
             tremorF0 *= 1.0 + tSin * 0.032 * ageOff.tremor;
             tremorAmp *= 1.0 + tSin * 0.08 * ageOff.tremor;
           }
+          if (mpeVibDepth > 0.005) {
+            waveguide.mpeVibPhase += 5.5 / sr;
+            if (waveguide.mpeVibPhase >= 1.0) waveguide.mpeVibPhase -= 1.0;
+            const vSemi = 1.2 * mpeVibDepth * Math.sin(2.0 * Math.PI * waveguide.mpeVibPhase);
+            tremorF0 *= Math.pow(2.0, vSemi / 12.0);
+          }
 
-          const instF0 = Math.max(36.0, effF0Base * tremorF0 * waveguide.cycleF0Mod * (1.0 + pink * (0.008 + effGravel * 0.012)));
+          const instF0 = Math.max(32.0, effF0Base * tremorF0 * waveguide.cycleF0Mod * (1.0 + pink * (0.008 + effGravel * 0.012)));
           waveguide.phase += instF0 / sr;
           if (waveguide.phase >= 1.0) {
             waveguide.phase -= 1.0;
             waveguide.cycleIdx++;
-            if (effGravel > 0.02) {
-              const alt = (waveguide.cycleIdx & 1) === 0 ? 1.0 : -1.0;
-              waveguide.cycleAmpMod = Math.max(0.55, 1.0 + alt * effGravel * 0.24 + nextWhite() * effGravel * 0.10);
-              waveguide.cycleF0Mod = 1.0 + alt * effGravel * 0.035;
+            const alt = (waveguide.cycleIdx & 1) === 0 ? 1.0 : -1.0;
+            if (kargyraa > 0.02 || effGravel > 0.02) {
+              const kAmp = alt > 0 ? (1.0 + 0.34 * kargyraa) : Math.max(0.18, 1.0 - 0.68 * kargyraa);
+              const gAmp = effGravel > 0.02 ? Math.max(0.55, 1.0 + alt * effGravel * 0.24 + nextWhite() * effGravel * 0.10) : 1.0;
+              waveguide.cycleAmpMod = kAmp * gAmp;
+              waveguide.cycleF0Mod = 1.0 + alt * (effGravel * 0.035 + kargyraa * 0.055);
             } else {
               waveguide.cycleAmpMod = 1.0;
               waveguide.cycleF0Mod = 1.0;
@@ -3093,7 +3559,7 @@
           let dFlow = (flow - waveguide.prevGlottal) * (sr / 44100.0) * 2.2 * waveguide.cycleAmpMod * tremorAmp;
           waveguide.prevGlottal = flow;
 
-          // Optional avian dual-source syrinx secondary oscillator
+          // Optional avian dual/tri-source syrinx oscillators
           if (useSyrinx) {
             const syrF0 = Math.max(40.0, Math.min(1200.0, effF0Base * curSyrinxRatio * (1.0 + pink * 0.005)));
             waveguide.syrinxPhase += syrF0 / sr;
@@ -3102,6 +3568,15 @@
             const dsFlow = (sFlow - waveguide.prevSyrinx) * (sr / 44100.0) * 2.2;
             waveguide.prevSyrinx = sFlow;
             dFlow = dFlow * 0.62 + dsFlow * 0.50;
+          }
+          if (useSyrinx2) {
+            const syr2F0 = Math.max(40.0, Math.min(1400.0, effF0Base * syrinx2Ratio * (1.0 - pink * 0.004)));
+            waveguide.syrinx2Phase += syr2F0 / sr;
+            if (waveguide.syrinx2Phase >= 1.0) waveguide.syrinx2Phase -= 1.0;
+            const s2Flow = glottalFlow(waveguide.syrinx2Phase, glottalOq, curGlottalSkew, curMucosalRipple);
+            const ds2Flow = (s2Flow - waveguide.prevSyrinx2) * (sr / 44100.0) * 2.2;
+            waveguide.prevSyrinx2 = s2Flow;
+            dFlow = dFlow * 0.72 + ds2Flow * 0.42;
           }
 
           // Pitch-synchronous aspiration noise (and whisper / unvoiced breathiness / false-fold rasp)
@@ -3112,7 +3587,7 @@
           const aspiration = (white - waveguide.aspLp * 0.45) * noiseWeight * aspMod * onsetBreath * 0.36;
           const gravelRasp = effGravel > 0.04 ? waveguide.aspLp * effGravel * voiceWeight * 0.18 : 0.0;
 
-          const glottalExc = (dFlow * voiceWeight * (1.0 + pink * 0.02) + aspiration + gravelRasp) * 0.55 * gasAeroScale * curGain;
+          const glottalExc = (dFlow * voiceWeight * (1.0 + pink * 0.02) + aspiration + gravelRasp) * 0.55 * gasAeroScale * curGain * mpePressScale * waveguide.mpeGateEnv;
           const turbNoise = turbAmp > 0.0 ? (white - waveguide.aspLp * 0.65) * turbAmp : 0.0;
 
           // 2 internal Kelly-Lochbaum propagation sub-steps per WebAudio sample
@@ -3199,6 +3674,11 @@
           // Acoustic wall metamaterial body resonance (cello/brass/stone/glass/chitin)
           if (wallMat.resDb > 0.05) {
             rad = processBiquad(waveguide.wallRes, rad);
+          }
+
+          // Tuvan Sygyt whistle-overtone resonant lock
+          if (useOvertone) {
+            rad = processBiquad(waveguide.overtoneRes, rad);
           }
 
           // Cardioid near-field proximity shelf (140 Hz)
@@ -3637,17 +4117,46 @@
       const cliCmdCode = document.getElementById("cliCmdCode");
       const copyCliBtn = document.getElementById("copyCliBtn");
 
-      // Mirror the categorized Core / Women / Men <optgroup> catalog into Voice Algebra graft selectors
+      // Frontier 20 Studio controls
+      const selGlottisKind = document.getElementById("selGlottisKind");
+      const selTractModel = document.getElementById("selTractModel");
+      const selMorphTarget = document.getElementById("selMorphTarget");
+      const startStreamMorphBtn = document.getElementById("startStreamMorphBtn");
+      const morphStatus = document.getElementById("morphStatus");
+      const selAlgTract = document.getElementById("selAlgTract");
+      const selAlgFolds = document.getElementById("selAlgFolds");
+      const selAlgHabits = document.getElementById("selAlgHabits");
+      const selAlgSpace = document.getElementById("selAlgSpace");
+      const applyAlgebraBtn = document.getElementById("applyAlgebraBtn");
+      const algebraStatus = document.getElementById("algebraStatus");
+      const chkMpeGate = document.getElementById("chkMpeGate");
+      const mpeGateRow = document.getElementById("mpeGateRow");
+      const resetFrontierBtn = document.getElementById("resetFrontierBtn");
+
+      // Mirror the categorized Core / Women / Men <optgroup> catalog into Voice Algebra & Morph selectors
       for (const [sel, defVal] of [
         [selGraftTract, "female"],
         [selGraftGlottis, "veteran"],
-        [selGraftHabits, "narrator"]
+        [selGraftHabits, "narrator"],
+        [selAlgTract, "female"],
+        [selAlgFolds, "veteran"],
+        [selAlgHabits, "narrator"],
+        [selAlgSpace, "giant"]
       ]) {
-        sel.innerHTML = selVoicePreset.innerHTML;
-        sel.value = defVal;
+        if (sel) {
+          sel.innerHTML = selVoicePreset.innerHTML;
+          sel.value = defVal;
+        }
+      }
+      if (selMorphTarget) {
+        selMorphTarget.innerHTML = `<option value="none" selected>None (Disabled)</option>${selVoicePreset.innerHTML}`;
+        selMorphTarget.value = "none";
       }
 
       let wasmProfileCustom = false;
+      let useArkitBlendshapes = false;
+      let synergyTouched = false;
+      const liveMorphState = { active: false, elapsed: 0.0, duration: 1.2, start: null, end: null, targetKey: null };
 
       function updateBinauralBadge() {
         const engineTag = wasmEngine ? "WASM" : "JS DSP";
@@ -3690,6 +4199,34 @@
               wasmEngine.set_age(targets.age);
             }
           }
+          if (typeof wasmEngine.set_glottis_kind === "function") {
+            wasmEngine.set_glottis_kind(targets.glottisKind || "lf");
+          }
+          if (typeof wasmEngine.set_tract_model === "function") {
+            wasmEngine.set_tract_model(targets.tractModel || "formant");
+          }
+          if (typeof wasmEngine.set_tuvan_and_syrinx === "function") {
+            wasmEngine.set_tuvan_and_syrinx(
+              targets.kargyraaDepth || 0.0,
+              targets.overtoneHz || 0.0,
+              targets.overtoneStrength || 0.0,
+              targets.syrinxRatio2 || 0.0
+            );
+          }
+          if (typeof wasmEngine.set_head_motion_depth === "function") {
+            wasmEngine.set_head_motion_depth(targets.headMotionDepth || 0.0);
+          }
+          if (typeof wasmEngine.set_morph_target_preset === "function") {
+            wasmEngine.set_morph_target_preset(targets.morphTarget || "none");
+          }
+          if (synergyTouched && typeof wasmEngine.set_neuromuscular_synergy === "function") {
+            wasmEngine.set_neuromuscular_synergy(
+              targets.synArousal || 0.0,
+              targets.synWarmth || 0.0,
+              targets.synDominance || 0.0,
+              targets.synGrit || 0.0
+            );
+          }
           if (typeof wasmEngine.set_gas_medium === "function") {
             wasmEngine.set_gas_medium(targets.gasKey);
           }
@@ -3727,7 +4264,9 @@
           if (typeof wasmEngine.set_accent === "function") {
             wasmEngine.set_accent(targets.accentKey);
           }
-          if (typeof wasmEngine.set_biometrics === "function") {
+          if (targets.exertion > 0.001 && typeof wasmEngine.set_exertion_biometrics === "function") {
+            wasmEngine.set_exertion_biometrics(targets.exertion);
+          } else if (typeof wasmEngine.set_biometrics === "function") {
             wasmEngine.set_biometrics(
               targets.congestion,
               targets.clench,
@@ -3752,7 +4291,18 @@
               targets.selfVoice
             );
           }
-          if (typeof wasmEngine.set_facial_rig === "function") {
+          if (useArkitBlendshapes && typeof wasmEngine.set_arkit_blendshapes === "function") {
+            wasmEngine.set_arkit_blendshapes(
+              targets.arkitJaw || 0.0,
+              targets.arkitClose || 0.0,
+              targets.arkitFunnel || 0.0,
+              targets.arkitPucker || 0.0,
+              targets.arkitSmile || 0.0,
+              targets.arkitCheek || 0.0,
+              targets.arkitTongue || 0.0,
+              targets.arkitSneer || 0.0
+            );
+          } else if (typeof wasmEngine.set_facial_rig === "function") {
             wasmEngine.set_facial_rig(
               targets.jawOpen,
               0.0,
@@ -3761,6 +4311,16 @@
               Math.max(0.0, targets.smile),
               0.0,
               0.0
+            );
+          }
+          if (typeof wasmEngine.set_mpe_state === "function") {
+            wasmEngine.set_mpe_state(
+              targets.mpeNoteHz || 0.0,
+              targets.mpeBendSt || 0.0,
+              targets.mpePressure != null ? targets.mpePressure : 0.5,
+              targets.mpeSlide != null ? targets.mpeSlide : 0.5,
+              targets.mpeVibrato || 0.0,
+              targets.mpeGate !== false
             );
           }
           if (typeof wasmEngine.set_target_phoneme === "function") {
@@ -4062,6 +4622,13 @@
         setCloneBadge("busy", `Analyzing ${file.name}…`);
         try {
           const arrayBuf = await file.arrayBuffer();
+          let wasmCloned = false;
+          if (wasmEngine && typeof wasmEngine.clone_from_wav_bytes === "function") {
+            try {
+              wasmEngine.clone_from_wav_bytes(new Uint8Array(arrayBuf));
+              wasmCloned = true;
+            } catch (_) {}
+          }
           const ctxAudio = ensureAudioEngine();
           const decoded = await ctxAudio.decodeAudioData(arrayBuf.slice(0));
 
@@ -4091,14 +4658,15 @@
             targets.age = 30;
             targets.baseAge = 30;
             targets.presetKey = null;
-            wasmProfileCustom = true;
+            wasmProfileCustom = !wasmCloned;
             syncSlidersFromTargets();
             document.querySelectorAll(".preset-btn").forEach((b) => b.classList.remove("active"));
 
             const shortName = file.name.length > 22 ? `${file.name.slice(0, 19)}…` : file.name;
+            const manifoldTag = wasmCloned ? " · WASM QCP Manifold" : "";
             setCloneBadge(
               "",
-              `Cloned ${shortName} · ${res.baseF0} Hz · ${res.tractLength.toFixed(1)} cm · breath ${res.breathiness.toFixed(2)} · damp ${res.wallDamping.toFixed(3)} (${res.voicedFrames} frames, centroid ${res.medCentroid} Hz)`
+              `Cloned ${shortName} · ${res.baseF0} Hz · ${res.tractLength.toFixed(1)} cm · breath ${res.breathiness.toFixed(2)} · damp ${res.wallDamping.toFixed(3)} (${res.voicedFrames} frames, centroid ${res.medCentroid} Hz${manifoldTag})`
             );
           }, 16);
         } catch (err) {
@@ -4469,7 +5037,33 @@
         vowelSpace: { el: document.getElementById("slVowelSpace"), val: document.getElementById("valVowelSpace"), fmt: (v) => v.toFixed(2) },
         tracheaLength: { el: document.getElementById("slTracheaLen"), val: document.getElementById("valTracheaLen"), fmt: (v) => `${v.toFixed(1)} cm` },
         tempoElasticity: { el: document.getElementById("slTempoElasticity"), val: document.getElementById("valTempoElasticity"), fmt: (v) => v.toFixed(2) },
-        onsetSoftness: { el: document.getElementById("slOnsetSoftness"), val: document.getElementById("valOnsetSoftness"), fmt: (v) => v.toFixed(2) }
+        onsetSoftness: { el: document.getElementById("slOnsetSoftness"), val: document.getElementById("valOnsetSoftness"), fmt: (v) => v.toFixed(2) },
+        streamMorphDur: { el: document.getElementById("slStreamMorphDur"), val: document.getElementById("valStreamMorphDur"), fmt: (v) => `${v.toFixed(1)} s` },
+        algSize: { el: document.getElementById("slAlgSize"), val: document.getElementById("valAlgSize"), fmt: (v) => `${v.toFixed(2)}×` },
+        algPitch: { el: document.getElementById("slAlgPitch"), val: document.getElementById("valAlgPitch"), fmt: (v) => `${v > 0 ? "+" : ""}${v.toFixed(1)} st` },
+        kargyraaDepth: { el: document.getElementById("slKargyraa"), val: document.getElementById("valKargyraa"), fmt: (v) => v.toFixed(2) },
+        overtoneHz: { el: document.getElementById("slOvertoneHz"), val: document.getElementById("valOvertoneHz"), fmt: (v) => (v > 0 ? `${Math.round(v)} Hz` : "Off") },
+        overtoneStrength: { el: document.getElementById("slOvertoneStrength"), val: document.getElementById("valOvertoneStrength"), fmt: (v) => v.toFixed(2) },
+        syrinxRatio2: { el: document.getElementById("slSyrinx2"), val: document.getElementById("valSyrinx2"), fmt: (v) => (v > 0.05 ? `${v.toFixed(2)}×` : "Off") },
+        headMotionDepth: { el: document.getElementById("slHeadMotion"), val: document.getElementById("valHeadMotion"), fmt: (v) => v.toFixed(2) },
+        exertion: { el: document.getElementById("slExertion"), val: document.getElementById("valExertion"), fmt: (v) => v.toFixed(2) },
+        synArousal: { el: document.getElementById("slSynArousal"), val: document.getElementById("valSynArousal"), fmt: (v) => (v > 0 ? `+${v.toFixed(2)}` : v.toFixed(2)) },
+        synWarmth: { el: document.getElementById("slSynWarmth"), val: document.getElementById("valSynWarmth"), fmt: (v) => (v > 0 ? `+${v.toFixed(2)}` : v.toFixed(2)) },
+        synDominance: { el: document.getElementById("slSynDominance"), val: document.getElementById("valSynDominance"), fmt: (v) => (v > 0 ? `+${v.toFixed(2)}` : v.toFixed(2)) },
+        synGrit: { el: document.getElementById("slSynGrit"), val: document.getElementById("valSynGrit"), fmt: (v) => v.toFixed(2) },
+        arkitJaw: { el: document.getElementById("slArkitJaw"), val: document.getElementById("valArkitJaw"), fmt: (v) => v.toFixed(2) },
+        arkitClose: { el: document.getElementById("slArkitClose"), val: document.getElementById("valArkitClose"), fmt: (v) => v.toFixed(2) },
+        arkitFunnel: { el: document.getElementById("slArkitFunnel"), val: document.getElementById("valArkitFunnel"), fmt: (v) => v.toFixed(2) },
+        arkitPucker: { el: document.getElementById("slArkitPucker"), val: document.getElementById("valArkitPucker"), fmt: (v) => v.toFixed(2) },
+        arkitSmile: { el: document.getElementById("slArkitSmile"), val: document.getElementById("valArkitSmile"), fmt: (v) => v.toFixed(2) },
+        arkitCheek: { el: document.getElementById("slArkitCheek"), val: document.getElementById("valArkitCheek"), fmt: (v) => v.toFixed(2) },
+        arkitTongue: { el: document.getElementById("slArkitTongue"), val: document.getElementById("valArkitTongue"), fmt: (v) => v.toFixed(2) },
+        arkitSneer: { el: document.getElementById("slArkitSneer"), val: document.getElementById("valArkitSneer"), fmt: (v) => v.toFixed(2) },
+        mpeNoteHz: { el: document.getElementById("slMpeNote"), val: document.getElementById("valMpeNote"), fmt: (v) => (v > 0 ? `${Math.round(v)} Hz` : "Free") },
+        mpeBendSt: { el: document.getElementById("slMpeBend"), val: document.getElementById("valMpeBend"), fmt: (v) => `${v > 0 ? "+" : ""}${v.toFixed(1)} st` },
+        mpePressure: { el: document.getElementById("slMpePressure"), val: document.getElementById("valMpePressure"), fmt: (v) => v.toFixed(2) },
+        mpeSlide: { el: document.getElementById("slMpeSlide"), val: document.getElementById("valMpeSlide"), fmt: (v) => v.toFixed(2) },
+        mpeVibrato: { el: document.getElementById("slMpeVibrato"), val: document.getElementById("valMpeVibrato"), fmt: (v) => v.toFixed(2) }
       };
 
       const gasHint = document.getElementById("gasHint");
@@ -4478,11 +5072,25 @@
       function updateCliCommandPreview() {
         if (!cliCmdCode) return;
         const parts = ["glottis-cli"];
-        if (targets.graftLabel) {
+        if (targets.algebraLabel) {
+          parts.push(`--algebra ${targets.algebraLabel}`);
+          if (Math.abs(targets.algSize - 1.0) > 0.005) parts.push(`--size-scale ${targets.algSize.toFixed(2)}`);
+          if (Math.abs(targets.algPitch) > 0.05) parts.push(`--pitch-shift ${targets.algPitch.toFixed(1)}`);
+        } else if (targets.graftLabel) {
           parts.push(`--graft ${targets.graftLabel}`);
         } else {
           parts.push(`--profile ${targets.presetKey || "male"}`);
         }
+        if (targets.glottisKind && targets.glottisKind !== "lf") parts.push(`--glottis ${targets.glottisKind}`);
+        if (targets.tractModel && targets.tractModel !== "formant") parts.push(`--tract ${targets.tractModel}`);
+        if (targets.morphTarget && targets.morphTarget !== "none") parts.push(`--morph-to ${targets.morphTarget}`);
+        if (targets.kargyraaDepth > 0.01) parts.push(`--kargyraa ${targets.kargyraaDepth.toFixed(2)}`);
+        if (targets.overtoneHz > 0) {
+          parts.push(`--overtone-hz ${Math.round(targets.overtoneHz)}`);
+          if (targets.overtoneStrength > 0.01) parts.push(`--overtone-strength ${targets.overtoneStrength.toFixed(2)}`);
+        }
+        if (targets.syrinxRatio2 > 0.05) parts.push(`--syrinx2 ${targets.syrinxRatio2.toFixed(2)}`);
+        if (targets.headMotionDepth > 0.01) parts.push(`--head-motion ${targets.headMotionDepth.toFixed(2)}`);
         const base = PRESETS[targets.presetKey || "male"] || PRESETS.male;
         const micSpec = MIC_PROFILES[targets.micProfile] || MIC_PROFILES["flat-reference"];
         if (targets.micProfile !== (base.micProfile || "flat-reference") || targets.micProfile !== "flat-reference") {
@@ -4531,12 +5139,18 @@
 
       function syncSlidersFromTargets() {
         for (const [key, ctrl] of Object.entries(controls)) {
+          if (!ctrl.el || !ctrl.val) continue;
           ctrl.el.value = targets[key];
           ctrl.val.textContent = ctrl.fmt(targets[key]);
         }
         selMaterial.value = targets.materialKey;
         selAccent.value = targets.accentKey;
         if (selMicProfile) selMicProfile.value = targets.micProfile;
+        if (selGlottisKind) selGlottisKind.value = targets.glottisKind;
+        if (selTractModel) selTractModel.value = targets.tractModel;
+        if (selMorphTarget) selMorphTarget.value = targets.morphTarget;
+        if (chkMpeGate) chkMpeGate.checked = targets.mpeGate !== false;
+        if (mpeGateRow) mpeGateRow.classList.toggle("active", targets.mpeGate !== false);
         chkBinaural.checked = Boolean(targets.binauralEnabled);
         document.getElementById("metPharynx").textContent = targets.pharynxRatio.toFixed(2);
         const speedMs = Math.round(targets.gasSpeedCmS / 100.0);
@@ -4549,6 +5163,7 @@
       }
 
       for (const [key, ctrl] of Object.entries(controls)) {
+        if (!ctrl.el) continue;
         ctrl.el.addEventListener("input", () => {
           const v = parseFloat(ctrl.el.value);
           targets[key] = v;
@@ -4562,8 +5177,207 @@
           if (key === "azimuth" || key === "elevation") {
             updateWebAudioBinauralNodes(targets.azimuth, targets.elevation);
           }
+          if (key.startsWith("arkit")) {
+            useArkitBlendshapes = true;
+          } else if (key === "jawOpen" || key === "smile" || key === "lipPucker") {
+            useArkitBlendshapes = false;
+          }
+          if (key.startsWith("syn")) {
+            synergyTouched = true;
+          }
+          if (key === "exertion") {
+            const lvl = Math.max(0.0, Math.min(1.0, v));
+            const lvlSq = lvl * lvl;
+            targets.clench = Math.min(1.0, 0.22 * lvlSq);
+            targets.hydration = Math.max(0.0, Math.min(1.0, 0.80 - 0.42 * lvl - 0.10 * lvlSq));
+            targets.bpm = Math.max(50.0, Math.min(190.0, 72.0 + 96.0 * lvl));
+            targets.adrenaline = Math.min(1.0, 0.65 * lvl + 0.25 * lvlSq);
+            for (const bk of ["clench", "hydration", "bpm", "adrenaline"]) {
+              if (controls[bk] && controls[bk].el) {
+                controls[bk].el.value = targets[bk];
+                controls[bk].val.textContent = controls[bk].fmt(targets[bk]);
+              }
+            }
+          }
           updateCliCommandPreview();
           syncWasmState();
+        });
+      }
+
+      // Frontier 20 Studio select/button/checkbox listeners
+      if (selGlottisKind) {
+        selGlottisKind.addEventListener("change", () => {
+          targets.glottisKind = selGlottisKind.value;
+          updateCliCommandPreview();
+          syncWasmState();
+        });
+      }
+
+      if (selTractModel) {
+        selTractModel.addEventListener("change", () => {
+          targets.tractModel = selTractModel.value;
+          updateCliCommandPreview();
+          syncWasmState();
+        });
+      }
+
+      if (selMorphTarget) {
+        selMorphTarget.addEventListener("change", () => {
+          targets.morphTarget = selMorphTarget.value || "none";
+          if (morphStatus) {
+            morphStatus.textContent = targets.morphTarget === "none"
+              ? "Offline mid-utterance morph disabled"
+              : `Offline morph target: ${targets.morphTarget}`;
+          }
+          updateCliCommandPreview();
+          syncWasmState();
+        });
+      }
+
+      if (startStreamMorphBtn) {
+        startStreamMorphBtn.addEventListener("click", () => {
+          const targetKey = (selMorphTarget && selMorphTarget.value && selMorphTarget.value !== "none")
+            ? selMorphTarget.value
+            : "female";
+          const pEnd = PRESETS[targetKey];
+          if (!pEnd) return;
+          const dur = Math.max(0.1, Math.min(5.0, targets.streamMorphDur || 1.2));
+          if (wasmEngine && typeof wasmEngine.start_streaming_morph === "function") {
+            try { wasmEngine.start_streaming_morph(targetKey, dur); } catch (_) {}
+          }
+          liveMorphState.active = true;
+          liveMorphState.elapsed = 0.0;
+          liveMorphState.duration = dur;
+          liveMorphState.targetKey = targetKey;
+          liveMorphState.start = {
+            f0: targets.f0,
+            tractLength: targets.tractLength,
+            pharynxRatio: targets.pharynxRatio,
+            breathiness: targets.breathiness,
+            wallDamping: targets.wallDamping,
+            twang: targets.twang,
+            gravel: targets.gravel,
+            tracheaLength: targets.tracheaLength,
+            vowelSpace: targets.vowelSpace,
+            mucosalRipple: targets.mucosalRipple,
+            glottalSkew: targets.glottalSkew
+          };
+          liveMorphState.end = pEnd;
+          if (morphStatus) morphStatus.textContent = `Live morphing → ${targetKey} (${dur.toFixed(1)} s)…`;
+        });
+      }
+
+      if (applyAlgebraBtn) {
+        applyAlgebraBtn.addEventListener("click", () => {
+          const tractKey = selAlgTract ? selAlgTract.value : "female";
+          const foldsKey = selAlgFolds ? selAlgFolds.value : "veteran";
+          const habitsKey = selAlgHabits ? selAlgHabits.value : "narrator";
+          const spaceKey = selAlgSpace ? selAlgSpace.value : "giant";
+          const pTract = PRESETS[tractKey];
+          const pFolds = PRESETS[foldsKey];
+          const pHabits = PRESETS[habitsKey];
+          const pSpace = PRESETS[spaceKey];
+          if (!pTract || !pFolds || !pHabits || !pSpace) return;
+
+          const sizeScale = Math.max(0.65, Math.min(1.80, targets.algSize || 1.0));
+          const pitchSt = Math.max(-18.0, Math.min(18.0, targets.algPitch || 0.0));
+          const pitchMul = Math.pow(2.0, pitchSt / 12.0);
+
+          targets.tractLength = Math.max(12.0, Math.min(30.0, pTract.tractLength * sizeScale));
+          targets.pharynxRatio = pTract.pharynxRatio;
+          targets.wallDamping = pTract.wallDamping;
+          targets.tracheaLength = Math.max(9.0, Math.min(18.0, (pTract.tracheaLength || 12.5) * sizeScale));
+          targets.breathiness = pFolds.breathiness;
+          targets.gravel = pFolds.gravel;
+          targets.age = pFolds.age;
+          targets.baseAge = pFolds.age;
+          targets.syrinxRatio = pFolds.syrinxRatio;
+          targets.mucosalRipple = pFolds.mucosalRipple != null ? pFolds.mucosalRipple : 0.18;
+          targets.glottalSkew = pFolds.glottalSkew != null ? pFolds.glottalSkew : 0.0;
+          targets.onsetSoftness = pFolds.onsetSoftness != null ? pFolds.onsetSoftness : 0.35;
+          targets.f0 = Math.max(45.0, Math.min(340.0, pHabits.baseF0 * pitchMul));
+          targets.stiffnessHz = pHabits.stiffnessHz;
+          targets.vowelSpace = pHabits.vowelSpace != null ? pHabits.vowelSpace : 1.0;
+          targets.tempoElasticity = pHabits.tempoElasticity != null ? pHabits.tempoElasticity : 0.55;
+          targets.micProfile = pSpace.micProfile || "flat-reference";
+          targets.twang = pSpace.twang;
+          targets.presetKey = null;
+          targets.graftLabel = null;
+          targets.algebraLabel = `${tractKey},${foldsKey},${habitsKey},${spaceKey}`;
+          wasmProfileCustom = false;
+
+          if (algebraStatus) {
+            algebraStatus.textContent = `${tractKey} × ${foldsKey} × ${habitsKey} × ${spaceKey} (${sizeScale.toFixed(2)}×, ${pitchSt >= 0 ? "+" : ""}${pitchSt.toFixed(1)} st)`;
+          }
+          syncSlidersFromTargets();
+          if (wasmEngine && typeof wasmEngine.compose_voice_algebra === "function") {
+            try {
+              wasmEngine.compose_voice_algebra(tractKey, foldsKey, habitsKey, spaceKey, sizeScale, pitchSt);
+            } catch (_) {}
+          }
+          cloneBadge.className = "clone-badge";
+          document.querySelectorAll(".preset-btn").forEach((b) => b.classList.remove("active"));
+        });
+      }
+
+      if (chkMpeGate) {
+        chkMpeGate.addEventListener("change", () => {
+          targets.mpeGate = Boolean(chkMpeGate.checked);
+          if (mpeGateRow) mpeGateRow.classList.toggle("active", targets.mpeGate);
+          syncWasmState();
+        });
+      }
+
+      if (resetFrontierBtn) {
+        resetFrontierBtn.addEventListener("click", () => {
+          targets.glottisKind = "lf";
+          targets.tractModel = "formant";
+          targets.morphTarget = "none";
+          targets.streamMorphDur = 1.2;
+          targets.algSize = 1.0;
+          targets.algPitch = 0.0;
+          targets.algebraLabel = null;
+          targets.kargyraaDepth = 0.0;
+          targets.overtoneHz = 0;
+          targets.overtoneStrength = 0.0;
+          targets.syrinxRatio2 = 0.0;
+          targets.headMotionDepth = 0.0;
+          targets.exertion = 0.0;
+          targets.clench = 0.0;
+          targets.hydration = 0.80;
+          targets.bpm = 72.0;
+          targets.adrenaline = 0.0;
+          targets.synArousal = 0.0;
+          targets.synWarmth = 0.0;
+          targets.synDominance = 0.0;
+          targets.synGrit = 0.0;
+          targets.arkitJaw = 0.0;
+          targets.arkitClose = 0.0;
+          targets.arkitFunnel = 0.0;
+          targets.arkitPucker = 0.0;
+          targets.arkitSmile = 0.0;
+          targets.arkitCheek = 0.0;
+          targets.arkitTongue = 0.0;
+          targets.arkitSneer = 0.0;
+          targets.mpeNoteHz = 0;
+          targets.mpeBendSt = 0.0;
+          targets.mpePressure = 0.50;
+          targets.mpeSlide = 0.50;
+          targets.mpeVibrato = 0.0;
+          targets.mpeGate = true;
+          useArkitBlendshapes = false;
+          synergyTouched = true;
+          liveMorphState.active = false;
+          if (morphStatus) morphStatus.textContent = "Offline mid-utterance morph disabled";
+          if (algebraStatus) algebraStatus.textContent = "Skull × Folds × Habits × Space";
+          if (wasmEngine && typeof wasmEngine.clear_facial_rig === "function") {
+            try { wasmEngine.clear_facial_rig(); } catch (_) {}
+          }
+          if (wasmEngine && typeof wasmEngine.set_exertion_biometrics === "function") {
+            try { wasmEngine.set_exertion_biometrics(0.0); } catch (_) {}
+          }
+          syncSlidersFromTargets();
+          synergyTouched = false;
         });
       }
 
@@ -4637,6 +5451,7 @@
         targets.hydration = 0.80;
         targets.bpm = 72.0;
         targets.adrenaline = 0.0;
+        targets.exertion = 0.0;
         targets.selfVoice = 0.0;
         targets.azimuth = 0.0;
         targets.elevation = 0.0;
@@ -4689,6 +5504,7 @@
         targets.onsetSoftness = p.onsetSoftness != null ? p.onsetSoftness : 0.35;
         targets.presetKey = presetKey;
         targets.graftLabel = null;
+        targets.algebraLabel = null;
         wasmProfileCustom = false;
         if (wasmEngine && typeof wasmEngine.set_preset === "function") {
           try { wasmEngine.set_preset(presetKey); } catch (_) {}
@@ -4742,6 +5558,7 @@
         targets.tempoElasticity = pHabits.tempoElasticity != null ? pHabits.tempoElasticity : 0.55;
         targets.presetKey = null;
         targets.graftLabel = `${tractKey},${glottisKey},${habitsKey}`;
+        targets.algebraLabel = null;
         wasmProfileCustom = false;
 
         if (wasmEngine && typeof wasmEngine.graft_presets === "function") {
@@ -4899,6 +5716,36 @@
         const dt = Math.min(0.05, (now - lastFrameTime) / 1000.0);
         lastFrameTime = now;
 
+        if (liveMorphState.active && liveMorphState.start && liveMorphState.end) {
+          liveMorphState.elapsed += dt;
+          const rawT = Math.min(1.0, liveMorphState.elapsed / Math.max(0.05, liveMorphState.duration));
+          const u = 0.5 - 0.5 * Math.cos(Math.PI * rawT);
+          const s = liveMorphState.start;
+          const e = liveMorphState.end;
+          targets.f0 = s.f0 * Math.pow(Math.max(30.0, e.baseF0) / Math.max(30.0, s.f0), u);
+          targets.tractLength = s.tractLength * Math.pow(Math.max(8.0, e.tractLength) / Math.max(8.0, s.tractLength), u);
+          targets.pharynxRatio = s.pharynxRatio + (e.pharynxRatio - s.pharynxRatio) * u;
+          targets.breathiness = s.breathiness + (e.breathiness - s.breathiness) * u;
+          targets.wallDamping = s.wallDamping + (e.wallDamping - s.wallDamping) * u;
+          targets.twang = s.twang + (e.twang - s.twang) * u;
+          targets.gravel = s.gravel + (e.gravel - s.gravel) * u;
+          targets.tracheaLength = s.tracheaLength + ((e.tracheaLength || 12.5) - s.tracheaLength) * u;
+          targets.vowelSpace = s.vowelSpace + ((e.vowelSpace || 1.0) - s.vowelSpace) * u;
+          targets.mucosalRipple = s.mucosalRipple + ((e.mucosalRipple || 0.18) - s.mucosalRipple) * u;
+          targets.glottalSkew = s.glottalSkew + ((e.glottalSkew || 0.0) - s.glottalSkew) * u;
+          for (const mk of ["f0", "tractLength", "breathiness", "wallDamping", "twang", "tracheaLength", "vowelSpace", "mucosalRipple", "glottalSkew"]) {
+            if (controls[mk] && controls[mk].el) {
+              controls[mk].el.value = targets[mk];
+              controls[mk].val.textContent = controls[mk].fmt(targets[mk]);
+            }
+          }
+          if (rawT >= 1.0) {
+            liveMorphState.active = false;
+            targets.presetKey = liveMorphState.targetKey;
+            if (morphStatus) morphStatus.textContent = `Live morph complete → ${liveMorphState.targetKey}`;
+          }
+        }
+
         if (!isAudioRunning) {
           const stiff = targets.stiffnessHz;
           springs.f0.step(targets.f0, stiff, dt);
@@ -4971,9 +5818,12 @@
             springs.tipPos.pos,
             Math.max(0.04, springs.tipDiam.pos),
             {
-              jawOpen: springs.jawOpen.pos,
-              smile: springs.smile.pos,
-              lipPucker: springs.lipPucker.pos,
+              jawOpen: Math.max(springs.jawOpen.pos, targets.arkitJaw || 0.0),
+              smile: Math.max(-1.0, Math.min(1.0, springs.smile.pos + (targets.arkitSmile || 0.0) * 0.85)),
+              lipPucker: Math.max(springs.lipPucker.pos, targets.arkitPucker || 0.0),
+              mouthClose: targets.arkitClose || 0.0,
+              mouthFunnel: targets.arkitFunnel || 0.0,
+              tongueOut: targets.arkitTongue || 0.0,
               twang: springs.twang.pos,
               clench: springs.clench.pos,
               accent: accentObj

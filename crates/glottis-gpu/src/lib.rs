@@ -11,6 +11,10 @@
 //! - [`build_sagittal_mask`] and [`build_anatomical_sagittal_mask`]: Procedural 2D vocal-tract
 //!   geometry builders with piriform fossa side-branch recess, dental incisor diffraction baffle,
 //!   cheek-pouch cavities, giant scaling, and open PML radiation region beyond the lips.
+//! - [`FdtdTrackRenderConfig`] and [`render_track_fdtd_2d`]: Real-time 2D sagittal + transverse
+//!   staggered Yee FDTD speech renderer driven directly from a [`glottis_core::GlottisTrack`]
+//!   with live vocal-tract aperture updates, glottal + oral constriction turbulence excitation,
+//!   and automatic `wgpu` GPU execution with seamless pure-Rust CPU fallback.
 //! - [`multimodal`] (re-exported as [`Multimodal3dSolver`] and [`MultimodalConfig`]): Blandin et
 //!   al. (2022) 3-mode 3D cross-mode vocal-tract waveguide solver and exact 3×3 frequency-domain
 //!   multimodal scattering-matrix transfer evaluator.
@@ -24,9 +28,18 @@ pub mod multimodal;
 
 pub use multimodal::{Multimodal3dSolver, MultimodalConfig};
 
-use core::f32::consts::{PI, SQRT_2};
+use core::f32::consts::{PI, SQRT_2, TAU};
 
-use glottis_core::GasMedium;
+use glottis_core::area_tables::resample_mri_area_with_anatomy;
+use glottis_core::formant::FormantFrame;
+use glottis_core::glottis::{GlottalControl, GlottalVoiceQuality};
+use glottis_core::prosody::Phoneme;
+use glottis_core::rng::Rng;
+use glottis_core::tract::DEFAULT_TRACT_SEGMENTS;
+use glottis_core::{
+    ArticulatorySetting, BiometricState, GasMedium, GlottisTrack, LfGlottis, SpatialConfig,
+    SpeakerProfile, SynthConfig, Synthesizer, TrackFrame,
+};
 
 /// WGSL compute shader source for batched 1D branched Kelly–Lochbaum vocal-tract scattering.
 pub const WAVEGUIDE_1D_WGSL: &str = include_str!("shaders/waveguide_1d.wgsl");
@@ -644,6 +657,1050 @@ pub(crate) fn default_nasal_areas(nasal_segments: usize) -> Vec<f32> {
         .max(0.45);
     }
     nasal_areas
+}
+
+/// Configuration for real-time 2D sagittal + transverse staggered Yee FDTD speech rendering
+/// from a [`GlottisTrack`] via [`render_track_fdtd_2d`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FdtdTrackRenderConfig {
+    /// Output audio sample rate in Hz (default `48_000`).
+    pub sample_rate: u32,
+    /// Horizontal FDTD grid resolution in cells from glottis through lips to outer PML (default `128`).
+    pub width: u32,
+    /// Vertical sagittal FDTD grid resolution in cells (default `64`).
+    pub height: u32,
+    /// Spatial cell spacing `dx` in meters (default `0.002` m = 2 mm).
+    pub dx_m: f32,
+    /// Blend ratio between pure 2D FDTD (`0.0`) and core formant synthesis (`0.5` = hybrid blend).
+    pub hybrid_mix: f32,
+    /// Deterministic PRNG seed for glottal micro-jitter, aspiration, and constriction turbulence.
+    pub seed: u64,
+}
+
+impl Default for FdtdTrackRenderConfig {
+    fn default() -> Self {
+        Self {
+            sample_rate: 48_000,
+            width: 128,
+            height: 64,
+            dx_m: 0.002,
+            hybrid_mix: 0.0,
+            seed: 0x676C_6F74_7469_7301,
+        }
+    }
+}
+
+/// Control hop interval (seconds) between live 2D vocal-tract wall aperture mask updates (~6 ms).
+const FDTD_CONTROL_HOP_S: f32 = 0.006;
+
+/// Renders a [`GlottisTrack`] through the 2D staggered Yee FDTD sagittal acoustic vocal-tract
+/// solver, returning DC-blocked mono audio bounded cleanly in `[-1.0, 1.0]` at `cfg.sample_rate`.
+///
+/// Physics modeled every frame and `~6 ms` control hop:
+/// - Atmospheric [`GasMedium`] sound speed and density from `profile.anatomy`, enforcing strict
+///   2D CFL stability (`dt <= 0.72 * dx / (c * sqrt(2))` and `dt <= 1 / sample_rate`).
+/// - Live vocal-tract sagittal wall aperture updates driven by instantaneous
+///   `(F1, F2, F3, av, af, velum_open)` via MRI base profiles + Schroeder perturbation sensitivity
+///   functions, piriform fossa side-branch recess, cheek-pouch acoustics, dental incisor
+///   diffraction baffle, and velopharyngeal nasal side-pocket coupling.
+/// - Primary glottal excitation at `(glottis_x, glottis_y)` via [`LfGlottis`] plus oral
+///   constriction turbulence at the alveolar/incisor coordinate during fricatives
+///   (`/s, z, ʃ, ʒ, f, v, θ, ð/`) and plosive bursts.
+/// - Dispatches directly onto `wgpu` `backend::GpuFdtd2dEngine` when compiled with
+///   `--features wgpu-backend` and a compatible GPU adapter is available, falling back seamlessly
+///   to an identical pure-Rust 2D staggered Yee FDTD reference solver otherwise.
+#[must_use]
+pub fn render_track_fdtd_2d(
+    track: &GlottisTrack,
+    profile: &SpeakerProfile,
+    cfg: FdtdTrackRenderConfig,
+) -> Vec<f32> {
+    if track.frames.is_empty() || !track.duration_s.is_finite() || track.duration_s <= 0.0 {
+        return Vec::new();
+    }
+
+    let sample_rate = cfg.sample_rate.clamp(8_000, 192_000);
+    let sample_rate_hz = sample_rate as f32;
+    let dt_audio = 1.0 / sample_rate_hz;
+    let width = cfg.width.clamp(32, 512);
+    let height = cfg.height.clamp(16, 256);
+    let dx_m = if cfg.dx_m.is_finite() {
+        cfg.dx_m.clamp(0.0005, 0.02)
+    } else {
+        0.002
+    };
+    let hybrid_mix = if cfg.hybrid_mix.is_finite() {
+        cfg.hybrid_mix.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let total_samples = ((track.duration_s * sample_rate_hz).ceil() as usize).max(1);
+
+    let mut fdtd_cfg = build_fdtd_config_for_profile(profile, width, height, dx_m, dt_audio);
+    let center_y = fdtd_cfg.glottis_y;
+
+    let init_tf = track.sample_at(0.0);
+    let (init_mask, init_turb_x) = build_track_sagittal_mask(&init_tf, profile, &fdtd_cfg);
+    fdtd_cfg.syrinx_x = init_turb_x;
+
+    let mut runner = Fdtd2dRunner::new(fdtd_cfg, &init_mask);
+    let mut exc_gen = FdtdExcitationGen::new(cfg.seed, sample_rate_hz);
+    let mut resampler = FdtdSubstepResampler::new(sample_rate_hz, fdtd_cfg.dt);
+
+    let hop_audio_samples = ((FDTD_CONTROL_HOP_S * sample_rate_hz).round() as usize).clamp(32, 512);
+    let dt_audio_f64 = 1.0 / f64::from(sample_rate_hz);
+    let dt_fdtd_f64 = f64::from(fdtd_cfg.dt);
+
+    let mut fdtd_audio = Vec::with_capacity(total_samples);
+    let mut global_fdtd_step = 0_usize;
+    let mut prev_glottis_exc = 0.0_f32;
+    let mut prev_turb_exc = 0.0_f32;
+
+    let mut sample_start = 0_usize;
+    while sample_start < total_samples {
+        let sample_end = (sample_start + hop_audio_samples).min(total_samples);
+        let chunk_audio_len = sample_end - sample_start;
+
+        if sample_start > 0 {
+            let mid_t = ((sample_start + chunk_audio_len / 2) as f32) * dt_audio;
+            let mid_tf = track.sample_at(mid_t);
+            let (mask, turb_x) = build_track_sagittal_mask(&mid_tf, profile, &fdtd_cfg);
+            runner.update_geometry(&mask, turb_x, center_y);
+        }
+
+        let (audio_glottis, audio_turb) =
+            exc_gen.render_chunk(track, profile, sample_start, chunk_audio_len, dt_audio);
+
+        let chunk_end_time = (sample_end as f64) * dt_audio_f64;
+        let target_end_step =
+            ((chunk_end_time / dt_fdtd_f64).ceil() as usize).max(global_fdtd_step + 1);
+        let chunk_fdtd_steps = target_end_step - global_fdtd_step;
+
+        let (fdtd_glottis, fdtd_turb) = upsample_chunk_excitations(
+            prev_glottis_exc,
+            prev_turb_exc,
+            &audio_glottis,
+            &audio_turb,
+            sample_start,
+            global_fdtd_step,
+            chunk_fdtd_steps,
+            dt_audio_f64,
+            dt_fdtd_f64,
+        );
+
+        let raw_mic = runner.run_chunk(&fdtd_glottis, &fdtd_turb);
+        resampler.downsample_chunk(
+            &raw_mic,
+            global_fdtd_step,
+            sample_start,
+            sample_end,
+            dt_audio_f64,
+            dt_fdtd_f64,
+            &mut fdtd_audio,
+        );
+
+        prev_glottis_exc = audio_glottis.last().copied().unwrap_or(0.0);
+        prev_turb_exc = audio_turb.last().copied().unwrap_or(0.0);
+        global_fdtd_step = target_end_step;
+        sample_start = sample_end;
+    }
+
+    finalize_fdtd_audio(
+        &mut fdtd_audio,
+        track,
+        profile,
+        &fdtd_cfg,
+        sample_rate,
+        hybrid_mix,
+        cfg.seed,
+    );
+    fdtd_audio
+}
+
+/// Builds a CFL-stable [`GpuFdtd2dConfig`] matching `profile.anatomy` gas physics and grid size.
+fn build_fdtd_config_for_profile(
+    profile: &SpeakerProfile,
+    width: u32,
+    height: u32,
+    dx_m: f32,
+    dt_audio: f32,
+) -> GpuFdtd2dConfig {
+    let gas_c_cm_s = if profile.anatomy.gas_sound_speed_cm_s.is_finite() {
+        profile
+            .anatomy
+            .gas_sound_speed_cm_s
+            .clamp(8_000.0, 150_000.0)
+    } else {
+        35_000.0
+    };
+    let gas_rho_g_cm3 = if profile.anatomy.gas_density_g_cm3.is_finite() {
+        profile
+            .anatomy
+            .gas_density_g_cm3
+            .clamp(0.000_05, 0.02)
+    } else {
+        0.001_14
+    };
+    let gas = GasMedium::Custom {
+        sound_speed_cm_s: gas_c_cm_s,
+        density_g_cm3: gas_rho_g_cm3,
+    };
+
+    let pml_margin = (width.min(height) / 10).clamp(2, 8);
+    let center_y = height / 2;
+    let glottis_x = 8
+        .min(width / 5)
+        .max(pml_margin + 1)
+        .min(width.saturating_sub(6));
+    let lip_x = ((width * 72) / 100)
+        .max(glottis_x + 4)
+        .min(width.saturating_sub(pml_margin + 2));
+    let syrinx_x = glottis_x + ((lip_x - glottis_x) * 80) / 100;
+
+    let mut fdtd_cfg = GpuFdtd2dConfig {
+        width,
+        height,
+        dx: dx_m,
+        glottis_x,
+        glottis_y: center_y,
+        syrinx_x,
+        syrinx_y: center_y,
+        lip_x,
+        lip_y: center_y,
+        ..GpuFdtd2dConfig::default()
+    }
+    .with_gas(gas);
+
+    // Guarantee strict 2D CFL stability (`CFL <= 0.72 < 1.0`) and `fs_fdtd >= sample_rate`.
+    let dt_cfl = (0.72 * fdtd_cfg.dx.max(1e-6)) / (fdtd_cfg.sound_speed * SQRT_2);
+    fdtd_cfg.dt = dt_cfl.min(dt_audio);
+    fdtd_cfg
+}
+
+/// Computes the 44-segment cross-sectional area profile (cm²) for a [`TrackFrame`] by
+/// combining MRI anatomical resampling with Schroeder (1967) formant sensitivity functions
+/// and oral frication constriction shaping.
+fn build_track_areas_for_frame(
+    tf: &TrackFrame,
+    eff_anatomy: &glottis_core::Anatomy,
+    place_u: f32,
+) -> [f32; DEFAULT_TRACT_SEGMENTS] {
+    let mut areas = [2.0_f32; DEFAULT_TRACT_SEGMENTS];
+    resample_mri_area_with_anatomy(tf.formant.phoneme, eff_anatomy, false, &mut areas);
+
+    let canon = FormantFrame::canonical_for_phoneme(tf.formant.phoneme, false);
+    let df1 = (tf.formant.f[0].max(160.0) / canon.f[0].max(160.0))
+        .ln()
+        .clamp(-0.65, 0.65);
+    let df2 = (tf.formant.f[1].max(500.0) / canon.f[1].max(500.0))
+        .ln()
+        .clamp(-0.65, 0.65);
+    let df3 = (tf.formant.f[2].max(1_200.0) / canon.f[2].max(1_200.0))
+        .ln()
+        .clamp(-0.50, 0.50);
+
+    let af = tf.formant.af.clamp(0.0, 1.5);
+    let last_f = (DEFAULT_TRACT_SEGMENTS - 1) as f32;
+
+    for (idx, area) in areas.iter_mut().enumerate() {
+        let u = (idx as f32) / last_f;
+        let sens1 = -(PI * u).cos();
+        let sens2 = -(3.0 * PI * u).cos();
+        let sens3 = -(5.0 * PI * u).cos();
+        let mut log_a =
+            area.max(0.08).ln() + 0.36 * df1 * sens1 + 0.28 * df2 * sens2 + 0.20 * df3 * sens3;
+
+        if af > 0.05 {
+            let dist = ((u - place_u) / 0.10).abs();
+            if dist < 1.0 {
+                let win = f32::midpoint(1.0, (PI * dist).cos());
+                let squeeze = (af * 0.85).clamp(0.0, 0.95) * win;
+                let target_log = 0.24_f32.ln();
+                log_a = log_a * (1.0 - squeeze) + target_log * squeeze;
+            }
+        }
+        *area = log_a.exp().clamp(0.14, 14.0);
+    }
+
+    areas
+}
+
+/// Maps instantaneous [`TrackFrame`] `(F1, F2, F3, av, af, velum_open)` and [`SpeakerProfile`]
+/// anatomy onto a 2D sagittal vocal-tract wall/PML mask and alveolar/incisor turbulence `x` cell.
+fn build_track_sagittal_mask(
+    tf: &TrackFrame,
+    profile: &SpeakerProfile,
+    fdtd_cfg: &GpuFdtd2dConfig,
+) -> (Vec<f32>, u32) {
+    let mut eff_anatomy = profile.anatomy;
+    eff_anatomy.larynx_height = (eff_anatomy.larynx_height + tf.larynx_offset).clamp(-1.0, 1.0);
+    eff_anatomy.epilarynx_twang = (eff_anatomy.epilarynx_twang + tf.twang_offset).clamp(0.0, 1.0);
+
+    let place_u = constriction_place_norm(tf.formant.phoneme);
+    let areas = build_track_areas_for_frame(tf, &eff_anatomy, place_u);
+
+    let piri_len = if eff_anatomy.piriform_length_cm.is_finite() {
+        eff_anatomy.piriform_length_cm.clamp(0.0, 3.2)
+    } else {
+        2.1
+    };
+    let piri_asym = if eff_anatomy.piriform_asymmetry_cm.is_finite() {
+        eff_anatomy.piriform_asymmetry_cm.clamp(0.0, 0.9)
+    } else {
+        0.34
+    };
+    let lip_bias = if eff_anatomy.lip_protrusion_bias.is_finite() {
+        eff_anatomy.lip_protrusion_bias.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let tract_len = if eff_anatomy.tract_length_cm.is_finite() {
+        eff_anatomy.tract_length_cm.clamp(8.0, 40.0)
+    } else {
+        17.5
+    };
+
+    let options = SagittalMaskOptions {
+        piriform_depth_cm: (piri_len + 0.25 * piri_asym).clamp(0.0, 3.5),
+        dental_incisor_baffle: true,
+        cheek_pouch_depth: (0.24 + 0.14 * lip_bias.max(0.0)).clamp(0.05, 0.85),
+        giant_scale: (tract_len / 17.5).clamp(0.65, 2.2),
+    };
+
+    let mut mask = build_anatomical_sagittal_mask(fdtd_cfg, &areas, options);
+
+    let width = fdtd_cfg.width as usize;
+    let height = fdtd_cfg.height as usize;
+    let pml_margin = (width.min(height) / 10).clamp(2, 8);
+    let tract_start_x = (fdtd_cfg.glottis_x as usize)
+        .saturating_sub(2)
+        .clamp(pml_margin, width.saturating_sub(1));
+    let mask_lip_x = ((width * 70) / 100)
+        .min(fdtd_cfg.lip_x as usize)
+        .max(tract_start_x + 1)
+        .min(width.saturating_sub(pml_margin.max(1)));
+    let tract_span = mask_lip_x.saturating_sub(tract_start_x).max(1);
+
+    if tf.formant.velum_open > 0.05 {
+        carve_nasal_velum_pocket(
+            &mut mask,
+            width,
+            height,
+            pml_margin,
+            tract_start_x,
+            mask_lip_x,
+            tract_span,
+            tf.formant.velum_open,
+        );
+    }
+
+    let raw_turb_x = tract_start_x + ((place_u * (tract_span as f32)).round() as usize);
+    let min_turb = (fdtd_cfg.glottis_x as usize).saturating_add(1);
+    let max_turb = mask_lip_x.saturating_sub(2).max(min_turb);
+    let turb_x = raw_turb_x.clamp(min_turb, max_turb) as u32;
+
+    (mask, turb_x)
+}
+
+/// Returns normalized longitudinal oral constriction coordinate `u in [0, 1]` for fricatives/stops.
+const fn constriction_place_norm(phoneme: Phoneme) -> f32 {
+    match phoneme {
+        Phoneme::F | Phoneme::V | Phoneme::P | Phoneme::B => 0.90,
+        Phoneme::Sh | Phoneme::Zh => 0.76,
+        Phoneme::K | Phoneme::G => 0.58,
+        _ => 0.84,
+    }
+}
+
+/// Carves a dorsal velopharyngeal nasal cavity side-branch pocket above the mid-vocal tract
+/// proportional to `velum_open` (`0.0..=1.0`).
+#[allow(clippy::too_many_arguments)]
+fn carve_nasal_velum_pocket(
+    mask: &mut [f32],
+    width: usize,
+    height: usize,
+    pml_margin: usize,
+    tract_start_x: usize,
+    mask_lip_x: usize,
+    tract_span: usize,
+    velum_open: f32,
+) {
+    let velum = velum_open.clamp(0.0, 1.0);
+    let nasal_start = tract_start_x + (tract_span * 42) / 100;
+    let nasal_end = (tract_start_x + (tract_span * 74) / 100)
+        .max(nasal_start + 2)
+        .min(mask_lip_x.saturating_sub(2));
+    if nasal_end <= nasal_start {
+        return;
+    }
+
+    let max_depth = ((velum * (height as f32) * 0.16).round() as usize).clamp(1, (height / 5).max(1));
+    let y_min = pml_margin;
+    let y_max = height.saturating_sub(pml_margin);
+    let span_f = (nasal_end - nasal_start).max(1) as f32;
+
+    for col in nasal_start..nasal_end {
+        let u = ((col - nasal_start) as f32 + 0.5) / span_f;
+        let depth = ((PI * u).sin() * (max_depth as f32)).round() as usize;
+        if depth == 0 {
+            continue;
+        }
+        let mut airway_top = y_max;
+        for row in y_min..y_max {
+            if mask[row * width + col] <= 0.01 {
+                airway_top = row;
+                break;
+            }
+        }
+        if airway_top >= y_max {
+            continue;
+        }
+        let pocket_top = airway_top.saturating_sub(depth).max(y_min);
+        for row in pocket_top..airway_top {
+            mask[row * width + col] = 0.0;
+        }
+    }
+}
+
+/// Zero-DC 2-pole constant-peak-gain bandpass resonator (`f64`) shaping oral frication turbulence.
+#[derive(Debug, Clone, Copy)]
+struct FdtdBandpass {
+    b0: f64,
+    a1: f64,
+    a2: f64,
+    x1: f64,
+    x2: f64,
+    y1: f64,
+    y2: f64,
+    cached_fc: f32,
+    cached_q: f32,
+    cached_sr: f32,
+}
+
+impl FdtdBandpass {
+    const fn new() -> Self {
+        Self {
+            b0: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+            cached_fc: -1.0,
+            cached_q: -1.0,
+            cached_sr: -1.0,
+        }
+    }
+
+    fn configure(&mut self, fc_hz: f32, quality: f32, sample_rate_hz: f32) {
+        let sr = sample_rate_hz.max(8_000.0);
+        let fc = if fc_hz.is_finite() {
+            fc_hz.clamp(400.0, sr * 0.43)
+        } else {
+            3_500.0
+        };
+        let q = if quality.is_finite() {
+            quality.clamp(0.7, 12.0)
+        } else {
+            2.5
+        };
+        if (self.cached_fc - fc).abs() < 4.0
+            && (self.cached_q - q).abs() < 0.05
+            && (self.cached_sr - sr).abs() < 1.0
+        {
+            return;
+        }
+        let w0 = core::f64::consts::TAU * f64::from(fc) / f64::from(sr);
+        let (sin_w0, cos_w0) = w0.sin_cos();
+        let alpha = sin_w0 / (2.0 * f64::from(q));
+        let inv_a0 = 1.0 / (1.0 + alpha).max(1e-12);
+        self.b0 = alpha * inv_a0;
+        self.a1 = (-2.0 * cos_w0) * inv_a0;
+        self.a2 = (1.0 - alpha) * inv_a0;
+        self.cached_fc = fc;
+        self.cached_q = q;
+        self.cached_sr = sr;
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32) -> f32 {
+        let x0 = if input.is_finite() {
+            f64::from(input)
+        } else {
+            0.0
+        };
+        let y0 = self.b0 * (x0 - self.x2) - self.a1 * self.y1 - self.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = x0;
+        self.y2 = self.y1;
+        self.y1 = if y0.abs() < 1e-24 { 0.0 } else { y0 };
+        self.y1 as f32
+    }
+}
+
+/// Stateful audio-rate glottal (`LfGlottis`) + oral constriction turbulence excitation generator.
+struct FdtdExcitationGen {
+    glottis: LfGlottis,
+    rng: Rng,
+    turb_bp: FdtdBandpass,
+    asp_lpf: f32,
+    sample_rate_hz: f32,
+}
+
+impl FdtdExcitationGen {
+    const fn new(seed: u64, sample_rate_hz: f32) -> Self {
+        Self {
+            glottis: LfGlottis::new(),
+            rng: Rng::new(seed),
+            turb_bp: FdtdBandpass::new(),
+            asp_lpf: 0.0,
+            sample_rate_hz,
+        }
+    }
+
+    fn render_chunk(
+        &mut self,
+        track: &GlottisTrack,
+        profile: &SpeakerProfile,
+        sample_start: usize,
+        chunk_len: usize,
+        dt_audio: f32,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let mut glottis_out = Vec::with_capacity(chunk_len);
+        let mut turb_out = Vec::with_capacity(chunk_len);
+        let asp_alpha = {
+            let rc = 1.0 / (TAU * 3_500.0);
+            (dt_audio / (rc + dt_audio)).clamp(0.0, 1.0)
+        };
+        let gas_scale = (profile.anatomy.gas_sound_speed_cm_s.clamp(8_000.0, 150_000.0) / 35_000.0)
+            .clamp(0.35, 3.0);
+        let len_scale = (17.5 / profile.anatomy.tract_length_cm.clamp(8.0, 40.0)).clamp(0.45, 2.0);
+        let freq_scale = (gas_scale * len_scale).clamp(0.35, 3.2);
+
+        for local_idx in 0..chunk_len {
+            let t_s = ((sample_start + local_idx) as f32) * dt_audio;
+            let tf = track.sample_at(t_s);
+
+            let mut eff_anatomy = profile.anatomy;
+            eff_anatomy.larynx_height =
+                (eff_anatomy.larynx_height + tf.larynx_offset).clamp(-1.0, 1.0);
+            eff_anatomy.epilarynx_twang =
+                (eff_anatomy.epilarynx_twang + tf.twang_offset).clamp(0.0, 1.0);
+
+            let mut eff_habits = profile.habits;
+            eff_habits.gravel = (eff_habits.gravel + tf.gravel_boost).clamp(0.0, 1.0);
+
+            self.glottis.set_tract_f1_hz(tf.formant.f[0]);
+            self.glottis.set_epilarynx_inertance(
+                (1.0 + 1.4 * eff_anatomy.epilarynx_twang).clamp(0.5, 3.0),
+            );
+            self.glottis.set_voice_quality(GlottalVoiceQuality {
+                oq_override: (tf.oq > 0.0).then_some(tf.oq),
+                sq_override: (tf.sq > 0.0).then_some(tf.sq),
+                tilt_db: tf.tilt_db,
+                glottalization: tf.glottalization,
+            });
+
+            let voicing = tf.formant.av.clamp(0.0, 1.0);
+            let _glottal = self.glottis.step(
+                GlottalControl {
+                    target_f0_hz: tf.f0_hz,
+                    lung_pressure_pa: tf.lung_pressure_pa,
+                    voicing,
+                    phrase_end_factor: tf.phrase_end_factor,
+                    supraglottal_pressure_pa: 0.0,
+                },
+                &eff_anatomy,
+                &eff_habits,
+                &mut self.rng,
+                dt_audio,
+            );
+            let cycle = self.glottis.last_cycle_state();
+
+            let raw_asp = self.rng.next_bipolar() * tf.formant.ah.clamp(0.0, 1.0) * 0.45;
+            self.asp_lpf += (raw_asp - self.asp_lpf) * asp_alpha;
+            let glottis_val =
+                (cycle.flow_derivative * tf.formant.av.clamp(0.0, 1.5) + self.asp_lpf)
+                    .clamp(-2.5, 2.5);
+            glottis_out.push(glottis_val);
+
+            let af = tf.formant.af.clamp(0.0, 1.5);
+            if af > 0.005 {
+                let (fric_fc, fric_q) = frication_band_params(&tf.formant, freq_scale);
+                self.turb_bp.configure(fric_fc, fric_q, self.sample_rate_hz);
+                let v_mod = 1.0 - 0.35 * tf.formant.voice_mod_fric
+                    + 0.55 * tf.formant.voice_mod_fric * cycle.open_phase_norm;
+                let shaped = self.turb_bp.process(self.rng.next_bipolar());
+                turb_out.push((shaped * af * v_mod * 0.42).clamp(-2.0, 2.0));
+            } else {
+                let _ = self.turb_bp.process(0.0);
+                turb_out.push(0.0);
+            }
+        }
+
+        (glottis_out, turb_out)
+    }
+}
+
+/// Derives oral constriction turbulence center frequency (Hz) and `Q` from a [`FormantFrame`].
+fn frication_band_params(frame: &FormantFrame, freq_scale: f32) -> (f32, f32) {
+    let mut weight_sum = 0.0_f32;
+    let mut weighted_f = 0.0_f32;
+    let mut weighted_bw = 0.0_f32;
+    for k in 0..5 {
+        let g = frame.parallel_gains[k].abs();
+        if g > 1e-3 {
+            weight_sum += g;
+            weighted_f += g * frame.parallel_f[k];
+            weighted_bw += g * frame.parallel_b[k];
+        }
+    }
+    if weight_sum > 0.05 {
+        let fc = (weighted_f / weight_sum) * freq_scale;
+        let bw = (weighted_bw / weight_sum).max(180.0);
+        let quality = (fc / bw).clamp(1.2, 8.0);
+        return (fc, quality);
+    }
+    let (base_fc, base_q) = match frame.phoneme {
+        Phoneme::S | Phoneme::Z => (5_800.0, 4.2),
+        Phoneme::Sh | Phoneme::Zh => (2_900.0, 3.6),
+        Phoneme::F | Phoneme::V | Phoneme::Th | Phoneme::Dh => (4_300.0, 1.6),
+        Phoneme::K | Phoneme::G => (2_200.0, 3.0),
+        _ => (3_800.0, 2.4),
+    };
+    (base_fc * freq_scale, base_q)
+}
+
+/// Linearly upsamples audio-rate glottal and constriction turbulence excitations onto the fine
+/// FDTD sub-step grid for one control hop chunk.
+#[allow(clippy::too_many_arguments)]
+fn upsample_chunk_excitations(
+    prev_glottis: f32,
+    prev_turb: f32,
+    audio_glottis: &[f32],
+    audio_turb: &[f32],
+    sample_start: usize,
+    global_fdtd_step: usize,
+    chunk_fdtd_steps: usize,
+    dt_audio_f64: f64,
+    dt_fdtd_f64: f64,
+) -> (Vec<f32>, Vec<f32>) {
+    if audio_glottis.is_empty() || audio_turb.is_empty() {
+        return (vec![0.0; chunk_fdtd_steps], vec![0.0; chunk_fdtd_steps]);
+    }
+    let mut fdtd_glottis = Vec::with_capacity(chunk_fdtd_steps);
+    let mut fdtd_turb = Vec::with_capacity(chunk_fdtd_steps);
+    let last_idx = audio_glottis.len().min(audio_turb.len()).saturating_sub(1);
+
+    for step_offset in 0..chunk_fdtd_steps {
+        let step_t = ((global_fdtd_step + step_offset) as f64) * dt_fdtd_f64;
+        let rel = (step_t / dt_audio_f64) - (sample_start as f64);
+        let (glottis_val, turb_val) = if rel <= 0.0 {
+            let frac = (rel + 1.0).clamp(0.0, 1.0) as f32;
+            (
+                prev_glottis + (audio_glottis[0] - prev_glottis) * frac,
+                prev_turb + (audio_turb[0] - prev_turb) * frac,
+            )
+        } else {
+            let idx0 = (rel.floor() as usize).min(last_idx);
+            let idx1 = (idx0 + 1).min(last_idx);
+            let frac = (rel - (idx0 as f64)).clamp(0.0, 1.0) as f32;
+            (
+                audio_glottis[idx0] + (audio_glottis[idx1] - audio_glottis[idx0]) * frac,
+                audio_turb[idx0] + (audio_turb[idx1] - audio_turb[idx0]) * frac,
+            )
+        };
+        fdtd_glottis.push(glottis_val);
+        fdtd_turb.push(turb_val);
+    }
+
+    (fdtd_glottis, fdtd_turb)
+}
+
+/// Anti-aliased 2-pole sub-step downsampler mapping fine FDTD lip-mic steps onto `sample_rate`.
+struct FdtdSubstepResampler {
+    aa_alpha: f32,
+    lp1: f32,
+    lp2: f32,
+    last_filtered: f32,
+}
+
+impl FdtdSubstepResampler {
+    fn new(sample_rate_hz: f32, dt_fdtd: f32) -> Self {
+        let aa_fc = (0.42 * sample_rate_hz).clamp(2_000.0, 22_000.0);
+        let rc = 1.0 / (TAU * aa_fc);
+        let aa_alpha = (dt_fdtd / (rc + dt_fdtd)).clamp(0.0, 1.0);
+        Self {
+            aa_alpha,
+            lp1: 0.0,
+            lp2: 0.0,
+            last_filtered: 0.0,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn downsample_chunk(
+        &mut self,
+        raw_mic: &[f32],
+        global_fdtd_step: usize,
+        sample_start: usize,
+        sample_end: usize,
+        dt_audio_f64: f64,
+        dt_fdtd_f64: f64,
+        out: &mut Vec<f32>,
+    ) {
+        if raw_mic.is_empty() {
+            out.resize(out.len() + (sample_end - sample_start), 0.0);
+            return;
+        }
+        let mut filtered = Vec::with_capacity(raw_mic.len());
+        for &raw in raw_mic {
+            let clean = if raw.is_finite() { raw } else { 0.0 };
+            self.lp1 += (clean - self.lp1) * self.aa_alpha;
+            self.lp2 += (self.lp1 - self.lp2) * self.aa_alpha;
+            filtered.push(self.lp2);
+        }
+
+        let last_local = filtered.len() - 1;
+        for sample_idx in sample_start..sample_end {
+            let f_pos = ((sample_idx as f64) * dt_audio_f64) / dt_fdtd_f64;
+            let local_pos = f_pos - (global_fdtd_step as f64);
+            let sample = if local_pos <= 0.0 {
+                let frac = (local_pos + 1.0).clamp(0.0, 1.0) as f32;
+                self.last_filtered + (filtered[0] - self.last_filtered) * frac
+            } else {
+                let idx0 = (local_pos.floor() as usize).min(last_local);
+                let idx1 = (idx0 + 1).min(last_local);
+                let frac = (local_pos - (idx0 as f64)).clamp(0.0, 1.0) as f32;
+                filtered[idx0] + (filtered[idx1] - filtered[idx0]) * frac
+            };
+            out.push(sample);
+        }
+
+        self.last_filtered = filtered[last_local];
+    }
+}
+
+/// Applies 30 Hz DC blocking, loudness calibration, soft limiting into `[-1.0, 1.0]`, and optional
+/// propagation-delay-compensated hybrid blending with `glottis-core` formant synthesis.
+fn finalize_fdtd_audio(
+    fdtd_audio: &mut [f32],
+    track: &GlottisTrack,
+    profile: &SpeakerProfile,
+    fdtd_cfg: &GpuFdtd2dConfig,
+    sample_rate: u32,
+    hybrid_mix: f32,
+    seed: u64,
+) {
+    let sample_rate_hz = sample_rate as f32;
+    let dt_audio = 1.0 / sample_rate_hz;
+    let rc = 1.0 / (TAU * 30.0);
+    let dc_alpha = (rc / (rc + dt_audio)).clamp(0.90, 0.9999);
+
+    let mut prev_x = 0.0_f32;
+    let mut prev_y = 0.0_f32;
+    let mut peak = 0.0_f32;
+    let mut sq_sum = 0.0_f64;
+
+    for sample in fdtd_audio.iter_mut() {
+        let x = if sample.is_finite() { *sample } else { 0.0 };
+        let y = dc_alpha * (prev_y + x - prev_x);
+        prev_x = x;
+        prev_y = if y.abs() < 1e-20 { 0.0 } else { y };
+        *sample = prev_y;
+        peak = peak.max(prev_y.abs());
+        sq_sum += f64::from(prev_y) * f64::from(prev_y);
+    }
+
+    if peak > 1e-8 && !fdtd_audio.is_empty() {
+        let rms = (sq_sum / (fdtd_audio.len() as f64)).sqrt() as f32;
+        let gain = (0.18 / rms.max(1e-6)).min(0.88 / peak);
+        for sample in fdtd_audio.iter_mut() {
+            *sample = soft_limit_unit(*sample * gain);
+        }
+    }
+
+    if hybrid_mix > 1e-4 {
+        let synth = Synthesizer::new(
+            profile.clone(),
+            SynthConfig {
+                sample_rate,
+                seed,
+                ..SynthConfig::default()
+            },
+        );
+        let core_audio = synth.synthesize_from_track(
+            track,
+            SpatialConfig::default(),
+            BiometricState::healthy(),
+            ArticulatorySetting::neutral(),
+            0.0,
+            None,
+        );
+        let path_m = (fdtd_cfg.lip_x.saturating_sub(fdtd_cfg.glottis_x) as f32) * fdtd_cfg.dx;
+        let delay_samples = ((path_m / fdtd_cfg.sound_speed.max(10.0)) * sample_rate_hz)
+            .round()
+            .max(0.0) as usize;
+        let fdtd_copy = fdtd_audio.to_vec();
+        for (idx, dst) in fdtd_audio.iter_mut().enumerate() {
+            let fdtd_s = fdtd_copy.get(idx + delay_samples).copied().unwrap_or(0.0);
+            let core_s = core_audio.get(idx).copied().unwrap_or(0.0);
+            *dst = soft_limit_unit((1.0 - hybrid_mix) * fdtd_s + hybrid_mix * core_s);
+        }
+    }
+}
+
+/// Strictly linear below `0.90`, asymptotically soft-limited inside `(-0.98, 0.98)` above `0.90`.
+#[inline]
+fn soft_limit_unit(sample: f32) -> f32 {
+    if !sample.is_finite() {
+        return 0.0;
+    }
+    let abs_s = sample.abs();
+    if abs_s <= 0.90 {
+        sample
+    } else {
+        sample.signum() * (0.90 + 0.08 * ((abs_s - 0.90) / 0.08).tanh())
+    }
+}
+
+/// Evaluates the exact quadratic outer PML damping profile matching `fdtd_2d.wgsl`.
+#[inline]
+fn fdtd_pml_damping(col: usize, row: usize, width: usize, height: usize) -> f32 {
+    const PML_CELLS: f32 = 8.0;
+    let dist_x = col.min(width.saturating_sub(1).saturating_sub(col)) as f32;
+    let dist_y = row.min(height.saturating_sub(1).saturating_sub(row)) as f32;
+    let dist = dist_x.min(dist_y);
+    if dist >= PML_CELLS {
+        return 0.0;
+    }
+    let ratio = (PML_CELLS - dist) / PML_CELLS;
+    0.35 * ratio * ratio
+}
+
+/// Pure-Rust 2D staggered Yee FDTD reference solver mirroring `fdtd_2d.wgsl` with precomputed
+/// inverse wall/PML damping tables and active per-row column spans.
+struct CpuFdtd2dSolver {
+    config: GpuFdtd2dConfig,
+    pressure: Vec<f32>,
+    vel_x: Vec<f32>,
+    vel_y: Vec<f32>,
+    damp_p: Vec<f32>,
+    damp_x: Vec<f32>,
+    damp_y: Vec<f32>,
+    row_spans: Vec<(usize, usize)>,
+}
+
+impl CpuFdtd2dSolver {
+    fn new(config: GpuFdtd2dConfig, wall_mask: &[f32]) -> Self {
+        let width = config.width.max(1) as usize;
+        let height = config.height.max(1) as usize;
+        let cells = width * height;
+        let mut solver = Self {
+            config,
+            pressure: vec![0.0; cells],
+            vel_x: vec![0.0; cells],
+            vel_y: vec![0.0; cells],
+            damp_p: vec![0.0; cells],
+            damp_x: vec![0.0; cells],
+            damp_y: vec![0.0; cells],
+            row_spans: vec![(0, 0); height],
+        };
+        solver.update_mask(wall_mask);
+        solver
+    }
+
+    fn set_secondary_source(&mut self, coord_x: u32, coord_y: u32) {
+        self.config.syrinx_x = coord_x.min(self.config.width.saturating_sub(1));
+        self.config.syrinx_y = coord_y.min(self.config.height.saturating_sub(1));
+    }
+
+    fn update_mask(&mut self, wall_mask: &[f32]) {
+        let width = self.config.width.max(1) as usize;
+        let height = self.config.height.max(1) as usize;
+
+        for row in 0..height {
+            let row_base = row * width;
+            let mut min_col = width;
+            let mut max_col = 0_usize;
+
+            for col in 0..width {
+                let idx = row_base + col;
+                let pml = fdtd_pml_damping(col, row, width, height);
+                let mask_c = wall_mask.get(idx).copied().unwrap_or(1.0);
+
+                if col + 1 < width {
+                    let mask_nx = mask_c.max(wall_mask.get(idx + 1).copied().unwrap_or(1.0));
+                    if mask_nx >= 0.99 {
+                        self.damp_x[idx] = 0.0;
+                        self.vel_x[idx] = 0.0;
+                    } else {
+                        self.damp_x[idx] = 1.0 / (1.0 + pml + mask_nx * 0.45);
+                    }
+                } else {
+                    self.damp_x[idx] = 0.0;
+                    self.vel_x[idx] = 0.0;
+                }
+
+                if row + 1 < height {
+                    let mask_ny = mask_c.max(wall_mask.get(idx + width).copied().unwrap_or(1.0));
+                    if mask_ny >= 0.99 {
+                        self.damp_y[idx] = 0.0;
+                        self.vel_y[idx] = 0.0;
+                    } else {
+                        self.damp_y[idx] = 1.0 / (1.0 + pml + mask_ny * 0.45);
+                    }
+                } else {
+                    self.damp_y[idx] = 0.0;
+                    self.vel_y[idx] = 0.0;
+                }
+
+                if col == 0 || row == 0 || col + 1 >= width || row + 1 >= height || mask_c >= 0.99 {
+                    self.damp_p[idx] = 0.0;
+                    self.pressure[idx] = 0.0;
+                } else {
+                    self.damp_p[idx] = 1.0 / (1.0 + pml + mask_c * 0.45);
+                }
+
+                if self.damp_p[idx] > 0.0 || self.damp_x[idx] > 0.0 || self.damp_y[idx] > 0.0 {
+                    min_col = min_col.min(col);
+                    max_col = max_col.max(col + 1);
+                }
+            }
+
+            self.row_spans[row] = if min_col < max_col {
+                (min_col, max_col)
+            } else {
+                (0, 0)
+            };
+        }
+    }
+
+    fn run_steps(&mut self, glottis_exc: &[f32], turbulence_exc: &[f32]) -> Vec<f32> {
+        let width = self.config.width.max(1) as usize;
+        let height = self.config.height.max(1) as usize;
+        let vel_coeff = self.config.dt_over_rho_dx();
+        let pressure_coeff = self.config.c2_dt_over_dx();
+
+        let max_row = self.config.height.saturating_sub(1);
+        let max_col = self.config.width.saturating_sub(1);
+        let glottis_idx = (self.config.glottis_y.min(max_row) as usize) * width
+            + (self.config.glottis_x.min(max_col) as usize);
+        let turb_idx = (self.config.syrinx_y.min(max_row) as usize) * width
+            + (self.config.syrinx_x.min(max_col) as usize);
+        let lip_idx = (self.config.lip_y.min(max_row) as usize) * width
+            + (self.config.lip_x.min(max_col) as usize);
+
+        let mut mic_out = Vec::with_capacity(glottis_exc.len());
+        for (&glottis_sample, &turb_sample) in glottis_exc.iter().zip(turbulence_exc) {
+            // 1. Staggered particle velocity update.
+            for row in 0..height {
+                let (x_lo, x_hi) = self.row_spans[row];
+                if x_lo >= x_hi {
+                    continue;
+                }
+                let row_base = row * width;
+                let vel_x_end = x_hi.min(width - 1);
+                if row + 1 < height {
+                    for col in x_lo..vel_x_end {
+                        let idx = row_base + col;
+                        let p_cur = self.pressure[idx];
+                        self.vel_x[idx] = (self.vel_x[idx]
+                            - vel_coeff * (self.pressure[idx + 1] - p_cur))
+                            * self.damp_x[idx];
+                        self.vel_y[idx] = (self.vel_y[idx]
+                            - vel_coeff * (self.pressure[idx + width] - p_cur))
+                            * self.damp_y[idx];
+                    }
+                    if x_hi == width {
+                        let idx = row_base + width - 1;
+                        self.vel_y[idx] = (self.vel_y[idx]
+                            - vel_coeff * (self.pressure[idx + width] - self.pressure[idx]))
+                            * self.damp_y[idx];
+                    }
+                } else {
+                    for col in x_lo..vel_x_end {
+                        let idx = row_base + col;
+                        self.vel_x[idx] = (self.vel_x[idx]
+                            - vel_coeff * (self.pressure[idx + 1] - self.pressure[idx]))
+                            * self.damp_x[idx];
+                    }
+                }
+            }
+
+            // 2. Acoustic pressure divergence update.
+            for row in 1..height.saturating_sub(1) {
+                let (x_lo, x_hi) = self.row_spans[row];
+                if x_lo >= x_hi {
+                    continue;
+                }
+                let row_base = row * width;
+                let press_x_start = x_lo.max(1);
+                let press_x_end = x_hi.min(width - 1);
+                for col in press_x_start..press_x_end {
+                    let idx = row_base + col;
+                    let div_u = (self.vel_x[idx] - self.vel_x[idx - 1])
+                        + (self.vel_y[idx] - self.vel_y[idx - width]);
+                    self.pressure[idx] =
+                        (self.pressure[idx] - pressure_coeff * div_u) * self.damp_p[idx];
+                }
+            }
+
+            // 3. Soft glottal + oral constriction acoustic sources.
+            if self.damp_p[glottis_idx] > 0.0 {
+                self.pressure[glottis_idx] += glottis_sample;
+            }
+            if turb_sample.abs() > 0.0 && self.damp_p[turb_idx] > 0.0 {
+                self.pressure[turb_idx] += turb_sample;
+            }
+
+            mic_out.push(self.pressure[lip_idx]);
+        }
+
+        mic_out
+    }
+}
+
+/// Active 2D FDTD execution engine preferring live `wgpu` compute with seamless CPU fallback.
+enum Fdtd2dRunner {
+    #[cfg(feature = "wgpu-backend")]
+    Gpu(Box<backend::GpuFdtd2dEngine>),
+    Cpu(Box<CpuFdtd2dSolver>),
+}
+
+impl Fdtd2dRunner {
+    fn new(config: GpuFdtd2dConfig, wall_mask: &[f32]) -> Self {
+        #[cfg(feature = "wgpu-backend")]
+        if let Ok(engine) = backend::GpuFdtd2dEngine::new_headless(config, wall_mask) {
+            return Self::Gpu(Box::new(engine));
+        }
+        Self::Cpu(Box::new(CpuFdtd2dSolver::new(config, wall_mask)))
+    }
+
+    fn update_geometry(&mut self, wall_mask: &[f32], turb_x: u32, turb_y: u32) {
+        match self {
+            #[cfg(feature = "wgpu-backend")]
+            Self::Gpu(engine) => {
+                engine.update_wall_mask(wall_mask);
+                engine.set_secondary_source(turb_x, turb_y);
+            }
+            Self::Cpu(cpu) => {
+                cpu.update_mask(wall_mask);
+                cpu.set_secondary_source(turb_x, turb_y);
+            }
+        }
+    }
+
+    fn run_chunk(&mut self, glottis_exc: &[f32], turbulence_exc: &[f32]) -> Vec<f32> {
+        match self {
+            #[cfg(feature = "wgpu-backend")]
+            Self::Gpu(engine) => engine
+                .run_steps_dual_source(glottis_exc, turbulence_exc)
+                .unwrap_or_else(|_| vec![0.0; glottis_exc.len()]),
+            Self::Cpu(cpu) => cpu.run_steps(glottis_exc, turbulence_exc),
+        }
+    }
 }
 
 #[cfg(feature = "wgpu-backend")]
@@ -1350,6 +2407,27 @@ pub mod backend {
             );
         }
 
+        /// Uploads an updated sagittal wall/PML mask of length `width * height` to the GPU
+        /// without resetting live acoustic pressure and velocity fields, enabling continuous
+        /// time-varying vocal-tract aperture articulation across control hops.
+        pub fn update_wall_mask(&self, wall_mask: &[f32]) {
+            let cell_count =
+                (self.config.width.max(1) as usize) * (self.config.height.max(1) as usize);
+            let mask_bytes = f32_slice_to_bytes(wall_mask);
+            let upload_len = mask_bytes.len().min(cell_count * 4);
+            if upload_len > 0 {
+                self.queue
+                    .write_buffer(&self.wall_mask_buffer, 0, &mask_bytes[..upload_len]);
+            }
+        }
+
+        /// Updates the secondary acoustic source grid coordinate `(syrinx_x, syrinx_y)` used for
+        /// oral constriction turbulence or dual-source syrinx excitation on subsequent steps.
+        pub fn set_secondary_source(&mut self, coord_x: u32, coord_y: u32) {
+            self.config.syrinx_x = coord_x.min(self.config.width.saturating_sub(1));
+            self.config.syrinx_y = coord_y.min(self.config.height.saturating_sub(1));
+        }
+
         /// Encodes one full Yee FDTD time step (`step_velocity` followed by `step_pressure`).
         pub fn step(&self, encoder: &mut wgpu::CommandEncoder) {
             let wg_x = self.config.width.div_ceil(8).max(1);
@@ -1477,6 +2555,14 @@ pub mod backend {
             read_back_f32(&self.device, &readback_buffer, num_steps)
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn acquire_gpu_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    GPU_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -1676,6 +2762,7 @@ mod tests {
     #[cfg(feature = "wgpu-backend")]
     #[test]
     fn gpu_fdtd_2d_dual_source_and_gas_medium_execute_cleanly() {
+        let _gpu_guard = crate::acquire_gpu_test_lock();
         let mut cfg = Fdtd2dConfig::for_gas(GasMedium::Helium);
         cfg.width = 64;
         cfg.height = 32;
@@ -1742,6 +2829,7 @@ mod tests {
         use glottis_core::profile::SpeakerProfile;
         use glottis_core::rng::Rng;
         use glottis_core::tract::{DEFAULT_NASAL_SEGMENTS, DEFAULT_TRACT_SEGMENTS, VocalTract};
+        let _gpu_guard = crate::acquire_gpu_test_lock();
 
         let wall_damping = 0.012_f32;
         let velum_open = 0.25_f32;
@@ -1804,6 +2892,203 @@ mod tests {
         assert!(
             max_diff < 1e-4,
             "CPU vs GPU waveguide mismatch: max_diff={max_diff}"
+        );
+    }
+
+    /// Builds a compact `0.18 s` test [`GlottisTrack`] spanning an open vowel `/a/`, a crisp
+    /// alveolar sibilant `/s/`, and a close front vowel `/i/` for fast 2D FDTD verification.
+    fn make_vowel_sibilant_test_track() -> GlottisTrack {
+        let hop_s = 0.002_f32;
+        let duration_s = 0.18_f32;
+        let num_frames = ((duration_s / hop_s).ceil() as usize) + 1;
+        let mut frames = Vec::with_capacity(num_frames);
+
+        for idx in 0..num_frames {
+            let time_s = (idx as f32) * hop_s;
+            let (phoneme, f0_hz, lung_pa) = if time_s < 0.06 {
+                (Phoneme::Ah, 128.0, 920.0)
+            } else if time_s < 0.12 {
+                (Phoneme::S, 128.0, 900.0)
+            } else {
+                (Phoneme::Ee, 142.0, 920.0)
+            };
+            let mut formant = FormantFrame::canonical_for_phoneme(phoneme, false);
+            if phoneme == Phoneme::S {
+                formant.av = 0.0;
+                formant.af = 0.85;
+            } else {
+                formant.av = 1.0;
+                formant.af = 0.0;
+            }
+            frames.push(TrackFrame {
+                time_s,
+                f0_hz,
+                formant,
+                lung_pressure_pa: lung_pa,
+                ..TrackFrame::default()
+            });
+        }
+
+        GlottisTrack {
+            hop_s,
+            duration_s,
+            frames,
+        }
+    }
+
+    #[test]
+    fn render_track_fdtd_2d_renders_vowels_and_sibilants_cleanly() {
+        let _gpu_guard = crate::acquire_gpu_test_lock();
+        let track = make_vowel_sibilant_test_track();
+        let profile = SpeakerProfile::neutral_male();
+        let cfg = FdtdTrackRenderConfig {
+            sample_rate: 24_000,
+            width: 64,
+            height: 32,
+            dx_m: 0.004,
+            hybrid_mix: 0.0,
+            seed: 42,
+        };
+
+        // Pure 2D FDTD rendering across vowel -> sibilant -> vowel.
+        let audio = render_track_fdtd_2d(&track, &profile, cfg);
+        let expected_len = (track.duration_s * (cfg.sample_rate as f32)).ceil() as usize;
+        assert_eq!(audio.len(), expected_len);
+        assert!(
+            audio
+                .iter()
+                .all(|&s| s.is_finite() && (-1.0..=1.0).contains(&s)),
+            "all rendered 2D FDTD samples must be finite and within [-1.0, 1.0]"
+        );
+
+        let third = audio.len() / 3;
+        let seg_open_vowel = &audio[..third];
+        let seg_sibilant = &audio[third..2 * third];
+        let seg_front_vowel = &audio[2 * third..];
+
+        let rms = |slice: &[f32]| -> f32 {
+            (slice.iter().map(|&v| v * v).sum::<f32>() / (slice.len().max(1) as f32)).sqrt()
+        };
+        let zcr = |slice: &[f32]| -> f32 {
+            let crossings = slice
+                .windows(2)
+                .filter(|w| (w[0] >= 0.0) != (w[1] >= 0.0))
+                .count();
+            (crossings as f32) / (slice.len().max(1) as f32)
+        };
+
+        let rms_open = rms(seg_open_vowel);
+        let rms_sibilant = rms(seg_sibilant);
+        let rms_front = rms(seg_front_vowel);
+        assert!(
+            rms_open > 1e-3,
+            "expected voiced /a/ acoustic energy, got {rms_open}"
+        );
+        assert!(
+            rms_sibilant > 1e-4,
+            "expected sibilant /s/ turbulence energy, got {rms_sibilant}"
+        );
+        assert!(
+            rms_front > 1e-3,
+            "expected voiced /i/ acoustic energy, got {rms_front}"
+        );
+        let zcr_sibilant = zcr(seg_sibilant);
+        let zcr_open = zcr(seg_open_vowel);
+        assert!(
+            zcr_sibilant > zcr_open,
+            "expected sibilant /s/ to exhibit higher zero-crossing rate than /a/ ({zcr_sibilant} vs {zcr_open})"
+        );
+
+        // Verify atmospheric gas-medium CFL stability (Helium) and hybrid blending.
+        let mut helium_profile = profile.clone();
+        let (he_c, he_rho) = GasMedium::Helium.physical_constants();
+        helium_profile.anatomy.gas_sound_speed_cm_s = he_c;
+        helium_profile.anatomy.gas_density_g_cm3 = he_rho;
+        let he_audio = render_track_fdtd_2d(&track, &helium_profile, cfg);
+        assert_eq!(he_audio.len(), expected_len);
+        assert!(he_audio.iter().all(|&s| s.is_finite() && (-1.0..=1.0).contains(&s)));
+        assert!(rms(&he_audio) > 1e-3, "expected non-zero Helium 2D FDTD audio");
+
+        let hybrid_audio = render_track_fdtd_2d(
+            &track,
+            &profile,
+            FdtdTrackRenderConfig {
+                hybrid_mix: 0.5,
+                ..cfg
+            },
+        );
+        assert_eq!(hybrid_audio.len(), expected_len);
+        assert!(
+            hybrid_audio
+                .iter()
+                .all(|&s| s.is_finite() && (-1.0..=1.0).contains(&s))
+        );
+        assert!(rms(&hybrid_audio) > 1e-3);
+
+        // Verify empty track returns empty audio cleanly.
+        let empty = GlottisTrack {
+            hop_s: 0.002,
+            duration_s: 0.0,
+            frames: Vec::new(),
+        };
+        assert_eq!(
+            render_track_fdtd_2d(&empty, &profile, FdtdTrackRenderConfig::default()),
+            Vec::<f32>::new()
+        );
+    }
+
+    #[cfg(feature = "wgpu-backend")]
+    #[test]
+    fn gpu_render_track_fdtd_2d_executes_live_wgpu_pipeline() {
+        let _gpu_guard = crate::acquire_gpu_test_lock();
+        let track = make_vowel_sibilant_test_track();
+        let profile = SpeakerProfile::neutral_male();
+        let cfg = FdtdTrackRenderConfig {
+            sample_rate: 24_000,
+            width: 64,
+            height: 32,
+            dx_m: 0.004,
+            hybrid_mix: 0.0,
+            seed: 99,
+        };
+
+        // Explicitly verify live wgpu GpuFdtd2dEngine mask updates when an adapter exists.
+        let fdtd_cfg = build_fdtd_config_for_profile(
+            &profile,
+            cfg.width,
+            cfg.height,
+            cfg.dx_m,
+            1.0 / (cfg.sample_rate as f32),
+        );
+        let (mask_vowel, turb_vowel) =
+            build_track_sagittal_mask(&track.sample_at(0.02), &profile, &fdtd_cfg);
+        let (mask_sibilant, turb_sibilant) =
+            build_track_sagittal_mask(&track.sample_at(0.09), &profile, &fdtd_cfg);
+        let Ok(mut engine) = backend::GpuFdtd2dEngine::new_headless(fdtd_cfg, &mask_vowel) else {
+            return;
+        };
+
+        engine.set_secondary_source(turb_vowel, fdtd_cfg.glottis_y);
+        let out_vowel = engine
+            .run_steps_dual_source(&[1.0, 0.0, 0.0, 0.0], &[0.0; 4])
+            .expect("GPU FDTD vowel chunk should succeed");
+        assert!(out_vowel.iter().all(|v| v.is_finite()));
+
+        engine.update_wall_mask(&mask_sibilant);
+        engine.set_secondary_source(turb_sibilant, fdtd_cfg.glottis_y);
+        let out_sibilant = engine
+            .run_steps_dual_source(&[0.0; 4], &[0.5, -0.4, 0.3, -0.2])
+            .expect("GPU FDTD sibilant chunk with updated mask should succeed");
+        assert!(out_sibilant.iter().all(|v| v.is_finite()));
+
+        // Full end-to-end track render using the live wgpu backend.
+        let rendered = render_track_fdtd_2d(&track, &profile, cfg);
+        assert_ne!(rendered.len(), 0);
+        assert!(rendered.iter().all(|&s| s.is_finite() && (-1.0..=1.0).contains(&s)));
+        let energy: f32 = rendered.iter().map(|&v| v * v).sum();
+        assert!(
+            energy > 1e-2,
+            "expected non-zero acoustic energy from live GPU render_track_fdtd_2d, got {energy}"
         );
     }
 }
