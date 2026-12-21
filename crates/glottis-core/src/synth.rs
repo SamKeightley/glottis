@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 
+use crate::acoustic_frame::{AcousticFrame, FRAME_HOP_S};
 use crate::aero::{JetIncisorAero, OralPressureChamber};
 use crate::area_tables::{
     AreaSpringBank, MRI_SEGMENTS, VowelSubstrate, blend_anticipatory_closure, consonant_gesture,
@@ -14,6 +15,7 @@ use crate::biometrics::{
     AccentPreset, ArticulatorySetting, BiometricState, accent_velum_bias,
     apply_articulatory_setting, apply_jaw_clench, cardiac_modulation, hydration_effects,
 };
+use crate::diphone::{DiphoneBank, utterance_to_diphone_targets};
 use crate::director::{DirectorState, DirectorTrack};
 use crate::formant::{FormantFrame, FormantTract, IntraCycleCoupling, OversampleDecimator};
 use crate::glottis::{
@@ -37,6 +39,7 @@ use crate::timbre::TimbreEq;
 use crate::tract::{
     DEFAULT_NASAL_SEGMENTS, DEFAULT_TRACT_SEGMENTS, TractNoiseInjection, VocalTract,
 };
+use crate::vocoder::{VocoderSynthOptions, synthesize_world_frames};
 
 /// Selects which vocal-tract acoustic solver renders the output speech.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -458,6 +461,253 @@ impl Synthesizer {
         );
         normalize_stereo_loudness(&mut stereo, self.config.sample_rate.max(8_000) as f32);
         stereo
+    }
+
+    /// Synthesizes mono speech from an [`Utterance`] using a strictly non-AI multi-variant
+    /// [`DiphoneBank`] (`.gbank`), Viterbi unit selection, pure-DSP WORLD spectral resynthesis
+    /// with non-uniform Fant VTLN anatomical sculpting, 4-radiator spatial physics, microphone
+    /// capsule voicing, and look-ahead studio loudness mastering.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthesize_with_diphone_bank(
+        &self,
+        utterance: &Utterance,
+        bank: &DiphoneBank,
+        director: Option<&DirectorTrack>,
+        spatial_cfg: SpatialConfig,
+        biometrics: BiometricState,
+        accent: ArticulatorySetting,
+        self_voice_mix: f32,
+    ) -> Vec<f32> {
+        let mut mono = Vec::new();
+        self.synthesize_diphone_pipeline(
+            utterance,
+            bank,
+            director,
+            spatial_cfg,
+            None,
+            biometrics,
+            accent,
+            self_voice_mix,
+            Some(&mut mono),
+            None,
+        );
+        normalize_mono_loudness(&mut mono, self.config.sample_rate.max(8_000) as f32);
+        mono
+    }
+
+    /// Synthesizes 3D binaural stereo speech (`[left, right]`) from an [`Utterance`] using a
+    /// strictly non-AI multi-variant [`DiphoneBank`] (`.gbank`) and WORLD Fant VTLN resynthesis
+    /// followed by Woodworth spherical-head ITD, head-shadow ILD, pinna elevation cues,
+    /// cranial self-voice bone conduction, and stereo-linked loudness mastering.
+    #[must_use]
+    pub fn synthesize_binaural_with_diphone_bank(
+        &self,
+        utterance: &Utterance,
+        bank: &DiphoneBank,
+        director: Option<&DirectorTrack>,
+        binaural_cfg: BinauralConfig,
+        biometrics: BiometricState,
+        accent: ArticulatorySetting,
+    ) -> Vec<[f32; 2]> {
+        let spatial_cfg = SpatialConfig {
+            head_angle_deg: binaural_cfg.head_turn_deg,
+            mic_distance_m: binaural_cfg.distance_m,
+            proximity_enable: binaural_cfg.proximity_enable,
+            oral_micro_transients: true,
+        };
+        let mut stereo = Vec::new();
+        self.synthesize_diphone_pipeline(
+            utterance,
+            bank,
+            director,
+            spatial_cfg,
+            Some(binaural_cfg),
+            biometrics,
+            accent,
+            binaural_cfg.self_voice_mix,
+            None,
+            Some(&mut stereo),
+        );
+        normalize_stereo_loudness(&mut stereo, self.config.sample_rate.max(8_000) as f32);
+        stereo
+    }
+
+    /// Shared mono/binaural diphone-bank synthesis pipeline connecting scheduled prosody, Xu qTA
+    /// intonation, Viterbi unit selection, WORLD Fant VTLN vocoding, and spatial/mic mastering.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn synthesize_diphone_pipeline(
+        &self,
+        utterance: &Utterance,
+        bank: &DiphoneBank,
+        director: Option<&DirectorTrack>,
+        spatial_cfg: SpatialConfig,
+        binaural_cfg: Option<BinauralConfig>,
+        biometrics: BiometricState,
+        accent: ArticulatorySetting,
+        self_voice_mix: f32,
+        mut mono_out: Option<&mut Vec<f32>>,
+        mut stereo_out: Option<&mut Vec<[f32; 2]>>,
+    ) {
+        let scheduled = schedule_utterance(utterance, &self.profile.habits);
+        if scheduled.is_empty() {
+            return;
+        }
+        let sample_rate = self.config.sample_rate.max(8_000);
+        let sample_rate_hz = sample_rate as f32;
+        let base_bio = biometrics.clamped();
+        let base_accent = accent.clamped();
+        let active_self_voice = if self_voice_mix.is_finite() {
+            self_voice_mix.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        // Resolve utterance-level acting / Lombard vocal-effort modifications cleanly onto a
+        // working SpeakerProfile so VTLN larynx height, twang, gravel, and F0 respond physically.
+        let (lombard_effort, lombard_f0_st, lombard_twang) =
+            lombard_effort_offsets(spatial_cfg.mic_distance_m);
+        let mut dir_summary = director.map_or_else(DirectorState::neutral, |tr| tr.evaluate(0.0));
+        dir_summary.effort = (dir_summary.effort + lombard_effort).clamp(0.0, 1.0);
+        dir_summary.epilarynx_twang_offset =
+            (dir_summary.epilarynx_twang_offset + lombard_twang).clamp(-0.5, 1.0);
+        let mut working_profile = dir_summary.apply_to_profile(&self.profile);
+        if lombard_f0_st > 1e-3 {
+            working_profile.habits.base_f0_hz =
+                (working_profile.habits.base_f0_hz * 2.0_f32.powf(lombard_f0_st / 12.0))
+                    .clamp(35.0, 680.0);
+        }
+
+        // Apply optional Klatt spectral-tilt / open-quotient overrides onto Rd & breathiness.
+        if self.config.voice_quality.tilt_db > 0.05 {
+            working_profile.habits.glottal_rd =
+                (working_profile.habits.glottal_rd + self.config.voice_quality.tilt_db * 0.03)
+                    .clamp(0.3, 2.7);
+        }
+        if let Some(oq) = self.config.voice_quality.oq_override {
+            working_profile.habits.glottal_rd =
+                (working_profile.habits.glottal_rd + (oq - 0.55) * 1.4).clamp(0.3, 2.7);
+        }
+
+        let qta_contour = build_qta_targets_from_scheduled(&scheduled, &working_profile.habits);
+        let targets = utterance_to_diphone_targets(utterance, &scheduled);
+        let mut frames: Vec<AcousticFrame> =
+            bank.synthesize_diphone_track(&targets, &qta_contour, &working_profile);
+        if frames.is_empty() {
+            return;
+        }
+
+        // Apply per-frame continuous director curves (effort, whisper, sing pitch) and inline
+        // `[whisper]` spans directly onto the 5 ms AcousticFrame stream.
+        let mut sched_idx = 0usize;
+        for (f_idx, frame) in frames.iter_mut().enumerate() {
+            let t_s = (f_idx as f32 + 0.5) * FRAME_HOP_S;
+            while sched_idx + 1 < scheduled.len() && scheduled[sched_idx].end_s <= t_s {
+                sched_idx += 1;
+            }
+            let active_sched = &scheduled[sched_idx];
+            let dir_t = director.map(|tr| tr.evaluate(t_s));
+
+            let is_whisper = active_sched.whisper
+                || dir_t.is_some_and(|st| st.effort < 0.22 && st.register_tension < -0.35);
+            if is_whisper {
+                frame.voiced = false;
+                frame.f0_hz = 0.0;
+                frame.ap = [1.0; crate::acoustic_frame::AP_BANDS];
+                frame.log_energy = (frame.log_energy - 0.55).max(-13.8);
+                continue;
+            }
+
+            if let Some(st) = dir_t {
+                if let Some(sing_hz) = st.sing_f0_hz
+                    && frame.voiced
+                {
+                    frame.f0_hz = sing_hz.clamp(40.0, 950.0);
+                }
+                let eff_gain = (st.effort - 0.50) * 0.45;
+                if frame.log_energy > -12.5 {
+                    frame.log_energy = (frame.log_energy + eff_gain).clamp(-13.8, 0.2);
+                }
+            }
+        }
+
+        let vocoder_opts = VocoderSynthOptions {
+            sample_rate,
+            seed: self.config.seed,
+            kargyraa_depth: self.kargyraa_depth,
+            syrinx_ratio: working_profile.anatomy.syrinx_ratio,
+            syrinx_second_ratio: self.syrinx_ratio_2,
+            overtone_lock_hz: self.overtone_lock_hz,
+            overtone_lock_strength: self.overtone_lock_strength,
+        };
+        let raw_mono = synthesize_world_frames(
+            &frames,
+            &bank.meta,
+            &working_profile,
+            base_bio,
+            base_accent,
+            vocoder_opts,
+        );
+        if raw_mono.is_empty() {
+            return;
+        }
+
+        // Split the resynthesized speech transparently into lip/throat/chest radiators
+        // (`lip + throat + chest == sample` identically on-axis, while off-axis head turns,
+        // cranial bone conduction, and 3D binaural spatialization behave physically).
+        let a_chest = 1.0 - (-std::f32::consts::TAU * 220.0 / sample_rate_hz).exp();
+        let a_throat = 1.0 - (-std::f32::consts::TAU * 650.0 / sample_rate_hz).exp();
+        let mut lp_chest = 0.0_f32;
+        let mut lp_throat = 0.0_f32;
+
+        let mut spatial_radiator = SpatialRadiator::new();
+        spatial_radiator.set_head_motion_depth(self.head_motion_depth);
+        let mut binaural_spatializer = BinauralSpatializer::new();
+        let mut mic_filter_l = MicProfileFilter::new();
+        let mut mic_filter_r = MicProfileFilter::new();
+
+        if let Some(ref mut buf) = mono_out {
+            buf.reserve(raw_mono.len());
+        }
+        if let Some(ref mut buf) = stereo_out {
+            buf.reserve(raw_mono.len());
+        }
+
+        for &sample in &raw_mono {
+            lp_chest += (sample - lp_chest) * a_chest;
+            lp_throat += (sample - lp_throat) * a_throat;
+            let chest = lp_chest * 0.10;
+            let throat = lp_throat * 0.08;
+            let lip = sample - chest - throat;
+            let rad = crate::tract::TractRadiation {
+                mono: sample,
+                lip,
+                nostril: 0.0,
+                throat,
+                chest,
+                supraglottal_bwd: 0.0,
+            };
+
+            if let (Some(buf), Some(b_cfg)) = (stereo_out.as_deref_mut(), binaural_cfg) {
+                let [l, r] = binaural_spatializer.process(rad, b_cfg, sample_rate_hz);
+                buf.push([
+                    mic_filter_l.process(l, working_profile.anatomy.mic_profile, sample_rate_hz),
+                    mic_filter_r.process(r, working_profile.anatomy.mic_profile, sample_rate_hz),
+                ]);
+            } else if let Some(buf) = mono_out.as_deref_mut() {
+                let spatial_sample = spatial_radiator.process_with_self_voice(
+                    rad,
+                    spatial_cfg,
+                    active_self_voice,
+                    sample_rate_hz,
+                );
+                buf.push(mic_filter_l.process(
+                    spatial_sample,
+                    working_profile.anatomy.mic_profile,
+                    sample_rate_hz,
+                ));
+            }
+        }
     }
 
     /// Compiles an [`Utterance`] into a dense `2 ms` editable [`GlottisTrack`] (`.gtrack`)
@@ -2948,5 +3198,103 @@ mod tests {
         assert!(rms_diff(&baseline, &throat_song) > 0.02);
         assert!(rms_diff(&baseline, &morphed) > 0.02);
         assert!(rms_diff(&baseline, &head_motion) > 0.0005);
+    }
+
+    #[test]
+    fn diphone_bank_synthesizes_clean_mono_and_binaural_speech() {
+        use crate::acoustic_frame::{ANALYSIS_SR_HZ, BankSpeakerMeta};
+        use crate::diphone::{DiphoneBank, DiphoneSymbol, DiphoneUnit};
+
+        let make_frame = |voiced: bool, f0: f32, log_e: f32, c1: f32| AcousticFrame {
+            mcep: {
+                let mut m = [0.0_f32; crate::acoustic_frame::MCEP_ORDER];
+                m[0] = -1.2;
+                m[1] = c1;
+                m[2] = -0.35;
+                m[3] = 0.22;
+                m
+            },
+            ap: if voiced {
+                [0.03, 0.07, 0.14, 0.25]
+            } else {
+                [1.0; crate::acoustic_frame::AP_BANDS]
+            },
+            f0_hz: if voiced { f0 } else { 0.0 },
+            log_energy: log_e,
+            voiced,
+        };
+
+        let mut units = Vec::new();
+        let pairs = [
+            (DiphoneSymbol::Pau, DiphoneSymbol::Hh, false, false),
+            (DiphoneSymbol::Hh, DiphoneSymbol::Eh, false, true),
+            (DiphoneSymbol::Eh, DiphoneSymbol::L, true, true),
+            (DiphoneSymbol::L, DiphoneSymbol::Ow, true, true),
+            (DiphoneSymbol::Ow, DiphoneSymbol::Pau, true, false),
+            (DiphoneSymbol::Pau, DiphoneSymbol::Ax, false, true),
+            (DiphoneSymbol::Ax, DiphoneSymbol::Pau, true, false),
+        ];
+        for (idx, &(l, r, lv, rv)) in pairs.iter().enumerate() {
+            let mut frames = Vec::new();
+            for _ in 0..8 {
+                frames.push(make_frame(lv, 118.0, if lv { -2.1 } else { -5.0 }, 0.45));
+            }
+            for _ in 0..8 {
+                frames.push(make_frame(rv, 115.0, if rv { -2.0 } else { -5.2 }, -0.30));
+            }
+            units.push(DiphoneUnit::new(l, r, 1, 0, 0, 1, idx as u16, 8, frames));
+        }
+
+        let bank = DiphoneBank::from_units(
+            BankSpeakerMeta {
+                name: String::from("test-bank"),
+                is_female: false,
+                base_f0_hz: 116.0,
+                tract_length_cm: 17.4,
+                sample_rate: ANALYSIS_SR_HZ,
+                mean_mcep: [0.0; crate::acoustic_frame::MCEP_ORDER],
+            },
+            units,
+        );
+
+        let utt = crate::text::text_to_utterance("Hello.");
+        let synth = Synthesizer::new(
+            SpeakerProfile::neutral_male(),
+            SynthConfig {
+                sample_rate: 48_000,
+                ..SynthConfig::default()
+            },
+        );
+        let mono = synth.synthesize_with_diphone_bank(
+            &utt,
+            &bank,
+            None,
+            SpatialConfig::default(),
+            BiometricState::healthy(),
+            ArticulatorySetting::neutral(),
+            0.0,
+        );
+        assert!(mono.len() > 8_000, "expected mono diphone audio, got {}", mono.len());
+        assert!(mono.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+        let rms = (mono.iter().map(|s| s * s).sum::<f32>() / (mono.len() as f32)).sqrt();
+        assert!(rms > 0.05, "expected audible diphone speech RMS, got {rms:.4}");
+
+        let binaural = synth.synthesize_binaural_with_diphone_bank(
+            &utt,
+            &bank,
+            None,
+            BinauralConfig {
+                azimuth_deg: 35.0,
+                ..BinauralConfig::default()
+            },
+            BiometricState::healthy(),
+            ArticulatorySetting::neutral(),
+        );
+        assert_eq!(binaural.len(), mono.len());
+        assert!(
+            binaural
+                .iter()
+                .all(|f| f[0].is_finite() && f[1].is_finite() && f[0].abs() <= 1.0 && f[1].abs() <= 1.0)
+        );
     }
 }

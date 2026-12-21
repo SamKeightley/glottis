@@ -63,6 +63,26 @@ cargo run --release -p glottis-cli -- \
 # Run synthesis throughput & real-time factor (RTF) benchmark
 cargo run --release -p glottis-cli -- --benchmark
 
+# Strictly 0% AI Natural Speech: build compact .gbank multi-variant diphone banks from
+# public-domain CMU Arctic studio corpora (wav/ + lab/) and sculpt any speaker with Fant VTLN
+cargo run --release -p glottis-cli -- \
+  --build-bank /path/to/cmu_arctic/slt banks/us_female_slt.gbank \
+  --bank-name cmu-us-slt --bank-female --bank-tract-cm 14.8 --bank-max-variants 12
+cargo run --release -p glottis-cli -- \
+  --build-bank /path/to/cmu_arctic/rms banks/us_male_rms.gbank \
+  --bank-name cmu-us-rms --bank-tract-cm 17.4 --bank-max-variants 12
+
+# Once banks/us_female_slt.gbank & banks/us_male_rms.gbank exist, glottis-cli auto-selects them
+# (override with `--engine diphone`, `--engine parametric`, or `--bank <path.gbank>`)
+cargo run --release -p glottis-cli -- \
+  --profile elena --sample-rate 48000 \
+  --text "Good morning. Listen closely to the quiet wind moving through the blue valley." \
+  --out elena_natural.wav
+
+# Transparent pure-DSP WORLD vocoder copy-synthesis (or physical VTLN conversion with --profile/--gas)
+cargo run --release -p glottis-cli -- \
+  --copy-synth reference_voice.wav --sample-rate 48000 --out copy_synth.wav
+
 # Clone a voice from a reference WAV, refine it iteratively, save the profile, and speak new text
 cargo run -p glottis-cli -- \
   --clone reference_voice.wav \

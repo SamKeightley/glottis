@@ -48,19 +48,13 @@ const DSM_JET_TILT_HZ: f64 = 1_950.0;
 pub const RIBBON_STRIPS: usize = 12;
 /// Base center frequencies (Hz) of the 4 cascaded unity-magnitude glottal closure allpass stages.
 const DSM_ALLPASS_BASE_HZ: [f64; 4] = [850.0, 1_550.0, 2_400.0, 3_350.0];
-/// Physiological mucosal-wave quality factors of the 4 cascaded unity-magnitude glottal closure
-/// allpass stages (`H1–H4` rock-steady at `850 Hz`, harmonic-order-progressive upper mucosal
-/// phase dispersion across `1.55 / 2.40 / 3.35 kHz`, zero metallic phaser coloration).
-const DSM_ALLPASS_BASE_Q: [f64; 4] = [0.42, 0.62, 0.72, 0.78];
-/// Center frequencies (Hz) of the 4 static unity-magnitude golden-spaced phase-dispersion
-/// allpass stages breaking impulsive closure harmonic alignment across `1.1–3.9 kHz`.
-const DSM_STATIC_AP_HZ: [f64; 4] = [1_120.0, 1_880.0, 2_780.0, 3_920.0];
-/// Quality factors of the 4 static unity-magnitude phase-dispersion allpass stages (`Q <= 1.20`
-/// for short `< 1.5 ms` group-delay spread with zero metallic ringing).
-const DSM_STATIC_AP_Q: [f64; 4] = [0.85, 1.05, 1.20, 1.15];
+/// Gentle physiological mucosal-wave quality factors of the 4 cascaded unity-magnitude glottal
+/// closure allpass stages (`H1–H4` rock-steady at `850 Hz`, harmonic-order-progressive upper
+/// mucosal phase dispersion across `1.55 / 2.40 / 3.35 kHz`, zero metallic phaser coloration).
+const DSM_ALLPASS_BASE_Q: [f64; 4] = [0.38, 0.48, 0.54, 0.58];
 /// Harmonic-order-progressive stochastic mucosal-wave phase-wander depths for `phase_ap[1..4]`
 /// (`H5–H15` micro-wander from unsteady glottal-jet eddies while keeping `H1–H4` locked).
-const DSM_ALLPASS_JITTER_DEPTH: [f64; 3] = [0.18, 0.24, 0.30];
+const DSM_ALLPASS_JITTER_DEPTH: [f64; 3] = [0.16, 0.22, 0.27];
 /// Incommensurate 2-pole `C¹`-smooth low-pass wander bandwidths (Hz) for `phase_ap[1..4]`.
 const DSM_ALLPASS_JITTER_BW_HZ: [f64; 3] = [38.0, 52.0, 68.0];
 /// Relative lower crossover corner `f_c1 / F_m` for the continuous 4-band `D4C` split.
@@ -325,9 +319,9 @@ pub struct GlottalCycleState {
 }
 
 /// Double-precision Direct Form II Transposed biquad filter for zero-allocation, click-free
-/// DSM crossover, unity-magnitude glottal closure phase dispersion, and HNM aspiration bands.
+/// DSM crossover and unity-magnitude glottal closure phase dispersion.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Biquad64 {
+struct Biquad64 {
     b0: f64,
     b1: f64,
     b2: f64,
@@ -340,7 +334,7 @@ pub(crate) struct Biquad64 {
 impl Biquad64 {
     /// Creates a unity pass-through biquad with zeroed delay states.
     #[must_use]
-    pub(crate) const fn identity() -> Self {
+    const fn identity() -> Self {
         Self {
             b0: 1.0,
             b1: 0.0,
@@ -366,6 +360,20 @@ impl Biquad64 {
         self.a2 = (1.0 - alpha) * inv_a0;
     }
 
+    /// Configures this biquad as a 2-pole Butterworth high-pass filter (`Q = 1/sqrt(2)`).
+    fn set_butterworth_highpass(&mut self, cutoff_hz: f64, sample_rate_hz: f64) {
+        let omega = std::f64::consts::TAU * (cutoff_hz / sample_rate_hz).clamp(1e-4, 0.44);
+        let (sin_w, cos_w) = omega.sin_cos();
+        let alpha = sin_w * std::f64::consts::FRAC_1_SQRT_2;
+        let inv_a0 = 1.0 / (1.0 + alpha);
+        let one_plus_cos = 1.0 + cos_w;
+        self.b0 = 0.5 * one_plus_cos * inv_a0;
+        self.b1 = -one_plus_cos * inv_a0;
+        self.b2 = self.b0;
+        self.a1 = -2.0 * cos_w * inv_a0;
+        self.a2 = (1.0 - alpha) * inv_a0;
+    }
+
     /// Configures this biquad as a 2nd-order allpass phase-dispersion section with exact unity
     /// magnitude `|H(omega)| == 1.0` at every frequency and `+1.0` DC polarity.
     fn set_allpass(&mut self, center_hz: f64, quality: f64, sample_rate_hz: f64) {
@@ -384,7 +392,7 @@ impl Biquad64 {
 
     /// Configures this biquad as a 2nd-order constant-peak-gain bandpass resonator (exact zero
     /// DC and zero Nyquist, unity gain at `center_hz`).
-    pub(crate) fn set_bandpass(&mut self, center_hz: f64, quality: f64, sample_rate_hz: f64) {
+    fn set_bandpass(&mut self, center_hz: f64, quality: f64, sample_rate_hz: f64) {
         let omega = std::f64::consts::TAU * (center_hz / sample_rate_hz).clamp(1e-4, 0.44);
         let (sin_w, cos_w) = omega.sin_cos();
         let alpha = sin_w / (2.0 * quality.clamp(0.5, 8.0));
@@ -398,7 +406,7 @@ impl Biquad64 {
 
     /// Filters one sample through Direct Form II Transposed state equations.
     #[inline]
-    pub(crate) fn process(&mut self, input: f64) -> f64 {
+    fn process(&mut self, input: f64) -> f64 {
         let out = self.b0 * input + self.z1;
         self.z1 = self.b1 * input - self.a1 * out + self.z2;
         self.z2 = self.b2 * input - self.a2 * out;
@@ -513,142 +521,33 @@ impl StrouhalVortexJet {
     }
 }
 
-/// Compact unity-magnitude 2nd-order allpass section (`b0 = a2 = pole_r2`, `b1 = a1 = pole_cos`,
-/// `b2 = 1.0`, exact `|H(ω)| == 1.0` and `+1.0` DC polarity) in `f64` precision.
-#[derive(Debug, Clone, Copy)]
-struct Allpass64 {
-    pole_r2: f64,
-    pole_cos: f64,
-    z1: f64,
-    z2: f64,
-}
-
-impl Allpass64 {
-    /// Creates a unity pass-through allpass section with zeroed delay states.
-    #[must_use]
-    const fn identity() -> Self {
-        Self {
-            pole_r2: 0.0,
-            pole_cos: 0.0,
-            z1: 0.0,
-            z2: 0.0,
-        }
-    }
-
-    /// Configures this section as a 2nd-order allpass phase-dispersion filter.
-    fn set_allpass(&mut self, center_hz: f64, quality: f64, sample_rate_hz: f64) {
-        let omega = std::f64::consts::TAU * (center_hz / sample_rate_hz).clamp(1e-4, 0.42);
-        let (sin_w, cos_w) = omega.sin_cos();
-        let alpha = sin_w / (2.0 * quality.clamp(0.25, 4.0));
-        let inv_a0 = 1.0 / (1.0 + alpha);
-        self.pole_r2 = (1.0 - alpha) * inv_a0;
-        self.pole_cos = -2.0 * cos_w * inv_a0;
-    }
-
-    /// Filters one sample through Direct Form II Transposed allpass state equations.
-    #[inline]
-    fn process(&mut self, input: f64) -> f64 {
-        let out = self.pole_r2 * input + self.z1;
-        self.z1 = self.pole_cos * (input - out) + self.z2;
-        self.z2 = input - self.pole_r2 * out;
-        out
-    }
-}
-
-/// Compact 4th-order Linkwitz–Riley (`LR4`) cascaded Butterworth pair sharing one set of
-/// biquad coefficients across two `f64` Direct Form II Transposed filter stages.
-#[derive(Debug, Clone, Copy)]
-struct Lr4Pair64 {
-    b0: f64,
-    b1: f64,
-    b2: f64,
-    a1: f64,
-    a2: f64,
-    z1a: f64,
-    z2a: f64,
-    z1b: f64,
-    z2b: f64,
-}
-
-impl Lr4Pair64 {
-    /// Creates an identity-initialized cascaded biquad pair with zeroed delay states.
-    #[must_use]
-    const fn identity() -> Self {
-        Self {
-            b0: 1.0,
-            b1: 0.0,
-            b2: 0.0,
-            a1: 0.0,
-            a2: 0.0,
-            z1a: 0.0,
-            z2a: 0.0,
-            z1b: 0.0,
-            z2b: 0.0,
-        }
-    }
-
-    /// Configures both cascaded stages as 2-pole Butterworth low-pass filters (`LR4 LP`).
-    fn set_lowpass(&mut self, cutoff_hz: f64, sample_rate_hz: f64) {
-        let omega = std::f64::consts::TAU * (cutoff_hz / sample_rate_hz).clamp(1e-4, 0.44);
-        let (sin_w, cos_w) = omega.sin_cos();
-        let alpha = sin_w * std::f64::consts::FRAC_1_SQRT_2;
-        let inv_a0 = 1.0 / (1.0 + alpha);
-        let one_minus_cos = 1.0 - cos_w;
-        self.b0 = 0.5 * one_minus_cos * inv_a0;
-        self.b1 = one_minus_cos * inv_a0;
-        self.b2 = self.b0;
-        self.a1 = -2.0 * cos_w * inv_a0;
-        self.a2 = (1.0 - alpha) * inv_a0;
-    }
-
-    /// Configures both cascaded stages as 2-pole Butterworth high-pass filters (`LR4 HP`).
-    fn set_highpass(&mut self, cutoff_hz: f64, sample_rate_hz: f64) {
-        let omega = std::f64::consts::TAU * (cutoff_hz / sample_rate_hz).clamp(1e-4, 0.44);
-        let (sin_w, cos_w) = omega.sin_cos();
-        let alpha = sin_w * std::f64::consts::FRAC_1_SQRT_2;
-        let inv_a0 = 1.0 / (1.0 + alpha);
-        let one_plus_cos = 1.0 + cos_w;
-        self.b0 = 0.5 * one_plus_cos * inv_a0;
-        self.b1 = -one_plus_cos * inv_a0;
-        self.b2 = self.b0;
-        self.a1 = -2.0 * cos_w * inv_a0;
-        self.a2 = (1.0 - alpha) * inv_a0;
-    }
-
-    /// Filters one sample through both cascaded stages.
-    #[inline]
-    fn process(&mut self, input: f64) -> f64 {
-        let mid = self.b0 * input + self.z1a;
-        self.z1a = self.b1 * input - self.a1 * mid + self.z2a;
-        self.z2a = self.b2 * input - self.a2 * mid;
-        let out = self.b0 * mid + self.z1b;
-        self.z1b = self.b1 * mid - self.a1 * out + self.z2b;
-        self.z2b = self.b2 * mid - self.a2 * out;
-        out
-    }
-}
-
 /// Phase-aligned 4-band 4th-order Linkwitz–Riley (`LR4`, `-24 dB/oct`) crossover splitting an
 /// `f64` stream across `fc1 < fc2 < fc3` with exact unity-magnitude allpass reconstruction
 /// (`|band0 + band1 + band2 + band3| == 1.0` at every frequency from DC to Nyquist).
 #[derive(Debug, Clone, Copy)]
 struct Lr4BandSplit {
     /// Stage-1 mid crossover (`f_c2`) low-pass cascade (`LP4`).
-    lp2: Lr4Pair64,
+    lp2_a: Biquad64,
+    lp2_b: Biquad64,
     /// Stage-1 mid crossover (`f_c2`) high-pass cascade (`HP4`).
-    hp2: Lr4Pair64,
+    hp2_a: Biquad64,
+    hp2_b: Biquad64,
     /// Allpass phase match at `f_c3` (`Q = 1/sqrt(2)`) aligning low half to upper split.
     ap_c3: Biquad64,
     /// Allpass phase match at `f_c1` (`Q = 1/sqrt(2)`) aligning high half to lower split.
     ap_c1: Biquad64,
     /// Lower split (`f_c1`) low-pass cascade (`Band 0: < f_c1`).
-    lp1: Lr4Pair64,
+    lp1_a: Biquad64,
+    lp1_b: Biquad64,
     /// Lower split (`f_c1`) high-pass cascade (`Band 1: f_c1..f_c2`).
-    hp1: Lr4Pair64,
+    hp1_a: Biquad64,
+    hp1_b: Biquad64,
     /// Upper split (`f_c3`) low-pass cascade (`Band 2: f_c2..f_c3`).
-    lp3: Lr4Pair64,
+    lp3_a: Biquad64,
+    lp3_b: Biquad64,
     /// Upper split (`f_c3`) high-pass cascade (`Band 3: > f_c3`).
-    hp3: Lr4Pair64,
+    hp3_a: Biquad64,
+    hp3_b: Biquad64,
 }
 
 impl Lr4BandSplit {
@@ -656,47 +555,59 @@ impl Lr4BandSplit {
     #[must_use]
     const fn new() -> Self {
         Self {
-            lp2: Lr4Pair64::identity(),
-            hp2: Lr4Pair64::identity(),
+            lp2_a: Biquad64::identity(),
+            lp2_b: Biquad64::identity(),
+            hp2_a: Biquad64::identity(),
+            hp2_b: Biquad64::identity(),
             ap_c3: Biquad64::identity(),
             ap_c1: Biquad64::identity(),
-            lp1: Lr4Pair64::identity(),
-            hp1: Lr4Pair64::identity(),
-            lp3: Lr4Pair64::identity(),
-            hp3: Lr4Pair64::identity(),
+            lp1_a: Biquad64::identity(),
+            lp1_b: Biquad64::identity(),
+            hp1_a: Biquad64::identity(),
+            hp1_b: Biquad64::identity(),
+            lp3_a: Biquad64::identity(),
+            lp3_b: Biquad64::identity(),
+            hp3_a: Biquad64::identity(),
+            hp3_b: Biquad64::identity(),
         }
     }
 
-    /// Programs all 8 `f64` crossover stages for ordered corners `fc1 < fc2 < fc3`.
+    /// Programs all 14 `f64` biquads for ordered crossover corners `fc1 < fc2 < fc3`.
     fn set_cutoffs(&mut self, fc1: f64, fc2: f64, fc3: f64, sr_hz: f64) {
-        self.lp2.set_lowpass(fc2, sr_hz);
-        self.hp2.set_highpass(fc2, sr_hz);
+        self.lp2_a.set_butterworth_lowpass(fc2, sr_hz);
+        self.lp2_b.set_butterworth_lowpass(fc2, sr_hz);
+        self.hp2_a.set_butterworth_highpass(fc2, sr_hz);
+        self.hp2_b.set_butterworth_highpass(fc2, sr_hz);
 
         self.ap_c3
             .set_allpass(fc3, std::f64::consts::FRAC_1_SQRT_2, sr_hz);
         self.ap_c1
             .set_allpass(fc1, std::f64::consts::FRAC_1_SQRT_2, sr_hz);
 
-        self.lp1.set_lowpass(fc1, sr_hz);
-        self.hp1.set_highpass(fc1, sr_hz);
+        self.lp1_a.set_butterworth_lowpass(fc1, sr_hz);
+        self.lp1_b.set_butterworth_lowpass(fc1, sr_hz);
+        self.hp1_a.set_butterworth_highpass(fc1, sr_hz);
+        self.hp1_b.set_butterworth_highpass(fc1, sr_hz);
 
-        self.lp3.set_lowpass(fc3, sr_hz);
-        self.hp3.set_highpass(fc3, sr_hz);
+        self.lp3_a.set_butterworth_lowpass(fc3, sr_hz);
+        self.lp3_b.set_butterworth_lowpass(fc3, sr_hz);
+        self.hp3_a.set_butterworth_highpass(fc3, sr_hz);
+        self.hp3_b.set_butterworth_highpass(fc3, sr_hz);
     }
 
     /// Splits one `f64` sample into `[band0, band1, band2, band3]`.
     #[inline]
     fn process_all(&mut self, input: f64) -> [f64; 4] {
-        let low_half = self.lp2.process(input);
-        let high_half = self.hp2.process(input);
+        let low_half = self.lp2_b.process(self.lp2_a.process(input));
+        let high_half = self.hp2_b.process(self.hp2_a.process(input));
 
         let low_aligned = self.ap_c3.process(low_half);
         let high_aligned = self.ap_c1.process(high_half);
 
-        let band0 = self.lp1.process(low_aligned);
-        let band1 = self.hp1.process(low_aligned);
-        let band2 = self.lp3.process(high_aligned);
-        let band3 = self.hp3.process(high_aligned);
+        let band0 = self.lp1_b.process(self.lp1_a.process(low_aligned));
+        let band1 = self.hp1_b.process(self.hp1_a.process(low_aligned));
+        let band2 = self.lp3_b.process(self.lp3_a.process(high_aligned));
+        let band3 = self.hp3_b.process(self.hp3_a.process(high_aligned));
         [band0, band1, band2, band3]
     }
 
@@ -704,15 +615,15 @@ impl Lr4BandSplit {
     /// stochastic glottal jet energy below `f_c1` is strictly zero).
     #[inline]
     fn process_upper_three(&mut self, input: f64) -> [f64; 3] {
-        let low_half = self.lp2.process(input);
-        let high_half = self.hp2.process(input);
+        let low_half = self.lp2_b.process(self.lp2_a.process(input));
+        let high_half = self.hp2_b.process(self.hp2_a.process(input));
 
         let low_aligned = self.ap_c3.process(low_half);
         let high_aligned = self.ap_c1.process(high_half);
 
-        let band1 = self.hp1.process(low_aligned);
-        let band2 = self.lp3.process(high_aligned);
-        let band3 = self.hp3.process(high_aligned);
+        let band1 = self.hp1_b.process(self.hp1_a.process(low_aligned));
+        let band2 = self.lp3_b.process(self.lp3_a.process(high_aligned));
+        let band3 = self.hp3_b.process(self.hp3_a.process(high_aligned));
         [band1, band2, band3]
     }
 }
@@ -883,7 +794,7 @@ fn compute_band_aperiodicity(params: DsmParams) -> [f64; 3] {
     } else {
         0.25 * breath_excess
     };
-    let a1 = (0.075
+    let a1 = (0.07
         + rd_b1
         + breath_b1
         + 0.08 * effort_relax
@@ -957,10 +868,7 @@ pub(crate) struct DsmExcitationStage {
     /// while preventing periodic bleed above `F_m` (`-36 dB/oct` combined stopband into `5.5 kHz`).
     det_b2_stop_lpf: Biquad64,
     /// Four unity-magnitude 2nd-order allpass sections dispersing glottal closure phase.
-    phase_ap: [Allpass64; 4],
-    /// Four static unity-magnitude golden-spaced allpass sections breaking impulsive closure
-    /// harmonic alignment across `1.1–3.9 kHz` while preserving exact RMS, DC, and pitch lock.
-    static_phase_ap: [Allpass64; 4],
+    phase_ap: [Biquad64; 4],
     /// First-stage low-pass states (`~28, 35, 42 Hz`) for stochastic mucosal phase wander.
     ap_jitter_lp1: [f64; 3],
     /// Second-stage `C¹`-smooth low-pass states driving `phase_ap[1..4]` frequency wander.
@@ -991,8 +899,7 @@ impl DsmExcitationStage {
             det_split: Lr4BandSplit::new(),
             noise_split: Lr4BandSplit::new(),
             det_b2_stop_lpf: Biquad64::identity(),
-            phase_ap: [Allpass64::identity(); 4],
-            static_phase_ap: [Allpass64::identity(); 4],
+            phase_ap: [Biquad64::identity(); 4],
             ap_jitter_lp1: [0.0; 3],
             ap_jitter_lp2: [0.0; 3],
             noise_tilt_lpf: 0.0,
@@ -1031,15 +938,9 @@ impl DsmExcitationStage {
             for (idx, stage) in self.phase_ap.iter_mut().enumerate() {
                 let stage_hz =
                     (DSM_ALLPASS_BASE_HZ[idx] * f64::from(ap_freq_scale)).min(sr_hz * 0.42);
-                let quality = (DSM_ALLPASS_BASE_Q[idx] + f64::from(ap_q_offset)).clamp(0.32, 0.88);
+                let quality = (DSM_ALLPASS_BASE_Q[idx] + f64::from(ap_q_offset)).clamp(0.32, 0.66);
                 stage.set_allpass(stage_hz, quality, sr_hz);
                 self.cached_ap_hz[idx] = stage_hz;
-            }
-            for (idx, stage) in self.static_phase_ap.iter_mut().enumerate() {
-                let stage_hz =
-                    (DSM_STATIC_AP_HZ[idx] * f64::from(ap_freq_scale)).min(sr_hz * 0.42);
-                let quality = (DSM_STATIC_AP_Q[idx] + f64::from(ap_q_offset)).clamp(0.65, 1.35);
-                stage.set_allpass(stage_hz, quality, sr_hz);
             }
             self.cached_ap_freq_scale = ap_freq_scale;
             self.cached_ap_q_offset = ap_q_offset;
@@ -1090,7 +991,7 @@ impl DsmExcitationStage {
                     * (1.0 + depth * wander))
                     .clamp(400.0, sr_hz * 0.42);
                 if (target_hz - self.cached_ap_hz[stage_idx]).abs() > 5.0 {
-                    let quality = (DSM_ALLPASS_BASE_Q[stage_idx] + q_offset).clamp(0.32, 0.88);
+                    let quality = (DSM_ALLPASS_BASE_Q[stage_idx] + q_offset).clamp(0.32, 0.66);
                     stage.set_allpass(target_hz, quality, sr_hz);
                     self.cached_ap_hz[stage_idx] = target_hz;
                 }
@@ -1099,9 +1000,6 @@ impl DsmExcitationStage {
 
         let mut out = sample;
         for stage in &mut self.phase_ap {
-            out = stage.process(out);
-        }
-        for stage in &mut self.static_phase_ap {
             out = stage.process(out);
         }
         out
@@ -5025,63 +4923,5 @@ mod tests {
             let out = g_passive.step(silent, &prof.anatomy, &prof.habits, &mut rng, dt);
             assert!(out.volume_velocity_cm3_s.abs() < 1e-6);
         }
-    }
-
-    #[test]
-    fn dsm_strengthened_allpass_dispersion_lowers_impulsive_crest_factor_with_unity_rms() {
-        let sr_hz = 48_000.0_f64;
-        let dt64 = 1.0 / sr_hz;
-        let period_len = 400_usize; // Exact 120 Hz at 48 kHz.
-
-        // Coherently phase-aligned 35-harmonic pulse train (mimicking raw impulsive glottal closure).
-        let mut pulse = [0.0_f64; 400];
-        let mut in_sq = 0.0_f64;
-        let mut in_peak = 0.0_f64;
-        for (idx, slot) in pulse.iter_mut().enumerate() {
-            let phase = ((idx as f64) / (period_len as f64)) * std::f64::consts::TAU;
-            let mut sum = 0.0_f64;
-            for h in 1_u32..=35_u32 {
-                let k = f64::from(h);
-                let env = 1.0 / ((1.0 + (k / 1.85).powi(2)) * (1.0 + (k * 120.0 / 900.0).powi(2))).sqrt();
-                sum += env * (k * phase).cos();
-            }
-            *slot = sum;
-            in_sq += sum * sum;
-            in_peak = in_peak.max(sum.abs());
-        }
-        let in_rms = (in_sq / (period_len as f64)).sqrt();
-        let in_crest = in_peak / in_rms;
-
-        let mut stage = DsmExcitationStage::new();
-        stage.update_filters(sr_hz, 0.18, 0.0);
-        let mut rng = Rng::new(777);
-        let warmup = 4_800_usize;
-        let count = 16_000_usize;
-        let mut out_sq = 0.0_f64;
-        let mut out_sum = 0.0_f64;
-        let mut out_peak = 0.0_f64;
-        for idx in 0..(warmup + count) {
-            let y = stage.process_phase_dispersion(pulse[idx % period_len], sr_hz, dt64, &mut rng);
-            assert!(y.is_finite());
-            if idx >= warmup {
-                out_sq += y * y;
-                out_sum += y;
-                out_peak = out_peak.max(y.abs());
-            }
-        }
-        let out_rms = (out_sq / (count as f64)).sqrt();
-        let out_crest = out_peak / out_rms.max(1e-12);
-        let out_dc = (out_sum / (count as f64)).abs();
-        let rms_ratio = out_rms / in_rms.max(1e-12);
-
-        assert!(
-            (rms_ratio - 1.0).abs() < 0.03,
-            "allpass dispersion must preserve unity RMS: ratio={rms_ratio:.4}"
-        );
-        assert!(out_dc < 1e-3, "allpass dispersion must remain zero-DC: dc={out_dc:.6}");
-        assert!(
-            out_crest < in_crest * 0.88,
-            "strengthened phase dispersion must break coherent peak alignment: in_crest={in_crest:.3}, out_crest={out_crest:.3}"
-        );
     }
 }

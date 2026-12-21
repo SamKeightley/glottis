@@ -3,5 +3,6 @@
 *.wav
 *.raw
 *.gtrack
+*.gbank
 .DS_Store
 Thumbs.db

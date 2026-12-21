@@ -585,12 +585,12 @@ fn smooth_larynx_task_dynamics(
 /// Runs Saltzman & Munhall (1989) Tiers 1–3 zero-phase (`0.5 * fwd + 0.5 * bwd`) 3rd-order QTA
 /// task-dynamics filtering over continuous voiced formant & bandwidth trajectories (`F1..F4`,
 /// `B1..B4`):
-/// - **Tier 1 (Jaw / `F1`)**: nimble inertial jaw (`λ ∈ [14, 44] Hz`, nominal `23.5 Hz`) preserving
-///   real human `17–21 Hz/10ms` CV/VC formant agility without syrupy over-smoothing.
-/// - **Tier 2 (Tongue Body / `F2, F3, F4`)**: crisp viscoelastic mass (`λ ∈ [18, 66] Hz`,
-///   nominal `33.0 / 39.0 / 35.0 Hz`).
-/// - **Tier 3 (Tongue Tip / Alveolar taps, bursts & coronals)**: fast crisp (`λ ∈ [48, 96] Hz`,
-///   nominal `68.0 Hz`) dynamically engaged on coronal tongue-tip gestures for `F2, F3`.
+/// - **Tier 1 (Jaw / `F1`)**: heavy inertial mass (`λ ∈ [12, 28] Hz`, nominal `15.5 Hz`) for
+///   continuous living-muscle mouth glides instead of flat box-stepped vowels.
+/// - **Tier 2 (Tongue Body / `F2, F3, F4`)**: fluid viscoelastic mass (`λ ∈ [16, 42] Hz`,
+///   nominal `22.0 / 26.0 / 25.0 Hz`).
+/// - **Tier 3 (Tongue Tip / Alveolar taps, bursts & coronals)**: fast crisp (`λ ∈ [42, 82] Hz`,
+///   nominal `54.0 Hz`) dynamically engaged on coronal tongue-tip gestures for `F2, F3`.
 ///
 /// Snaps cleanly at every `sharp_boundary` (stop closures, bursts, fricatives, glottalized codas,
 /// silences) so release transients stay razor sharp.
@@ -605,12 +605,12 @@ fn smooth_formants_qta_zero_phase(
     }
     let stiff_scale = (articulator_stiffness_hz / 32.0).clamp(0.45, 1.8);
     let base_lambdas = [
-        (23.5 * stiff_scale).clamp(14.0, 44.0), // Tier 1: Jaw / F1
-        (33.0 * stiff_scale).clamp(18.0, 62.0), // Tier 2: Tongue Body / F2
-        (39.0 * stiff_scale).clamp(20.0, 66.0), // Tier 2b: Tongue Body / F3
-        (35.0 * stiff_scale).clamp(18.0, 62.0), // Upper tract / F4
+        (15.5 * stiff_scale).clamp(12.0, 28.0), // Tier 1: Jaw / F1
+        (22.0 * stiff_scale).clamp(16.0, 42.0), // Tier 2: Tongue Body / F2
+        (26.0 * stiff_scale).clamp(16.0, 42.0), // Tier 2b: Tongue Body / F3
+        (25.0 * stiff_scale).clamp(16.0, 42.0), // Upper tract / F4
     ];
-    let tip_lambda = (68.0 * stiff_scale).clamp(48.0, 96.0); // Tier 3: Tongue Tip
+    let tip_lambda = (54.0 * stiff_scale).clamp(42.0, 82.0); // Tier 3: Tongue Tip
     let dt_qta = hop_s * TAU;
 
     let mut fwd_f = Vec::new();
@@ -1016,6 +1016,13 @@ fn syllable_dynamic_contrast_av_scale(
             1.0
         };
         left_edge * right_edge
+    } else if active.allophone != Allophone::Syllabic
+        && !active.director.is_syllabic
+        && prev_voiced
+        && next_voiced
+    {
+        let valley = (PI * u_c).sin();
+        1.0 - 0.10 * valley * valley
     } else {
         1.0
     };
@@ -1070,68 +1077,6 @@ fn shape_clause_final_voiceless_release(
             formant.af = 0.0;
         }
         _ => {}
-    }
-}
-
-/// Applies a fast symmetric zero-phase 1st-order biomechanical smoothing pass (`τ = 2.8 ms`)
-/// on voiced amplitude `formant.av` across contiguous non-sharp voiced runs so vowel-to-sonorant
-/// and syllable-to-syllable boundaries stay 100% click-free while keeping glottal attacks,
-/// obstruent dissolves, and stop closures razor crisp.
-fn smooth_voiced_av_continuity(frames: &mut [TrackFrame], hop_s: f32) {
-    let n = frames.len();
-    if n < 3 {
-        return;
-    }
-    let alpha = 1.0 - (-hop_s / 0.0028).exp();
-    let mut fwd = Vec::new();
-    let mut bwd = Vec::new();
-
-    let mut idx = 0usize;
-    while idx < n {
-        if frames[idx].sharp_boundary
-            || frames[idx].formant.av < 0.05
-            || frames[idx].formant.phoneme.is_voiceless()
-        {
-            idx += 1;
-            continue;
-        }
-        let run_start = idx;
-        while idx < n
-            && !frames[idx].sharp_boundary
-            && frames[idx].formant.av >= 0.05
-            && !frames[idx].formant.phoneme.is_voiceless()
-        {
-            idx += 1;
-        }
-        let run_end = idx;
-        let len = run_end - run_start;
-        if len < 3 {
-            continue;
-        }
-
-        fwd.resize(len, 0.0);
-        bwd.resize(len, 0.0);
-
-        let mut a_f = frames[run_start].formant.av;
-        fwd[0] = a_f;
-        for (j, slot) in fwd.iter_mut().enumerate().skip(1) {
-            a_f += (frames[run_start + j].formant.av - a_f) * alpha;
-            *slot = a_f;
-        }
-
-        let mut a_b = frames[run_end - 1].formant.av;
-        bwd[len - 1] = a_b;
-        for j in (0..(len - 1)).rev() {
-            a_b += (frames[run_start + j].formant.av - a_b) * alpha;
-            bwd[j] = a_b;
-        }
-
-        for (fr, (&f_val, &b_val)) in frames[run_start..run_end]
-            .iter_mut()
-            .zip(fwd.iter().zip(&bwd))
-        {
-            fr.formant.av = f32::midpoint(f_val, b_val).clamp(0.0, 1.42);
-        }
     }
 }
 
@@ -1919,32 +1864,7 @@ impl GlottisTrack {
                     arousal_drive,
                     (prev_voiced, next_voiced),
                 );
-                // Preserve smooth voicing continuity across medial & onset sonorants (`/m, n, r, l, w/`)
-                // so word-internal sonorants (e.g., `/r, n/` in `"morning"`) flow seamlessly between
-                // vowels without collapsing by -6..-9 dB, edge-feathered over 8 ms for zero clicks.
-                let sonorant_cont_scale = if !cluster_liquid_devoice[ev_idx]
-                    && conv_reduction < 0.25
-                    && active.allophone != Allophone::Syllabic
-                    && matches!(
-                        active.phoneme,
-                        Phoneme::M | Phoneme::N | Phoneme::R | Phoneme::L | Phoneme::W
-                    )
-                    && next_voiced
-                {
-                    let target_lift = match (active.phoneme, prev_voiced) {
-                        (Phoneme::M | Phoneme::N, true) => 1.32_f32,
-                        (Phoneme::M | Phoneme::N, false) => 1.14_f32,
-                        (_, true) => 1.22_f32,
-                        (_, false) => 1.10_f32,
-                    };
-                    let feather_s = (dur * 0.35).clamp(1e-4, 0.008);
-                    let in_w = smooth_cos((since_start / feather_s).clamp(0.0, 1.0));
-                    let out_w = smooth_cos((until_end / feather_s).clamp(0.0, 1.0));
-                    lerp(1.0, target_lift, in_w.min(out_w))
-                } else {
-                    1.0
-                };
-                formant.av = (formant.av * dyn_av_scale * sonorant_cont_scale).clamp(0.0, 1.42);
+                formant.av = (formant.av * dyn_av_scale).clamp(0.0, 1.42);
             }
 
             // Conversational Lindblom (1990) H&H hypo-articulation on unforced function words and
@@ -2061,13 +1981,11 @@ impl GlottisTrack {
             };
 
             // Natural phrase-final expiration fade-out on clause-final vowels/sonorants preceding
-            // a real clause pause or breath (excluded on isolated single-vowel probes): falling
-            // declarative/WH/exclamation clauses smoothly taper `av` via a squared ramp over the
-            // final ~88 ms while blooming soft warm glottal aspiration (`ah +0.115`), raising
-            // spectral tilt (`+3.3..3.5 dB` net), opening `OQ` (`+0.11`), and relaxing subglottal
-            // pressure (`0.54×`); rising questions and continuations stay bright and supported.
+            // a real clause pause or breath: falling declarative/WH/exclamation clauses smoothly
+            // taper `av` (`-9.4 dB`) and lung pressure (`0.62×`) over the final ~115 ms while
+            // blooming `OQ` (`+0.09`), warming tilt (`+2.8 dB`), and adding exhale air; rising
+            // questions and continuations keep a gentle breathy release so they remain bright.
             let (tail_oq_delta, tail_tilt_db, tail_pressure_scale) = if non_speech.is_none()
-                && multi_word_speech
                 && !active.whisper
                 && !next_is_glottalized
                 && clause_tail_release[ev_idx]
@@ -2077,7 +1995,7 @@ impl GlottisTrack {
                     ClauseKind::Statement | ClauseKind::WhQuestion | ClauseKind::Exclamation
                 );
                 let release_win_s = if is_falling_final {
-                    0.088_f32.min(clause_span * 0.42)
+                    0.115_f32.min(clause_span * 0.42)
                 } else {
                     0.072_f32.min(clause_span * 0.40)
                 };
@@ -2086,16 +2004,9 @@ impl GlottisTrack {
                     let tail_u = (1.0 - until_clause_end / release_win_s).clamp(0.0, 1.0);
                     let w = smooth_cos(tail_u);
                     if is_falling_final {
-                        let ramp2 = tail_u * tail_u;
-                        let exhale_feather = if until_clause_end < 0.003 {
-                            smooth_cos(until_clause_end / 0.003)
-                        } else {
-                            1.0
-                        };
-                        formant.av *= lerp(1.0, 0.20, ramp2);
-                        formant.ah =
-                            (formant.ah + 0.115 * w * exhale_feather).clamp(0.0, 0.95);
-                        (0.11 * w, 4.8 * w, lerp(1.0, 0.54, w))
+                        formant.av *= lerp(1.0, 0.34, w * w);
+                        formant.ah = (formant.ah + 0.060 * w).clamp(0.0, 0.95);
+                        (0.09 * w, 2.8 * w, lerp(1.0, 0.62, w))
                     } else {
                         formant.av *= lerp(1.0, 0.78, w * w);
                         formant.ah = (formant.ah + 0.045 * w).clamp(0.0, 0.95);
@@ -2322,7 +2233,6 @@ impl GlottisTrack {
         apply_velum_task_dynamics(&mut frames, &velum_targets, hop, stiff_hz);
         smooth_formants_qta_zero_phase(&mut frames, hop, stiff_hz);
         smooth_larynx_task_dynamics(&mut frames, hop, stiff_hz);
-        smooth_voiced_av_continuity(&mut frames, hop);
         smooth_lung_pressure(&mut frames, hop);
 
         Self {
@@ -4477,111 +4387,6 @@ mod tests {
                     && fr.formant.f[0].is_finite()
                     && fr.formant.f[1].is_finite(),
                 "arousal co-modulation must never clip or produce non-finite frames"
-            );
-        }
-    }
-
-    #[test]
-    fn crisp_formant_coarticulation_breathy_declarative_tail_and_medial_sonorant_continuity() {
-        let script = "Good morning. Listen closely to the quiet wind moving through the blue valley before the world wakes.";
-        let utt = text_to_utterance(script);
-
-        for name in ["elena", "david"] {
-            let profile = SpeakerProfile::by_name(name).expect("profile");
-            let sched = schedule_utterance(&utt, &profile.habits);
-            let qta = build_qta_targets_from_scheduled(&sched, &profile.habits);
-            let track = GlottisTrack::compile(&sched, &qta, &profile, None, DEFAULT_TRACK_HOP_S);
-
-            // 1. Crisp CV/VC formant agility & live track F0 agility (QTA + Hombert micro-prosody).
-            let step = (0.010 / track.hop_s).round() as usize;
-            let mut df1_sum = 0.0_f32;
-            let mut df1_cnt = 0usize;
-            let mut df0_10ms: Vec<f32> = Vec::new();
-            for i in step..track.frames.len() {
-                let a = &track.frames[i - step];
-                let b = &track.frames[i];
-                if !a.sharp_boundary && !b.sharp_boundary && a.formant.av > 0.25 && b.formant.av > 0.25 {
-                    df1_sum += (b.formant.f[0] - a.formant.f[0]).abs();
-                    df1_cnt += 1;
-                    if a.f0_hz > 30.0 && b.f0_hz > 30.0 {
-                        df0_10ms.push((12.0 * (b.f0_hz / a.f0_hz).log2()).abs());
-                    }
-                }
-            }
-            df0_10ms.sort_by(f32::total_cmp);
-            let med_df0 = df0_10ms[df0_10ms.len() / 2];
-            let p90_df0 = df0_10ms[((df0_10ms.len() - 1) as f32 * 0.90).round() as usize];
-            let mean_df1_10ms = df1_sum / (df1_cnt.max(1) as f32);
-            assert!(
-                mean_df1_10ms >= 14.5,
-                "{name}: expected crisp formant transition speed >= 14.5 Hz/10ms, got {mean_df1_10ms:.2} Hz/10ms"
-            );
-            assert!(
-                med_df0 >= 0.24 && p90_df0 >= 0.65,
-                "{name}: expected agile track F0 speed med>=0.24 & p90>=0.65 st/10ms, got med={med_df0:.3}, p90={p90_df0:.3}"
-            );
-
-            // 2. Declarative phrase-final breathy tail over final ~85 ms of "Good morning.":
-            //    av tapers deeply, ah blooms +0.08..0.14, tilt_db rises +2.5..4.5 dB.
-            let gm_end = sched
-                .iter()
-                .find(|s| s.phoneme.is_vowel())
-                .expect("first vowel")
-                .clause_end_s;
-            let pre_tail = track.sample_at((gm_end - 0.110).max(0.0));
-            let near_end = track.sample_at((gm_end - 0.005).max(0.0));
-            let tilt_rise = near_end.tilt_db - pre_tail.tilt_db;
-            assert!(
-                near_end.formant.ah >= 0.08 && near_end.formant.ah <= 0.18,
-                "{name}: declarative tail ah must bloom into 0.08..=0.18, got {:.4}",
-                near_end.formant.ah
-            );
-            assert!(
-                tilt_rise >= 2.2,
-                "{name}: declarative tail tilt_db must warm >= +2.2 dB: pre={:.2}, end={:.2} (+{tilt_rise:.2})",
-                pre_tail.tilt_db,
-                near_end.tilt_db
-            );
-            assert!(
-                near_end.formant.av < pre_tail.formant.av * 0.45,
-                "{name}: declarative tail av must taper strongly: pre={:.3}, end={:.3}",
-                pre_tail.formant.av,
-                near_end.formant.av
-            );
-
-            // 3. Medial sonorants (/r, n/ in "morning") stay continuous (never collapsing -6 dB)
-            //    with click-free frame-to-frame av transitions.
-            let aw = sched.iter().find(|s| s.phoneme == Phoneme::Aw).expect("aw");
-            let r_seg = sched
-                .iter()
-                .find(|s| s.phoneme == Phoneme::R && s.start_s >= aw.end_s - 1e-4)
-                .expect("r in morning");
-            let n_seg = sched
-                .iter()
-                .find(|s| s.phoneme == Phoneme::N && s.start_s >= r_seg.end_s - 1e-4)
-                .expect("n in morning");
-            let aw_av = track.sample_at(f32::midpoint(aw.start_s, aw.end_s)).formant.av;
-            let r_av = track.sample_at(f32::midpoint(r_seg.start_s, r_seg.end_s)).formant.av;
-            let n_av = track.sample_at(f32::midpoint(n_seg.start_s, n_seg.end_s)).formant.av;
-            let r_drop_db = 20.0 * (aw_av / r_av.max(1e-4)).log10();
-            let n_drop_db = 20.0 * (aw_av / n_av.max(1e-4)).log10();
-            let mut max_step_av = 0.0_f32;
-            for pair in track.frames.windows(2) {
-                if pair[0].time_s >= aw.start_s && pair[1].time_s <= n_seg.end_s {
-                    max_step_av = max_step_av.max((pair[1].formant.av - pair[0].formant.av).abs());
-                }
-            }
-            println!(
-                "[gtrack:{name}] mean_dF1_10ms={mean_df1_10ms:.2}Hz, track_dF0_10ms(med={med_df0:.3}st,p90={p90_df0:.3}st), tail_av={:.3}->{:.3}, tail_ah={:.3}, tilt_rise=+{tilt_rise:.2}dB, /r/=-{r_drop_db:.2}dB, /n/=-{n_drop_db:.2}dB, max_d_av={max_step_av:.4}",
-                pre_tail.formant.av, near_end.formant.av, near_end.formant.ah
-            );
-            assert!(
-                r_drop_db < 4.5 && n_drop_db < 5.5,
-                "{name}: medial sonorants in 'morning' collapsed too steeply: /r/=-{r_drop_db:.2} dB, /n/=-{n_drop_db:.2} dB"
-            );
-            assert!(
-                max_step_av < 0.06,
-                "{name}: sonorant continuity must be click-free across boundaries: max_d_av={max_step_av:.4}"
             );
         }
     }
