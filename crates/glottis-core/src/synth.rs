@@ -219,6 +219,7 @@ pub struct Synthesizer {
     syrinx_ratio_2: f32,
     morph_target: Option<SpeakerProfile>,
     glottal_manifold: Option<GlottalManifold>,
+    vowel_table: crate::vowel_table::SpeakerVowelTable,
 }
 
 impl Synthesizer {
@@ -235,7 +236,15 @@ impl Synthesizer {
             syrinx_ratio_2: 0.0,
             morph_target: None,
             glottal_manifold: None,
+            vowel_table: crate::vowel_table::SpeakerVowelTable::empty(),
         }
+    }
+
+    /// Speaks vowels from the formant table stored in the loaded profile.
+    #[must_use]
+    pub fn with_vowel_table(mut self, table: crate::vowel_table::SpeakerVowelTable) -> Self {
+        self.vowel_table = table;
+        self
     }
 
     /// Enables opt-in 6-DOF dynamic studio head-motion sway, emphasis nods, and moving near-field
@@ -842,6 +851,7 @@ impl Synthesizer {
         let mut lungs = LungModel::new();
         let mut formant_engine = FormantTract::new();
         formant_engine.set_overtone_lock(self.overtone_lock_hz, self.overtone_lock_strength);
+        formant_engine.set_vowel_table(self.vowel_table);
         let mut dec_lip = OversampleDecimator::new(sample_rate_hz, oversample);
         let mut dec_nostril = OversampleDecimator::new(sample_rate_hz, oversample);
         let mut dec_throat = OversampleDecimator::new(sample_rate_hz, oversample);
@@ -918,12 +928,21 @@ impl Synthesizer {
                 f_frame.fnz = (f_frame.fnz + 240.0 * extra).clamp(f_frame.fnp, 1200.0);
                 f_frame.bnz = (f_frame.bnz + 55.0 * extra).clamp(f_frame.bnp, 260.0);
             }
-            let (resolved_f, _, _) = FormantTract::resolve_formants(
+            let (mut resolved_f, mut resolved_b, _) = FormantTract::resolve_formants(
                 &f_frame,
                 &sample_profile.anatomy,
                 &base_bio,
                 &base_accent,
                 sub_sr,
+            );
+            self.vowel_table.apply_to_resolved(
+                f_frame.phoneme,
+                &sample_profile.anatomy,
+                &base_bio,
+                &base_accent,
+                sub_sr,
+                &mut resolved_f,
+                &mut resolved_b,
             );
             glottis.set_tract_f1_hz(resolved_f[0]);
             glottis.set_epilarynx_inertance(
@@ -1150,6 +1169,7 @@ impl Synthesizer {
         };
         let mut formant_engine = FormantTract::new();
         formant_engine.set_overtone_lock(self.overtone_lock_hz, self.overtone_lock_strength);
+        formant_engine.set_vowel_table(self.vowel_table);
         let mut dec_lip = OversampleDecimator::new(sample_rate_hz, oversample);
         let mut dec_nostril = OversampleDecimator::new(sample_rate_hz, oversample);
         let mut dec_throat = OversampleDecimator::new(sample_rate_hz, oversample);
@@ -1821,12 +1841,21 @@ impl Synthesizer {
                     f_frame.bnz = (f_frame.bnz + 55.0 * extra).clamp(f_frame.bnp, 260.0);
                 }
 
-                let (resolved_f, _, _) = FormantTract::resolve_formants(
+                let (mut resolved_f, mut resolved_b, _) = FormantTract::resolve_formants(
                     &f_frame,
                     &sample_profile.anatomy,
                     &active_bio,
                     &active_accent,
                     sub_sr,
+                );
+                self.vowel_table.apply_to_resolved(
+                    f_frame.phoneme,
+                    &sample_profile.anatomy,
+                    &active_bio,
+                    &active_accent,
+                    sub_sr,
+                    &mut resolved_f,
+                    &mut resolved_b,
                 );
                 glottis.set_tract_f1_hz(resolved_f[0]);
                 glottis.set_epilarynx_inertance(
@@ -1926,12 +1955,21 @@ impl Synthesizer {
                         || FormantFrame::canonical_for_phoneme(area_phoneme, dark_l),
                         |g_track| g_track.sample_at(t_s).formant,
                     );
-                    let (resolved_f, _, _) = FormantTract::resolve_formants(
+                    let (mut resolved_f, mut resolved_b, _) = FormantTract::resolve_formants(
                         &f_frame,
                         &sample_profile.anatomy,
                         &active_bio,
                         &active_accent,
                         sample_rate_hz,
+                    );
+                    self.vowel_table.apply_to_resolved(
+                        f_frame.phoneme,
+                        &sample_profile.anatomy,
+                        &active_bio,
+                        &active_accent,
+                        sample_rate_hz,
+                        &mut resolved_f,
+                        &mut resolved_b,
                     );
                     Some([resolved_f[0], resolved_f[1], resolved_f[2]])
                 } else {

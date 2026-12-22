@@ -45,6 +45,7 @@ pub mod timbre;
 pub mod tract;
 pub mod vocoder;
 pub mod voice_profile;
+pub mod vowel_table;
 pub mod wav;
 
 pub use acoustic_frame::{
@@ -73,7 +74,7 @@ pub use clone::{
     CloneReport, build_ame_weights, clone_voice_from_samples, compute_qcp_lpc_coeffs,
     estimate_epilarynx_twang, estimate_subharmonic_ratio, estimate_tract_eigenmodes,
     extract_effort_glottal_wavetables, extract_glottal_manifold, extract_glottal_wavetable,
-    optimize_cloned_profile,
+    measure_speaker_vowels, optimize_cloned_profile,
 };
 pub use convert::{StreamingConverter, convert_voice};
 pub use diphone::{
@@ -121,6 +122,7 @@ pub use text::{parse_pitch_spec_hz, text_to_utterance};
 pub use timbre::TimbreEq;
 pub use tract::{NoiseSpec, TractNoiseInjection, TractRadiation};
 pub use voice_profile::{StoredGlottalSource, VoiceProfile};
+pub use vowel_table::{SpeakerVowel, SpeakerVowelTable};
 pub use vocoder::{
     BARK_BINS, FULLBAND_BARK_BINS, FULLBAND_FFT_SIZE, FULLBAND_SPEC_BINS, VOCODER_FFT_SIZE,
     VOCODER_SPEC_BINS, VocoderSynthOptions, analyze_wav_world, analyze_wav_world_for_sr,

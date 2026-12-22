@@ -2585,6 +2585,8 @@ pub struct FormantTract {
     smooth_gas_c: f32,
     /// Whether `smooth_gas_c` has been initialized.
     smooth_gas_init: bool,
+    /// Speaker vowel formants loaded from the profile. Empty keeps generic targets.
+    vowel_table: crate::vowel_table::SpeakerVowelTable,
 }
 
 impl Default for FormantTract {
@@ -2668,7 +2670,13 @@ impl FormantTract {
             smooth_init: false,
             smooth_gas_c: REF_SOUND_SPEED_CM_S,
             smooth_gas_init: false,
+            vowel_table: crate::vowel_table::SpeakerVowelTable::empty(),
         }
+    }
+
+    /// Applies the speaker vowel table stored in the loaded profile.
+    pub fn set_vowel_table(&mut self, table: crate::vowel_table::SpeakerVowelTable) {
+        self.vowel_table = table;
     }
 
     /// Resets all internal resonator and radiation filter states to zero.
@@ -2975,7 +2983,16 @@ impl FormantTract {
         let sr = sample_rate_hz.max(8_000.0);
         let bio = BiometricState::healthy();
         let accent = ArticulatorySetting::neutral();
-        let (f, b, _) = Self::resolve_formants_10(frame, anatomy, &bio, &accent, sr);
+        let (mut f, mut b, _) = Self::resolve_formants_10(frame, anatomy, &bio, &accent, sr);
+        self.vowel_table.apply_to_resolved(
+            frame.phoneme,
+            anatomy,
+            &bio,
+            &accent,
+            sr,
+            &mut f,
+            &mut b,
+        );
         let mut y = f64::from(impulse);
         let max_res_f = (sr * 0.43).min(14_500.0);
         let fade_lo = (max_res_f - 2_200.0).max(sr * 0.34).min(max_res_f - 200.0);
@@ -3061,6 +3078,15 @@ impl FormantTract {
         eff_anatomy.gas_sound_speed_cm_s = self.smooth_gas_c;
         let (mut f, mut b, freq_scale) =
             Self::resolve_formants_10(frame, &eff_anatomy, bio, accent, sr);
+        self.vowel_table.apply_to_resolved(
+            frame.phoneme,
+            &eff_anatomy,
+            bio,
+            accent,
+            sr,
+            &mut f,
+            &mut b,
+        );
         let fs_sqrt = freq_scale.sqrt().clamp(0.7, 1.5);
         let twang = sanitize(anatomy.epilarynx_twang, 0.0, 1.0, 0.0);
         let gas_scale_sg = (eff_anatomy.gas_sound_speed_cm_s / REF_SOUND_SPEED_CM_S).clamp(0.24, 3.20);
