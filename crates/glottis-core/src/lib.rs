@@ -23,6 +23,7 @@ pub mod articulator;
 pub mod benchmark;
 pub mod biometrics;
 pub mod clone;
+pub mod consonant_table;
 pub mod convert;
 pub mod diphone;
 pub mod director;
@@ -70,11 +71,12 @@ pub use biometrics::{
     DEFAULT_BIOMETRIC_SLEW_S, HydrationEffects, accent_velum_bias, apply_articulatory_setting,
     apply_jaw_clench, apply_nasal_congestion, cardiac_modulation, hydration_effects,
 };
+pub use consonant_table::{SpeakerConsonant, SpeakerConsonantTable};
 pub use clone::{
     CloneReport, build_ame_weights, clone_voice_from_samples, compute_qcp_lpc_coeffs,
     estimate_epilarynx_twang, estimate_subharmonic_ratio, estimate_tract_eigenmodes,
     extract_effort_glottal_wavetables, extract_glottal_manifold, extract_glottal_wavetable,
-    measure_speaker_vowels, optimize_cloned_profile,
+    measure_speaker_consonants, measure_speaker_vowels, optimize_cloned_profile,
 };
 pub use convert::{StreamingConverter, convert_voice};
 pub use diphone::{

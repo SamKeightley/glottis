@@ -11,6 +11,7 @@ use crate::profile::{Anatomy, SpeakerProfile, SpeakingHabits};
 use crate::prosody::{Phoneme, PhonemeEvent, Utterance};
 use crate::rng::Rng;
 use crate::synth::{SynthConfig, Synthesizer};
+use crate::consonant_table::{SpeakerConsonant, SpeakerConsonantTable};
 use crate::vowel_table::{SPEAKER_VOWELS, SpeakerVowel, SpeakerVowelTable};
 
 /// Speed of sound in warm humid vocal-tract air (cm/s).
@@ -2649,6 +2650,104 @@ fn compute_relative_perturbation(values: &[f32], max_jump_ratio: f32) -> Option<
     (count > 0).then(|| sum / (count as f32))
 }
 
+/// Measures fricative noise peaks from reference audio for storage in a speaker profile.
+#[must_use]
+pub fn measure_speaker_consonants(samples: &[f32], sample_rate: u32) -> SpeakerConsonantTable {
+    let mut table = SpeakerConsonantTable::empty();
+    if samples.len() < 512 || sample_rate < 8_000 {
+        return table;
+    }
+    let sr = sample_rate as f32;
+    let frame_len = ((sr * 0.024).round() as usize).clamp(256, 2048);
+    let hop_len = ((sr * 0.010).round() as usize).max(64);
+    let bands: Vec<f32> = (0..16).map(|step| 1_600.0 + step as f32 * 400.0).collect();
+    let mut peaks: [Vec<f32>; 4] = std::array::from_fn(|_| Vec::new());
+    let mut centroids: [Vec<f32>; 4] = std::array::from_fn(|_| Vec::new());
+    let max_rms = {
+        let mut peak = 1e-6_f32;
+        let mut start = 0usize;
+        while start + frame_len <= samples.len() {
+            peak = peak.max(compute_rms(&samples[start..start + frame_len]));
+            start += hop_len;
+        }
+        peak
+    };
+
+    let mut start = 0usize;
+    while start + frame_len <= samples.len() {
+        let frame = &samples[start..start + frame_len];
+        let rms = compute_rms(frame);
+        if rms > max_rms * 0.08 {
+            let voiced = estimate_pitch_yin(frame, sr, 60.0, 420.0)
+                .is_some_and(|(_, aperiodicity)| aperiodicity < 0.38);
+                if !voiced {
+                let windowed: Vec<f64> = frame.iter().map(|&sample| f64::from(sample)).collect();
+                let mut weighted = 0.0_f32;
+                let mut total = 0.0_f32;
+                let mut peak_hz = bands[0];
+                let mut peak_power = 0.0_f32;
+                for &freq in &bands {
+                    if freq >= sr * 0.45 {
+                        continue;
+                    }
+                    let power = goertzel_power(&windowed, f64::from(sr), f64::from(freq)) as f32;
+                    weighted += power * freq;
+                    total += power;
+                    if power > peak_power {
+                        peak_power = power;
+                        peak_hz = freq;
+                    }
+                }
+                if total > 1e-8 {
+                    let centroid = weighted / total;
+                    let slot = if peak_hz >= 5_200.0 && centroid >= 4_600.0 {
+                        Some(0)
+                    } else if (2_400.0..5_200.0).contains(&peak_hz) && centroid >= 2_600.0 {
+                        Some(1)
+                    } else if centroid < 3_400.0 {
+                        Some(2)
+                    } else if centroid < 4_600.0 {
+                        Some(3)
+                    } else {
+                        None
+                    };
+                    if let Some(slot) = slot {
+                        peaks[slot].push(peak_hz);
+                        centroids[slot].push(centroid);
+                    }
+                }
+            }
+        }
+        start += hop_len;
+    }
+
+    let phonemes = [
+        Phoneme::S,
+        Phoneme::Sh,
+        Phoneme::F,
+        Phoneme::Th,
+    ];
+    for (index, phoneme) in phonemes.into_iter().enumerate() {
+        if peaks[index].len() < 4 {
+            continue;
+        }
+        let frames = peaks[index].len().min(u16::MAX as usize) as u16;
+        let (Some(peak), Some(centroid)) = (median(&mut peaks[index]), median(&mut centroids[index]))
+        else {
+            continue;
+        };
+        table.set(
+            phoneme,
+            SpeakerConsonant {
+                peak_hz: peak,
+                centroid_hz: centroid,
+                frames,
+            },
+        );
+    }
+    table
+}
+
 /// Measures steady vowel formants from reference audio for storage in a speaker profile.
 ///
 /// Frames are assigned to the nearest canonical vowel after a tract-length scale taken
@@ -2795,9 +2894,21 @@ pub(crate) fn median(values: &mut [f32]) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::prosody::Utterance;
+    use crate::prosody::{Phoneme, Utterance};
     use crate::synth::{SynthConfig, Synthesizer};
     use crate::text::text_to_utterance;
+
+    #[test]
+    fn measures_speaker_fricatives_from_synthesized_speech() {
+        let config = SynthConfig::default();
+        let synth = Synthesizer::new(SpeakerProfile::neutral_male(), config);
+        let audio = synth.synthesize(&text_to_utterance("See the sister fish."));
+        let table = measure_speaker_consonants(&audio, config.sample_rate);
+        assert!(
+            table.get(Phoneme::S).is_some() || table.get(Phoneme::Sh).is_some(),
+            "expected a measured sibilant"
+        );
+    }
 
     #[test]
     fn measures_speaker_vowels_from_synthesized_speech() {

@@ -8,6 +8,7 @@ use std::path::Path;
 
 use crate::lf_glottis::{GlottalManifold, GlottalWavetable, GlottalWavetableBank};
 use crate::profile::SpeakerProfile;
+use crate::consonant_table::{SPEAKER_CONSONANTS, SpeakerConsonant, SpeakerConsonantTable};
 use crate::vowel_table::{SPEAKER_VOWELS, SpeakerVowel, SpeakerVowelTable};
 
 /// Cloned source stored beside the scalar speaker profile.
@@ -36,6 +37,8 @@ pub struct VoiceProfile {
     pub source: StoredGlottalSource,
     /// Speaker vowel formants measured while the profile was built.
     pub vowels: SpeakerVowelTable,
+    /// Speaker fricative spectra measured while the profile was built.
+    pub consonants: SpeakerConsonantTable,
 }
 
 impl VoiceProfile {
@@ -46,6 +49,7 @@ impl VoiceProfile {
             speaker,
             source,
             vowels: SpeakerVowelTable::empty(),
+            consonants: SpeakerConsonantTable::empty(),
         }
     }
 
@@ -53,6 +57,13 @@ impl VoiceProfile {
     #[must_use]
     pub fn with_vowels(mut self, vowels: SpeakerVowelTable) -> Self {
         self.vowels = vowels;
+        self
+    }
+
+    /// Attaches a measured fricative table.
+    #[must_use]
+    pub fn with_consonants(mut self, consonants: SpeakerConsonantTable) -> Self {
+        self.consonants = consonants;
         self
     }
 
@@ -76,6 +87,19 @@ impl VoiceProfile {
                         vowel.b_hz[2],
                         vowel.b_hz[3],
                         vowel.frames
+                    ));
+                }
+            }
+        }
+        if self.consonants.is_present() {
+            text.push_str("consonant_version=1\n");
+            for phoneme in SPEAKER_CONSONANTS {
+                if let (Some(key), Some(consonant)) =
+                    (SpeakerConsonantTable::key(phoneme), self.consonants.get(phoneme))
+                {
+                    text.push_str(&format!(
+                        "{key}={:.2},{:.2},{}\n",
+                        consonant.peak_hz, consonant.centroid_hz, consonant.frames
                     ));
                 }
             }
@@ -113,10 +137,12 @@ impl VoiceProfile {
         let speaker = SpeakerProfile::from_profile_text(text)?;
         let source = parse_source(text)?;
         let vowels = parse_vowels(text)?;
+        let consonants = parse_consonants(text)?;
         Ok(Self {
             speaker,
             source,
             vowels,
+            consonants,
         })
     }
 
@@ -189,6 +215,61 @@ fn parse_array(value: &str, key: &str, line_no: usize) -> Result<[f32; 128], Str
     let mut out = [0.0_f32; 128];
     out.copy_from_slice(&values);
     Ok(out)
+}
+
+fn parse_consonants(text: &str) -> Result<SpeakerConsonantTable, String> {
+    let mut table = SpeakerConsonantTable::empty();
+    for (line_no, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let line_no = line_no + 1;
+        if key == "consonant_version" {
+            if value.trim() != "1" {
+                return Err(format!(
+                    "line {line_no}: unsupported consonant_version `{}`",
+                    value.trim()
+                ));
+            }
+            continue;
+        }
+        let Some(phoneme) = SpeakerConsonantTable::phoneme_for_key(key) else {
+            continue;
+        };
+        let parts: Vec<&str> = value.split(',').collect();
+        if parts.len() != 3 {
+            return Err(format!(
+                "line {line_no}: expected 3 comma-separated values for `{key}`, got {}",
+                parts.len()
+            ));
+        }
+        let peak_hz = parts[0].trim().parse::<f32>().map_err(|err| {
+            format!("line {line_no}: invalid peak for `{key}`: {err}")
+        })?;
+        let centroid_hz = parts[1].trim().parse::<f32>().map_err(|err| {
+            format!("line {line_no}: invalid centroid for `{key}`: {err}")
+        })?;
+        let frames = parts[2].trim().parse::<u16>().map_err(|err| {
+            format!("line {line_no}: invalid frame count for `{key}`: {err}")
+        })?;
+        if !peak_hz.is_finite() || !centroid_hz.is_finite() {
+            return Err(format!("line {line_no}: non-finite value for `{key}`"));
+        }
+        table.set(
+            phoneme,
+            SpeakerConsonant {
+                peak_hz,
+                centroid_hz,
+                frames,
+            },
+        );
+    }
+    Ok(table)
 }
 
 fn parse_vowels(text: &str) -> Result<SpeakerVowelTable, String> {
@@ -404,6 +485,7 @@ fn ensure_slot(slots: &mut Vec<Option<[f32; 128]>>, index: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::consonant_table::{SpeakerConsonant, SpeakerConsonantTable};
     use crate::prosody::Phoneme;
 
     fn sample_table(blend: f32, seed: f32) -> GlottalWavetable {
@@ -453,6 +535,7 @@ mod tests {
         let parsed = VoiceProfile::from_profile_text(&text).expect("legacy profile");
         assert!(!parsed.source.is_present());
         assert!(!parsed.vowels.is_present());
+        assert!(!parsed.consonants.is_present());
         assert_eq!(parsed.speaker.name, SpeakerProfile::neutral_female().name);
     }
 
@@ -477,5 +560,27 @@ mod tests {
         assert!((ah.f_hz[1] - 1180.0).abs() < 0.05);
         assert_eq!(ah.frames, 18);
         assert_eq!(parsed.vowels.len(), 1);
+    }
+
+    #[test]
+    fn consonant_table_round_trips_inside_the_profile() {
+        let mut consonants = SpeakerConsonantTable::empty();
+        consonants.set(
+            Phoneme::S,
+            SpeakerConsonant {
+                peak_hz: 6400.0,
+                centroid_hz: 6100.0,
+                frames: 11,
+            },
+        );
+        let profile = VoiceProfile::new(
+            SpeakerProfile::neutral_male(),
+            StoredGlottalSource::default(),
+        )
+        .with_consonants(consonants);
+        let parsed = VoiceProfile::from_profile_text(&profile.to_profile_text()).expect("parse");
+        let ess = parsed.consonants.get(Phoneme::S).expect("s");
+        assert!((ess.peak_hz - 6400.0).abs() < 0.05);
+        assert_eq!(ess.frames, 11);
     }
 }
