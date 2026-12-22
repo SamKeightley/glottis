@@ -2907,7 +2907,9 @@ pub fn measure_speaker_consonants(samples: &[f32], sample_rate: u32) -> SpeakerC
     let sr = sample_rate as f32;
     let frame_len = ((sr * 0.024).round() as usize).clamp(256, 2048);
     let hop_len = ((sr * 0.010).round() as usize).max(64);
-    let bands: Vec<f32> = (0..16).map(|step| 1_600.0 + step as f32 * 400.0).collect();
+    // 1.6–12.0 kHz. Bands above the recording's usable Nyquist are skipped below,
+    // so 16 kHz references stay unchanged and 44.1/48 kHz references keep sibilant peaks.
+    let bands: Vec<f32> = (0..27).map(|step| 1_600.0 + step as f32 * 400.0).collect();
     let mut peaks: [Vec<f32>; 4] = std::array::from_fn(|_| Vec::new());
     let mut centroids: [Vec<f32>; 4] = std::array::from_fn(|_| Vec::new());
     let max_rms = {
@@ -2927,27 +2929,29 @@ pub fn measure_speaker_consonants(samples: &[f32], sample_rate: u32) -> SpeakerC
         if rms > max_rms * 0.08 {
             let voiced = estimate_pitch_yin(frame, sr, 60.0, 420.0)
                 .is_some_and(|(_, aperiodicity)| aperiodicity < 0.38);
-                if !voiced {
-                let windowed: Vec<f64> = frame.iter().map(|&sample| f64::from(sample)).collect();
-                let mut weighted = 0.0_f32;
-                let mut total = 0.0_f32;
-                let mut peak_hz = bands[0];
-                let mut peak_power = 0.0_f32;
-                for &freq in &bands {
-                    if freq >= sr * 0.45 {
-                        continue;
-                    }
-                    let power = goertzel_power(&windowed, f64::from(sr), f64::from(freq)) as f32;
-                    weighted += power * freq;
-                    total += power;
-                    if power > peak_power {
-                        peak_power = power;
-                        peak_hz = freq;
-                    }
+            let windowed: Vec<f64> = frame.iter().map(|&sample| f64::from(sample)).collect();
+            let mut weighted = 0.0_f32;
+            let mut total = 0.0_f32;
+            let mut peak_hz = bands[0];
+            let mut peak_power = 0.0_f32;
+            for &freq in &bands {
+                if freq >= sr * 0.45 {
+                    continue;
                 }
-                if total > 1e-8 {
-                    let centroid = weighted / total;
-                    let slot = if peak_hz >= 5_200.0 && centroid >= 4_600.0 {
+                let power = goertzel_power(&windowed, f64::from(sr), f64::from(freq)) as f32;
+                weighted += power * freq;
+                total += power;
+                if power > peak_power {
+                    peak_power = power;
+                    peak_hz = freq;
+                }
+            }
+            if total > 1e-8 {
+                let centroid = weighted / total;
+                // A high sibilant peak stays measurable even when YIN reports a weak pitch.
+                let sibilant_like = peak_hz >= 5_200.0 && centroid >= 4_600.0;
+                if !voiced || sibilant_like {
+                    let slot = if sibilant_like {
                         Some(0)
                     } else if (2_400.0..5_200.0).contains(&peak_hz) && centroid >= 2_600.0 {
                         Some(1)
@@ -3234,6 +3238,27 @@ mod tests {
         samples.extend(vec![0.2; sample_rate / 2]);
         let pause = measure_speaker_pause_s(&samples, sample_rate as u32);
         assert!((pause - 0.20).abs() < 0.05, "pause {pause}");
+    }
+
+    #[test]
+    fn measures_a_high_band_sibilant_above_eight_kilohertz() {
+        let sample_rate = 48_000u32;
+        let mut noise = 0x1234_abcd_u32;
+        let samples: Vec<f32> = (0..sample_rate)
+            .map(|index| {
+                noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let white = (noise >> 8) as f32 / 16_777_216.0 - 0.5;
+                let t = index as f32 / sample_rate as f32;
+                white * 0.18 + 0.16 * (std::f32::consts::TAU * 9_000.0 * t).sin()
+            })
+            .collect();
+        let table = measure_speaker_consonants(&samples, sample_rate);
+        let sibilant = table.get(Phoneme::S).expect("high-band /s/");
+        assert!(
+            sibilant.peak_hz >= 8_400.0,
+            "expected a peak above 8 kHz, got {}",
+            sibilant.peak_hz
+        );
     }
 
     #[test]

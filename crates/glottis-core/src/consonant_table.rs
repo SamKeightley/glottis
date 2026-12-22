@@ -90,12 +90,12 @@ impl SpeakerConsonantTable {
         if anchor < 200.0 || target.peak_hz < 800.0 {
             return;
         }
-        let scale = (target.peak_hz / anchor).clamp(0.78, 1.24);
+        let scale = (target.peak_hz / anchor).clamp(0.72, 1.55);
         for freq in &mut frame.parallel_f {
             *freq = (*freq * scale).clamp(400.0, 12_000.0);
         }
         if frame.fric_zero_hz > 1.0 {
-            frame.fric_zero_hz = (frame.fric_zero_hz * scale).clamp(400.0, 8_000.0);
+            frame.fric_zero_hz = (frame.fric_zero_hz * scale).clamp(400.0, 11_000.0);
         }
     }
 }
@@ -132,5 +132,26 @@ mod tests {
         );
         table.apply_to_frame(&mut frame);
         assert!(frame.parallel_f[4] > before + 200.0);
+    }
+
+    #[test]
+    fn a_high_band_sibilant_can_move_past_the_old_scale_cap() {
+        let mut frame = FormantFrame::canonical_for_phoneme(Phoneme::S, false);
+        let before = frame.parallel_f[4];
+        let mut table = SpeakerConsonantTable::empty();
+        table.set(
+            Phoneme::S,
+            SpeakerConsonant {
+                peak_hz: 9_000.0,
+                centroid_hz: 8_600.0,
+                frames: 12,
+            },
+        );
+        table.apply_to_frame(&mut frame);
+        assert!(
+            frame.parallel_f[4] > before * 1.30,
+            "high /s/ stayed capped at {}",
+            frame.parallel_f[4]
+        );
     }
 }
