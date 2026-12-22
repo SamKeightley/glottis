@@ -11,6 +11,7 @@ use crate::profile::{Anatomy, SpeakerProfile, SpeakingHabits};
 use crate::prosody::{Phoneme, PhonemeEvent, Utterance};
 use crate::rng::Rng;
 use crate::synth::{SynthConfig, Synthesizer};
+use crate::vowel_table::{SPEAKER_VOWELS, SpeakerVowel, SpeakerVowelTable};
 
 /// Speed of sound in warm humid vocal-tract air (cm/s).
 const SOUND_SPEED_CM_S: f32 = 35_000.0;
@@ -2648,6 +2649,135 @@ fn compute_relative_perturbation(values: &[f32], max_jump_ratio: f32) -> Option<
     (count > 0).then(|| sum / (count as f32))
 }
 
+/// Measures steady vowel formants from reference audio for storage in a speaker profile.
+///
+/// Frames are assigned to the nearest canonical vowel after a tract-length scale taken
+/// from the recording's median `F3`. The returned table is what speaking uses later.
+#[must_use]
+pub fn measure_speaker_vowels(samples: &[f32], sample_rate: u32) -> SpeakerVowelTable {
+    let mut table = SpeakerVowelTable::empty();
+    if samples.len() < 256 || sample_rate < 8_000 {
+        return table;
+    }
+    let sr = sample_rate as f32;
+    let (lpc_audio, lpc_sr) = downsample_linear(samples, sr, LPC_TARGET_SR);
+    let frame_len = ((lpc_sr * 0.040).round() as usize).clamp(256, 1024);
+    let hop_len = ((lpc_sr * 0.010).round() as usize).max(32);
+    if lpc_audio.len() < frame_len {
+        return table;
+    }
+
+    let mut observations: Vec<(f32, [f32; 4])> = Vec::new();
+    let mut f3_vals = Vec::new();
+    let mut start = 0usize;
+    while start + frame_len <= lpc_audio.len() {
+        let frame = &lpc_audio[start..start + frame_len];
+        if let Some((f0, aperiodicity)) = estimate_pitch_yin(frame, lpc_sr, 60.0, 420.0)
+            && aperiodicity < 0.45
+        {
+            let order = lpc_order_for_f0(f0, lpc_sr);
+            let min_f1 = (f0 * 1.15).clamp(220.0, 340.0);
+            if let Some(([f1, f2, f3], f4_opt)) =
+                estimate_formants_qcp_with_f4(frame, lpc_sr, Some(f0), order, min_f1)
+            {
+                let f4 = f4_opt
+                    .filter(|hz| *hz > f3 + 250.0 && (2_700.0..=4_300.0).contains(hz))
+                    .unwrap_or(0.0);
+                observations.push((f0, [f1, f2, f3, f4]));
+                f3_vals.push(f3);
+            }
+        }
+        start += hop_len;
+    }
+    let Some(median_f3) = median(&mut f3_vals) else {
+        return table;
+    };
+    let tract_scale = (median_f3 / 2_500.0).clamp(0.72, 1.45);
+
+    let mut buckets: [Vec<[f32; 4]>; 12] = std::array::from_fn(|_| Vec::new());
+    for &(_, formants) in &observations {
+        let mut best = None;
+        let mut best_dist = f32::MAX;
+        for (index, phoneme) in SPEAKER_VOWELS.iter().copied().enumerate() {
+            let canon = canonical_vowel_hz(phoneme);
+            let dist = vowel_distance(formants, canon, tract_scale);
+            if dist < best_dist {
+                best_dist = dist;
+                best = Some(index);
+            }
+        }
+        if best_dist <= 0.11
+            && let Some(index) = best
+        {
+            buckets[index].push(formants);
+        }
+    }
+
+    for (index, phoneme) in SPEAKER_VOWELS.iter().copied().enumerate() {
+        if buckets[index].len() < 6 {
+            continue;
+        }
+        let mut f1 = Vec::with_capacity(buckets[index].len());
+        let mut f2 = Vec::with_capacity(buckets[index].len());
+        let mut f3 = Vec::with_capacity(buckets[index].len());
+        let mut f4 = Vec::with_capacity(buckets[index].len());
+        for formants in &buckets[index] {
+            f1.push(formants[0]);
+            f2.push(formants[1]);
+            f3.push(formants[2]);
+            if formants[3] > 80.0 {
+                f4.push(formants[3]);
+            }
+        }
+        let (Some(m1), Some(m2), Some(m3)) = (median(&mut f1), median(&mut f2), median(&mut f3))
+        else {
+            continue;
+        };
+        let m4 = if f4.len() >= 4 {
+            median(&mut f4).unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        table.set(
+            phoneme,
+            SpeakerVowel {
+                f_hz: [m1, m2, m3, m4],
+                b_hz: [0.0; 4],
+                frames: buckets[index].len().min(u16::MAX as usize) as u16,
+            },
+        );
+    }
+    table
+}
+
+fn canonical_vowel_hz(phoneme: Phoneme) -> [f32; 4] {
+    match phoneme {
+        Phoneme::Ah => [730.0, 1090.0, 2440.0, 3400.0],
+        Phoneme::Ae => [660.0, 1720.0, 2410.0, 3400.0],
+        Phoneme::Ee => [270.0, 2290.0, 3010.0, 3600.0],
+        Phoneme::Ih => [390.0, 1990.0, 2550.0, 3500.0],
+        Phoneme::Eh => [530.0, 1840.0, 2480.0, 3500.0],
+        Phoneme::Uh => [640.0, 1190.0, 2390.0, 3400.0],
+        Phoneme::Oo => [300.0, 870.0, 2240.0, 3300.0],
+        Phoneme::Uu => [440.0, 1020.0, 2240.0, 3300.0],
+        Phoneme::Oh => [480.0, 900.0, 2400.0, 3350.0],
+        Phoneme::Aw => [570.0, 840.0, 2410.0, 3400.0],
+        Phoneme::Er => [490.0, 1350.0, 1690.0, 3200.0],
+        _ => [500.0, 1500.0, 2500.0, 3500.0],
+    }
+}
+
+fn vowel_distance(measured: [f32; 4], canonical: [f32; 4], tract_scale: f32) -> f32 {
+    let mut dist = 0.0_f32;
+    let weights = [1.3_f32, 1.6, 0.7, 0.25];
+    for index in 0..4 {
+        let expected = (canonical[index] * tract_scale).max(80.0);
+        let rel = (measured[index] - expected) / expected;
+        dist += weights[index] * rel * rel;
+    }
+    dist
+}
+
 /// Computes the median of a slice (mutating its order).
 pub(crate) fn median(values: &mut [f32]) -> Option<f32> {
     if values.is_empty() {
@@ -2667,6 +2797,30 @@ mod tests {
     use super::*;
     use crate::prosody::Utterance;
     use crate::synth::{SynthConfig, Synthesizer};
+    use crate::text::text_to_utterance;
+
+    #[test]
+    fn measures_speaker_vowels_from_synthesized_speech() {
+        let config = SynthConfig::default();
+        let synth = Synthesizer::new(SpeakerProfile::neutral_male(), config);
+        let audio = synth.synthesize(&text_to_utterance(
+            "See the father go, and sit on the bird.",
+        ));
+        let table = measure_speaker_vowels(&audio, config.sample_rate);
+        assert!(
+            table.len() >= 4,
+            "expected several measured vowels, got {}",
+            table.len()
+        );
+        let ah = table.get(crate::prosody::Phoneme::Ah).expect("ah");
+        let front = table
+            .get(crate::prosody::Phoneme::Ee)
+            .or_else(|| table.get(crate::prosody::Phoneme::Ih))
+            .or_else(|| table.get(crate::prosody::Phoneme::Eh))
+            .expect("front vowel");
+        assert!(front.f_hz[1] > ah.f_hz[1] + 400.0);
+        assert!(ah.f_hz[0] > front.f_hz[0]);
+    }
 
     #[test]
     fn downsample_linear_indexes_past_f32_sample_precision() {
