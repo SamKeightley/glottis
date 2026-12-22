@@ -2214,7 +2214,10 @@ pub(crate) fn compute_rms(frame: &[f32]) -> f32 {
     (sum_sq / (frame.len() as f32)).sqrt()
 }
 
-/// Estimates speaking rate multiplier from syllable-like energy envelope peaks (~4.2 syl/s = 1.0).
+/// Estimates speaking rate from syllable-like energy peaks.
+///
+/// This peak counter reads about `6.2` voiced peaks per second on neutral synthesis,
+/// so that value maps to speaking-rate `1.0`.
 fn estimate_speaking_rate(frame_rms: &[f32], threshold: f32, hop_s: f32) -> f32 {
     if frame_rms.len() < 10 {
         return 1.0;
@@ -2250,7 +2253,52 @@ fn estimate_speaking_rate(frame_rms: &[f32], threshold: f32, hop_s: f32) -> f32 
         return 1.0;
     }
     let syllables_per_sec = (peaks as f32) / voiced_dur_s;
-    (syllables_per_sec / 6.2).clamp(0.85, 1.15)
+    (syllables_per_sec / 6.2).clamp(0.62, 1.45)
+}
+
+/// Measures the median internal pause in reference audio, in seconds.
+///
+/// Leading and trailing silence are ignored. Returns `0.0` when the recording has
+/// no clear internal pause.
+#[must_use]
+pub fn measure_speaker_pause_s(samples: &[f32], sample_rate: u32) -> f32 {
+    if samples.len() < 256 || sample_rate < 8_000 {
+        return 0.0;
+    }
+    let sr = sample_rate as f32;
+    let frame_len = ((sr * 0.032).round() as usize).clamp(128, 2048);
+    let hop_len = ((sr * 0.010).round() as usize).max(32);
+    let mut rms = Vec::new();
+    let mut pos = 0usize;
+    while pos + frame_len <= samples.len() {
+        rms.push(compute_rms(&samples[pos..pos + frame_len]));
+        pos += hop_len;
+    }
+    if rms.len() < 8 {
+        return 0.0;
+    }
+    let peak = rms.iter().copied().fold(0.0_f32, f32::max).max(1e-6);
+    let threshold = peak * 0.06;
+    let hop_s = hop_len as f32 / sr;
+    let mut gaps = Vec::new();
+    let mut index = 0usize;
+    let mut seen_speech = false;
+    while index < rms.len() {
+        if rms[index] >= threshold {
+            seen_speech = true;
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < rms.len() && rms[index] < threshold {
+            index += 1;
+        }
+        let gap_s = (index - start) as f32 * hop_s;
+        if seen_speech && index < rms.len() && (0.060..=0.700).contains(&gap_s) {
+            gaps.push(gap_s);
+        }
+    }
+    median(&mut gaps).unwrap_or(0.0)
 }
 
 /// YIN cumulative mean normalized difference pitch estimator.
@@ -2897,6 +2945,36 @@ mod tests {
     use crate::prosody::{Phoneme, Utterance};
     use crate::synth::{SynthConfig, Synthesizer};
     use crate::text::text_to_utterance;
+
+    #[test]
+    fn slower_reference_keeps_a_speaking_rate_below_the_old_floor() {
+        let hop_s = 0.010;
+        let syllable = |period: usize| {
+            let mut envelope = vec![0.45_f32; 400];
+            let mut index = 16;
+            while index + 8 < envelope.len() {
+                for offset in 0..8 {
+                    envelope[index + offset] = 0.70 + 0.30 * (offset as f32 / 7.0);
+                }
+                index += period;
+            }
+            envelope
+        };
+        let slow_rate = estimate_speaking_rate(&syllable(28), 0.2, hop_s);
+        let fast_rate = estimate_speaking_rate(&syllable(14), 0.2, hop_s);
+        assert!(slow_rate < 0.85, "slow rate stayed pinned at {slow_rate}");
+        assert!(fast_rate > slow_rate + 0.15);
+    }
+
+    #[test]
+    fn measures_an_internal_pause() {
+        let sample_rate = 16_000;
+        let mut samples = vec![0.2_f32; sample_rate / 2];
+        samples.extend(vec![0.0; sample_rate / 5]);
+        samples.extend(vec![0.2; sample_rate / 2]);
+        let pause = measure_speaker_pause_s(&samples, sample_rate as u32);
+        assert!((pause - 0.20).abs() < 0.05, "pause {pause}");
+    }
 
     #[test]
     fn measures_speaker_fricatives_from_synthesized_speech() {
