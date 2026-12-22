@@ -5211,6 +5211,7 @@ mod lexicon {
         lex("here", &[H, Ih, R], 0),
         lex("here's", &[H, Ih, R, Z], 0),
         lex("heritage", &[H, Eh, R, Schwa, T, Ih, D, Zh], 0),
+        lex("hermann", &[H, Er, M, Schwa, N], 0),
         lex("hero", &[H, Ih, R, Oh, Uu], 0),
         lex("heroic", &[H, Er, Oh, Uu, Ih, K], 1),
         lex("hers", &[H, Er, Z], 0),
@@ -8016,6 +8017,7 @@ mod lexicon {
         lex("sip", &[S, Ih, P], 0),
         lex("siphon", &[S, Ah, Ee, F, Schwa, N], 0),
         lex("sir", &[S, Er], 0),
+        lex2("sircaa", &[S, Er, K, Ah], 0, 1),
         lex("siren", &[S, Ah, Ee, R, Schwa, N], 0),
         lex2("sirloin", &[S, Er, L, Aw, Ee, N], 0, 1),
         lex("sister", &[S, Ih, S, T, Er], 0),
@@ -8039,6 +8041,7 @@ mod lexicon {
         lex("skew", &[S, K, Y, Oo], 0),
         lex("ski", &[S, K, Ee], 0),
         lex("skid", &[S, K, Ih, D], 0),
+        lex("skif", &[S, K, Ih, F], 0),
         lex("skiff", &[S, K, Ih, F], 0),
         lex("skill", &[S, K, Ih, L], 0),
         lex("skim", &[S, K, Ih, M], 0),
@@ -8354,6 +8357,8 @@ mod lexicon {
         lex("stake", &[S, T, Eh, Ee, K], 0),
         lex("stale", &[S, T, Eh, Ee, L], 0),
         lex("stalk", &[S, T, Aw, K], 0),
+        lex("stalker", &[S, T, Aw, K, Er], 0),
+        lex("stalkers", &[S, T, Aw, K, Er, Z], 0),
         lex("stall", &[S, T, Aw, L], 0),
         lex("stamina", &[S, T, Ae, M, Schwa, N, Schwa], 0),
         lex("stamp", &[S, T, Ae, M, P], 0),
@@ -10958,6 +10963,34 @@ mod tests {
         assert!(utt.is_question);
         assert!(utt.events.len() > 8);
         assert_eq!(utt.events[0].phoneme, Phoneme::Breath);
+    }
+
+    #[test]
+    fn pronounces_zone_names_from_the_lexicon() {
+        let phones = |text: &str| -> Vec<Phoneme> {
+            text_to_utterance(text)
+                .events
+                .into_iter()
+                .map(|event| event.phoneme)
+                .filter(|phoneme| !matches!(phoneme, Phoneme::Breath | Phoneme::Silence))
+                .collect()
+        };
+        assert_eq!(
+            phones("Skif"),
+            vec![Phoneme::S, Phoneme::K, Phoneme::Ih, Phoneme::F]
+        );
+        assert_eq!(
+            phones("Hermann"),
+            vec![
+                Phoneme::H,
+                Phoneme::Er,
+                Phoneme::M,
+                Phoneme::Schwa,
+                Phoneme::N
+            ]
+        );
+        assert!(phones("SIRCAA").windows(2).any(|pair| pair == [Phoneme::K, Phoneme::Ah]));
+        assert!(phones("stalker").starts_with(&[Phoneme::S, Phoneme::T, Phoneme::Aw, Phoneme::K]));
     }
 
     #[test]
