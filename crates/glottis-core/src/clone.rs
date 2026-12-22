@@ -2268,10 +2268,13 @@ pub fn apply_measured_identity(
         .get(Phoneme::S)
         .or_else(|| consonants.get(Phoneme::Sh))
     {
+        // Anatomy identity stays on the old 7.6 kHz scale. The stored consonant
+        // peak itself may sit higher and is applied while speaking.
+        let identity_peak = sibilant.peak_hz.clamp(1_600.0, 7_600.0);
         profile.anatomy.sibilant_sharpness =
-            ((sibilant.peak_hz - 6_000.0) / 1_800.0).clamp(-1.0, 1.0);
+            ((identity_peak - 6_000.0) / 1_800.0).clamp(-1.0, 1.0);
         profile.anatomy.incisor_gap_mm =
-            (2.4 - (sibilant.peak_hz - 4_500.0) / 2_500.0).clamp(0.5, 4.0);
+            (2.4 - (identity_peak - 4_500.0) / 2_500.0).clamp(0.5, 4.0);
     }
     profile.anatomy.clamp_dna();
 }
@@ -3237,6 +3240,35 @@ mod tests {
         assert!(
             falling_slope > flat_slope + 0.15,
             "falling {falling_slope} flat {flat_slope}"
+        );
+    }
+
+    #[test]
+    fn a_high_band_peak_does_not_saturate_sibilant_identity() {
+        let mut consonants = SpeakerConsonantTable::empty();
+        consonants.set(
+            Phoneme::S,
+            crate::consonant_table::SpeakerConsonant {
+                peak_hz: 12_000.0,
+                centroid_hz: 9_200.0,
+                frames: 10,
+            },
+        );
+        let mut profile = SpeakerProfile::neutral_male();
+        apply_measured_identity(
+            &mut profile,
+            &SpeakerVowelTable::empty(),
+            &consonants,
+        );
+        assert!(
+            profile.anatomy.sibilant_sharpness < 0.95,
+            "sharpness saturated at {}",
+            profile.anatomy.sibilant_sharpness
+        );
+        assert!(
+            profile.anatomy.incisor_gap_mm > 0.9,
+            "incisor gap collapsed to {}",
+            profile.anatomy.incisor_gap_mm
         );
     }
 
