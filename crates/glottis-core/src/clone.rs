@@ -200,7 +200,9 @@ fn clone_voice_internal(
         }
     }
 
-    // Pitch range (10th to 90th percentile in semitones).
+    // Pitch range (10th to 90th percentile in semitones). The report keeps the
+    // measured span. Speaking uses a conversational cap so a shouted or
+    // concatenated reference cannot drive every later line to the contour ceiling.
     let f0_range_semitones = if f0_values.len() >= 5 {
         let mut sorted = f0_values.clone();
         sorted.sort_by(f32::total_cmp);
@@ -210,6 +212,31 @@ fn clone_voice_internal(
     } else {
         fallback.habits.f0_range_semitones
     };
+    let speaking_f0_range = f0_range_semitones.min(8.4);
+    let prosodic_dynamics = if f0_values.len() >= 5 {
+        (0.70 + (f0_range_semitones - 3.0) * 0.07).clamp(0.55, 1.45)
+    } else {
+        fallback.habits.prosodic_dynamics
+    };
+    let hop_s = (hop_len as f32) / sr;
+    let declination_slope =
+        estimate_declination_slope(&voiced_candidates, fallback.habits.declination_slope);
+    let accent_peak_alignment =
+        estimate_accent_peak_alignment(&voiced_candidates, fallback.habits.accent_peak_alignment);
+    let tempo_elasticity = estimate_tempo_elasticity(
+        &frame_rms_all,
+        vad_threshold,
+        hop_s,
+        fallback.habits.tempo_elasticity,
+    );
+    let voiced_rms_median = median(&mut rms_voiced.clone()).unwrap_or(max_rms * 0.35);
+    let vocal_effort = estimate_vocal_effort(&rms_voiced, max_rms, fallback.habits.vocal_effort);
+    let breath_intake_level = estimate_breath_intake_level(
+        &frame_rms_all,
+        vad_threshold,
+        voiced_rms_median,
+        fallback.habits.breath_intake_level,
+    );
 
     // Local jitter (relative frame-to-frame F0 perturbation).
     let jitter_amount = compute_relative_perturbation(&f0_values, 0.25)
@@ -361,7 +388,7 @@ fn clone_voice_internal(
         },
         habits: SpeakingHabits {
             base_f0_hz: median_f0.clamp(70.0, 320.0),
-            f0_range_semitones,
+            f0_range_semitones: speaking_f0_range,
             speaking_rate,
             articulator_stiffness_hz,
             jitter_amount,
@@ -371,8 +398,14 @@ fn clone_voice_internal(
             glottal_rd,
             gravel,
             subharmonic,
+            vocal_effort,
+            prosodic_dynamics,
             voicing_onset_softness,
             phrase_final_creak_onset,
+            breath_intake_level,
+            declination_slope,
+            accent_peak_alignment,
+            tempo_elasticity,
             ..fallback.habits
         },
     };
@@ -2214,6 +2247,172 @@ pub(crate) fn compute_rms(frame: &[f32]) -> f32 {
     (sum_sq / (frame.len() as f32)).sqrt()
 }
 
+/// Writes vowel-space and sibilant identity from tables already measured for a profile.
+pub fn apply_measured_identity(
+    profile: &mut SpeakerProfile,
+    vowels: &SpeakerVowelTable,
+    consonants: &SpeakerConsonantTable,
+) {
+    let front = vowels
+        .get(Phoneme::Ee)
+        .or_else(|| vowels.get(Phoneme::Ih))
+        .or_else(|| vowels.get(Phoneme::Eh));
+    if let (Some(ah), Some(front)) = (vowels.get(Phoneme::Ah), front) {
+        let spread = (front.f_hz[1] - ah.f_hz[1]).max(200.0);
+        profile.anatomy.vowel_space_expansion = (spread / 1_100.0).clamp(0.75, 1.25);
+        let mean_f2 = f32::midpoint(front.f_hz[1], ah.f_hz[1]);
+        profile.anatomy.tongue_fronting_bias = ((mean_f2 - 1_750.0) / 500.0).clamp(-1.0, 1.0);
+    }
+    if let Some(sibilant) = consonants
+        .get(Phoneme::S)
+        .or_else(|| consonants.get(Phoneme::Sh))
+    {
+        profile.anatomy.sibilant_sharpness =
+            ((sibilant.peak_hz - 6_000.0) / 1_800.0).clamp(-1.0, 1.0);
+        profile.anatomy.incisor_gap_mm =
+            (2.4 - (sibilant.peak_hz - 4_500.0) / 2_500.0).clamp(0.5, 4.0);
+    }
+    profile.anatomy.clamp_dna();
+}
+
+fn voiced_runs(voiced: &[(usize, f32)]) -> Vec<&[(usize, f32)]> {
+    let mut runs = Vec::new();
+    let mut start = 0usize;
+    while start < voiced.len() {
+        let mut end = start + 1;
+        while end < voiced.len() && voiced[end].0 <= voiced[end - 1].0.saturating_add(3) {
+            end += 1;
+        }
+        runs.push(&voiced[start..end]);
+        start = end;
+    }
+    runs
+}
+
+fn estimate_declination_slope(voiced: &[(usize, f32)], fallback: f32) -> f32 {
+    let mut drops = Vec::new();
+    for run in voiced_runs(voiced) {
+        if run.len() < 28 {
+            continue;
+        }
+        let third = (run.len() / 3).max(1);
+        let mut early: Vec<f32> = run[..third].iter().map(|frame| frame.1).collect();
+        let mut late: Vec<f32> = run[run.len() - third..].iter().map(|frame| frame.1).collect();
+        if let (Some(start_hz), Some(end_hz)) = (median(&mut early), median(&mut late)) {
+            if start_hz > 50.0 && end_hz > 50.0 && end_hz <= start_hz * 1.02 {
+                drops.push(12.0 * (start_hz / end_hz).log2());
+            }
+        }
+    }
+    median(&mut drops)
+        .map(|drop_st| (drop_st / 2.4).clamp(0.4, 1.8))
+        .unwrap_or(fallback)
+}
+
+fn estimate_accent_peak_alignment(voiced: &[(usize, f32)], fallback: f32) -> f32 {
+    let mut positions = Vec::new();
+    for run in voiced_runs(voiced) {
+        if run.len() < 16 {
+            continue;
+        }
+        let mut peak_at = 0usize;
+        let mut peak_hz = 0.0_f32;
+        for (index, frame) in run.iter().enumerate() {
+            if frame.1 > peak_hz {
+                peak_hz = frame.1;
+                peak_at = index;
+            }
+        }
+        positions.push(peak_at as f32 / (run.len() - 1) as f32);
+    }
+    median(&mut positions)
+        .map(|position| ((position - 0.45) * 2.2).clamp(-1.0, 1.0))
+        .unwrap_or(fallback)
+}
+
+fn estimate_tempo_elasticity(
+    frame_rms: &[f32],
+    threshold: f32,
+    hop_s: f32,
+    fallback: f32,
+) -> f32 {
+    if frame_rms.len() < 12 || hop_s <= 0.0 {
+        return fallback;
+    }
+    let mut smooth = vec![0.0_f32; frame_rms.len()];
+    for (index, slot) in smooth.iter_mut().enumerate() {
+        let lo = index.saturating_sub(2);
+        let hi = (index + 3).min(frame_rms.len());
+        *slot = frame_rms[lo..hi].iter().sum::<f32>() / ((hi - lo) as f32);
+    }
+    let min_gap = ((0.11 / hop_s).round() as usize).max(3);
+    let mut last_peak: Option<usize> = None;
+    let mut intervals = Vec::new();
+    for index in 1..(smooth.len() - 1) {
+        if smooth[index] < threshold {
+            continue;
+        }
+        if smooth[index] > smooth[index - 1] && smooth[index] >= smooth[index + 1] {
+            let far_enough = last_peak.is_none_or(|peak| index - peak >= min_gap);
+            if far_enough {
+                if let Some(peak) = last_peak {
+                    intervals.push((index - peak) as f32 * hop_s);
+                }
+                last_peak = Some(index);
+            }
+        }
+    }
+    if intervals.len() < 4 {
+        return fallback;
+    }
+    let mean = intervals.iter().sum::<f32>() / intervals.len() as f32;
+    if mean <= 1e-4 {
+        return fallback;
+    }
+    let variance = intervals
+        .iter()
+        .map(|interval| {
+            let delta = interval - mean;
+            delta * delta
+        })
+        .sum::<f32>()
+        / intervals.len() as f32;
+    let cv = variance.sqrt() / mean;
+    (0.35 + cv).clamp(0.0, 1.0)
+}
+
+fn estimate_vocal_effort(rms_voiced: &[f32], max_rms: f32, fallback: f32) -> f32 {
+    let mut values = rms_voiced.to_vec();
+    let Some(median_rms) = median(&mut values) else {
+        return fallback;
+    };
+    (0.34 + (median_rms / max_rms.max(1e-6)) * 0.55).clamp(0.28, 0.82)
+}
+
+fn estimate_breath_intake_level(
+    frame_rms: &[f32],
+    vad_threshold: f32,
+    voiced_median: f32,
+    fallback: f32,
+) -> f32 {
+    if voiced_median <= 1e-6 {
+        return fallback;
+    }
+    let floor = vad_threshold * 0.25;
+    let mut breaths: Vec<f32> = frame_rms
+        .iter()
+        .copied()
+        .filter(|rms| *rms > floor && *rms < vad_threshold)
+        .collect();
+    if breaths.len() < 4 {
+        return fallback;
+    }
+    let Some(breath_rms) = median(&mut breaths) else {
+        return fallback;
+    };
+    (breath_rms / voiced_median * 1.8).clamp(0.08, 0.85)
+}
+
 /// Estimates speaking rate from syllable-like energy peaks.
 ///
 /// This peak counter reads about `6.2` voiced peaks per second on neutral synthesis,
@@ -2964,6 +3163,67 @@ mod tests {
         let fast_rate = estimate_speaking_rate(&syllable(14), 0.2, hop_s);
         assert!(slow_rate < 0.85, "slow rate stayed pinned at {slow_rate}");
         assert!(fast_rate > slow_rate + 0.15);
+    }
+
+    #[test]
+    fn falling_phrase_raises_declination_above_a_flat_phrase() {
+        let falling: Vec<(usize, f32)> = (0..60)
+            .map(|index| (index, 140.0 - index as f32 * 0.45))
+            .collect();
+        let flat: Vec<(usize, f32)> = (0..60).map(|index| (index, 120.0)).collect();
+        let falling_slope = estimate_declination_slope(&falling, 1.0);
+        let flat_slope = estimate_declination_slope(&flat, 1.0);
+        assert!(
+            falling_slope > flat_slope + 0.15,
+            "falling {falling_slope} flat {flat_slope}"
+        );
+    }
+
+    #[test]
+    fn measured_vowels_widen_a_spread_vowel_space() {
+        let mut vowels = SpeakerVowelTable::empty();
+        vowels.set(
+            Phoneme::Ah,
+            crate::vowel_table::SpeakerVowel {
+                f_hz: [700.0, 1_100.0, 2_500.0, 3_400.0],
+                b_hz: [80.0, 90.0, 120.0, 160.0],
+                frames: 8,
+            },
+        );
+        vowels.set(
+            Phoneme::Ee,
+            crate::vowel_table::SpeakerVowel {
+                f_hz: [280.0, 2_450.0, 3_000.0, 3_600.0],
+                b_hz: [60.0, 90.0, 120.0, 160.0],
+                frames: 8,
+            },
+        );
+        let mut profile = SpeakerProfile::neutral_male();
+        apply_measured_identity(&mut profile, &vowels, &SpeakerConsonantTable::empty());
+        assert!(profile.anatomy.vowel_space_expansion > 1.05);
+        assert!(profile.anatomy.tongue_fronting_bias > 0.0);
+    }
+
+    #[test]
+    fn cloned_profile_keeps_delivery_habits_inside_their_ranges() {
+        let config = SynthConfig::default();
+        let audio = Synthesizer::new(SpeakerProfile::neutral_male(), config)
+            .synthesize(&text_to_utterance("The zone is quiet tonight."));
+        let report = clone_voice_from_samples(&audio, config.sample_rate, "delivery");
+        let habits = report.profile.habits;
+        assert!((70.0..=320.0).contains(&habits.base_f0_hz));
+        assert!(habits.f0_range_semitones <= 8.4);
+        assert!((0.4..=1.8).contains(&habits.declination_slope));
+        assert!((-1.0..=1.0).contains(&habits.accent_peak_alignment));
+        assert!((0.0..=1.0).contains(&habits.tempo_elasticity));
+        assert!((0.0..=1.0).contains(&habits.breath_intake_level));
+        assert!((0.0..=1.0).contains(&habits.vocal_effort));
+        assert!((0.5..=1.5).contains(&habits.prosodic_dynamics));
+        assert!(
+            (report.median_f0_hz - SpeakerProfile::neutral_male().habits.base_f0_hz).abs() < 22.0,
+            "cloned median {} drifted from the spoken base",
+            report.median_f0_hz
+        );
     }
 
     #[test]
