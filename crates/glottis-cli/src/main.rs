@@ -23,12 +23,12 @@ use glottis_core::{
     BiometricState, CharacterGender, DiphoneBank, DirectorState, DirectorTrack, EmotionPreset,
     FULLBAND_ANALYSIS_SR_HZ, GasMedium, GlottalVoiceQuality, GlottalWavetable,
     GlottalWavetableBank, GlottisKind, GlottisTrack, LabSegment, MicProfile, Phoneme, PhonemeEvent,
-    SpatialConfig, SpeakerProfile, StreamingConverter, StreamingSynthesizer, SynthConfig,
+    SpatialConfig, SpeakerProfile, StoredGlottalSource, StreamingConverter, StreamingSynthesizer, SynthConfig,
     Synthesizer, TractModel, Utterance, VocoderSynthOptions, WallMaterial,
     analyze_wav_world_for_sr, clone_voice_from_samples, compare_to_reference_audio,
     compute_speaker_meta_for_sr, convert_voice, forced_align_utterance, optimize_cloned_profile,
     parse_alignment_file, run_intelligibility_benchmark, synthesize_world_frames,
-    text_to_diphone_symbols, text_to_utterance, utterance_to_diphone_targets,
+    text_to_diphone_symbols, text_to_utterance, utterance_to_diphone_targets, VoiceProfile,
 };
 
 const STREAM_CHUNK_SIZE: usize = 512;
@@ -1673,13 +1673,22 @@ fn resolve_cloned_profile(
 
 fn resolve_profile(cli: &CliArgs) -> Result<(SpeakerProfile, ClonedGlottalSource), String> {
     let (base_profile, cloned_source) = if let Some(ref profile_path) = cli.load_profile {
-        let loaded = SpeakerProfile::load_from_file(profile_path)
+        let loaded = VoiceProfile::load_from_file(profile_path)
             .map_err(|err| format!("error loading profile `{profile_path}`: {err}"))?;
         println!(
             "Loaded speaker profile `{}` from `{profile_path}`",
-            loaded.name
+            loaded.speaker.name
         );
-        (loaded, ClonedGlottalSource::default())
+        if loaded.source.is_present() {
+            println!("  cloned glottal source: stored in profile");
+        }
+        (
+            loaded.speaker,
+            ClonedGlottalSource {
+                wavetable_bank: loaded.source.wavetable_bank,
+                glottal_manifold: loaded.source.glottal_manifold,
+            },
+        )
     } else if let Some(ref wav_path) = cli.clone_path {
         resolve_cloned_profile(cli, wav_path)?
     } else if cli.graft_spec.is_some() {
@@ -2614,11 +2623,25 @@ fn main() -> ExitCode {
     };
 
     if let Some(ref save_path) = cli.save_profile {
-        if let Err(err) = profile.save_to_file(save_path) {
+        let saved = VoiceProfile::new(
+            profile.clone(),
+            StoredGlottalSource {
+                wavetable_bank: cloned_source.wavetable_bank,
+                glottal_manifold: cloned_source.glottal_manifold.clone(),
+            },
+        );
+        if let Err(err) = saved.save_to_file(save_path) {
             eprintln!("error saving profile `{save_path}`: {err}");
             return ExitCode::FAILURE;
         }
-        println!("Saved speaker profile `{}` -> {save_path}", profile.name);
+        if saved.source.is_present() {
+            println!(
+                "Saved speaker profile `{}` with cloned glottal source -> {save_path}",
+                profile.name
+            );
+        } else {
+            println!("Saved speaker profile `{}` -> {save_path}", profile.name);
+        }
     }
 
     let (director, spatial_cfg) = build_director_and_spatial(&cli);
