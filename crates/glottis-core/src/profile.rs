@@ -464,6 +464,9 @@ pub struct SpeakingHabits {
     /// Elastic rhythm push/pull across stressed vs. unstressed syllable runs (`0.0..=1.0`,
     /// default `0.55`; Campbell 1992 foot-level timing elasticity).
     pub tempo_elasticity: f32,
+    /// Speaker voice-onset-time scale (`0.65..=1.55`, default `1.0`).
+    /// `1.0` keeps the Lisker–Abramson stop aspirations; higher values lengthen them.
+    pub vot_scale: f32,
 }
 
 impl Default for SpeakingHabits {
@@ -495,6 +498,7 @@ impl Default for SpeakingHabits {
             declination_slope: 1.0,
             accent_peak_alignment: 0.0,
             tempo_elasticity: 0.55,
+            vot_scale: 1.0,
         }
     }
 }
@@ -510,6 +514,11 @@ impl SpeakingHabits {
         self.declination_slope = self.declination_slope.clamp(0.4, 1.8);
         self.accent_peak_alignment = self.accent_peak_alignment.clamp(-1.0, 1.0);
         self.tempo_elasticity = self.tempo_elasticity.clamp(0.0, 1.0);
+        self.vot_scale = if self.vot_scale.is_finite() {
+            self.vot_scale.clamp(0.65, 1.55)
+        } else {
+            1.0
+        };
     }
 }
 
@@ -707,6 +716,7 @@ impl SpeakerProfile {
                 declination_slope: 0.94,
                 accent_peak_alignment: -0.06,
                 tempo_elasticity: 0.60,
+                vot_scale: 1.0,
             },
         }
     }
@@ -781,6 +791,7 @@ impl SpeakerProfile {
                 declination_slope: 1.24,
                 accent_peak_alignment: -0.22,
                 tempo_elasticity: 0.48,
+                vot_scale: 1.0,
             },
         }
     }
@@ -856,6 +867,7 @@ impl SpeakerProfile {
                 declination_slope: 1.32,
                 accent_peak_alignment: 0.16,
                 tempo_elasticity: 0.66,
+                vot_scale: 1.0,
             },
         }
     }
@@ -930,6 +942,7 @@ impl SpeakerProfile {
                 declination_slope: 1.0,
                 accent_peak_alignment: 0.0,
                 tempo_elasticity: 0.55,
+                vot_scale: 1.0,
             },
         }
     }
@@ -1060,6 +1073,7 @@ impl SpeakerProfile {
                 declination_slope: habits_source.habits.declination_slope,
                 accent_peak_alignment: habits_source.habits.accent_peak_alignment,
                 tempo_elasticity: habits_source.habits.tempo_elasticity,
+                vot_scale: habits_source.habits.vot_scale,
             },
         }
     }
@@ -1152,6 +1166,7 @@ impl SpeakerProfile {
                 declination_slope: motor_h.declination_slope,
                 accent_peak_alignment: motor_h.accent_peak_alignment,
                 tempo_elasticity: motor_h.tempo_elasticity,
+                vot_scale: motor_h.vot_scale,
             },
         };
 
@@ -1478,6 +1493,7 @@ impl SpeakerProfile {
                     other.habits.tempo_elasticity,
                 )
                 .clamp(0.0, 1.0),
+                vot_scale: mix(self.habits.vot_scale, other.habits.vot_scale).clamp(0.65, 1.55),
             },
         }
     }
@@ -1637,6 +1653,7 @@ impl SpeakerProfile {
              declination_slope={:.4}\n\
              accent_peak_alignment={:.4}\n\
              tempo_elasticity={:.4}\n\
+             vot_scale={:.4}\n\
              tract_eigenmodes={:.4},{:.4},{:.4},{:.4}\n\
              timbre_eq_db={:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}\n",
             self.name,
@@ -1700,6 +1717,7 @@ impl SpeakerProfile {
             self.habits.declination_slope,
             self.habits.accent_peak_alignment,
             self.habits.tempo_elasticity,
+            self.habits.vot_scale,
             self.anatomy.tract_eigenmodes[0],
             self.anatomy.tract_eigenmodes[1],
             self.anatomy.tract_eigenmodes[2],
@@ -1828,6 +1846,7 @@ impl SpeakerProfile {
                     profile.habits.accent_peak_alignment = parse_f32(val)?;
                 }
                 "tempo_elasticity" => profile.habits.tempo_elasticity = parse_f32(val)?,
+                "vot_scale" => profile.habits.vot_scale = parse_f32(val)?,
                 "tract_eigenmodes" => {
                     let parts: Vec<&str> = val.split(',').collect();
                     if parts.len() != 4 {
@@ -1941,6 +1960,7 @@ struct CharacterSpec {
     declination_slope: f32,
     accent_peak_alignment: f32,
     tempo_elasticity: f32,
+    vot_scale: f32,
 }
 
 impl CharacterSpec {
@@ -2012,6 +2032,7 @@ impl CharacterSpec {
                 declination_slope: self.declination_slope,
                 accent_peak_alignment: self.accent_peak_alignment,
                 tempo_elasticity: self.tempo_elasticity,
+                vot_scale: self.vot_scale,
             },
         }
     }
@@ -2090,6 +2111,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         declination_slope: 0.68,
         accent_peak_alignment: -0.46,
         tempo_elasticity: 0.74,
+        vot_scale: 1.0,
     },
     CharacterSpec {
         id: "maya",
@@ -2151,6 +2173,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         declination_slope: 1.14,
         accent_peak_alignment: 0.44,
         tempo_elasticity: 0.58,
+        vot_scale: 1.0,
     },
     CharacterSpec {
         id: "zoe",
@@ -2212,6 +2235,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         declination_slope: 0.86,
         accent_peak_alignment: -0.58,
         tempo_elasticity: 0.44,
+        vot_scale: 1.0,
     },
     CharacterSpec {
         id: "aria",
@@ -2273,6 +2297,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         declination_slope: 0.78,
         accent_peak_alignment: 0.52,
         tempo_elasticity: 0.80,
+        vot_scale: 1.0,
     },
     CharacterSpec {
         id: "elena",
@@ -2334,6 +2359,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         declination_slope: 1.02,
         accent_peak_alignment: -0.22,
         tempo_elasticity: 0.48,
+        vot_scale: 1.0,
     },
     CharacterSpec {
         id: "nadia",
@@ -2395,6 +2421,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         declination_slope: 1.30,
         accent_peak_alignment: 0.36,
         tempo_elasticity: 0.66,
+        vot_scale: 1.0,
     },
     CharacterSpec {
         id: "claire",
@@ -2456,6 +2483,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         declination_slope: 1.44,
         accent_peak_alignment: -0.64,
         tempo_elasticity: 0.40,
+        vot_scale: 1.0,
     },
     CharacterSpec {
         id: "simone",
@@ -2517,6 +2545,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         declination_slope: 0.92,
         accent_peak_alignment: 0.28,
         tempo_elasticity: 0.82,
+        vot_scale: 1.0,
     },
     CharacterSpec {
         id: "eleanor",
@@ -2578,6 +2607,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         declination_slope: 1.06,
         accent_peak_alignment: 0.18,
         tempo_elasticity: 0.72,
+        vot_scale: 1.0,
     },
     CharacterSpec {
         id: "marta",
@@ -2639,6 +2669,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         declination_slope: 1.28,
         accent_peak_alignment: 0.08,
         tempo_elasticity: 0.54,
+        vot_scale: 1.0,
     },
     // --- 10 Male Base Characters (2 each at ages 18, 21, 30, 40, 60) ---
     CharacterSpec {
@@ -2701,6 +2732,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         declination_slope: 0.72,
         accent_peak_alignment: -0.40,
         tempo_elasticity: 0.70,
+        vot_scale: 1.0,
     },
     CharacterSpec {
         id: "noah",
@@ -2762,6 +2794,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         declination_slope: 1.10,
         accent_peak_alignment: 0.48,
         tempo_elasticity: 0.56,
+        vot_scale: 1.0,
     },
     CharacterSpec {
         id: "ethan",
@@ -2823,6 +2856,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         declination_slope: 0.84,
         accent_peak_alignment: -0.68,
         tempo_elasticity: 0.42,
+        vot_scale: 1.0,
     },
     CharacterSpec {
         id: "devon",
@@ -2884,6 +2918,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         declination_slope: 1.26,
         accent_peak_alignment: 0.62,
         tempo_elasticity: 0.62,
+        vot_scale: 1.0,
     },
     CharacterSpec {
         id: "marcus",
@@ -2945,6 +2980,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         declination_slope: 1.18,
         accent_peak_alignment: -0.34,
         tempo_elasticity: 0.50,
+        vot_scale: 1.0,
     },
     CharacterSpec {
         id: "julian",
@@ -3006,6 +3042,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         declination_slope: 0.96,
         accent_peak_alignment: 0.32,
         tempo_elasticity: 0.76,
+        vot_scale: 1.0,
     },
     CharacterSpec {
         id: "david",
@@ -3067,6 +3104,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         declination_slope: 1.22,
         accent_peak_alignment: 0.04,
         tempo_elasticity: 0.52,
+        vot_scale: 1.0,
     },
     CharacterSpec {
         id: "victor",
@@ -3128,6 +3166,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         declination_slope: 1.36,
         accent_peak_alignment: -0.52,
         tempo_elasticity: 0.38,
+        vot_scale: 1.0,
     },
     CharacterSpec {
         id: "arthur",
@@ -3189,6 +3228,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         declination_slope: 1.00,
         accent_peak_alignment: 0.22,
         tempo_elasticity: 0.78,
+        vot_scale: 1.0,
     },
     CharacterSpec {
         id: "walter",
@@ -3250,6 +3290,7 @@ const CHARACTER_SPECS: [CharacterSpec; 20] = [
         declination_slope: 1.40,
         accent_peak_alignment: 0.26,
         tempo_elasticity: 0.68,
+        vot_scale: 1.0,
     },
 ];
 

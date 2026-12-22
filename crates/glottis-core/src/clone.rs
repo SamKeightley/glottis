@@ -406,6 +406,7 @@ fn clone_voice_internal(
             declination_slope,
             accent_peak_alignment,
             tempo_elasticity,
+            vot_scale: measure_speaker_vot_scale(samples, sample_rate),
             ..fallback.habits
         },
     };
@@ -2455,6 +2456,62 @@ fn estimate_speaking_rate(frame_rms: &[f32], threshold: f32, hop_s: f32) -> f32 
     (syllables_per_sec / 6.2).clamp(0.62, 1.45)
 }
 
+/// Estimates a speaker voice-onset-time scale from unvoiced bursts before voicing.
+///
+/// Returns `1.0` when the recording has too few clear stop releases. `1.0` means a
+/// median onset near 50 ms.
+#[must_use]
+pub fn measure_speaker_vot_scale(samples: &[f32], sample_rate: u32) -> f32 {
+    if samples.len() < 512 || sample_rate < 8_000 {
+        return 1.0;
+    }
+    let sr = sample_rate as f32;
+    let frame_len = ((sr * 0.020).round() as usize).clamp(128, 2048);
+    let hop_len = ((sr * 0.005).round() as usize).max(16);
+    let hop_s = hop_len as f32 / sr;
+    let mut rms = Vec::new();
+    let mut voiced = Vec::new();
+    let mut start = 0usize;
+    while start + frame_len <= samples.len() {
+        let frame = &samples[start..start + frame_len];
+        rms.push(compute_rms(frame));
+        voiced.push(
+            estimate_pitch_yin(frame, sr, 60.0, 420.0)
+                .is_some_and(|(_, aperiodicity)| aperiodicity < 0.42),
+        );
+        start += hop_len;
+    }
+    if rms.len() < 8 {
+        return 1.0;
+    }
+    let peak = rms.iter().copied().fold(0.0_f32, f32::max).max(1e-6);
+    let threshold = peak * 0.08;
+    let mut onsets = Vec::new();
+    for index in 1..voiced.len() {
+        if !voiced[index] || voiced[index - 1] {
+            continue;
+        }
+        let mut back = index;
+        while back > 0 && !voiced[back - 1] && rms[back - 1] >= threshold * 0.55 {
+            back -= 1;
+            if index - back > 24 {
+                break;
+            }
+        }
+        let dur = (index - back) as f32 * hop_s;
+        if (0.020..=0.120).contains(&dur) {
+            onsets.push(dur);
+        }
+    }
+    let Some(median_vot) = median(&mut onsets) else {
+        return 1.0;
+    };
+    if onsets.len() < 3 {
+        return 1.0;
+    }
+    (median_vot / 0.050).clamp(0.65, 1.55)
+}
+
 /// Measures the median internal pause in reference audio, in seconds.
 ///
 /// Leading and trailing silence are ignored. Returns `0.0` when the recording has
@@ -3227,6 +3284,35 @@ mod tests {
             (report.median_f0_hz - SpeakerProfile::neutral_male().habits.base_f0_hz).abs() < 22.0,
             "cloned median {} drifted from the spoken base",
             report.median_f0_hz
+        );
+    }
+
+    #[test]
+    fn speaker_vot_scale_lengthens_stop_aspiration() {
+        let mut short = SpeakerProfile::neutral_male().habits;
+        let mut long = short;
+        short.vot_scale = 0.75;
+        long.vot_scale = 1.40;
+        let utterance = text_to_utterance("Talk softly.");
+        let short_asp = crate::prosody::schedule_utterance(&utterance, &short)
+            .iter()
+            .find(|span| {
+                span.phoneme == Phoneme::T
+                    && span.phase == crate::prosody::ArticulationPhase::Aspiration
+            })
+            .map(|span| span.end_s - span.start_s)
+            .expect("short aspiration");
+        let long_asp = crate::prosody::schedule_utterance(&utterance, &long)
+            .iter()
+            .find(|span| {
+                span.phoneme == Phoneme::T
+                    && span.phase == crate::prosody::ArticulationPhase::Aspiration
+            })
+            .map(|span| span.end_s - span.start_s)
+            .expect("long aspiration");
+        assert!(
+            long_asp > short_asp + 0.008,
+            "vot scale did not lengthen aspiration: {short_asp} vs {long_asp}"
         );
     }
 
