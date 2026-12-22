@@ -77,7 +77,7 @@ pub use clone::{
     estimate_epilarynx_twang, estimate_subharmonic_ratio, estimate_tract_eigenmodes,
     extract_effort_glottal_wavetables, extract_glottal_manifold, extract_glottal_wavetable,
     apply_measured_identity, measure_speaker_consonants, measure_speaker_pause_s,
-    measure_speaker_vowels, optimize_cloned_profile,
+    measure_speaker_vot_scale, measure_speaker_vowels, optimize_cloned_profile,
 };
 pub use convert::{StreamingConverter, convert_voice};
 pub use diphone::{

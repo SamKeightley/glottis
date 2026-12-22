@@ -2873,8 +2873,13 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                 };
                 (burst, asp)
             };
+            let vot_scale = if habits.vot_scale.is_finite() {
+                habits.vot_scale.clamp(0.65, 1.55)
+            } else {
+                1.0
+            };
             let burst_dur = base_burst / local_rate;
-            let aspiration_dur = base_aspiration / local_rate;
+            let aspiration_dur = (base_aspiration * vot_scale) / local_rate;
 
             for (phase, dur) in [
                 (ArticulationPhase::Closure, closure_dur),
