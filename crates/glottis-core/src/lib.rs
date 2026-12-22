@@ -44,6 +44,7 @@ pub mod text;
 pub mod timbre;
 pub mod tract;
 pub mod vocoder;
+pub mod voice_profile;
 pub mod wav;
 
 pub use acoustic_frame::{
@@ -119,6 +120,7 @@ pub use synth::{GlottisKind, SynthConfig, Synthesizer, TractModel};
 pub use text::{parse_pitch_spec_hz, text_to_utterance};
 pub use timbre::TimbreEq;
 pub use tract::{NoiseSpec, TractNoiseInjection, TractRadiation};
+pub use voice_profile::{StoredGlottalSource, VoiceProfile};
 pub use vocoder::{
     BARK_BINS, FULLBAND_BARK_BINS, FULLBAND_FFT_SIZE, FULLBAND_SPEC_BINS, VOCODER_FFT_SIZE,
     VOCODER_SPEC_BINS, VocoderSynthOptions, analyze_wav_world, analyze_wav_world_for_sr,
