@@ -974,6 +974,7 @@ fn resolve_diphone_bank_path(
         && (cli.glottis != GlottisKind::Lf
             || cli.tract_model != TractModel::Formant
             || cli.clone_path.is_some()
+            || cli.load_profile.is_some()
             || cli.morph_to.is_some())
     {
         return Ok(None);
@@ -3265,6 +3266,37 @@ mod tests {
         assert_eq!(dp.engine, EngineKind::Diphone);
         assert_eq!(dp.bank_path.as_deref(), Some("banks/us_female_slt.gbank"));
         assert!(dp.profile_explicit);
+
+        let loaded = parse_args_from([
+            "--load-profile",
+            "speaker.glottis",
+            "--text",
+            "You alive?",
+        ])
+        .expect("parse loaded profile");
+        assert!(
+            resolve_diphone_bank_path(&loaded, &SpeakerProfile::neutral_male())
+                .expect("resolve loaded profile engine")
+                .is_none(),
+            "a loaded profile must speak from the profile, not a foreign unit bank"
+        );
+        let loaded_diphone = parse_args_from([
+            "--load-profile",
+            "speaker.glottis",
+            "--engine",
+            "diphone",
+            "--bank",
+            "banks/us_male_rms.gbank",
+            "--text",
+            "You alive?",
+        ])
+        .expect("parse explicit diphone profile");
+        assert_eq!(
+            resolve_diphone_bank_path(&loaded_diphone, &SpeakerProfile::neutral_male())
+                .expect("explicit bank")
+                .as_deref(),
+            Some("banks/us_male_rms.gbank")
+        );
 
         let cs = parse_args_from(["--copy-synth", "input.wav", "--out", "copy.wav"])
             .expect("parse copy-synth flags");
