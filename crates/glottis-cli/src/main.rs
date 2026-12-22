@@ -27,7 +27,7 @@ use glottis_core::{
     Synthesizer, TractModel, Utterance, VocoderSynthOptions, WallMaterial,
     analyze_wav_world_for_sr, clone_voice_from_samples, compare_to_reference_audio,
     compute_speaker_meta_for_sr, convert_voice, forced_align_utterance, optimize_cloned_profile,
-    measure_speaker_consonants, measure_speaker_vowels, parse_alignment_file,
+    measure_speaker_consonants, measure_speaker_pause_s, measure_speaker_vowels, parse_alignment_file,
     run_intelligibility_benchmark, synthesize_world_frames, text_to_diphone_symbols,
     text_to_utterance, utterance_to_diphone_targets, SpeakerConsonantTable, SpeakerVowelTable,
     VoiceProfile,
@@ -1466,6 +1466,7 @@ struct ClonedGlottalSource {
     glottal_manifold: Option<GlottalManifold>,
     vowels: SpeakerVowelTable,
     consonants: SpeakerConsonantTable,
+    pause_median_s: f32,
 }
 
 fn parse_graft_parts(
@@ -1678,6 +1679,10 @@ fn resolve_cloned_profile(
             consonants.len()
         );
     }
+    let pause_median_s = measure_speaker_pause_s(&wav.samples, wav.sample_rate);
+    if pause_median_s >= 0.05 {
+        println!("  speaker pause: {pause_median_s:.3}s stored in the profile");
+    }
     Ok((
         report.profile,
         ClonedGlottalSource {
@@ -1685,6 +1690,7 @@ fn resolve_cloned_profile(
             glottal_manifold: report.glottal_manifold,
             vowels,
             consonants,
+            pause_median_s,
         },
     ))
 }
@@ -1716,6 +1722,7 @@ fn resolve_profile(cli: &CliArgs) -> Result<(SpeakerProfile, ClonedGlottalSource
                 glottal_manifold: loaded.source.glottal_manifold,
                 vowels: loaded.vowels,
                 consonants: loaded.consonants,
+                pause_median_s: loaded.pause_median_s,
             },
         )
     } else if let Some(ref wav_path) = cli.clone_path {
@@ -2664,7 +2671,8 @@ fn main() -> ExitCode {
             },
         )
         .with_vowels(cloned_source.vowels)
-        .with_consonants(cloned_source.consonants);
+        .with_consonants(cloned_source.consonants)
+        .with_pause_median_s(cloned_source.pause_median_s);
         if let Err(err) = saved.save_to_file(save_path) {
             eprintln!("error saving profile `{save_path}`: {err}");
             return ExitCode::FAILURE;
@@ -2843,10 +2851,11 @@ fn main() -> ExitCode {
             }
         }
         RunMode::Fdtd2d => {
-            let utterance = cli
+            let mut utterance = cli
                 .text_input
                 .as_deref()
                 .map_or_else(Utterance::demo_phrase, text_to_utterance);
+            utterance.scale_pauses_to_speaker(cloned_source.pause_median_s);
             let synth = build_synthesizer(
                 profile.clone(),
                 config,
@@ -2881,10 +2890,11 @@ fn main() -> ExitCode {
             }
         }
         RunMode::Synthesize => {
-            let utterance = cli
+            let mut utterance = cli
                 .text_input
                 .as_deref()
                 .map_or_else(Utterance::demo_phrase, text_to_utterance);
+            utterance.scale_pauses_to_speaker(cloned_source.pause_median_s);
             let morph_suffix = morph_target
                 .as_ref()
                 .map_or_default(|target| format!(" -> {}", target.name));

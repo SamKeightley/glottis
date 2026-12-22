@@ -1294,6 +1294,46 @@ pub struct Utterance {
 }
 
 impl Utterance {
+    /// Scales punctuation and phrase pauses toward a speaker's measured median pause.
+    ///
+    /// `pause_median_s` of `0.0` leaves the default timing unchanged. The neutral comma
+    /// pause is `0.210 s`.
+    pub fn scale_pauses_to_speaker(&mut self, pause_median_s: f32) {
+        if !pause_median_s.is_finite() || pause_median_s < 0.05 {
+            return;
+        }
+        let scale = (pause_median_s / 0.210).clamp(0.55, 1.85);
+        for event in &mut self.events {
+            if event.phoneme != Phoneme::Silence {
+                continue;
+            }
+            let Some(duration) = event.duration_s else {
+                continue;
+            };
+            if duration >= 0.070 {
+                event.duration_s = Some((duration * scale).clamp(0.045, 0.620));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod pause_scale_tests {
+    use super::*;
+
+    #[test]
+    fn speaker_pause_scales_a_comma_silence() {
+        let mut utterance = Utterance {
+            events: vec![PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.210)],
+            is_question: false,
+        };
+        utterance.scale_pauses_to_speaker(0.315);
+        let scaled = utterance.events[0].duration_s.expect("pause");
+        assert!((scaled - 0.315).abs() < 0.002);
+    }
+}
+
+impl Utterance {
     /// Builds a demonstration utterance sweeping cardinal vowels, nasals, and fricatives
     /// (preceded by a natural inhalation breath).
     #[must_use]

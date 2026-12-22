@@ -39,6 +39,8 @@ pub struct VoiceProfile {
     pub vowels: SpeakerVowelTable,
     /// Speaker fricative spectra measured while the profile was built.
     pub consonants: SpeakerConsonantTable,
+    /// Median internal pause measured from the reference voice, in seconds. `0.0` keeps defaults.
+    pub pause_median_s: f32,
 }
 
 impl VoiceProfile {
@@ -50,6 +52,7 @@ impl VoiceProfile {
             source,
             vowels: SpeakerVowelTable::empty(),
             consonants: SpeakerConsonantTable::empty(),
+            pause_median_s: 0.0,
         }
     }
 
@@ -64,6 +67,17 @@ impl VoiceProfile {
     #[must_use]
     pub fn with_consonants(mut self, consonants: SpeakerConsonantTable) -> Self {
         self.consonants = consonants;
+        self
+    }
+
+    /// Attaches a measured median pause.
+    #[must_use]
+    pub fn with_pause_median_s(mut self, pause_median_s: f32) -> Self {
+        self.pause_median_s = if pause_median_s.is_finite() {
+            pause_median_s.clamp(0.0, 0.70)
+        } else {
+            0.0
+        };
         self
     }
 
@@ -90,6 +104,9 @@ impl VoiceProfile {
                     ));
                 }
             }
+        }
+        if self.pause_median_s >= 0.05 {
+            text.push_str(&format!("pause_median_s={:.3}\n", self.pause_median_s));
         }
         if self.consonants.is_present() {
             text.push_str("consonant_version=1\n");
@@ -138,11 +155,13 @@ impl VoiceProfile {
         let source = parse_source(text)?;
         let vowels = parse_vowels(text)?;
         let consonants = parse_consonants(text)?;
+        let pause_median_s = parse_pause_median(text)?;
         Ok(Self {
             speaker,
             source,
             vowels,
             consonants,
+            pause_median_s,
         })
     }
 
@@ -215,6 +234,26 @@ fn parse_array(value: &str, key: &str, line_no: usize) -> Result<[f32; 128], Str
     let mut out = [0.0_f32; 128];
     out.copy_from_slice(&values);
     Ok(out)
+}
+
+fn parse_pause_median(text: &str) -> Result<f32, String> {
+    for (line_no, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "pause_median_s" {
+            continue;
+        }
+        let parsed = value.trim().parse::<f32>().map_err(|err| {
+            format!("line {}: invalid pause_median_s: {err}", line_no + 1)
+        })?;
+        if !parsed.is_finite() {
+            return Err(format!("line {}: non-finite pause_median_s", line_no + 1));
+        }
+        return Ok(parsed.clamp(0.0, 0.70));
+    }
+    Ok(0.0)
 }
 
 fn parse_consonants(text: &str) -> Result<SpeakerConsonantTable, String> {
@@ -536,6 +575,7 @@ mod tests {
         assert!(!parsed.source.is_present());
         assert!(!parsed.vowels.is_present());
         assert!(!parsed.consonants.is_present());
+        assert_eq!(parsed.pause_median_s, 0.0);
         assert_eq!(parsed.speaker.name, SpeakerProfile::neutral_female().name);
     }
 
@@ -582,5 +622,16 @@ mod tests {
         let ess = parsed.consonants.get(Phoneme::S).expect("s");
         assert!((ess.peak_hz - 6400.0).abs() < 0.05);
         assert_eq!(ess.frames, 11);
+    }
+
+    #[test]
+    fn pause_median_round_trips_inside_the_profile() {
+        let profile = VoiceProfile::new(
+            SpeakerProfile::neutral_male(),
+            StoredGlottalSource::default(),
+        )
+        .with_pause_median_s(0.184);
+        let parsed = VoiceProfile::from_profile_text(&profile.to_profile_text()).expect("parse");
+        assert!((parsed.pause_median_s - 0.184).abs() < 0.001);
     }
 }
