@@ -25,7 +25,7 @@ use glottis_core::{
     GlottalWavetableBank, GlottisKind, GlottisTrack, LabSegment, MicProfile, Phoneme, PhonemeEvent,
     SpatialConfig, SpeakerProfile, StoredGlottalSource, StreamingConverter, StreamingSynthesizer, SynthConfig,
     Synthesizer, TractModel, Utterance, VocoderSynthOptions, WallMaterial,
-    analyze_wav_world_for_sr, clone_voice_from_samples, compare_to_reference_audio,
+    analyze_wav_world_for_sr, apply_measured_identity, clone_voice_from_samples, compare_to_reference_audio,
     compute_speaker_meta_for_sr, convert_voice, forced_align_utterance, optimize_cloned_profile,
     measure_speaker_consonants, measure_speaker_pause_s, measure_speaker_vowels, parse_alignment_file,
     run_intelligibility_benchmark, synthesize_world_frames, text_to_diphone_symbols,
@@ -1683,6 +1683,7 @@ fn resolve_cloned_profile(
     if pause_median_s >= 0.05 {
         println!("  speaker pause: {pause_median_s:.3}s stored in the profile");
     }
+    apply_measured_identity(&mut report.profile, &vowels, &consonants);
     Ok((
         report.profile,
         ClonedGlottalSource {
