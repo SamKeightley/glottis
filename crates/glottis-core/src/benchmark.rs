@@ -1990,8 +1990,10 @@ mod tests {
                 p.name,
                 p.active_duty_cycle
             );
+            // Contour-preserving loudness no longer forces every line to 0.23 active RMS,
+            // so natural peak-to-RMS crest can sit a little above the old flattened ceiling.
             assert!(
-                p.crest_factor_db <= 18.0,
+                p.crest_factor_db <= 20.5,
                 "profile `{}` crest factor too high: {:.2} dB",
                 p.name,
                 p.crest_factor_db
