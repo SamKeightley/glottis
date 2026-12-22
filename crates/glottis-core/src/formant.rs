@@ -2587,6 +2587,8 @@ pub struct FormantTract {
     smooth_gas_init: bool,
     /// Speaker vowel formants loaded from the profile. Empty keeps generic targets.
     vowel_table: crate::vowel_table::SpeakerVowelTable,
+    /// Speaker fricative spectra loaded from the profile.
+    consonant_table: crate::consonant_table::SpeakerConsonantTable,
 }
 
 impl Default for FormantTract {
@@ -2671,12 +2673,18 @@ impl FormantTract {
             smooth_gas_c: REF_SOUND_SPEED_CM_S,
             smooth_gas_init: false,
             vowel_table: crate::vowel_table::SpeakerVowelTable::empty(),
+            consonant_table: crate::consonant_table::SpeakerConsonantTable::empty(),
         }
     }
 
     /// Applies the speaker vowel table stored in the loaded profile.
     pub fn set_vowel_table(&mut self, table: crate::vowel_table::SpeakerVowelTable) {
         self.vowel_table = table;
+    }
+
+    /// Applies the speaker fricative table stored in the loaded profile.
+    pub fn set_consonant_table(&mut self, table: crate::consonant_table::SpeakerConsonantTable) {
+        self.consonant_table = table;
     }
 
     /// Resets all internal resonator and radiation filter states to zero.
@@ -2983,6 +2991,9 @@ impl FormantTract {
         let sr = sample_rate_hz.max(8_000.0);
         let bio = BiometricState::healthy();
         let accent = ArticulatorySetting::neutral();
+        let mut spoken = *frame;
+        self.consonant_table.apply_to_frame(&mut spoken);
+        let frame = &spoken;
         let (mut f, mut b, _) = Self::resolve_formants_10(frame, anatomy, &bio, &accent, sr);
         self.vowel_table.apply_to_resolved(
             frame.phoneme,
@@ -3076,6 +3087,9 @@ impl FormantTract {
         }
         let mut eff_anatomy = *anatomy;
         eff_anatomy.gas_sound_speed_cm_s = self.smooth_gas_c;
+        let mut spoken = *frame;
+        self.consonant_table.apply_to_frame(&mut spoken);
+        let frame = &spoken;
         let (mut f, mut b, freq_scale) =
             Self::resolve_formants_10(frame, &eff_anatomy, bio, accent, sr);
         self.vowel_table.apply_to_resolved(

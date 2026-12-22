@@ -220,6 +220,7 @@ pub struct Synthesizer {
     morph_target: Option<SpeakerProfile>,
     glottal_manifold: Option<GlottalManifold>,
     vowel_table: crate::vowel_table::SpeakerVowelTable,
+    consonant_table: crate::consonant_table::SpeakerConsonantTable,
 }
 
 impl Synthesizer {
@@ -237,6 +238,7 @@ impl Synthesizer {
             morph_target: None,
             glottal_manifold: None,
             vowel_table: crate::vowel_table::SpeakerVowelTable::empty(),
+            consonant_table: crate::consonant_table::SpeakerConsonantTable::empty(),
         }
     }
 
@@ -244,6 +246,16 @@ impl Synthesizer {
     #[must_use]
     pub fn with_vowel_table(mut self, table: crate::vowel_table::SpeakerVowelTable) -> Self {
         self.vowel_table = table;
+        self
+    }
+
+    /// Speaks fricatives from the spectrum table stored in the loaded profile.
+    #[must_use]
+    pub fn with_consonant_table(
+        mut self,
+        table: crate::consonant_table::SpeakerConsonantTable,
+    ) -> Self {
+        self.consonant_table = table;
         self
     }
 
@@ -852,6 +864,7 @@ impl Synthesizer {
         let mut formant_engine = FormantTract::new();
         formant_engine.set_overtone_lock(self.overtone_lock_hz, self.overtone_lock_strength);
         formant_engine.set_vowel_table(self.vowel_table);
+        formant_engine.set_consonant_table(self.consonant_table);
         let mut dec_lip = OversampleDecimator::new(sample_rate_hz, oversample);
         let mut dec_nostril = OversampleDecimator::new(sample_rate_hz, oversample);
         let mut dec_throat = OversampleDecimator::new(sample_rate_hz, oversample);
@@ -1170,6 +1183,7 @@ impl Synthesizer {
         let mut formant_engine = FormantTract::new();
         formant_engine.set_overtone_lock(self.overtone_lock_hz, self.overtone_lock_strength);
         formant_engine.set_vowel_table(self.vowel_table);
+        formant_engine.set_consonant_table(self.consonant_table);
         let mut dec_lip = OversampleDecimator::new(sample_rate_hz, oversample);
         let mut dec_nostril = OversampleDecimator::new(sample_rate_hz, oversample);
         let mut dec_throat = OversampleDecimator::new(sample_rate_hz, oversample);

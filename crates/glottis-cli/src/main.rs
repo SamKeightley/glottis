@@ -27,9 +27,10 @@ use glottis_core::{
     Synthesizer, TractModel, Utterance, VocoderSynthOptions, WallMaterial,
     analyze_wav_world_for_sr, clone_voice_from_samples, compare_to_reference_audio,
     compute_speaker_meta_for_sr, convert_voice, forced_align_utterance, optimize_cloned_profile,
-    measure_speaker_vowels, parse_alignment_file, run_intelligibility_benchmark,
-    synthesize_world_frames, text_to_diphone_symbols, text_to_utterance,
-    utterance_to_diphone_targets, SpeakerVowelTable, VoiceProfile,
+    measure_speaker_consonants, measure_speaker_vowels, parse_alignment_file,
+    run_intelligibility_benchmark, synthesize_world_frames, text_to_diphone_symbols,
+    text_to_utterance, utterance_to_diphone_targets, SpeakerConsonantTable, SpeakerVowelTable,
+    VoiceProfile,
 };
 
 const STREAM_CHUNK_SIZE: usize = 512;
@@ -1464,6 +1465,7 @@ struct ClonedGlottalSource {
     wavetable_bank: Option<GlottalWavetableBank>,
     glottal_manifold: Option<GlottalManifold>,
     vowels: SpeakerVowelTable,
+    consonants: SpeakerConsonantTable,
 }
 
 fn parse_graft_parts(
@@ -1669,12 +1671,20 @@ fn resolve_cloned_profile(
     if vowels.is_present() {
         println!("  speaker vowels: {} stored in the profile", vowels.len());
     }
+    let consonants = measure_speaker_consonants(&wav.samples, wav.sample_rate);
+    if consonants.is_present() {
+        println!(
+            "  speaker fricatives: {} stored in the profile",
+            consonants.len()
+        );
+    }
     Ok((
         report.profile,
         ClonedGlottalSource {
             wavetable_bank: bank,
             glottal_manifold: report.glottal_manifold,
             vowels,
+            consonants,
         },
     ))
 }
@@ -1693,12 +1703,19 @@ fn resolve_profile(cli: &CliArgs) -> Result<(SpeakerProfile, ClonedGlottalSource
         if loaded.vowels.is_present() {
             println!("  speaker vowels: {} stored in profile", loaded.vowels.len());
         }
+        if loaded.consonants.is_present() {
+            println!(
+                "  speaker fricatives: {} stored in profile",
+                loaded.consonants.len()
+            );
+        }
         (
             loaded.speaker,
             ClonedGlottalSource {
                 wavetable_bank: loaded.source.wavetable_bank,
                 glottal_manifold: loaded.source.glottal_manifold,
                 vowels: loaded.vowels,
+                consonants: loaded.consonants,
             },
         )
     } else if let Some(ref wav_path) = cli.clone_path {
@@ -1803,8 +1820,11 @@ fn build_synthesizer(
     morph_target: Option<SpeakerProfile>,
     glottal_manifold: Option<GlottalManifold>,
     vowels: SpeakerVowelTable,
+    consonants: SpeakerConsonantTable,
 ) -> Synthesizer {
-    let mut synth = Synthesizer::new(profile, config).with_vowel_table(vowels);
+    let mut synth = Synthesizer::new(profile, config)
+        .with_vowel_table(vowels)
+        .with_consonant_table(consonants);
     if let Some(depth) = cli.head_motion {
         synth = synth.with_head_motion_depth(depth.clamp(0.0, 1.0));
     }
@@ -2643,7 +2663,8 @@ fn main() -> ExitCode {
                 glottal_manifold: cloned_source.glottal_manifold.clone(),
             },
         )
-        .with_vowels(cloned_source.vowels);
+        .with_vowels(cloned_source.vowels)
+        .with_consonants(cloned_source.consonants);
         if let Err(err) = saved.save_to_file(save_path) {
             eprintln!("error saving profile `{save_path}`: {err}");
             return ExitCode::FAILURE;
@@ -2759,6 +2780,7 @@ fn main() -> ExitCode {
                 morph_target,
                 cloned_source.glottal_manifold,
                 cloned_source.vowels,
+                cloned_source.consonants,
             );
             if cli.binaural {
                 let stereo = synth.synthesize_from_track_binaural(
@@ -2832,6 +2854,7 @@ fn main() -> ExitCode {
                 morph_target,
                 cloned_source.glottal_manifold,
                 cloned_source.vowels,
+                cloned_source.consonants,
             );
             let track = synth.compile_track(&utterance, director.as_ref());
             if let Some(ref track_out) = cli.export_track {
@@ -2872,6 +2895,7 @@ fn main() -> ExitCode {
                 morph_target,
                 cloned_source.glottal_manifold,
                 cloned_source.vowels,
+                cloned_source.consonants,
             );
             if let Some(ref track_out) = cli.export_track {
                 let track = synth.compile_track(&utterance, director.as_ref());
@@ -3685,6 +3709,7 @@ mod tests {
             Some(morph),
             None,
             SpeakerVowelTable::empty(),
+            SpeakerConsonantTable::empty(),
         );
 
         // --gpu-fit-pop clamping (8..=4096) and validation.
