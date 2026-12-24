@@ -278,14 +278,13 @@ impl MuscleScore {
                     ));
                 }
                 let mut target_areas = [2.0_f32; DEFAULT_TRACT_SEGMENTS];
-                for (seg, (&tok, slot)) in area_tokens
-                    .iter()
-                    .zip(target_areas.iter_mut())
-                    .enumerate()
+                for (seg, (&tok, slot)) in
+                    area_tokens.iter().zip(target_areas.iter_mut()).enumerate()
                 {
-                    let val = tok.trim().parse::<f32>().map_err(|err| {
-                        format!("line {line_no}: invalid area[{seg}]: {err}")
-                    })?;
+                    let val = tok
+                        .trim()
+                        .parse::<f32>()
+                        .map_err(|err| format!("line {line_no}: invalid area[{seg}]: {err}"))?;
                     if !val.is_finite() {
                         return Err(format!("line {line_no}: non-finite area[{seg}]"));
                     }
@@ -303,8 +302,7 @@ impl MuscleScore {
                     frication_gain: parse_finite(scalars[6], "frication_gain")?.clamp(0.0, 1.5),
                     frication_hz: parse_finite(scalars[7], "frication_hz")?.clamp(800.0, 9000.0),
                     frication_q: parse_finite(scalars[8], "frication_q")?.clamp(1.0, 6.0),
-                    frication_place: parse_finite(scalars[9], "frication_place")?
-                        .clamp(0.4, 0.98),
+                    frication_place: parse_finite(scalars[9], "frication_place")?.clamp(0.4, 0.98),
                     gravel: parse_finite(scalars[10], "gravel")?.clamp(0.0, 1.0),
                     target_areas,
                 });
@@ -338,9 +336,9 @@ impl MuscleScore {
                         source_f0_mean_hz = parsed.clamp(40.0, 800.0);
                     }
                     "frames" => {
-                        let expected = val.parse::<usize>().map_err(|err| {
-                            format!("line {line_no}: invalid `frames`: {err}")
-                        })?;
+                        let expected = val
+                            .parse::<usize>()
+                            .map_err(|err| format!("line {line_no}: invalid `frames`: {err}"))?;
                         frames.reserve(expected.min(120_000));
                     }
                     _ => {}
@@ -422,11 +420,7 @@ pub fn capture_muscle_score(samples: &[f32], sample_rate: u32) -> MuscleScore {
         let end = (start + win_len).min(samples.len());
         frame_rms.push(compute_rms(&samples[start..end]));
     }
-    let max_rms = frame_rms
-        .iter()
-        .copied()
-        .fold(0.0_f32, f32::max)
-        .max(1e-6);
+    let max_rms = frame_rms.iter().copied().fold(0.0_f32, f32::max).max(1e-6);
     let mut sorted_rms = frame_rms.clone();
     sorted_rms.sort_by(f32::total_cmp);
     let noise_floor = sorted_rms[sorted_rms.len() / 10];
@@ -747,16 +741,14 @@ pub fn reperform_muscle_score(
         };
 
         // Semitone-linear F0 interpolation preserves smooth expressive intonation glides.
-        let interp_src_f0 = (f_a.f0_hz.max(40.0).ln() * (1.0 - frac)
-            + f_b.f0_hz.max(40.0).ln() * frac)
-            .exp();
+        let interp_src_f0 =
+            (f_a.f0_hz.max(40.0).ln() * (1.0 - frac) + f_b.f0_hz.max(40.0).ln() * frac).exp();
         let raw_f0 = (interp_src_f0 * pitch_ratio).clamp(40.0, 650.0);
         let raw_pressure = (f_a.lung_pressure_pa
             + (f_b.lung_pressure_pa - f_a.lung_pressure_pa) * frac)
             * effort_scale;
         let raw_voicing = (f_a.voicing + (f_b.voicing - f_a.voicing) * frac).clamp(0.0, 1.0);
-        let raw_velum =
-            (f_a.velum_open + (f_b.velum_open - f_a.velum_open) * frac).clamp(0.0, 0.5);
+        let raw_velum = (f_a.velum_open + (f_b.velum_open - f_a.velum_open) * frac).clamp(0.0, 0.5);
         let interp_larynx =
             (f_a.larynx_height + (f_b.larynx_height - f_a.larynx_height) * frac).clamp(-1.0, 1.0);
         let interp_gravel = (f_a.gravel + (f_b.gravel - f_a.gravel) * frac).clamp(0.0, 1.0);
@@ -1261,13 +1253,12 @@ fn resample_areas_with_anatomy(
 /// Applies studio RMS-aware loudness leveling (`~0.16–0.20` active RMS) with smooth soft-knee
 /// `tanh` limiting (peak strictly `< 0.95`, zero NaN/Inf).
 fn normalize_studio_loudness(samples: &mut [f32]) {
-    let peak = samples.iter().fold(0.0_f32, |acc, &s| {
-        if s.is_finite() {
-            acc.max(s.abs())
-        } else {
-            acc
-        }
-    });
+    let peak = samples.iter().fold(
+        0.0_f32,
+        |acc, &s| {
+            if s.is_finite() { acc.max(s.abs()) } else { acc }
+        },
+    );
     if peak <= 1e-6 {
         for s in samples {
             *s = 0.0;
@@ -1343,7 +1334,10 @@ mod tests {
             .map(|f| f.lung_pressure_pa)
             .fold(0.0_f32, f32::max);
 
-        assert!(voiced_count >= 15, "expected voiced frames, got {voiced_count}");
+        assert!(
+            voiced_count >= 15,
+            "expected voiced frames, got {voiced_count}"
+        );
         assert!(
             unvoiced_fric_count >= 4,
             "expected unvoiced fricative frames, got {unvoiced_fric_count}"
@@ -1353,12 +1347,7 @@ mod tests {
             "expected realistic peak lung pressure (500..2200 Pa), got {max_pa}"
         );
         for frame in &score.frames {
-            assert!(
-                frame
-                    .target_areas
-                    .iter()
-                    .all(|&a| a.is_finite() && a > 0.0)
-            );
+            assert!(frame.target_areas.iter().all(|&a| a.is_finite() && a > 0.0));
         }
     }
 
@@ -1399,9 +1388,7 @@ mod tests {
                     after.larynx_height <= before.larynx_height - 0.1
                         || (after.larynx_height + 1.0).abs() < 1e-4
                 );
-                assert!(
-                    after.gravel >= before.gravel + 0.1 || (after.gravel - 1.0).abs() < 1e-4
-                );
+                assert!(after.gravel >= before.gravel + 0.1 || (after.gravel - 1.0).abs() < 1e-4);
                 if before.lung_pressure_pa > 50.0 {
                     assert!(after.lung_pressure_pa > before.lung_pressure_pa * 1.15);
                 }
@@ -1410,7 +1397,10 @@ mod tests {
                 assert!((after.f0_hz - before.f0_hz).abs() < 1e-5);
             }
         }
-        assert!(checked_inside >= 10, "expected frames inside directed region");
+        assert!(
+            checked_inside >= 10,
+            "expected frames inside directed region"
+        );
     }
 
     #[test]

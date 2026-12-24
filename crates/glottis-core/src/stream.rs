@@ -32,8 +32,7 @@ use crate::spatial::{
 use crate::synth::{GlottisSource, SynthConfig, TractModel};
 use crate::timbre::TimbreEq;
 use crate::tract::{
-    DEFAULT_NASAL_SEGMENTS, DEFAULT_TRACT_SEGMENTS, TractNoiseInjection, TractRadiation,
-    VocalTract,
+    DEFAULT_NASAL_SEGMENTS, DEFAULT_TRACT_SEGMENTS, TractNoiseInjection, TractRadiation, VocalTract,
 };
 
 /// Expressive `MIDI` / `MPE` (MIDI Polyphonic Expression) per-voice controller state for playing
@@ -364,8 +363,7 @@ impl StreamingSynthesizer {
     /// live during subsequent [`Self::render_chunk`] calls without resetting waveguide state.
     pub fn set_profile(&mut self, profile: SpeakerProfile) {
         self.profile_morph = None;
-        self.timbre_eq =
-            TimbreEq::from_gains_db(profile.anatomy.timbre_eq_db, self.sample_rate_hz);
+        self.timbre_eq = TimbreEq::from_gains_db(profile.anatomy.timbre_eq_db, self.sample_rate_hz);
         self.timbre_eq_r =
             TimbreEq::from_gains_db(profile.anatomy.timbre_eq_db, self.sample_rate_hz);
         self.timbre_eq_target = self.timbre_eq.clone();
@@ -567,8 +565,7 @@ impl StreamingSynthesizer {
                 self.self_voice_mix,
                 self.sample_rate_hz,
             );
-            let shaped =
-                self.process_timbre_mono(spatial_out, step.morph_mix, step.morph_finished);
+            let shaped = self.process_timbre_mono(spatial_out, step.morph_mix, step.morph_finished);
             let voiced = self.mic_filter_l.process(
                 shaped,
                 self.profile.anatomy.mic_profile,
@@ -591,11 +588,9 @@ impl StreamingSynthesizer {
         };
         for slot in out.iter_mut() {
             let step = self.step_sample_radiation();
-            let [l, r] = self.binaural_spatializer.process(
-                step.rad,
-                self.binaural_cfg,
-                self.sample_rate_hz,
-            );
+            let [l, r] =
+                self.binaural_spatializer
+                    .process(step.rad, self.binaural_cfg, self.sample_rate_hz);
             let [sl, sr] = self.process_timbre_stereo(l, r, step.morph_mix, step.morph_finished);
             let mic = self.profile.anatomy.mic_profile;
             let vl = self.mic_filter_l.process(sl, mic, self.sample_rate_hz);
@@ -703,8 +698,7 @@ impl StreamingSynthesizer {
                 if morph.follow_f0 {
                     let start_f0 = morph.start_f0_hz.max(30.0);
                     let end_f0 = morph.target_f0_hz.max(30.0);
-                    self.target_f0_hz =
-                        (start_f0 * (end_f0 / start_f0).powf(u)).clamp(45.0, 600.0);
+                    self.target_f0_hz = (start_f0 * (end_f0 / start_f0).powf(u)).clamp(45.0, 600.0);
                 }
             }
             self.profile_morph = Some(morph);
@@ -745,15 +739,14 @@ impl StreamingSynthesizer {
                 self.facial_rig = Some(self.arkit_current.to_facial_rig());
             }
             let mut active_profile = self.directed_profile();
-            active_profile.anatomy.larynx_height =
-                (active_profile.anatomy.larynx_height + self.accent.larynx_bias * 0.45)
-                    .clamp(-1.0, 1.0);
+            active_profile.anatomy.larynx_height = (active_profile.anatomy.larynx_height
+                + self.accent.larynx_bias * 0.45)
+                .clamp(-1.0, 1.0);
             self.tract
                 .set_gas_sound_speed(active_profile.anatomy.gas_sound_speed_cm_s);
             self.tract
                 .set_wall_material(active_profile.anatomy.wall_material);
-            self.tract
-                .set_nasal_congestion(biometrics.sinus_congestion);
+            self.tract.set_nasal_congestion(biometrics.sinus_congestion);
             self.tract.set_acoustic_env(
                 active_profile.anatomy.piriform_length_cm,
                 active_profile.anatomy.chest_resonance,
@@ -773,10 +766,10 @@ impl StreamingSynthesizer {
                 let length_factor =
                     apply_arkit_to_areas(&mut self.target_areas, self.arkit_current);
                 if (length_factor - 1.0).abs() > 1e-6 {
-                    let base_frac =
-                        ((active_profile.anatomy.tract_length_cm * length_factor / 17.5)
-                            * (DEFAULT_TRACT_SEGMENTS as f32))
-                            .fract();
+                    let base_frac = ((active_profile.anatomy.tract_length_cm * length_factor
+                        / 17.5)
+                        * (DEFAULT_TRACT_SEGMENTS as f32))
+                        .fract();
                     self.tract.set_fractional_delay(base_frac);
                 }
             } else if let Some(ref rig) = self.facial_rig {
@@ -831,9 +824,9 @@ impl StreamingSynthesizer {
                         .clamp(-1.0, 1.0);
             }
             if rig.larynx_height.abs() > 1e-6 {
-                active_profile.anatomy.larynx_height =
-                    (active_profile.anatomy.larynx_height + rig.larynx_height * 0.55)
-                        .clamp(-1.0, 1.0);
+                active_profile.anatomy.larynx_height = (active_profile.anatomy.larynx_height
+                    + rig.larynx_height * 0.55)
+                    .clamp(-1.0, 1.0);
             }
         }
 
@@ -853,10 +846,9 @@ impl StreamingSynthesizer {
                 (active_profile.habits.vocal_effort + mpe_pressure_delta * 0.90).clamp(0.0, 1.0);
             active_profile.anatomy.epilarynx_twang =
                 (active_profile.anatomy.epilarynx_twang + slide_delta * 1.10).clamp(0.0, 1.0);
-            active_profile.habits.glottal_rd = (active_profile.habits.glottal_rd
-                - mpe_pressure_delta * 0.45
-                - slide_delta * 0.90)
-                .clamp(0.32, 2.6);
+            active_profile.habits.glottal_rd =
+                (active_profile.habits.glottal_rd - mpe_pressure_delta * 0.45 - slide_delta * 0.90)
+                    .clamp(0.32, 2.6);
             active_profile.anatomy.larynx_height =
                 (active_profile.anatomy.larynx_height + slide_delta * 0.30).clamp(-1.0, 1.0);
             active_profile.habits.vibrato_depth =
@@ -919,8 +911,7 @@ impl StreamingSynthesizer {
                 lung_pressure_pa: self.current_state.lung_pressure_pa,
                 voicing: self.current_state.voicing,
                 phrase_end_factor: 0.0,
-                supraglottal_pressure_pa: (self.last_supraglottal_bwd * 380.0)
-                    .clamp(-450.0, 450.0),
+                supraglottal_pressure_pa: (self.last_supraglottal_bwd * 380.0).clamp(-450.0, 450.0),
             },
             &active_profile.anatomy,
             &active_profile.habits,
@@ -1072,8 +1063,7 @@ pub(crate) fn morph_anatomy(cur: &mut Anatomy, target: &Anatomy, alpha: f32) {
     cur.glottal_rest_area_cm2 += (target.glottal_rest_area_cm2 - cur.glottal_rest_area_cm2) * alpha;
     cur.wall_damping += (target.wall_damping - cur.wall_damping) * alpha;
     cur.piriform_length_cm += (target.piriform_length_cm - cur.piriform_length_cm) * alpha;
-    cur.piriform_asymmetry_cm +=
-        (target.piriform_asymmetry_cm - cur.piriform_asymmetry_cm) * alpha;
+    cur.piriform_asymmetry_cm += (target.piriform_asymmetry_cm - cur.piriform_asymmetry_cm) * alpha;
     cur.vallecula_depth_cm += (target.vallecula_depth_cm - cur.vallecula_depth_cm) * alpha;
     cur.palatal_vault += (target.palatal_vault - cur.palatal_vault) * alpha;
     cur.sibilant_sharpness += (target.sibilant_sharpness - cur.sibilant_sharpness) * alpha;
@@ -1184,8 +1174,8 @@ mod tests {
             "streamed audio contained non-finite or out-of-range samples"
         );
 
-        let rms = (all_samples.iter().map(|s| s * s).sum::<f32>() / (all_samples.len() as f32))
-            .sqrt();
+        let rms =
+            (all_samples.iter().map(|s| s * s).sum::<f32>() / (all_samples.len() as f32)).sqrt();
         assert!(rms > 0.01, "expected audible streamed RMS, got {rms}");
 
         // Verify no hard step-discontinuity click at chunk boundaries, especially at chunk 35.
@@ -1221,7 +1211,10 @@ mod tests {
         }
 
         for (a, b) in buf_a.iter().zip(buf_b.iter()) {
-            assert!((a - b).abs() < 1e-6, "chunk boundary divergence: {a} vs {b}");
+            assert!(
+                (a - b).abs() < 1e-6,
+                "chunk boundary divergence: {a} vs {b}"
+            );
         }
     }
 
@@ -1251,7 +1244,11 @@ mod tests {
         let mut out_b = vec![0.0_f32; 4_410];
         rigged.render_chunk(&mut out_b);
 
-        assert!(out_b.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+        assert!(
+            out_b
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
         let diff_rms = (out_a
             .iter()
             .zip(&out_b)
@@ -1267,7 +1264,8 @@ mod tests {
 
     #[test]
     fn streaming_binaural_wall_material_and_biometrics_render_cleanly() {
-        let mut synth = StreamingSynthesizer::new(SpeakerProfile::neutral_male(), SynthConfig::default());
+        let mut synth =
+            StreamingSynthesizer::new(SpeakerProfile::neutral_male(), SynthConfig::default());
         synth.set_target(Phoneme::Ah, 125.0, false);
         synth.set_wall_material(WallMaterial::SpruceCello);
         synth.set_biometrics(BiometricState::head_cold());
@@ -1279,11 +1277,14 @@ mod tests {
         });
         let mut stereo = vec![[0.0_f32; 2]; 4_410];
         synth.render_chunk_binaural(&mut stereo);
-        assert!(stereo
-            .iter()
-            .all(|&[l, r]| l.is_finite() && r.is_finite() && (-1.0..=1.0).contains(&l) && (-1.0..=1.0).contains(&r)));
-        let rms_l = (stereo.iter().map(|&[l, _]| l * l).sum::<f32>() / (stereo.len() as f32)).sqrt();
-        let rms_r = (stereo.iter().map(|&[_, r]| r * r).sum::<f32>() / (stereo.len() as f32)).sqrt();
+        assert!(stereo.iter().all(|&[l, r]| l.is_finite()
+            && r.is_finite()
+            && (-1.0..=1.0).contains(&l)
+            && (-1.0..=1.0).contains(&r)));
+        let rms_l =
+            (stereo.iter().map(|&[l, _]| l * l).sum::<f32>() / (stereo.len() as f32)).sqrt();
+        let rms_r =
+            (stereo.iter().map(|&[_, r]| r * r).sum::<f32>() / (stereo.len() as f32)).sqrt();
         assert!(
             rms_r > rms_l * 1.10,
             "streaming binaural +75 deg should favor right ear: L={rms_l:.4}, R={rms_r:.4}"
@@ -1551,7 +1552,10 @@ mod tests {
         let mut on_buf = vec![0.0_f32; 4_096];
         gated.render_chunk(&mut on_buf);
         let on_rms = rms(&on_buf[1_024..]);
-        assert!(on_rms > 0.02, "expected audible gated phonation, got {on_rms}");
+        assert!(
+            on_rms > 0.02,
+            "expected audible gated phonation, got {on_rms}"
+        );
 
         gated.set_mpe_state(MpeVoiceState {
             note_hz: Some(165.0),
@@ -1634,7 +1638,11 @@ mod tests {
         for chunk in out_expr.chunks_mut(512) {
             expressive.render_chunk(chunk);
         }
-        assert!(out_expr.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+        assert!(
+            out_expr
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
         let arkit_jump = (out_expr[0] - warm_expr.last().copied().unwrap_or(0.0)).abs();
         assert!(arkit_jump < 0.25, "click at ARKit transition: {arkit_jump}");
         let diff_rms = (out_expr
@@ -1644,7 +1652,10 @@ mod tests {
             .sum::<f32>()
             / (out_expr.len() as f32))
             .sqrt();
-        assert!(diff_rms > 0.01, "expected ARKit frame to audibly shape output: {diff_rms}");
+        assert!(
+            diff_rms > 0.01,
+            "expected ARKit frame to audibly shape output: {diff_rms}"
+        );
 
         // Slewed target biometrics converge over ~35 ms without audio clicks.
         let mut bio_synth = StreamingSynthesizer::new(profile, config);
@@ -1658,8 +1669,15 @@ mod tests {
             bio_synth.render_chunk(chunk);
         }
         let bio_jump = (slewed[0] - pre.last().copied().unwrap_or(0.0)).abs();
-        assert!(bio_jump < 0.25, "click at slewed biometric onset: {bio_jump}");
-        assert!(slewed.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+        assert!(
+            bio_jump < 0.25,
+            "click at slewed biometric onset: {bio_jump}"
+        );
+        assert!(
+            slewed
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
         assert!(
             (bio_synth.biometrics().heart_rate_bpm - exertion.heart_rate_bpm).abs() < 1.0,
             "expected biometrics to slew to 168 BPM, got {}",
@@ -1706,8 +1724,14 @@ mod tests {
             (0.25..0.75).contains(&mid_progress),
             "expected mid-morph progress near 0.5, got {mid_progress}"
         );
-        let lo_len = male.anatomy.tract_length_cm.min(female.anatomy.tract_length_cm);
-        let hi_len = male.anatomy.tract_length_cm.max(female.anatomy.tract_length_cm);
+        let lo_len = male
+            .anatomy
+            .tract_length_cm
+            .min(female.anatomy.tract_length_cm);
+        let hi_len = male
+            .anatomy
+            .tract_length_cm
+            .max(female.anatomy.tract_length_cm);
         assert!(
             mid_tract_len > lo_len + 0.2 && mid_tract_len < hi_len - 0.2,
             "expected mid-morph tract length strictly between {lo_len} and {hi_len}, got {mid_tract_len}"
@@ -1721,7 +1745,10 @@ mod tests {
             (synth.profile().anatomy.pharynx_ratio - female.anatomy.pharynx_ratio).abs() < 1e-4,
             "expected morph to reach exact female pharynx ratio"
         );
-        assert!(all.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+        assert!(
+            all.iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
         assert!(rms(&all) > 0.01);
 
         // Verify zero seam/click discontinuity at every 512-sample chunk boundary across the morph.

@@ -1667,11 +1667,10 @@ const COMMON_VERBS: &[&str] = &[
     "gave", "get", "gets", "give", "given", "gives", "go", "goes", "gone", "got", "grew", "grow",
     "grows", "hear", "heard", "hears", "held", "help", "helps", "hold", "holds", "jump", "jumps",
     "keep", "keeps", "kept", "knew", "know", "known", "knows", "learn", "learns", "leave",
-    "leaves", "left", "let", "lets", "listen", "listens", "live", "lives", "look", "looks",
-    "lose", "loses", "lost", "made", "make", "makes", "mean", "means", "meant", "meet", "meets",
-    "met", "move", "moves", "need", "needs", "paid", "pay", "pays", "play", "plays", "put",
-    "puts", "ran", "read", "reads", "relax", "ring", "rings", "rise", "rises", "run", "runs",
-    "said", "sang",
+    "leaves", "left", "let", "lets", "listen", "listens", "live", "lives", "look", "looks", "lose",
+    "loses", "lost", "made", "make", "makes", "mean", "means", "meant", "meet", "meets", "met",
+    "move", "moves", "need", "needs", "paid", "pay", "pays", "play", "plays", "put", "puts", "ran",
+    "read", "reads", "relax", "ring", "rings", "rise", "rises", "run", "runs", "said", "sang",
     "sat", "saw", "say", "says", "see", "seem", "seems", "seen", "sees", "set", "sets", "settle",
     "settles", "shout", "shouts", "show", "shows", "sing", "sings", "sit", "sits", "sound",
     "sounds", "speak", "speaks", "spoke", "stand", "stands", "start", "starts", "stay", "stays",
@@ -1683,19 +1682,19 @@ const COMMON_VERBS: &[&str] = &[
 
 /// High-frequency non-suffixed English adjectives (strictly sorted for binary search).
 const COMMON_ADJECTIVES: &[&str] = &[
-    "alive", "alone", "ancient", "asleep", "awake", "bad", "big", "black", "bleak", "blue",
-    "bold", "brave", "brief", "bright", "calm", "clean", "clear", "close", "cold", "cool",
-    "crisp", "dark", "deep", "direct", "dry", "early", "easy", "empty", "exact", "faint", "false",
-    "far", "fast", "fierce", "fine", "firm", "free", "fresh", "full", "gentle", "glad", "golden",
-    "good", "grand", "grave", "gray", "great", "green", "grey", "grim", "happy", "hard", "heavy",
-    "high", "hollow", "hot", "huge", "human", "intimate", "keen", "kind", "large", "last", "late",
-    "light", "little", "long", "loose", "loud", "low", "mad", "modern", "narrow", "natural",
-    "neural", "new", "next", "nice", "old", "open", "other", "own", "pale", "physical", "plain",
-    "poor", "proud", "pure", "quiet", "rapid", "rare", "raw", "ready", "real", "red", "rich",
-    "rough", "sad", "safe", "same", "sharp", "short", "silent", "simple", "slow", "small",
-    "smooth", "soft", "solemn", "steady", "stern", "strange", "strong", "subtle", "sunny", "sure",
-    "sweet", "tall", "tender", "tight", "tiny", "true", "urgent", "vast", "vivid", "vocal",
-    "warm", "weak", "wet", "white", "whole", "wide", "wild", "wise", "wrong", "young",
+    "alive", "alone", "ancient", "asleep", "awake", "bad", "big", "black", "bleak", "blue", "bold",
+    "brave", "brief", "bright", "calm", "clean", "clear", "close", "cold", "cool", "crisp", "dark",
+    "deep", "direct", "dry", "early", "easy", "empty", "exact", "faint", "false", "far", "fast",
+    "fierce", "fine", "firm", "free", "fresh", "full", "gentle", "glad", "golden", "good", "grand",
+    "grave", "gray", "great", "green", "grey", "grim", "happy", "hard", "heavy", "high", "hollow",
+    "hot", "huge", "human", "intimate", "keen", "kind", "large", "last", "late", "light", "little",
+    "long", "loose", "loud", "low", "mad", "modern", "narrow", "natural", "neural", "new", "next",
+    "nice", "old", "open", "other", "own", "pale", "physical", "plain", "poor", "proud", "pure",
+    "quiet", "rapid", "rare", "raw", "ready", "real", "red", "rich", "rough", "sad", "safe",
+    "same", "sharp", "short", "silent", "simple", "slow", "small", "smooth", "soft", "solemn",
+    "steady", "stern", "strange", "strong", "subtle", "sunny", "sure", "sweet", "tall", "tender",
+    "tight", "tiny", "true", "urgent", "vast", "vivid", "vocal", "warm", "weak", "wet", "white",
+    "whole", "wide", "wild", "wise", "wrong", "young",
 ];
 
 fn is_common_verb(w: &str) -> bool {
@@ -1763,8 +1762,20 @@ const NON_ADV_LY: &[&str] = &[
 ];
 
 const NON_VERB_ING: &[&str] = &[
-    "morning", "evening", "thing", "nothing", "something", "everything", "anything", "string",
-    "spring", "ceiling", "feeling", "meaning", "building", "timing",
+    "morning",
+    "evening",
+    "thing",
+    "nothing",
+    "something",
+    "everything",
+    "anything",
+    "string",
+    "spring",
+    "ceiling",
+    "feeling",
+    "meaning",
+    "building",
+    "timing",
 ];
 
 fn classify_by_morphology(w: &str) -> PosTag {
@@ -1783,33 +1794,39 @@ fn classify_by_morphology(w: &str) -> PosTag {
         return PosTag::Adjective;
     }
     if ["ize", "ise", "ify", "ate"].iter().any(|s| w.ends_with(s))
-        && !matches!(w, "state" | "plate" | "gate" | "fate" | "climate" | "estate")
+        && !matches!(
+            w,
+            "state" | "plate" | "gate" | "fate" | "climate" | "estate"
+        )
     {
         return PosTag::Verb;
     }
     if w.ends_with("ing") && !NON_VERB_ING.contains(&w) {
         return PosTag::Verb;
     }
-    if w.ends_with("ed") && !matches!(w, "speed" | "breed" | "steed" | "creed" | "hundred" | "sacred") {
+    if w.ends_with("ed")
+        && !matches!(
+            w,
+            "speed" | "breed" | "steed" | "creed" | "hundred" | "sacred"
+        )
+    {
         return PosTag::Verb;
     }
     PosTag::Noun
 }
 
 /// Contextual Brill-style disambiguation pass + noun/verb stress-shift heteronym resolution.
-fn disambiguate_pos_context(
-    raw: &[RawToken],
-    pos: &mut [PosTag],
-    heteronyms: &mut [Option<bool>],
-) {
+fn disambiguate_pos_context(raw: &[RawToken], pos: &mut [PosTag], heteronyms: &mut [Option<bool>]) {
     let n = raw.len();
     for i in 0..n {
         let word = raw[i].word.as_str();
         let is_het = HETERONYMS.binary_search(&word).is_ok();
 
-        let prev_same_clause = i.checked_sub(1).filter(|&p| raw[p].clause_id == raw[i].clause_id);
-        let next_same_clause = (i + 1 < n && raw[i + 1].clause_id == raw[i].clause_id)
-            .then_some(i + 1);
+        let prev_same_clause = i
+            .checked_sub(1)
+            .filter(|&p| raw[p].clause_id == raw[i].clause_id);
+        let next_same_clause =
+            (i + 1 < n && raw[i + 1].clause_id == raw[i].clause_id).then_some(i + 1);
 
         let prev_is_noun_intro = prev_same_clause.is_some_and(|p| {
             matches!(
@@ -1846,8 +1863,8 @@ fn disambiguate_pos_context(
 
         // General contextual Brill disambiguation for open-class words.
         if prev_is_noun_intro && pos[i] == PosTag::Verb {
-            let next_is_noun =
-                next_same_clause.is_some_and(|nx| matches!(pos[nx], PosTag::Noun | PosTag::ProperNoun));
+            let next_is_noun = next_same_clause
+                .is_some_and(|nx| matches!(pos[nx], PosTag::Noun | PosTag::ProperNoun));
             if next_is_noun && (word.ends_with("ing") || word.ends_with("ed")) {
                 pos[i] = PosTag::Adjective;
             } else if !next_is_noun {
@@ -2037,8 +2054,7 @@ fn is_participle_word(w: &str) -> bool {
 }
 
 fn is_adjectival_modifier(raw_tok: &RawToken, tok: &TokenAnalysis) -> bool {
-    tok.pos == PosTag::Adjective
-        || (tok.pos == PosTag::Verb && is_participle_word(&raw_tok.word))
+    tok.pos == PosTag::Adjective || (tok.pos == PosTag::Verb && is_participle_word(&raw_tok.word))
 }
 
 fn clause_is_parallel_list_continuation(
@@ -2231,7 +2247,11 @@ fn is_parenthetical_interrupter(span: &[RawToken]) -> bool {
                 | ("to", "me")
         ),
         3 => matches!(
-            (span[0].word.as_str(), span[1].word.as_str(), span[2].word.as_str()),
+            (
+                span[0].word.as_str(),
+                span[1].word.as_str(),
+                span[2].word.as_str()
+            ),
             ("by", "the", "way") | ("as", "a", "rule") | ("to", "be", "fair")
         ),
         _ => false,
@@ -2249,7 +2269,11 @@ fn detect_tag_questions(raw: &[RawToken], tokens: &mut [TokenAnalysis]) {
         let span_len = c_end - c_start;
         let prev_comma = c_start > 0 && raw[c_start - 1].trailing_punct == Some(',');
         let ends_q = raw[c_end - 1].trailing_punct == Some('?');
-        if prev_comma && ends_q && (1..=3).contains(&span_len) && is_tag_question_span(&raw[c_start..c_end], &tokens[c_start..c_end]) {
+        if prev_comma
+            && ends_q
+            && (1..=3).contains(&span_len)
+            && is_tag_question_span(&raw[c_start..c_end], &tokens[c_start..c_end])
+        {
             for tok in &mut tokens[c_start..c_end] {
                 tok.role = DiscourseRole::TagQuestion;
                 tok.pitch_bias_st += 1.25;
@@ -2294,7 +2318,11 @@ fn detect_vocatives(raw: &[RawToken], tokens: &mut [TokenAnalysis]) {
         let span_len = c_end - c_start;
         let is_sent_open = raw[c_start].has(FLAG_SENTENCE_START);
         let ends_boundary = matches!(raw[c_end - 1].trailing_punct, Some(',' | '!' | '.'));
-        if is_sent_open && ends_boundary && (1..=3).contains(&span_len) && is_vocative_greeting(&raw[c_start..c_end], &tokens[c_start..c_end]) {
+        if is_sent_open
+            && ends_boundary
+            && (1..=3).contains(&span_len)
+            && is_vocative_greeting(&raw[c_start..c_end], &tokens[c_start..c_end])
+        {
             for tok in &mut tokens[c_start..c_end] {
                 tok.role = DiscourseRole::Vocative;
                 tok.pitch_bias_st += 0.65;
@@ -2317,7 +2345,10 @@ fn is_vocative_greeting(raw_span: &[RawToken], tok_span: &[TokenAnalysis]) -> bo
                 (w0, w1),
                 ("good", "morning" | "evening" | "afternoon" | "night")
                     | ("welcome", "back" | "home")
-                    | ("hello" | "hi" | "hey", "dear" | "there" | "everyone" | "folks" | "all")
+                    | (
+                        "hello" | "hi" | "hey",
+                        "dear" | "there" | "everyone" | "folks" | "all"
+                    )
             ) || (matches!(w0, "hello" | "hi" | "hey" | "dear")
                 && tok_span[1].pos == PosTag::ProperNoun)
         }
@@ -2359,8 +2390,10 @@ fn detect_lists(raw: &[RawToken], tokens: &mut [TokenAnalysis]) {
         {
             continue;
         }
-        if matches!(tokens[final_start].pos, PosTag::Pronoun | PosTag::DiscourseMarker)
-            || tokens[final_start].role != DiscourseRole::Normal
+        if matches!(
+            tokens[final_start].pos,
+            PosTag::Pronoun | PosTag::DiscourseMarker
+        ) || tokens[final_start].role != DiscourseRole::Normal
         {
             continue;
         }
@@ -2497,9 +2530,13 @@ fn collect_preceding_list_items(
             cursor = clause_start;
         } else {
             // Introductory clause ending in `,`: extract the trailing parallel item phrase.
-            if let Some(first_span) =
-                extract_first_list_item(raw, tokens, clause_start, item_end, items_rev.last().copied())
-            {
+            if let Some(first_span) = extract_first_list_item(
+                raw,
+                tokens,
+                clause_start,
+                item_end,
+                items_rev.last().copied(),
+            ) {
                 items_rev.push(first_span);
             }
             break;
@@ -2521,9 +2558,8 @@ fn extract_first_list_item(
     if tokens[last_idx].role != DiscourseRole::Normal || !is_content_pos(tokens[last_idx].pos) {
         return None;
     }
-    let next_is_verb = next_item.is_some_and(|(ns, ne)| {
-        tokens[ns..ne].iter().any(|t| t.pos == PosTag::Verb)
-    });
+    let next_is_verb =
+        next_item.is_some_and(|(ns, ne)| tokens[ns..ne].iter().any(|t| t.pos == PosTag::Verb));
 
     let mut start = last_idx;
     while start > clause_start && (clause_end - start) < 4 {
@@ -2546,8 +2582,8 @@ fn detect_compounds(raw: &[RawToken], tokens: &mut [TokenAnalysis]) {
     let mut i = 0usize;
     while i + 1 < raw.len() {
         let same_clause = raw[i].clause_id == raw[i + 1].clause_id;
-        let both_normal = tokens[i].role == DiscourseRole::Normal
-            && tokens[i + 1].role == DiscourseRole::Normal;
+        let both_normal =
+            tokens[i].role == DiscourseRole::Normal && tokens[i + 1].role == DiscourseRole::Normal;
         if same_clause && both_normal {
             let known = KNOWN_COMPOUNDS
                 .binary_search(&(raw[i].word.as_str(), raw[i + 1].word.as_str()))
@@ -2663,9 +2699,16 @@ fn is_phrasal_participle(w: &str) -> bool {
 fn is_known_phrasal_pair(verb: &str, particle: &str) -> bool {
     matches!(
         (verb, particle),
-        ("jump" | "come" | "step" | "dive" | "tune" | "check" | "give", "in")
-            | ("hold" | "hang" | "carry" | "move" | "keep" | "turn" | "put" | "go", "on")
-            | ("pass" | "follow" | "break" | "pull" | "push" | "go" | "get", "through")
+        (
+            "jump" | "come" | "step" | "dive" | "tune" | "check" | "give",
+            "in"
+        ) | (
+            "hold" | "hang" | "carry" | "move" | "keep" | "turn" | "put" | "go",
+            "on"
+        ) | (
+            "pass" | "follow" | "break" | "pull" | "push" | "go" | "get",
+            "through"
+        )
     )
 }
 
@@ -2945,8 +2988,17 @@ fn stem_lemma(word: &str) -> String {
         && !NON_VERB_ING.contains(&word)
         && !matches!(
             word,
-            "bring" | "cling" | "fling" | "king" | "ring" | "sing" | "sling" | "sting" | "swing"
-                | "wing" | "wring"
+            "bring"
+                | "cling"
+                | "fling"
+                | "king"
+                | "ring"
+                | "sing"
+                | "sling"
+                | "sting"
+                | "swing"
+                | "wing"
+                | "wring"
         )
     {
         return trim_doubled_consonant(stem).to_string();
@@ -2955,8 +3007,19 @@ fn stem_lemma(word: &str) -> String {
         && stem.len() >= 3
         && !matches!(
             word,
-            "bleed" | "breed" | "creed" | "feed" | "hundred" | "need" | "sacred" | "seed"
-                | "shed" | "sled" | "speed" | "steed" | "weed"
+            "bleed"
+                | "breed"
+                | "creed"
+                | "feed"
+                | "hundred"
+                | "need"
+                | "sacred"
+                | "seed"
+                | "shed"
+                | "sled"
+                | "speed"
+                | "steed"
+                | "weed"
         )
     {
         return trim_doubled_consonant(stem).to_string();
@@ -2974,7 +3037,10 @@ fn stem_lemma(word: &str) -> String {
     if let Some(stem) = word.strip_suffix('s')
         && stem.len() >= 3
         && !stem.ends_with('s')
-        && !matches!(word, "this" | "physics" | "news" | "lens" | "focus" | "plus" | "thus")
+        && !matches!(
+            word,
+            "this" | "physics" | "news" | "lens" | "focus" | "plus" | "thus"
+        )
     {
         return stem.to_string();
     }
@@ -2992,8 +3058,7 @@ fn ensure_clause_nuclear_focus(raw: &[RawToken], tokens: &mut [TokenAnalysis]) {
         let has_focus = tokens[s_start..s_end].iter().any(|t| t.is_nuclear_focus);
         if !has_focus {
             let candidate = (s_start..s_end).rev().find(|&i| {
-                (is_content_pos(tokens[i].pos)
-                    || tokens[i].role == DiscourseRole::PhrasalParticle)
+                (is_content_pos(tokens[i].pos) || tokens[i].role == DiscourseRole::PhrasalParticle)
                     && !matches!(
                         tokens[i].role,
                         DiscourseRole::Parenthetical
@@ -3363,10 +3428,7 @@ fn compute_exclamation_progress(raw: &[RawToken]) -> Vec<Option<f32>> {
         let sid = raw[m_start].sentence_id;
         let mut m_end = m_start + 1;
         while m_end < n && raw[m_end].sentence_id == sid {
-            if matches!(
-                raw[m_end - 1].trailing_punct,
-                Some(';' | ':' | '\u{2014}')
-            ) {
+            if matches!(raw[m_end - 1].trailing_punct, Some(';' | ':' | '\u{2014}')) {
                 break;
             }
             m_end += 1;
@@ -3426,12 +3488,10 @@ fn apply_affective_acting(raw: &[RawToken], tokens: &mut [TokenAnalysis]) {
             + (prom - 0.80).clamp(-0.40, 0.60) * 0.12;
         let larynx_add =
             smoothed.valence * 0.10 + smoothed.arousal * 0.07 - smoothed.dominance * 0.08;
-        let mut twang_add = smoothed.arousal * 0.10
-            + smoothed.dominance * 0.06
-            + (prom - 0.85).max(0.0) * 0.10;
-        let mut tilt_add = -smoothed.arousal * 2.2
-            - (prom - 0.90).max(0.0) * 1.8
-            - smoothed.dominance * 0.6;
+        let mut twang_add =
+            smoothed.arousal * 0.10 + smoothed.dominance * 0.06 + (prom - 0.85).max(0.0) * 0.10;
+        let mut tilt_add =
+            -smoothed.arousal * 2.2 - (prom - 0.90).max(0.0) * 1.8 - smoothed.dominance * 0.6;
         let mut pitch_add = 0.0_f32;
 
         if let Some(prog) = excl_progress[i]
@@ -3555,9 +3615,7 @@ mod tests {
         }
         for &(word, v, a, d) in AFFECT_LEXICON {
             assert!(
-                (-100..=100).contains(&v)
-                    && (-100..=100).contains(&a)
-                    && (-100..=100).contains(&d),
+                (-100..=100).contains(&v) && (-100..=100).contains(&a) && (-100..=100).contains(&d),
                 "affect out of range for `{word}`: ({v}, {a}, {d})"
             );
         }
@@ -3660,10 +3718,7 @@ mod tests {
         let mid_but = find_tok(&mid, "but");
         assert_eq!(mid_but.role, DiscourseRole::ContrastPivot);
         assert!((35.0..=55.0).contains(&mid_but.pre_pause_ms));
-        assert_eq!(
-            find_tok(&mid, "winter").role,
-            DiscourseRole::ContrastTarget
-        );
+        assert_eq!(find_tok(&mid, "winter").role, DiscourseRole::ContrastTarget);
     }
 
     #[test]
@@ -3802,8 +3857,14 @@ mod tests {
         let sentence = analyze_discourse(
             "The air, crisp and cold, feels clear, warm, and steady — carrying every little ripple of water over smooth dark stone.",
         );
-        assert_eq!(find_tok(&sentence, "crisp").role, DiscourseRole::Parenthetical);
-        assert_eq!(find_tok(&sentence, "cold").role, DiscourseRole::Parenthetical);
+        assert_eq!(
+            find_tok(&sentence, "crisp").role,
+            DiscourseRole::Parenthetical
+        );
+        assert_eq!(
+            find_tok(&sentence, "cold").role,
+            DiscourseRole::Parenthetical
+        );
         assert!(find_tok(&sentence, "crisp").pitch_bias_st <= -1.4);
         assert_eq!(find_tok(&sentence, "feels").role, DiscourseRole::Normal);
         assert_eq!(find_tok(&sentence, "clear").role, DiscourseRole::ListItem);
@@ -3811,20 +3872,43 @@ mod tests {
         assert_eq!(find_tok(&sentence, "steady").role, DiscourseRole::ListFinal);
         assert!(find_tok(&sentence, "steady").is_nuclear_focus);
 
-        let adv_part = analyze_discourse("The lantern, softly glowing, lit the hall, strangely quiet, until dawn.");
-        assert_eq!(find_tok(&adv_part, "softly").role, DiscourseRole::Parenthetical);
-        assert_eq!(find_tok(&adv_part, "glowing").role, DiscourseRole::Parenthetical);
-        assert_eq!(find_tok(&adv_part, "strangely").role, DiscourseRole::Parenthetical);
-        assert_eq!(find_tok(&adv_part, "quiet").role, DiscourseRole::Parenthetical);
+        let adv_part = analyze_discourse(
+            "The lantern, softly glowing, lit the hall, strangely quiet, until dawn.",
+        );
+        assert_eq!(
+            find_tok(&adv_part, "softly").role,
+            DiscourseRole::Parenthetical
+        );
+        assert_eq!(
+            find_tok(&adv_part, "glowing").role,
+            DiscourseRole::Parenthetical
+        );
+        assert_eq!(
+            find_tok(&adv_part, "strangely").role,
+            DiscourseRole::Parenthetical
+        );
+        assert_eq!(
+            find_tok(&adv_part, "quiet").role,
+            DiscourseRole::Parenthetical
+        );
 
         let nominal = analyze_discourse("The river, a dark ribbon, flows toward the valley.");
-        assert_eq!(find_tok(&nominal, "dark").role, DiscourseRole::Parenthetical);
-        assert_eq!(find_tok(&nominal, "ribbon").role, DiscourseRole::Parenthetical);
+        assert_eq!(
+            find_tok(&nominal, "dark").role,
+            DiscourseRole::Parenthetical
+        );
+        assert_eq!(
+            find_tok(&nominal, "ribbon").role,
+            DiscourseRole::Parenthetical
+        );
         assert_eq!(find_tok(&nominal, "flows").role, DiscourseRole::Normal);
 
         // Ensure 3-item nominal lists are never misclassified as appositive parentheticals.
         let np_list = analyze_discourse("We saw the river, a dark ribbon, and the tall peak.");
-        assert_ne!(find_tok(&np_list, "ribbon").role, DiscourseRole::Parenthetical);
+        assert_ne!(
+            find_tok(&np_list, "ribbon").role,
+            DiscourseRole::Parenthetical
+        );
         assert_eq!(find_tok(&np_list, "ribbon").role, DiscourseRole::ListItem);
         assert_eq!(find_tok(&np_list, "peak").role, DiscourseRole::ListFinal);
     }
@@ -3852,7 +3936,9 @@ mod tests {
     #[test]
     fn blends_clause_wide_register_and_lifts_exclamation_climax() {
         let climax = analyze_discourse("You let the sound ring out bright, sharp, and alive!");
-        let calm = analyze_discourse("Usually, from one soft breath, and the subtle measure of how we speak.");
+        let calm = analyze_discourse(
+            "Usually, from one soft breath, and the subtle measure of how we speak.",
+        );
 
         let mean = |xs: &[&TokenAnalysis], f: fn(&TokenAnalysis) -> f32| -> f32 {
             let count = f32::from(u16::try_from(xs.len().max(1)).unwrap_or(u16::MAX));
@@ -3929,7 +4015,9 @@ mod tests {
             world.prominence
         );
         assert!(
-            quiet.rate_mult < 1.0 && blue.rate_mult < 1.0 && moving.rate_mult > blue.rate_mult + 0.05,
+            quiet.rate_mult < 1.0
+                && blue.rate_mult < 1.0
+                && moving.rate_mult > blue.rate_mult + 0.05,
             "anchors should hold gentle poise while bridges glide brisker: quiet={:.3}, blue={:.3}, moving={:.3}",
             quiet.rate_mult,
             blue.rate_mult,
@@ -3963,9 +4051,8 @@ mod tests {
         }
 
         // Also verifies "is just", "simple" before "human voice", and "of how we" reduction.
-        let hedge = analyze_discourse(
-            "You'd think a simple human voice is just air and vibration, right?",
-        );
+        let hedge =
+            analyze_discourse("You'd think a simple human voice is just air and vibration, right?");
         assert!(find_tok(&hedge, "human").prominence >= 0.95);
         assert!((0.52..=0.72).contains(&find_tok(&hedge, "simple").prominence));
         assert!((0.18..=0.28).contains(&find_tok(&hedge, "is").prominence));
