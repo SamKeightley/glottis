@@ -135,7 +135,9 @@ impl ModalCutoffHpf {
     }
 
     fn configure(&mut self, cutoff_hz: f32, j_prime: f32, dx_cm: f32, radius_cm: f32, sr: f32) {
-        let evan = (-j_prime * dx_cm / radius_cm.max(0.05)).exp().clamp(0.01, 0.98);
+        let evan = (-j_prime * dx_cm / radius_cm.max(0.05))
+            .exp()
+            .clamp(0.01, 0.98);
         self.evanescent_gain = evan;
 
         // If the transverse cutoff lies near or above Nyquist, the entire discrete band is
@@ -239,7 +241,8 @@ fn compute_junction_angles(
     // Scale down cross-mode injection in narrow constrictions where the cross-modes are deeply
     // cut off across the entire audio band.
     let avg_r = (f32::midpoint(a0, a1) / PI).sqrt();
-    let (fc_10, fc_01) = compute_segment_cutoffs(f32::midpoint(a0, a1), config.gas_sound_speed_cm_s);
+    let (fc_10, fc_01) =
+        compute_segment_cutoffs(f32::midpoint(a0, a1), config.gas_sound_speed_cm_s);
     let nyq_guard = config.sample_rate_hz * 0.45;
     let open_10 = if fc_10 < nyq_guard {
         1.0
@@ -269,7 +272,14 @@ fn compute_junction_angles(
 /// Applies an exact energy-preserving 3×3 orthogonal Givens rotation `Q(phi_01, phi_02, phi_12)`
 /// to modal wave triplet `(x0, x1, x2)`.
 #[inline]
-fn apply_mode_rotation(x0: f32, x1: f32, x2: f32, phi_01: f32, phi_02: f32, phi_12: f32) -> [f32; N_MODES] {
+fn apply_mode_rotation(
+    x0: f32,
+    x1: f32,
+    x2: f32,
+    phi_01: f32,
+    phi_02: f32,
+    phi_12: f32,
+) -> [f32; N_MODES] {
     let (s01, c01) = phi_01.sin_cos();
     let u0 = c01 * x0 - s01 * x1;
     let u1 = s01 * x0 + c01 * x1;
@@ -454,15 +464,15 @@ impl Multimodal3dSolver {
     /// Advances the 3-mode vocal-tract waveguide by one audio sample, injecting glottal
     /// `excitation` at segment `0` and optional turbulent dipole `frication_seg`
     /// `(segment_index, amplitude)`, and returns the 3D flanged-piston radiated lip sample.
-    pub fn step_sample(
-        &mut self,
-        excitation: f32,
-        frication_seg: Option<(usize, f32)>,
-    ) -> f32 {
+    pub fn step_sample(&mut self, excitation: f32, frication_seg: Option<(usize, f32)>) -> f32 {
         let n = self.areas.len();
         let last = n - 1;
         let retention = (1.0 - self.config.wall_damping).clamp(0.75, 0.9995);
-        let exc = if excitation.is_finite() { excitation } else { 0.0 };
+        let exc = if excitation.is_finite() {
+            excitation
+        } else {
+            0.0
+        };
 
         // Optional in-tract dipole frication injection (asymmetrically excites transverse modes
         // near dental/alveolar constrictions in addition to the plane wave).
@@ -481,8 +491,10 @@ impl Multimodal3dSolver {
 
         // 1. Glottal boundary (segment 0): plane-wave volume-velocity source + passive reflection.
         self.next_fwd[0][0] = (exc + GLOTTIS_REFL_00 * self.bwd[0][0]) * retention;
-        self.next_fwd[1][0] = self.fwd_hpf_10[0].process(GLOTTIS_REFL_CROSS * self.bwd[1][0]) * retention;
-        self.next_fwd[2][0] = self.fwd_hpf_01[0].process(GLOTTIS_REFL_CROSS * self.bwd[2][0]) * retention;
+        self.next_fwd[1][0] =
+            self.fwd_hpf_10[0].process(GLOTTIS_REFL_CROSS * self.bwd[1][0]) * retention;
+        self.next_fwd[2][0] =
+            self.fwd_hpf_01[0].process(GLOTTIS_REFL_CROSS * self.bwd[2][0]) * retention;
 
         // 2. Interior junctions (0..last): Kelly–Lochbaum scattering + orthogonal 3×3 inter-mode
         //    Givens rotation + per-segment modal cutoff filtering.
@@ -722,7 +734,8 @@ fn evaluate_transfer_freq_db(
         trans = trans.mul(p_diag);
 
         if i > 0 {
-            let left_adm = segment_admittance(f64::from(eval_areas[i - 1]), radii[i - 1], k, alpha_w);
+            let left_adm =
+                segment_admittance(f64::from(eval_areas[i - 1]), radii[i - 1], k, alpha_w);
             let right_adm = prev_adm;
 
             let f_mat = f_mats[i - 1];
@@ -760,10 +773,11 @@ fn evaluate_transfer_freq_db(
         Complex::new(f64::from(GLOTTIS_REFL_CROSS), 0.0),
         Complex::new(f64::from(GLOTTIS_REFL_CROSS), 0.0),
     ]);
-    let a0 = Mat3::IDENTITY
-        .sub(r_glot.mul(refl))
-        .inv()
-        .mul_vec([Complex::ONE, Complex::ZERO, Complex::ZERO]);
+    let a0 = Mat3::IDENTITY.sub(r_glot.mul(refl)).inv().mul_vec([
+        Complex::ONE,
+        Complex::ZERO,
+        Complex::ZERO,
+    ]);
     let u_lip = trans.mul_vec(a0);
 
     let modal_sum = u_lip[0]
@@ -949,23 +963,47 @@ impl Mat3 {
 
         let g01 = Self {
             m: [
-                [Complex::new(c01, 0.0), Complex::new(-s01, 0.0), Complex::ZERO],
-                [Complex::new(s01, 0.0), Complex::new(c01, 0.0), Complex::ZERO],
+                [
+                    Complex::new(c01, 0.0),
+                    Complex::new(-s01, 0.0),
+                    Complex::ZERO,
+                ],
+                [
+                    Complex::new(s01, 0.0),
+                    Complex::new(c01, 0.0),
+                    Complex::ZERO,
+                ],
                 [Complex::ZERO, Complex::ZERO, Complex::ONE],
             ],
         };
         let g02 = Self {
             m: [
-                [Complex::new(c02, 0.0), Complex::ZERO, Complex::new(-s02, 0.0)],
+                [
+                    Complex::new(c02, 0.0),
+                    Complex::ZERO,
+                    Complex::new(-s02, 0.0),
+                ],
                 [Complex::ZERO, Complex::ONE, Complex::ZERO],
-                [Complex::new(s02, 0.0), Complex::ZERO, Complex::new(c02, 0.0)],
+                [
+                    Complex::new(s02, 0.0),
+                    Complex::ZERO,
+                    Complex::new(c02, 0.0),
+                ],
             ],
         };
         let g12 = Self {
             m: [
                 [Complex::ONE, Complex::ZERO, Complex::ZERO],
-                [Complex::ZERO, Complex::new(c12, 0.0), Complex::new(-s12, 0.0)],
-                [Complex::ZERO, Complex::new(s12, 0.0), Complex::new(c12, 0.0)],
+                [
+                    Complex::ZERO,
+                    Complex::new(c12, 0.0),
+                    Complex::new(-s12, 0.0),
+                ],
+                [
+                    Complex::ZERO,
+                    Complex::new(s12, 0.0),
+                    Complex::new(c12, 0.0),
+                ],
             ],
         };
         g12.mul(g02).mul(g01)
@@ -1193,7 +1231,10 @@ mod tests {
 
         let early_rms = (out[..1024].iter().map(|v| v * v).sum::<f32>() / 1024.0).sqrt();
         let tail_rms = (out[14_336..].iter().map(|v| v * v).sum::<f32>() / 2048.0).sqrt();
-        assert!(early_rms > 1e-4, "expected non-trivial impulse response: {early_rms}");
+        assert!(
+            early_rms > 1e-4,
+            "expected non-trivial impulse response: {early_rms}"
+        );
         assert!(
             tail_rms < early_rms * 1e-2,
             "expected passive exponential ring-down: early={early_rms}, tail={tail_rms}"
@@ -1203,7 +1244,11 @@ mod tests {
         let freqs: Vec<f32> = (0..240).map(|i| 100.0 + (i as f32) * 50.0).collect();
         let resp_3d = solver.compute_transfer_response(&areas, &freqs);
         assert_eq!(resp_3d.len(), freqs.len());
-        assert!(resp_3d.iter().all(|v| v.is_finite() && (-240.0..=80.0).contains(v)));
+        assert!(
+            resp_3d
+                .iter()
+                .all(|v| v.is_finite() && (-240.0..=80.0).contains(v))
+        );
 
         // Uniform 17.5 cm tube should display its first quarter-wave resonance near 500 Hz.
         let uniform = vec![3.0_f32; DEFAULT_TRACT_SEGMENTS];

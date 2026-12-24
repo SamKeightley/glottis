@@ -1226,8 +1226,8 @@ impl VocalTract {
                 let reynolds =
                     volume_velocity_cm3_s / (NU_AIR * (std::f32::consts::PI * min_area).sqrt());
                 if reynolds > RE_CRITICAL {
-                    let excess =
-                        ((reynolds * reynolds - RE_CRITICAL * RE_CRITICAL) / 2.5e7).clamp(0.0, 0.45);
+                    let excess = ((reynolds * reynolds - RE_CRITICAL * RE_CRITICAL) / 2.5e7)
+                        .clamp(0.0, 0.45);
                     rng.next_bipolar() * excess
                 } else {
                     0.0
@@ -1447,8 +1447,8 @@ impl VocalTract {
             let bwd_wave = self.nasal_bwd[nasal_seg + 1];
             let scatter = refl * (fwd_wave - bwd_wave);
             let nasal_visc = 0.000_52 / f32::midpoint(area_left, area_right).max(0.05).sqrt();
-            let nasal_damp =
-                (1.0 - (base_hop_loss * 0.75 + nasal_visc) - 0.018 * congestion).clamp(0.82, 0.9995);
+            let nasal_damp = (1.0 - (base_hop_loss * 0.75 + nasal_visc) - 0.018 * congestion)
+                .clamp(0.82, 0.9995);
             self.next_nasal_fwd[nasal_seg + 1] = (fwd_wave + scatter) * nasal_damp;
             self.next_nasal_bwd[nasal_seg] = (bwd_wave + scatter) * nasal_damp;
         }
@@ -1648,12 +1648,16 @@ impl VocalTract {
             let sr_scale = (sr / NOMINAL_SAMPLE_RATE_HZ).sqrt();
             let shaped = self.noise_filter.process(rng.next_bipolar());
             let direct_mix = 1.0 - noise_in_mix;
-            let direct = shaped * self.smooth_noise_gain * sr_scale * direct_mix * DIRECT_NOISE_GAIN;
+            let direct =
+                shaped * self.smooth_noise_gain * sr_scale * direct_mix * DIRECT_NOISE_GAIN;
             let dipole = if noise_in_mix > 1e-4 {
                 let seg_idx = ((noise_seg_norm * ((tract_len - 2) as f32)).round() as usize)
                     .min(tract_len - 2);
-                let amp =
-                    shaped * self.smooth_noise_gain * sr_scale * noise_in_mix * IN_TRACT_DIPOLE_GAIN;
+                let amp = shaped
+                    * self.smooth_noise_gain
+                    * sr_scale
+                    * noise_in_mix
+                    * IN_TRACT_DIPOLE_GAIN;
                 Some((seg_idx, amp))
             } else {
                 None
@@ -1680,7 +1684,8 @@ impl VocalTract {
         // Sample-rate-invariant Flanagan baffled-piston radiation filter:
         // +6 dB/oct lift from ~25 Hz to `~980 Hz * (c/c_air)`, shelving flat as `ka -> 1`.
         let rad_zero = (-TAU * FLANAGAN_ZERO_HZ / sub_sr).exp();
-        let rad_pole = (-TAU * (FLANAGAN_POLE_HZ * gas_freq_scale).min(sub_sr * 0.35) / sub_sr).exp();
+        let rad_pole =
+            (-TAU * (FLANAGAN_POLE_HZ * gas_freq_scale).min(sub_sr * 0.35) / sub_sr).exp();
 
         // Physically balanced flanged-piston radiation scaling: blends high-frequency power
         // scaling `sqrt(A)` with low-frequency baffled-piston radiation efficiency so open `/a/`
@@ -1740,20 +1745,26 @@ impl VocalTract {
         let sub_bwd_avg = f32::midpoint(sub_bwd_sub[0], sub_bwd_sub[1]);
 
         let wall_secondary = if wall_params.secondary_mix > 0.0 {
-            let sec_hz = (wall_params.wall_freq_hz * wall_params.secondary_ratio)
-                .clamp(60.0, sr * 0.44);
-            self.wall_secondary_modal
-                .configure(sec_hz, (wall_params.wall_q * 0.85).clamp(1.0, 18.0), sr);
+            let sec_hz =
+                (wall_params.wall_freq_hz * wall_params.secondary_ratio).clamp(60.0, sr * 0.44);
+            self.wall_secondary_modal.configure(
+                sec_hz,
+                (wall_params.wall_q * 0.85).clamp(1.0, 18.0),
+                sr,
+            );
             self.wall_secondary_modal.process(tract_p_avg) * wall_params.secondary_mix
         } else {
             self.wall_secondary_modal.reset();
             0.0
         };
         let wall_tertiary = if wall_params.tertiary_mix > 0.0 {
-            let tert_hz = (wall_params.wall_freq_hz * wall_params.tertiary_ratio)
-                .clamp(80.0, sr * 0.44);
-            self.wall_tertiary_modal
-                .configure(tert_hz, (wall_params.wall_q * 0.95).clamp(1.2, 20.0), sr);
+            let tert_hz =
+                (wall_params.wall_freq_hz * wall_params.tertiary_ratio).clamp(80.0, sr * 0.44);
+            self.wall_tertiary_modal.configure(
+                tert_hz,
+                (wall_params.wall_q * 0.95).clamp(1.2, 20.0),
+                sr,
+            );
             self.wall_tertiary_modal.process(tract_p_avg) * wall_params.tertiary_mix
         } else {
             self.wall_tertiary_modal.reset();
@@ -1785,9 +1796,9 @@ impl VocalTract {
         let lip_voiced = self.allpass_2.process(disp_1, -0.22);
         let wall_lip_color =
             wall_body_vel * wall_params.resonance_mix + wall_secondary + wall_tertiary;
-        let lip_signal = self
-            .out_lpf
-            .process(lip_voiced + wall_lip_color + direct_noise, out_lpf_hz, sr);
+        let lip_signal =
+            self.out_lpf
+                .process(lip_voiced + wall_lip_color + direct_noise, out_lpf_hz, sr);
 
         // 2. Nasal nostril path: soft mucosal damping above ~3.6 kHz.
         let nostril_signal = self.nasal_lpf.process(nostril_base, NASAL_LPF_HZ, sr);
@@ -2053,8 +2064,16 @@ mod tests {
             assert!(y.abs() < 2.0, "booth blew up at {n}: {y}");
             energies[n / 2048] += y * y;
         }
-        assert!(energies[0] > 0.1, "expected early reflections, got {}", energies[0]);
-        assert!(energies[1] > 1e-4, "expected comb tail, got {}", energies[1]);
+        assert!(
+            energies[0] > 0.1,
+            "expected early reflections, got {}",
+            energies[0]
+        );
+        assert!(
+            energies[1] > 1e-4,
+            "expected comb tail, got {}",
+            energies[1]
+        );
         assert!(
             energies[0] > energies[1] && energies[1] > energies[2] && energies[2] > energies[3],
             "expected monotonically decaying tail: {energies:?}"
@@ -2099,7 +2118,10 @@ mod tests {
             assert!(out.is_finite());
             energy += out * out;
         }
-        assert!(energy > 1e-4, "expected audible shaped noise energy, got {energy}");
+        assert!(
+            energy > 1e-4,
+            "expected audible shaped noise energy, got {energy}"
+        );
     }
 
     #[test]
@@ -2136,9 +2158,18 @@ mod tests {
 
         assert!(lip_e > 1e-4, "expected lip energy, got {lip_e}");
         assert!(nostril_e > 1e-5, "expected nostril energy, got {nostril_e}");
-        assert!(throat_e > 1e-7, "expected throat wall energy, got {throat_e}");
-        assert!(chest_e > 1e-6, "expected chest resonance energy, got {chest_e}");
-        assert!(max_supra > 1e-3, "expected supraglottal reflection feedback, got {max_supra}");
+        assert!(
+            throat_e > 1e-7,
+            "expected throat wall energy, got {throat_e}"
+        );
+        assert!(
+            chest_e > 1e-6,
+            "expected chest resonance energy, got {chest_e}"
+        );
+        assert!(
+            max_supra > 1e-3,
+            "expected supraglottal reflection feedback, got {max_supra}"
+        );
 
         // Verify in-tract dipole turbulence excites the front cavity and radiates cleanly.
         let mut dipole_tract = VocalTract::new(DEFAULT_TRACT_SEGMENTS, DEFAULT_NASAL_SEGMENTS);
@@ -2152,11 +2183,15 @@ mod tests {
         };
         let mut dip_e = 0.0_f32;
         for _ in 0..1024 {
-            let rad = dipole_tract.step_audio_coupled(0.0, 0.0, 0.0, 0.015, Some(inj), sr, &mut rng);
+            let rad =
+                dipole_tract.step_audio_coupled(0.0, 0.0, 0.0, 0.015, Some(inj), sr, &mut rng);
             assert!(rad.mono.is_finite());
             dip_e += rad.lip * rad.lip;
         }
-        assert!(dip_e > 1e-4, "expected audible in-tract dipole noise, got {dip_e}");
+        assert!(
+            dip_e > 1e-4,
+            "expected audible in-tract dipole noise, got {dip_e}"
+        );
     }
 
     #[test]
@@ -2252,8 +2287,7 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn phoneme_loudness_balance_spectral_tilt_and_epilarynx_twang_work() {
         use crate::area_tables::{
-            MRI_SEGMENTS, NOMINAL_PHARYNX_RATIO, resample_mri_area,
-            resample_mri_area_with_anatomy,
+            MRI_SEGMENTS, NOMINAL_PHARYNX_RATIO, resample_mri_area, resample_mri_area_with_anatomy,
         };
         use crate::glottis::GlottalControl;
         use crate::lf_glottis::LfGlottis;
@@ -2529,7 +2563,10 @@ mod tests {
 
         let clear_e = measure_nostril_energy(0.0);
         let congested_e = measure_nostril_energy(0.95);
-        assert!(clear_e > 1e-5, "expected audible clear nasal output, got {clear_e}");
+        assert!(
+            clear_e > 1e-5,
+            "expected audible clear nasal output, got {clear_e}"
+        );
         assert!(
             congested_e < clear_e * 0.15,
             "expected severe congestion (0.95) to strongly reduce nostril energy: clear={clear_e}, congested={congested_e}"
@@ -2573,9 +2610,18 @@ mod tests {
         let (sub_closed, _, _, mono_closed) = run_with_area(0.0);
         let (sub_open, chest_open, _, mono_open) = run_with_area(0.45);
 
-        assert!(sub_closed > 1e-3, "trachea should still resonate below closed folds: {sub_closed}");
-        assert!(sub_open > 1e-3, "trachea should resonate with open glottis: {sub_open}");
-        assert!(chest_open > 1e-6, "expected audible chest radiation: {chest_open}");
+        assert!(
+            sub_closed > 1e-3,
+            "trachea should still resonate below closed folds: {sub_closed}"
+        );
+        assert!(
+            sub_open > 1e-3,
+            "trachea should resonate with open glottis: {sub_open}"
+        );
+        assert!(
+            chest_open > 1e-6,
+            "expected audible chest radiation: {chest_open}"
+        );
 
         let coupling_diff = mono_open
             .iter()
@@ -2631,7 +2677,10 @@ mod tests {
             max_sub_bwd = max_sub_bwd.max(tract.last_subglottal_bwd().abs());
             energy += rad.mono * rad.mono;
         }
-        assert!(energy > 1e-4, "expected audible sensitivity-locked waveguide output");
+        assert!(
+            energy > 1e-4,
+            "expected audible sensitivity-locked waveguide output"
+        );
         assert!(
             max_sub_bwd > 1e-3,
             "expected non-zero subglottal feedback tap: {max_sub_bwd}"

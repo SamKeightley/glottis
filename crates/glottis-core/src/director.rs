@@ -322,7 +322,8 @@ impl DirectorState {
         };
 
         if prox > 0.0 {
-            out.anatomy.chest_resonance = (base.anatomy.chest_resonance + 0.25 * prox).clamp(0.0, 1.0);
+            out.anatomy.chest_resonance =
+                (base.anatomy.chest_resonance + 0.25 * prox).clamp(0.0, 1.0);
             out.anatomy.timbre_eq_db[0] += 3.5 * prox;
             out.anatomy.timbre_eq_db[1] += 2.0 * prox;
             out.anatomy.room_mix = (base.anatomy.room_mix * (1.0 - 0.5 * prox)).clamp(0.0, 0.4);
@@ -346,11 +347,9 @@ impl DirectorState {
         // 4. Epilarynx twang projection (plus singer's formant ring & far-field Lombard boost).
         let sing_twang = if s.sing_f0_hz.is_some() { 0.22 } else { 0.0 };
         let lombard_twang = 0.28 * far;
-        out.anatomy.epilarynx_twang = (base.anatomy.epilarynx_twang
-            + s.epilarynx_twang_offset
-            + sing_twang
-            + lombard_twang)
-            .clamp(0.0, 1.0);
+        out.anatomy.epilarynx_twang =
+            (base.anatomy.epilarynx_twang + s.epilarynx_twang_offset + sing_twang + lombard_twang)
+                .clamp(0.0, 1.0);
 
         // 5. False-fold engagement drives gravel, subharmonic diplophonia, and fold asymmetry.
         if s.false_fold_engagement > 0.0 {
@@ -450,8 +449,20 @@ impl NeuromuscularSynergy {
     /// Sanitizes non-finite inputs to `0.0` and clamps every axis to its valid physical range.
     #[must_use]
     pub fn clamped(self) -> Self {
-        let clamp_signed = |v: f32| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
-        let clamp_unit = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        let clamp_signed = |v: f32| {
+            if v.is_finite() {
+                v.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        let clamp_unit = |v: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
         Self {
             arousal: clamp_signed(self.arousal),
             warmth: clamp_signed(self.warmth),
@@ -609,9 +620,7 @@ impl DirectorTrack {
             existing.1 = clamped;
             return;
         }
-        let insert_idx = self
-            .keyframes
-            .partition_point(|(kt, _)| *kt < t);
+        let insert_idx = self.keyframes.partition_point(|(kt, _)| *kt < t);
         self.keyframes.insert(insert_idx, (t, clamped));
     }
 
@@ -895,7 +904,9 @@ mod tests {
         assert!(urgent_state.mic_distance_m > NEUTRAL_MIC_DISTANCE_M);
 
         let urgent_prof = urgent.apply_synergy_to_profile(&base);
-        assert!(urgent_prof.anatomy.vowel_space_expansion > base.anatomy.vowel_space_expansion + 0.12);
+        assert!(
+            urgent_prof.anatomy.vowel_space_expansion > base.anatomy.vowel_space_expansion + 0.12
+        );
         assert!(urgent_prof.habits.prosodic_dynamics > base.habits.prosodic_dynamics + 0.25);
         assert!(urgent_prof.habits.gravel > base.habits.gravel + 0.20);
 
@@ -914,7 +925,9 @@ mod tests {
         assert!(weary_state.register_tension < -0.45);
 
         let weary_prof = weary.apply_synergy_to_profile(&base);
-        assert!(weary_prof.anatomy.vowel_space_expansion < base.anatomy.vowel_space_expansion - 0.10);
+        assert!(
+            weary_prof.anatomy.vowel_space_expansion < base.anatomy.vowel_space_expansion - 0.10
+        );
         assert!(weary_prof.habits.prosodic_dynamics < base.habits.prosodic_dynamics - 0.20);
 
         // High arousal + low dominance induces physiological 4-8 Hz voice tremor.
@@ -966,7 +979,10 @@ mod tests {
 
         let sygit_prof = sygit.apply_to_profile(&base);
         assert!(sygit_prof.anatomy.epilarynx_twang > 0.95);
-        assert!(sygit_prof.habits.articulator_stiffness_hz > base.habits.articulator_stiffness_hz * 1.40);
+        assert!(
+            sygit_prof.habits.articulator_stiffness_hz
+                > base.habits.articulator_stiffness_hz * 1.40
+        );
         assert!((sygit_prof.habits.base_f0_hz - 130.0).abs() < 1e-4);
     }
 }

@@ -200,7 +200,8 @@ impl OralPressureChamber {
         // Approaches exact Bernoulli `c_d * A * sqrt(20 * |dP| / rho) / |dP|` for |dP| > 5 Pa and
         // smooth linear Poiseuille conductance as |dP| -> 0.
         let dp_in = (p_lung - p_prev).abs();
-        let inv_denom_in = 1.0 / (2.0 * PA_TO_DYN_CM2 * rho * dp_in + VISCOUS_REG_EPS * VISCOUS_REG_EPS).sqrt();
+        let inv_denom_in =
+            1.0 / (2.0 * PA_TO_DYN_CM2 * rho * dp_in + VISCOUS_REG_EPS * VISCOUS_REG_EPS).sqrt();
         let g_in = ORIFICE_DISCHARGE_COEFF
             * NOMINAL_GLOTTAL_SUPPLY_AREA_CM2
             * (2.0 * PA_TO_DYN_CM2)
@@ -266,8 +267,8 @@ impl OralPressureChamber {
             self.vortex_burst_pa = 0.0;
         }
 
-        let crossed_seal =
-            self.prev_min_area_cm2 < SEALED_AREA_THRESHOLD_CM2 && a_min >= SEALED_AREA_THRESHOLD_CM2;
+        let crossed_seal = self.prev_min_area_cm2 < SEALED_AREA_THRESHOLD_CM2
+            && a_min >= SEALED_AREA_THRESHOLD_CM2;
         let fast_ramp_open = a_min < 0.35
             && area_rate > 8.0
             && self.sealed_pressure_pa > BURST_PRESSURE_THRESHOLD_PA;
@@ -277,9 +278,7 @@ impl OralPressureChamber {
             let rate_factor = (area_rate / 70.0).sqrt().clamp(0.30, 1.85);
             let kick = if crossed_seal {
                 self.sealed_pressure_pa *= 0.25;
-                pressure_norm
-                    * (area_delta / 0.12).clamp(0.35, 1.5)
-                    * rate_factor.clamp(0.65, 1.35)
+                pressure_norm * (area_delta / 0.12).clamp(0.35, 1.5) * rate_factor.clamp(0.65, 1.35)
             } else {
                 pressure_norm * (area_delta / 0.12).clamp(0.0, 1.2) * rate_factor
             };
@@ -569,16 +568,40 @@ impl JetIncisorAero {
         // incisor impingement efficiency, and dipole selectivity.
         let (h_gap_cm, band_lo_air, band_hi_air, dipole_q, obstacle_eff) = if place > 0.92 {
             // Labiodental / dental (/f, v, th, dh/): broadband distributed lip-teeth baffle.
-            (0.16_f32, 1800.0_f32, 7500.0_f32, (target_q * 0.65).clamp(0.45, 2.2), 0.55_f32)
+            (
+                0.16_f32,
+                1800.0_f32,
+                7500.0_f32,
+                (target_q * 0.65).clamp(0.45, 2.2),
+                0.55_f32,
+            )
         } else if place >= 0.82 {
             // Alveolar sibilant (/s, z/): tight high-speed jet impinging directly on incisors.
-            (0.11_f32, 5200.0_f32, 8500.0_f32, (target_q * 1.15).clamp(1.4, 10.0), 1.0_f32)
+            (
+                0.11_f32,
+                5200.0_f32,
+                8500.0_f32,
+                (target_q * 1.15).clamp(1.4, 10.0),
+                1.0_f32,
+            )
         } else if place >= 0.68 {
             // Postalveolar sibilant (/sh, zh/): sublingual front cavity + incisor obstacle.
-            (0.21_f32, 2600.0_f32, 4800.0_f32, target_q.clamp(1.0, 8.0), 0.90_f32)
+            (
+                0.21_f32,
+                2600.0_f32,
+                4800.0_f32,
+                target_q.clamp(1.0, 8.0),
+                0.90_f32,
+            )
         } else {
             // Palatal / velar / glottal (/k, x, h/): wider channel, softer obstacle impingement.
-            (0.28_f32, 900.0_f32, 4200.0_f32, target_q.clamp(0.6, 5.0), 0.65_f32)
+            (
+                0.28_f32,
+                900.0_f32,
+                4200.0_f32,
+                target_q.clamp(0.6, 5.0),
+                0.65_f32,
+            )
         };
 
         // 1. Edge-tone / incisor-impingement dipole band: Strouhal scaling blended with acoustic
@@ -591,10 +614,9 @@ impl JetIncisorAero {
         let re_excess = (reynolds_number - RE_CRIT).max(0.0);
         let mach = (u_jet / c_gas).clamp(0.0, 0.35);
         let mach_norm = mach / 0.09;
-        let dipole_amp = (obstacle_eff
-            * (mach_norm * mach_norm)
-            * (re_excess / 1800.0).clamp(0.0, 1.5))
-        .clamp(0.0, 1.2);
+        let dipole_amp =
+            (obstacle_eff * (mach_norm * mach_norm) * (re_excess / 1800.0).clamp(0.0, 1.5))
+                .clamp(0.0, 1.2);
 
         self.dipole_filter.configure(f_dipole, dipole_q, sr);
         let dipole_out = self.dipole_filter.process(rng.next_bipolar()) * dipole_amp;
@@ -659,7 +681,8 @@ impl JetIncisorAero {
         } else {
             4500.0
         };
-        let shifted_fc = (0.55 * base_fc + 0.45 * f_front_air).clamp(250.0, (sr * 0.44) / gas_ratio);
+        let shifted_fc =
+            (0.55 * base_fc + 0.45 * f_front_air).clamp(250.0, (sr * 0.44) / gas_ratio);
         let rate_boost = (1.0 + 0.035 * rate.sqrt()).clamp(1.0, 1.85);
         let sample = self.step(
             reynolds_number,
@@ -789,7 +812,16 @@ mod tests {
         // 1. Strictly silent at or below Re_crit.
         for re in [0.0_f32, 600.0, RE_CRIT] {
             for _ in 0..128 {
-                let sample = aero.step(re, 2500.0, 0.87, 6500.0, 3.5, DEFAULT_AIR_SOUND_SPEED_CM_S, sr, &mut rng);
+                let sample = aero.step(
+                    re,
+                    2500.0,
+                    0.87,
+                    6500.0,
+                    3.5,
+                    DEFAULT_AIR_SOUND_SPEED_CM_S,
+                    sr,
+                    &mut rng,
+                );
                 assert_eq!(sample, 0.0, "expected silence at Re={re}, got {sample}");
             }
         }
@@ -811,7 +843,10 @@ mod tests {
                     sr,
                     &mut local_rng,
                 );
-                assert!(s.is_finite() && s.abs() <= 2.5, "unbounded aero sample: {s}");
+                assert!(
+                    s.is_finite() && s.abs() <= 2.5,
+                    "unbounded aero sample: {s}"
+                );
                 rms_sq += s * s;
                 buf.push(s);
             }

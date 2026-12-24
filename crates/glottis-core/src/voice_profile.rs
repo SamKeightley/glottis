@@ -6,9 +6,9 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+use crate::consonant_table::{SPEAKER_CONSONANTS, SpeakerConsonant, SpeakerConsonantTable};
 use crate::lf_glottis::{GlottalManifold, GlottalWavetable, GlottalWavetableBank};
 use crate::profile::SpeakerProfile;
-use crate::consonant_table::{SPEAKER_CONSONANTS, SpeakerConsonant, SpeakerConsonantTable};
 use crate::vowel_table::{SPEAKER_VOWELS, SpeakerVowel, SpeakerVowelTable};
 
 /// Cloned source stored beside the scalar speaker profile.
@@ -88,7 +88,8 @@ impl VoiceProfile {
         if self.vowels.is_present() {
             text.push_str("vowel_version=1\n");
             for phoneme in SPEAKER_VOWELS {
-                if let (Some(key), Some(vowel)) = (SpeakerVowelTable::key(phoneme), self.vowels.get(phoneme))
+                if let (Some(key), Some(vowel)) =
+                    (SpeakerVowelTable::key(phoneme), self.vowels.get(phoneme))
                 {
                     text.push_str(&format!(
                         "{key}={:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{}\n",
@@ -111,9 +112,10 @@ impl VoiceProfile {
         if self.consonants.is_present() {
             text.push_str("consonant_version=1\n");
             for phoneme in SPEAKER_CONSONANTS {
-                if let (Some(key), Some(consonant)) =
-                    (SpeakerConsonantTable::key(phoneme), self.consonants.get(phoneme))
-                {
+                if let (Some(key), Some(consonant)) = (
+                    SpeakerConsonantTable::key(phoneme),
+                    self.consonants.get(phoneme),
+                ) {
                     text.push_str(&format!(
                         "{key}={:.2},{:.2},{}\n",
                         consonant.peak_hz, consonant.centroid_hz, consonant.frames
@@ -179,7 +181,8 @@ impl VoiceProfile {
     /// Returns an [`io::Error`] if the file cannot be read or parsed.
     pub fn load_from_file<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         let text = fs::read_to_string(path)?;
-        Self::from_profile_text(&text).map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))
+        Self::from_profile_text(&text)
+            .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))
     }
 }
 
@@ -189,7 +192,10 @@ fn write_wavetable(text: &mut String, effort: &str, table: &GlottalWavetable) {
         "wt_{effort}_has_derivative={}\n",
         u8::from(table.has_derivative)
     ));
-    text.push_str(&format!("wt_{effort}_samples={}\n", encode_f32s(&table.samples)));
+    text.push_str(&format!(
+        "wt_{effort}_samples={}\n",
+        encode_f32s(&table.samples)
+    ));
     text.push_str(&format!(
         "wt_{effort}_derivative={}\n",
         encode_f32s(&table.derivative)
@@ -208,7 +214,12 @@ fn encode_f32s(values: &[f32]) -> String {
         .join(",")
 }
 
-fn parse_f32_list(value: &str, expect: usize, key: &str, line_no: usize) -> Result<Vec<f32>, String> {
+fn parse_f32_list(
+    value: &str,
+    expect: usize,
+    key: &str,
+    line_no: usize,
+) -> Result<Vec<f32>, String> {
     let parts: Vec<&str> = value.split(',').collect();
     if parts.len() != expect {
         return Err(format!(
@@ -218,9 +229,10 @@ fn parse_f32_list(value: &str, expect: usize, key: &str, line_no: usize) -> Resu
     }
     let mut out = Vec::with_capacity(expect);
     for part in parts {
-        let parsed = part.trim().parse::<f32>().map_err(|err| {
-            format!("line {line_no}: invalid float for `{key}`: {err}")
-        })?;
+        let parsed = part
+            .trim()
+            .parse::<f32>()
+            .map_err(|err| format!("line {line_no}: invalid float for `{key}`: {err}"))?;
         if !parsed.is_finite() {
             return Err(format!("line {line_no}: non-finite float for `{key}`"));
         }
@@ -245,9 +257,10 @@ fn parse_pause_median(text: &str) -> Result<f32, String> {
         if key.trim() != "pause_median_s" {
             continue;
         }
-        let parsed = value.trim().parse::<f32>().map_err(|err| {
-            format!("line {}: invalid pause_median_s: {err}", line_no + 1)
-        })?;
+        let parsed = value
+            .trim()
+            .parse::<f32>()
+            .map_err(|err| format!("line {}: invalid pause_median_s: {err}", line_no + 1))?;
         if !parsed.is_finite() {
             return Err(format!("line {}: non-finite pause_median_s", line_no + 1));
         }
@@ -287,15 +300,18 @@ fn parse_consonants(text: &str) -> Result<SpeakerConsonantTable, String> {
                 parts.len()
             ));
         }
-        let peak_hz = parts[0].trim().parse::<f32>().map_err(|err| {
-            format!("line {line_no}: invalid peak for `{key}`: {err}")
-        })?;
-        let centroid_hz = parts[1].trim().parse::<f32>().map_err(|err| {
-            format!("line {line_no}: invalid centroid for `{key}`: {err}")
-        })?;
-        let frames = parts[2].trim().parse::<u16>().map_err(|err| {
-            format!("line {line_no}: invalid frame count for `{key}`: {err}")
-        })?;
+        let peak_hz = parts[0]
+            .trim()
+            .parse::<f32>()
+            .map_err(|err| format!("line {line_no}: invalid peak for `{key}`: {err}"))?;
+        let centroid_hz = parts[1]
+            .trim()
+            .parse::<f32>()
+            .map_err(|err| format!("line {line_no}: invalid centroid for `{key}`: {err}"))?;
+        let frames = parts[2]
+            .trim()
+            .parse::<u16>()
+            .map_err(|err| format!("line {line_no}: invalid frame count for `{key}`: {err}"))?;
         if !peak_hz.is_finite() || !centroid_hz.is_finite() {
             return Err(format!("line {line_no}: non-finite value for `{key}`"));
         }
@@ -344,17 +360,19 @@ fn parse_vowels(text: &str) -> Result<SpeakerVowelTable, String> {
         }
         let mut nums = [0.0_f32; 8];
         for (index, part) in parts[..8].iter().enumerate() {
-            let parsed = part.trim().parse::<f32>().map_err(|err| {
-                format!("line {line_no}: invalid float for `{key}`: {err}")
-            })?;
+            let parsed = part
+                .trim()
+                .parse::<f32>()
+                .map_err(|err| format!("line {line_no}: invalid float for `{key}`: {err}"))?;
             if !parsed.is_finite() {
                 return Err(format!("line {line_no}: non-finite float for `{key}`"));
             }
             nums[index] = parsed;
         }
-        let frames = parts[8].trim().parse::<u16>().map_err(|err| {
-            format!("line {line_no}: invalid frame count for `{key}`: {err}")
-        })?;
+        let frames = parts[8]
+            .trim()
+            .parse::<u16>()
+            .map_err(|err| format!("line {line_no}: invalid frame count for `{key}`: {err}"))?;
         table.set(
             phoneme,
             SpeakerVowel {
@@ -412,7 +430,9 @@ fn parse_source(text: &str) -> Result<StoredGlottalSource, String> {
             }
             "wt_soft_has_derivative" => soft.has_derivative = parse_flag(value, key, line_no)?,
             "wt_modal_has_derivative" => modal.has_derivative = parse_flag(value, key, line_no)?,
-            "wt_pressed_has_derivative" => pressed.has_derivative = parse_flag(value, key, line_no)?,
+            "wt_pressed_has_derivative" => {
+                pressed.has_derivative = parse_flag(value, key, line_no)?
+            }
             "wt_soft_samples" => soft.samples = parse_array(value, key, line_no)?,
             "wt_modal_samples" => modal.samples = parse_array(value, key, line_no)?,
             "wt_pressed_samples" => pressed.samples = parse_array(value, key, line_no)?,
@@ -424,9 +444,9 @@ fn parse_source(text: &str) -> Result<StoredGlottalSource, String> {
             "wt_pressed_stochastic" => pressed.stochastic_env = parse_array(value, key, line_no)?,
             "manifold_blend" => manifold_blend = Some(parse_scalar(value, key, line_no)?),
             "manifold_cycles" => {
-                let count = value.parse::<usize>().map_err(|err| {
-                    format!("line {line_no}: invalid manifold_cycles: {err}")
-                })?;
+                let count = value
+                    .parse::<usize>()
+                    .map_err(|err| format!("line {line_no}: invalid manifold_cycles: {err}"))?;
                 if count > 32 {
                     return Err(format!("line {line_no}: manifold_cycles exceeds 32"));
                 }
@@ -469,14 +489,12 @@ fn parse_source(text: &str) -> Result<StoredGlottalSource, String> {
         let mut ready_cycles = Vec::with_capacity(count);
         let mut ready_envs = Vec::with_capacity(count);
         for index in 0..count {
-            let cycle = cycles.get(index).copied().flatten().ok_or_else(|| {
-                format!("missing manifold_cycle_{index}")
-            })?;
-            let env = envs
+            let cycle = cycles
                 .get(index)
                 .copied()
                 .flatten()
-                .unwrap_or([1.0; 128]);
+                .ok_or_else(|| format!("missing manifold_cycle_{index}"))?;
+            let env = envs.get(index).copied().flatten().unwrap_or([1.0; 128]);
             ready_cycles.push(cycle);
             ready_envs.push(env);
         }
@@ -547,8 +565,14 @@ mod tests {
             modal: sample_table(0.66, 1.7),
             pressed: sample_table(0.82, 2.1),
         };
-        let cycles = vec![sample_table(0.5, 1.1).derivative, sample_table(0.5, 1.4).derivative];
-        let envs = vec![sample_table(0.5, 1.1).stochastic_env, sample_table(0.5, 1.4).stochastic_env];
+        let cycles = vec![
+            sample_table(0.5, 1.1).derivative,
+            sample_table(0.5, 1.4).derivative,
+        ];
+        let envs = vec![
+            sample_table(0.5, 1.1).stochastic_env,
+            sample_table(0.5, 1.4).stochastic_env,
+        ];
         let manifold = GlottalManifold::from_cycles(&cycles, &envs, 0.55).expect("manifold");
         let profile = VoiceProfile::new(
             SpeakerProfile::neutral_male(),

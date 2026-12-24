@@ -280,7 +280,14 @@ const fn is_tongue_tip_gesture(phoneme: Phoneme) -> bool {
 const fn is_voiceless_abduction_target(phoneme: Phoneme) -> bool {
     matches!(
         phoneme,
-        Phoneme::P | Phoneme::T | Phoneme::K | Phoneme::F | Phoneme::Th | Phoneme::S | Phoneme::Sh | Phoneme::H
+        Phoneme::P
+            | Phoneme::T
+            | Phoneme::K
+            | Phoneme::F
+            | Phoneme::Th
+            | Phoneme::S
+            | Phoneme::Sh
+            | Phoneme::H
     )
 }
 
@@ -290,7 +297,13 @@ const fn is_sonorant_or_vowel(phoneme: Phoneme) -> bool {
     phoneme.is_vowel()
         || matches!(
             phoneme,
-            Phoneme::M | Phoneme::N | Phoneme::Ng | Phoneme::L | Phoneme::R | Phoneme::W | Phoneme::Y
+            Phoneme::M
+                | Phoneme::N
+                | Phoneme::Ng
+                | Phoneme::L
+                | Phoneme::R
+                | Phoneme::W
+                | Phoneme::Y
         )
 }
 
@@ -373,8 +386,7 @@ fn precompute_v2v_spans(scheduled: &[ScheduledPhoneme]) -> Vec<Option<V2vSpan>> 
             {
                 let prev_v =
                     FormantFrame::canonical_for_phoneme(scheduled[run_start - 1].phoneme, false);
-                let next_v =
-                    FormantFrame::canonical_for_phoneme(scheduled[run_end].phoneme, false);
+                let next_v = FormantFrame::canonical_for_phoneme(scheduled[run_end].phoneme, false);
                 let span = V2vSpan {
                     prev_f2: prev_v.f[1],
                     prev_f3: prev_v.f[2],
@@ -415,13 +427,19 @@ fn apply_lips_task_dynamics(
     let mut bwd = vec![0.0_f32; n];
     let mut idx = 0usize;
     while idx < n {
-        if matches!(frames[idx].formant.phoneme, Phoneme::Silence | Phoneme::Breath) {
+        if matches!(
+            frames[idx].formant.phoneme,
+            Phoneme::Silence | Phoneme::Breath
+        ) {
             idx += 1;
             continue;
         }
         let run_start = idx;
         while idx < n
-            && !matches!(frames[idx].formant.phoneme, Phoneme::Silence | Phoneme::Breath)
+            && !matches!(
+                frames[idx].formant.phoneme,
+                Phoneme::Silence | Phoneme::Breath
+            )
         {
             idx += 1;
         }
@@ -730,8 +748,8 @@ fn apply_lindblom_hh(
         };
         let expand =
             ((base_expand + focus_extra + prom_extra + contrast_extra) * dyn_w).clamp(0.0, 0.085);
-        formant.f[0] = (formant.f[0] + expand * (formant.f[0] - LINDBLOM_NEUTRAL_F_HZ[0]))
-            .clamp(210.0, 920.0);
+        formant.f[0] =
+            (formant.f[0] + expand * (formant.f[0] - LINDBLOM_NEUTRAL_F_HZ[0])).clamp(210.0, 920.0);
         formant.f[1] = (formant.f[1] + expand * (formant.f[1] - LINDBLOM_NEUTRAL_F_HZ[1]))
             .clamp(620.0, 2650.0);
         return;
@@ -840,10 +858,7 @@ fn apply_arousal_vowel_expansion(
 /// (`scheduled.len() > 2`). Returns `0.0` on isolated probes, singing, non-speech vocalizations,
 /// nuclear accents, narrow focus, and contrastive targets.
 #[must_use]
-fn conversational_reduction_amount(
-    active: &ScheduledPhoneme,
-    connected_multi_word: bool,
-) -> f32 {
+fn conversational_reduction_amount(active: &ScheduledPhoneme, connected_multi_word: bool) -> f32 {
     if !connected_multi_word
         || active.director.vocal_kind != VocalEventKind::Speech
         || active.director.sing_f0_hz.is_some()
@@ -898,7 +913,11 @@ fn ballistic_vowel_arc(
     let arc = if u_c <= U_PEAK {
         lerp(start_val, peak_val, smooth_cos(u_c / U_PEAK))
     } else {
-        lerp(peak_val, end_val, smooth_cos((u_c - U_PEAK) / (1.0 - U_PEAK)))
+        lerp(
+            peak_val,
+            end_val,
+            smooth_cos((u_c - U_PEAK) / (1.0 - U_PEAK)),
+        )
     };
 
     let dyn_w = sanitize(prosodic_dynamics, 0.5, 1.5, 1.0);
@@ -953,9 +972,12 @@ fn syllable_dynamic_contrast_av_scale(
     let is_parenthetical = active.director.discourse_melody == DiscourseMelody::Parenthetical;
     let (prev_voiced, next_voiced) = adjacent_voiced;
 
-    let onset_w =
-        smooth_cos(((0.25 - clause_progress.clamp(0.0, 1.0)) / 0.25).clamp(0.0, 1.0));
-    let onset_aro = if conv_reduction > 0.25 { 0.0 } else { 0.03 * aro };
+    let onset_w = smooth_cos(((0.25 - clause_progress.clamp(0.0, 1.0)) / 0.25).clamp(0.0, 1.0));
+    let onset_aro = if conv_reduction > 0.25 {
+        0.0
+    } else {
+        0.03 * aro
+    };
     let phrase_onset_scale = if is_parenthetical {
         1.0
     } else {
@@ -975,18 +997,12 @@ fn syllable_dynamic_contrast_av_scale(
             let p_drive = ((prominence - 0.85) / 0.45).clamp(0.0, 1.0);
             let f_drive = active.director.focus_boost.clamp(0.0, 1.0);
             let nuc_bonus = if active.is_nuclear_accent { 0.35 } else { 0.0 };
-            let drive = (0.55 * s_drive
-                + 0.35 * p_drive
-                + 0.25 * f_drive
-                + 0.30 * aro
-                + nuc_bonus)
+            let drive = (0.55 * s_drive + 0.35 * p_drive + 0.25 * f_drive + 0.30 * aro + nuc_bonus)
                 .clamp(0.0, 1.0);
             let engage = smooth_cos((drive / 0.15).clamp(0.0, 1.0));
             let nuc_peak = 0.45 + 0.55 * (PI * u_c.powf(0.85)).sin();
             1.0 + (0.06 + 0.04 * drive + 0.03 * aro) * engage * nuc_peak * dyn_w
-        } else if !active.is_nuclear_accent
-            && active.director.focus_boost <= 0.10
-            && stress < 0.30
+        } else if !active.is_nuclear_accent && active.director.focus_boost <= 0.10 && stress < 0.30
         {
             let unstr_w = smooth_cos(((0.30 - stress) / 0.10).clamp(0.0, 1.0));
             let base_tuck = if active.director.is_function_word || active.phoneme == Phoneme::Schwa
@@ -1045,10 +1061,8 @@ fn shape_clause_final_voiceless_release(
 ) {
     let (since_start, until_end, u) = timing;
     let u_c = u.clamp(0.0, 1.0);
-    let asp_peak = (0.34
-        * (1.0 + 0.14 * (prominence - 0.75))
-        * (1.06 - 0.12 * asp_soft))
-        .clamp(0.28, 0.38);
+    let asp_peak =
+        (0.34 * (1.0 + 0.14 * (prominence - 0.75)) * (1.06 - 0.12 * asp_soft)).clamp(0.28, 0.38);
     formant.av = 0.0;
     match phase {
         ArticulationPhase::Burst => {
@@ -1187,7 +1201,12 @@ fn interpolate_formant_cubic(
     formant.bnz = cubic(f0.bnz, f1.bnz, f2.bnz, f3.bnz);
     formant.fnp = cubic(f0.fnp, f1.fnp, f2.fnp, f3.fnp);
     formant.bnp = cubic(f0.bnp, f1.bnp, f2.bnp, f3.bnp);
-    formant.lateral_mix = cubic(f0.lateral_mix, f1.lateral_mix, f2.lateral_mix, f3.lateral_mix);
+    formant.lateral_mix = cubic(
+        f0.lateral_mix,
+        f1.lateral_mix,
+        f2.lateral_mix,
+        f3.lateral_mix,
+    );
     formant.av = cubic(f0.av, f1.av, f2.av, f3.av);
     formant.ah = cubic(f0.ah, f1.ah, f2.ah, f3.ah);
     formant.af = cubic(f0.af, f1.af, f2.af, f3.af);
@@ -1405,8 +1424,7 @@ impl GlottisTrack {
         // or breath (`>= 80 ms`) so they bloom smoothly into a natural ~72 ms breathy release.
         for i in (0..n_ev).rev() {
             let ev = &scheduled[i];
-            if ev.director.vocal_kind != VocalEventKind::Speech
-                || !is_sonorant_or_vowel(ev.phoneme)
+            if ev.director.vocal_kind != VocalEventKind::Speech || !is_sonorant_or_vowel(ev.phoneme)
             {
                 continue;
             }
@@ -1612,8 +1630,7 @@ impl GlottisTrack {
                             && formant.f[1] > 960.0
                         {
                             let blend = 0.34 * smooth_cos((u - 0.45) / 0.55);
-                            formant.f[1] =
-                                lerp(formant.f[1], 960.0, blend).clamp(620.0, 2_650.0);
+                            formant.f[1] = lerp(formant.f[1], 960.0, blend).clamp(620.0, 2_650.0);
                         }
                     }
                 }
@@ -1657,8 +1674,7 @@ impl GlottisTrack {
 
             // 2. Tier 4 (Lips / Rounding) & Tier 5 (Velum / Nasality) motor target trajectories
             //    with strict O(1) prefix-sum barrier guards.
-            if non_speech.is_none()
-                && !matches!(active.phoneme, Phoneme::Silence | Phoneme::Breath)
+            if non_speech.is_none() && !matches!(active.phoneme, Phoneme::Silence | Phoneme::Breath)
             {
                 let self_round = is_lip_rounded_target(active.phoneme);
                 let mut lip_tgt = self_round;
@@ -1670,15 +1686,15 @@ impl GlottisTrack {
                         let dist = (scheduled[r_idx].start_s - t_s).max(0.0);
                         if dist < LIP_ANTICIPATION_S {
                             let strength = is_lip_rounded_target(scheduled[r_idx].phoneme);
-                            lip_tgt = lip_tgt
-                                .max(strength * smooth_cos(1.0 - dist / LIP_ANTICIPATION_S));
+                            lip_tgt =
+                                lip_tgt.max(strength * smooth_cos(1.0 - dist / LIP_ANTICIPATION_S));
                         }
                     }
                     if last_round_end_s >= 0.0 && !active.phoneme.is_vowel() {
                         let since_round = (t_s - last_round_end_s).max(0.0);
                         if since_round < LIP_CARRYOVER_S {
-                            lip_tgt = lip_tgt
-                                .max(0.45 * smooth_cos(1.0 - since_round / LIP_CARRYOVER_S));
+                            lip_tgt =
+                                lip_tgt.max(0.45 * smooth_cos(1.0 - since_round / LIP_CARRYOVER_S));
                         }
                     }
                 }
@@ -1719,9 +1735,8 @@ impl GlottisTrack {
                     if last_nasal_end_s >= 0.0 {
                         let since_nasal = (t_s - last_nasal_end_s).max(0.0);
                         if since_nasal < VELUM_CARRYOVER_S {
-                            carry_v = (0.48
-                                * (1.0 - since_nasal / VELUM_CARRYOVER_S).powf(1.35))
-                            .clamp(0.0, 0.50);
+                            carry_v = (0.48 * (1.0 - since_nasal / VELUM_CARRYOVER_S).powf(1.35))
+                                .clamp(0.0, 0.50);
                         }
                     }
                     velum_targets[fi] = antic_v.max(carry_v);
@@ -1730,7 +1745,11 @@ impl GlottisTrack {
 
             // 3. Consonant-cluster physics: /pl, kl, pr, tr, kr, pw, tw, kw/ initial liquid/glide
             //    devoicing & /tr, dr/ postalveolar burst affrication.
-            let devoice_span = if active.phoneme == Phoneme::W { 0.46 } else { 0.44 };
+            let devoice_span = if active.phoneme == Phoneme::W {
+                0.46
+            } else {
+                0.44
+            };
             if non_speech.is_none() && cluster_liquid_devoice[ev_idx] && u < devoice_span {
                 let voice_ramp = (u / devoice_span).clamp(0.0, 1.0);
                 let breath_part = 1.0 - voice_ramp;
@@ -1785,7 +1804,10 @@ impl GlottisTrack {
             // pause/breath or another vowel, falling back to light onset glottalization on
             // moderately stressed vowels.
             let prev_is_pause_or_vowel = ev_idx == 0
-                || matches!(scheduled[ev_idx - 1].phoneme, Phoneme::Silence | Phoneme::Breath)
+                || matches!(
+                    scheduled[ev_idx - 1].phoneme,
+                    Phoneme::Silence | Phoneme::Breath
+                )
                 || scheduled[ev_idx - 1].phoneme.is_vowel();
             let prominence = sanitize(active.director.prominence, 0.0, 1.5, 0.75);
             let is_prominent_glottal_attack = non_speech.is_none()
@@ -1820,30 +1842,33 @@ impl GlottisTrack {
 
             // Skewed C¹ ballistic intra-syllable aerodynamic arc on spoken multi-segment vowels
             // (excluded on singing and single-phoneme calibration probes where `scheduled.len() <= 2`).
-            let (ballistic_pressure_scale, ballistic_av_scale, ballistic_tilt_db, ballistic_oq_delta) =
-                if non_speech.is_none()
-                    && multi_word_speech
-                    && active.phoneme.is_vowel()
-                    && active.director.sing_f0_hz.is_none()
-                    && !active.whisper
-                {
-                    ballistic_vowel_arc(
-                        u,
-                        active.stress,
-                        prominence,
-                        profile.habits.prosodic_dynamics,
-                        profile.habits.tempo_elasticity,
-                        abduct_ant,
-                    )
-                } else {
-                    (1.0, 1.0, 0.0, 0.0)
-                };
+            let (
+                ballistic_pressure_scale,
+                ballistic_av_scale,
+                ballistic_tilt_db,
+                ballistic_oq_delta,
+            ) = if non_speech.is_none()
+                && multi_word_speech
+                && active.phoneme.is_vowel()
+                && active.director.sing_f0_hz.is_none()
+                && !active.whisper
+            {
+                ballistic_vowel_arc(
+                    u,
+                    active.stress,
+                    prominence,
+                    profile.habits.prosodic_dynamics,
+                    profile.habits.tempo_elasticity,
+                    abduct_ant,
+                )
+            } else {
+                (1.0, 1.0, 0.0, 0.0)
+            };
             formant.av *= ballistic_av_scale;
 
             // Phrase-arc dynamic onset, focal stressed vs. unstressed vowel contrast, and smooth
             // raised-cosine syllable-nucleus breathing in connected multi-word speech.
-            let is_voiced_sonorant =
-                non_speech.is_none() && is_sonorant_or_vowel(active.phoneme);
+            let is_voiced_sonorant = non_speech.is_none() && is_sonorant_or_vowel(active.phoneme);
             if is_voiced_sonorant
                 && multi_word_speech
                 && active.director.sing_f0_hz.is_none()
@@ -1878,8 +1903,9 @@ impl GlottisTrack {
                     formant.av *= (1.0 - 0.32 * conv_reduction).min(fn_av_cap);
                 }
                 if is_voiced_sonorant && !active.whisper {
-                    formant.ah =
-                        formant.ah.max((formant.ah + 0.032 * conv_reduction).min(0.28));
+                    formant.ah = formant
+                        .ah
+                        .max((formant.ah + 0.032 * conv_reduction).min(0.28));
                 }
             }
 
@@ -1888,10 +1914,16 @@ impl GlottisTrack {
                 && scheduled[ev_idx - 1].phoneme.is_voiceless()
                 && scheduled[ev_idx - 1].allophone != Allophone::Glottalized;
             let prev_is_voiceless_or_pause = ev_idx == 0
-                || matches!(scheduled[ev_idx - 1].phoneme, Phoneme::Silence | Phoneme::Breath)
+                || matches!(
+                    scheduled[ev_idx - 1].phoneme,
+                    Phoneme::Silence | Phoneme::Breath
+                )
                 || scheduled[ev_idx - 1].phoneme.is_voiceless();
             let next_is_pause_or_end = ev_idx + 1 >= n_ev
-                || matches!(scheduled[ev_idx + 1].phoneme, Phoneme::Silence | Phoneme::Breath);
+                || matches!(
+                    scheduled[ev_idx + 1].phoneme,
+                    Phoneme::Silence | Phoneme::Breath
+                );
             let next_is_glottalized = scheduled
                 .get(ev_idx + 1)
                 .is_some_and(|n| n.allophone == Allophone::Glottalized);
@@ -2078,10 +2110,20 @@ impl GlottisTrack {
                         )
                     } else if prominence > 0.95 {
                         let hi_w = ((prominence - 0.95) / 0.50).clamp(0.0, 1.0);
-                        (-(1.2 + 1.0 * hi_w), -0.025 * (0.60 + 0.40 * hi_w), 0.05 * hi_w, 0.0)
+                        (
+                            -(1.2 + 1.0 * hi_w),
+                            -0.025 * (0.60 + 0.40 * hi_w),
+                            0.05 * hi_w,
+                            0.0,
+                        )
                     } else if prominence < 0.45 {
                         let lo_w = ((0.45 - prominence) / 0.35).clamp(0.0, 1.0);
-                        (1.6 + 1.2 * lo_w, 0.025 * (0.60 + 0.40 * lo_w), -0.04 * lo_w, 0.0)
+                        (
+                            1.6 + 1.2 * lo_w,
+                            0.025 * (0.60 + 0.40 * lo_w),
+                            -0.04 * lo_w,
+                            0.0,
+                        )
                     } else {
                         (0.0, 0.0, 0.0, 0.0)
                     }
@@ -2156,12 +2198,12 @@ impl GlottisTrack {
                 .sq
                 .map_or(0.0, |v| sanitize(v, 1.0, 5.0, 2.2));
 
-            let mut larynx_offset =
-                (sanitize(active.director.larynx_height, -1.0, 1.0, 0.0) + prom_larynx_delta)
-                    .clamp(-1.0, 1.0);
-            let mut twang_offset =
-                (sanitize(active.director.twang, -0.5, 1.0, 0.0) + prom_twang_delta)
-                    .clamp(-0.5, 1.0);
+            let mut larynx_offset = (sanitize(active.director.larynx_height, -1.0, 1.0, 0.0)
+                + prom_larynx_delta)
+                .clamp(-1.0, 1.0);
+            let mut twang_offset = (sanitize(active.director.twang, -0.5, 1.0, 0.0)
+                + prom_twang_delta)
+                .clamp(-0.5, 1.0);
             if let Some(d_state) = dir_track_state {
                 larynx_offset = (larynx_offset + d_state.larynx_height_offset).clamp(-1.0, 1.0);
                 twang_offset = (twang_offset + d_state.epilarynx_twang_offset).clamp(-0.5, 1.0);
@@ -2271,13 +2313,8 @@ impl GlottisTrack {
 
         let cubic = |v0: f32, v1: f32, v2: f32, v3: f32| monotone_cubic(v0, v1, v2, v3, frac);
         let base_discrete = if frac < 0.5 { f1 } else { f2 };
-        let formant = interpolate_formant_cubic(
-            &f0.formant,
-            &f1.formant,
-            &f2.formant,
-            &f3.formant,
-            frac,
-        );
+        let formant =
+            interpolate_formant_cubic(&f0.formant, &f1.formant, &f2.formant, &f3.formant, frac);
 
         let oq = if f1.oq > 0.0 && f2.oq > 0.0 {
             let q0 = if f0.oq > 0.0 { f0.oq } else { f1.oq };
@@ -2462,7 +2499,11 @@ impl GlottisTrack {
             let twang_offset = parse_col(19, "twang")?.clamp(-0.5, 1.0);
             let lung_pressure_pa = parse_col(20, "pressure")?.clamp(0.0, 2400.0);
             let phoneme = phoneme_from_code(cols[21]).ok_or_else(|| {
-                format!("gtrack line {}: unknown phoneme `{}`", line_no + 1, cols[21])
+                format!(
+                    "gtrack line {}: unknown phoneme `{}`",
+                    line_no + 1,
+                    cols[21]
+                )
             })?;
 
             // Seed parallel fricative/burst filter bank cleanly from phoneme identity so edited
@@ -2483,7 +2524,13 @@ impl GlottisTrack {
                     }
                     _ => {
                         let vc = (f2 + 220.0).clamp(1250.0, 2950.0);
-                        formant.parallel_f = [vc, (vc + 700.0).clamp(2100.0, 3900.0), 3400.0, 4400.0, 5400.0];
+                        formant.parallel_f = [
+                            vc,
+                            (vc + 700.0).clamp(2100.0, 3900.0),
+                            3400.0,
+                            4400.0,
+                            5400.0,
+                        ];
                         formant.parallel_b = [220.0, 280.0, 380.0, 540.0, 800.0];
                         formant.parallel_gains = [0.82, 0.44, 0.16, 0.08, 0.04, 0.14];
                     }
@@ -2503,7 +2550,11 @@ impl GlottisTrack {
             formant.fnz = fnz;
             formant.fnp = 275.0;
             formant.bnp = 92.0;
-            formant.bnz = if (fnz - 275.0).abs() > 20.0 { 170.0 } else { 92.0 };
+            formant.bnz = if (fnz - 275.0).abs() > 20.0 {
+                170.0
+            } else {
+                92.0
+            };
             formant.phoneme = phoneme;
 
             frames.push(TrackFrame {
@@ -2567,7 +2618,10 @@ mod tests {
         let qta = build_qta_targets_from_scheduled(&sched, &profile.habits);
         let track = GlottisTrack::compile(&sched, &qta, &profile, None, DEFAULT_TRACK_HOP_S);
 
-        assert!(track.frames.len() > 2_000, "expected dense 0.5 ms track (>2000 frames)");
+        assert!(
+            track.frames.len() > 2_000,
+            "expected dense 0.5 ms track (>2000 frames)"
+        );
         assert!((track.hop_s - DEFAULT_TRACK_HOP_S).abs() < 1e-6);
 
         let text = track.to_text();
@@ -2588,7 +2642,8 @@ mod tests {
         assert!((legacy.hop_s - 0.002).abs() < 1e-6);
         let legacy_text = legacy.to_text();
         assert!(legacy_text.contains("hop_ms=2.000"));
-        let legacy_parsed = GlottisTrack::from_text(&legacy_text).expect("parse legacy 2 ms gtrack");
+        let legacy_parsed =
+            GlottisTrack::from_text(&legacy_text).expect("parse legacy 2 ms gtrack");
         assert!((legacy_parsed.hop_s - 0.002).abs() < 1e-6);
         assert_eq!(legacy_parsed.frames.len(), legacy.frames.len());
     }
@@ -2602,10 +2657,8 @@ mod tests {
         let track = GlottisTrack::compile(&sched, &qta, &profile, None, DEFAULT_TRACK_HOP_S);
 
         // Locate `/Oo/` in "You" vs `/Oo/` in "cool": coronal "You" must have higher F2!
-        let oo_events: Vec<&ScheduledPhoneme> = sched
-            .iter()
-            .filter(|e| e.phoneme == Phoneme::Oo)
-            .collect();
+        let oo_events: Vec<&ScheduledPhoneme> =
+            sched.iter().filter(|e| e.phoneme == Phoneme::Oo).collect();
         if oo_events.len() >= 2 {
             let you_mid = f32::midpoint(oo_events[0].start_s, oo_events[0].end_s);
             let cool_mid = f32::midpoint(oo_events[1].start_s, oo_events[1].end_s);
@@ -2651,11 +2704,17 @@ mod tests {
             .find(|e| e.phoneme == Phoneme::M)
             .expect("m in uma");
         let mid_f2_front_back = front_back_track
-            .sample_at(f32::midpoint(nasal_front_back.start_s, nasal_front_back.end_s))
+            .sample_at(f32::midpoint(
+                nasal_front_back.start_s,
+                nasal_front_back.end_s,
+            ))
             .formant
             .f[1];
         let mid_f2_back_back = back_back_track
-            .sample_at(f32::midpoint(nasal_back_back.start_s, nasal_back_back.end_s))
+            .sample_at(f32::midpoint(
+                nasal_back_back.start_s,
+                nasal_back_back.end_s,
+            ))
             .formant
             .f[1];
         assert!(
@@ -2697,8 +2756,7 @@ mod tests {
         // 3. Multi-phase bilabial stop /i-b-a/ vs /a-b-i/ carries V-to-V sweep across Closure..Asp.
         let (falling_stop_sched, falling_stop_track) =
             make_vcv(Phoneme::Ee, Phoneme::B, Phoneme::Ah);
-        let (rising_stop_sched, rising_stop_track) =
-            make_vcv(Phoneme::Ah, Phoneme::B, Phoneme::Ee);
+        let (rising_stop_sched, rising_stop_track) = make_vcv(Phoneme::Ah, Phoneme::B, Phoneme::Ee);
         let falling_closure = falling_stop_sched
             .iter()
             .find(|e| e.phoneme == Phoneme::B && e.phase == ArticulationPhase::Closure)
@@ -2738,9 +2796,13 @@ mod tests {
                     fr.sharp_boundary = true;
                     fr.formant.f = [200.0, 700.0, 1800.0, 3000.0, 4500.0, 5500.0, 6600.0, 7750.0];
                 } else if i < 180 {
-                    fr.formant.f = [300.0, 1000.0, 2000.0, 3200.0, 4500.0, 5500.0, 6600.0, 7750.0];
+                    fr.formant.f = [
+                        300.0, 1000.0, 2000.0, 3200.0, 4500.0, 5500.0, 6600.0, 7750.0,
+                    ];
                 } else {
-                    fr.formant.f = [700.0, 2000.0, 3000.0, 3600.0, 4500.0, 5500.0, 6600.0, 7750.0];
+                    fr.formant.f = [
+                        700.0, 2000.0, 3000.0, 3600.0, 4500.0, 5500.0, 6600.0, 7750.0,
+                    ];
                 }
                 frames.push(fr);
             }
@@ -2798,7 +2860,13 @@ mod tests {
 
         // 2. Steady-state single-vowel accuracy: compiled track hits canonical F1/F2/F3 within < 5 Hz.
         let profile = SpeakerProfile::neutral_male();
-        for vowel in [Phoneme::Ee, Phoneme::Eh, Phoneme::Ae, Phoneme::Oo, Phoneme::Oh] {
+        for vowel in [
+            Phoneme::Ee,
+            Phoneme::Eh,
+            Phoneme::Ae,
+            Phoneme::Oo,
+            Phoneme::Oh,
+        ] {
             let utt = Utterance {
                 events: vec![PhonemeEvent::with_duration(vowel, 0.85, 0.30)],
                 is_question: false,
@@ -2852,7 +2920,8 @@ mod tests {
             early_30.velum_open
         );
         assert!(
-            late_92.velum_open > mid_65.velum_open && mid_65.velum_open > early_30.velum_open + 0.10,
+            late_92.velum_open > mid_65.velum_open
+                && mid_65.velum_open > early_30.velum_open + 0.10,
             "velum must ramp progressively into /n/: early={:.3}, mid={:.3}, late={:.3}",
             early_30.velum_open,
             mid_65.velum_open,
@@ -2948,9 +3017,30 @@ mod tests {
 
         // "button"-like sequence: /ʌ/ -> [ʔt̚] (Glottalized Closure) -> /n/
         let sched = vec![
-            make_seg(Phoneme::Uh, ArticulationPhase::Normal, Allophone::Default, 0.0, 0.10, 0.85),
-            make_seg(Phoneme::T, ArticulationPhase::Closure, Allophone::Glottalized, 0.10, 0.16, 0.4),
-            make_seg(Phoneme::N, ArticulationPhase::Normal, Allophone::Default, 0.16, 0.25, 0.35),
+            make_seg(
+                Phoneme::Uh,
+                ArticulationPhase::Normal,
+                Allophone::Default,
+                0.0,
+                0.10,
+                0.85,
+            ),
+            make_seg(
+                Phoneme::T,
+                ArticulationPhase::Closure,
+                Allophone::Glottalized,
+                0.10,
+                0.16,
+                0.4,
+            ),
+            make_seg(
+                Phoneme::N,
+                ArticulationPhase::Normal,
+                Allophone::Default,
+                0.16,
+                0.25,
+                0.35,
+            ),
         ];
         let qta = build_qta_targets_from_scheduled(&sched, &profile.habits);
         let track = GlottisTrack::compile(&sched, &qta, &profile, None, DEFAULT_TRACK_HOP_S);
@@ -3167,8 +3257,13 @@ mod tests {
             mk_seg(Phoneme::Silence, 0.66, 0.72, 0.0),
         ];
         let phrase_qta = build_qta_targets_from_scheduled(&phrase_sched, &profile.habits);
-        let phrase_track =
-            GlottisTrack::compile(&phrase_sched, &phrase_qta, &profile, None, DEFAULT_TRACK_HOP_S);
+        let phrase_track = GlottisTrack::compile(
+            &phrase_sched,
+            &phrase_qta,
+            &profile,
+            None,
+            DEFAULT_TRACK_HOP_S,
+        );
 
         let p_early_stressed = phrase_track.sample_at(0.13).lung_pressure_pa;
         let p_mid_unstressed = phrase_track.sample_at(0.36).lung_pressure_pa;
@@ -3251,7 +3346,8 @@ mod tests {
             let t_mid = ((i as f32) + 0.5) * hop;
             let exact = 150.0 + 30.0 * (((i as f32) + 0.5) * 0.28).sin();
             let cubic_val = sin_track.sample_at(t_mid).f0_hz;
-            let linear_val = f32::midpoint(sin_track.frames[i].f0_hz, sin_track.frames[i + 1].f0_hz);
+            let linear_val =
+                f32::midpoint(sin_track.frames[i].f0_hz, sin_track.frames[i + 1].f0_hz);
             cubic_err += (cubic_val - exact).abs();
             linear_err += (linear_val - exact).abs();
         }
@@ -3279,12 +3375,29 @@ mod tests {
         };
         let nasal_sched = schedule_utterance(&nasal_utt, &profile.habits);
         let nasal_qta = build_qta_targets_from_scheduled(&nasal_sched, &profile.habits);
-        let nasal_track =
-            GlottisTrack::compile(&nasal_sched, &nasal_qta, &profile, None, DEFAULT_TRACK_HOP_S);
-        let n_seg = nasal_sched.iter().find(|e| e.phoneme == Phoneme::N).expect("/n/");
-        let vel_early = nasal_track.sample_at(n_seg.start_s - 0.130).formant.velum_open;
-        let vel_55ms_pre = nasal_track.sample_at(n_seg.start_s - 0.055).formant.velum_open;
-        let vel_15ms_post = nasal_track.sample_at(n_seg.end_s + 0.015).formant.velum_open;
+        let nasal_track = GlottisTrack::compile(
+            &nasal_sched,
+            &nasal_qta,
+            &profile,
+            None,
+            DEFAULT_TRACK_HOP_S,
+        );
+        let n_seg = nasal_sched
+            .iter()
+            .find(|e| e.phoneme == Phoneme::N)
+            .expect("/n/");
+        let vel_early = nasal_track
+            .sample_at(n_seg.start_s - 0.130)
+            .formant
+            .velum_open;
+        let vel_55ms_pre = nasal_track
+            .sample_at(n_seg.start_s - 0.055)
+            .formant
+            .velum_open;
+        let vel_15ms_post = nasal_track
+            .sample_at(n_seg.end_s + 0.015)
+            .formant
+            .velum_open;
         assert!(
             vel_early < 0.01 && vel_55ms_pre > 0.06,
             "velum must start opening >= 50 ms before /n/ onset: -130ms={vel_early:.3}, -55ms={vel_55ms_pre:.3}"
@@ -3324,7 +3437,10 @@ mod tests {
             .sample_at(f32::midpoint(s_before_round.start_s, s_before_round.end_s))
             .formant;
         let form_spread = spread_track
-            .sample_at(f32::midpoint(s_before_spread.start_s, s_before_spread.end_s))
+            .sample_at(f32::midpoint(
+                s_before_spread.start_s,
+                s_before_spread.end_s,
+            ))
             .formant;
         assert!(
             form_round.f[1] < form_spread.f[1] - 60.0 && form_round.f[2] < form_spread.f[2] - 80.0,
@@ -3357,8 +3473,7 @@ mod tests {
 
         let sched = schedule_utterance(&utt, &strong_abd.habits);
         let qta = build_qta_targets_from_scheduled(&sched, &strong_abd.habits);
-        let track_none =
-            GlottisTrack::compile(&sched, &qta, &no_abd, None, DEFAULT_TRACK_HOP_S);
+        let track_none = GlottisTrack::compile(&sched, &qta, &no_abd, None, DEFAULT_TRACK_HOP_S);
         let track_strong =
             GlottisTrack::compile(&sched, &qta, &strong_abd, None, DEFAULT_TRACK_HOP_S);
 
@@ -3396,10 +3511,8 @@ mod tests {
         let mut late_creak = early_creak.clone();
         late_creak.habits.phrase_final_creak_onset = 0.90;
 
-        let tr_early =
-            GlottisTrack::compile(&sched, &qta, &early_creak, None, DEFAULT_TRACK_HOP_S);
-        let tr_late =
-            GlottisTrack::compile(&sched, &qta, &late_creak, None, DEFAULT_TRACK_HOP_S);
+        let tr_early = GlottisTrack::compile(&sched, &qta, &early_creak, None, DEFAULT_TRACK_HOP_S);
+        let tr_late = GlottisTrack::compile(&sched, &qta, &late_creak, None, DEFAULT_TRACK_HOP_S);
         let t_75 = sched.last().expect("last").end_s * 0.78;
         assert!(
             tr_early.sample_at(t_75).glottalization > tr_late.sample_at(t_75).glottalization + 0.05,
@@ -3470,13 +3583,37 @@ mod tests {
         aside_dir.effort = 0.32;
 
         let sched_prom = vec![
-            mk_seg(Phoneme::Silence, 0.00, 0.04, 0.0, EventDirectorMod::neutral()),
+            mk_seg(
+                Phoneme::Silence,
+                0.00,
+                0.04,
+                0.0,
+                EventDirectorMod::neutral(),
+            ),
             mk_seg(Phoneme::Ee, 0.04, 0.18, 0.65, contrast_dir),
-            mk_seg(Phoneme::Silence, 0.18, 0.22, 0.0, EventDirectorMod::neutral()),
+            mk_seg(
+                Phoneme::Silence,
+                0.18,
+                0.22,
+                0.0,
+                EventDirectorMod::neutral(),
+            ),
             mk_seg(Phoneme::Ee, 0.22, 0.36, 0.65, EventDirectorMod::neutral()),
-            mk_seg(Phoneme::Silence, 0.36, 0.40, 0.0, EventDirectorMod::neutral()),
+            mk_seg(
+                Phoneme::Silence,
+                0.36,
+                0.40,
+                0.0,
+                EventDirectorMod::neutral(),
+            ),
             mk_seg(Phoneme::Ee, 0.40, 0.54, 0.65, aside_dir),
-            mk_seg(Phoneme::Silence, 0.54, 0.60, 0.0, EventDirectorMod::neutral()),
+            mk_seg(
+                Phoneme::Silence,
+                0.54,
+                0.60,
+                0.0,
+                EventDirectorMod::neutral(),
+            ),
         ];
         let qta_prom = build_qta_targets_from_scheduled(&sched_prom, &profile.habits);
         let track_prom =
@@ -3629,13 +3766,26 @@ mod tests {
             let mut dir = EventDirectorMod::neutral();
             dir.effort = effort;
             let sched = vec![
-                mk_seg(Phoneme::Silence, 0.00, 0.04, 0.0, 0.40, EventDirectorMod::neutral()),
+                mk_seg(
+                    Phoneme::Silence,
+                    0.00,
+                    0.04,
+                    0.0,
+                    0.40,
+                    EventDirectorMod::neutral(),
+                ),
                 mk_seg(Phoneme::Ee, 0.04, 0.22, 0.65, 0.40, dir),
-                mk_seg(Phoneme::Silence, 0.22, 0.26, 0.0, 0.40, EventDirectorMod::neutral()),
+                mk_seg(
+                    Phoneme::Silence,
+                    0.22,
+                    0.26,
+                    0.0,
+                    0.40,
+                    EventDirectorMod::neutral(),
+                ),
             ];
             let qta = build_qta_targets_from_scheduled(&sched, &profile.habits);
-            let track =
-                GlottisTrack::compile(&sched, &qta, &profile, None, DEFAULT_TRACK_HOP_S);
+            let track = GlottisTrack::compile(&sched, &qta, &profile, None, DEFAULT_TRACK_HOP_S);
             track.sample_at(f32::midpoint(0.04, 0.22))
         };
 
@@ -3652,7 +3802,8 @@ mod tests {
         );
         // Calm clause warms tilt (+2.4..+4.2 dB), opens OQ (+0.045), adds velvety ah, lowers Pa (-16..22%).
         assert!(
-            calm_fr.tilt_db > neutral_fr.tilt_db + 3.4 && calm_fr.tilt_db < neutral_fr.tilt_db + 4.5,
+            calm_fr.tilt_db > neutral_fr.tilt_db + 3.4
+                && calm_fr.tilt_db < neutral_fr.tilt_db + 4.5,
             "calm effort=0.30 must add ~+4.2 dB tilt: calm={:.2}, neutral={:.2}",
             calm_fr.tilt_db,
             neutral_fr.tilt_db
@@ -3701,8 +3852,13 @@ mod tests {
             EventDirectorMod::neutral(),
         )];
         let breath_qta = build_qta_targets_from_scheduled(&breath_sched, &profile.habits);
-        let breath_track =
-            GlottisTrack::compile(&breath_sched, &breath_qta, &profile, None, DEFAULT_TRACK_HOP_S);
+        let breath_track = GlottisTrack::compile(
+            &breath_sched,
+            &breath_qta,
+            &profile,
+            None,
+            DEFAULT_TRACK_HOP_S,
+        );
         let br_mid = breath_track.sample_at(0.095);
         let br_edge = breath_track.sample_at(0.004);
         assert!(
@@ -3728,10 +3884,38 @@ mod tests {
         // 3. Clause-final vowel/sonorant breathy release tail (`~72 ms` before a real clause pause)
         //    blooms OQ, warm tilt, and exhale air cleanly without disturbing the mid-vowel core.
         let tail_sched = vec![
-            mk_seg(Phoneme::M, 0.00, 0.06, 0.30, 0.38, EventDirectorMod::neutral()),
-            mk_seg(Phoneme::Ah, 0.06, 0.28, 0.85, 0.38, EventDirectorMod::neutral()),
-            mk_seg(Phoneme::N, 0.28, 0.38, 0.35, 0.38, EventDirectorMod::neutral()),
-            mk_seg(Phoneme::Silence, 0.38, 0.68, 0.0, 0.38, EventDirectorMod::neutral()),
+            mk_seg(
+                Phoneme::M,
+                0.00,
+                0.06,
+                0.30,
+                0.38,
+                EventDirectorMod::neutral(),
+            ),
+            mk_seg(
+                Phoneme::Ah,
+                0.06,
+                0.28,
+                0.85,
+                0.38,
+                EventDirectorMod::neutral(),
+            ),
+            mk_seg(
+                Phoneme::N,
+                0.28,
+                0.38,
+                0.35,
+                0.38,
+                EventDirectorMod::neutral(),
+            ),
+            mk_seg(
+                Phoneme::Silence,
+                0.38,
+                0.68,
+                0.0,
+                0.38,
+                EventDirectorMod::neutral(),
+            ),
         ];
         let tail_qta = build_qta_targets_from_scheduled(&tail_sched, &profile.habits);
         let tail_track =
@@ -3790,12 +3974,47 @@ mod tests {
         let mut prom_dir = EventDirectorMod::neutral();
         prom_dir.prominence = 0.92;
         let sched = vec![
-            mk_seg(Phoneme::M, 0.00, 0.06, 0.30, 0.54, EventDirectorMod::neutral()),
+            mk_seg(
+                Phoneme::M,
+                0.00,
+                0.06,
+                0.30,
+                0.54,
+                EventDirectorMod::neutral(),
+            ),
             mk_seg(Phoneme::Ah, 0.06, 0.24, 0.90, 0.54, prom_dir),
-            mk_seg(Phoneme::N, 0.24, 0.30, 0.30, 0.54, EventDirectorMod::neutral()),
-            mk_seg(Phoneme::M, 0.30, 0.36, 0.30, 0.54, EventDirectorMod::neutral()),
-            mk_seg(Phoneme::Ee, 0.36, 0.54, 0.85, 0.54, EventDirectorMod::neutral()),
-            mk_seg(Phoneme::Silence, 0.54, 0.60, 0.0, 0.54, EventDirectorMod::neutral()),
+            mk_seg(
+                Phoneme::N,
+                0.24,
+                0.30,
+                0.30,
+                0.54,
+                EventDirectorMod::neutral(),
+            ),
+            mk_seg(
+                Phoneme::M,
+                0.30,
+                0.36,
+                0.30,
+                0.54,
+                EventDirectorMod::neutral(),
+            ),
+            mk_seg(
+                Phoneme::Ee,
+                0.36,
+                0.54,
+                0.85,
+                0.54,
+                EventDirectorMod::neutral(),
+            ),
+            mk_seg(
+                Phoneme::Silence,
+                0.54,
+                0.60,
+                0.0,
+                0.54,
+                EventDirectorMod::neutral(),
+            ),
         ];
         let qta = build_qta_targets_from_scheduled(&sched, &profile.habits);
         let track = GlottisTrack::compile(&sched, &qta, &profile, None, DEFAULT_TRACK_HOP_S);
@@ -3836,12 +4055,31 @@ mod tests {
 
         // 2. Single-phoneme calibration probe (`scheduled.len() <= 2`) stays flat and clean.
         let probe_sched = vec![
-            mk_seg(Phoneme::Breath, 0.00, 0.06, 0.35, 1.20, EventDirectorMod::neutral()),
-            mk_seg(Phoneme::Ee, 0.06, 0.36, 0.85, 1.20, EventDirectorMod::neutral()),
+            mk_seg(
+                Phoneme::Breath,
+                0.00,
+                0.06,
+                0.35,
+                1.20,
+                EventDirectorMod::neutral(),
+            ),
+            mk_seg(
+                Phoneme::Ee,
+                0.06,
+                0.36,
+                0.85,
+                1.20,
+                EventDirectorMod::neutral(),
+            ),
         ];
         let probe_qta = build_qta_targets_from_scheduled(&probe_sched, &profile.habits);
-        let probe_track =
-            GlottisTrack::compile(&probe_sched, &probe_qta, &profile, None, DEFAULT_TRACK_HOP_S);
+        let probe_track = GlottisTrack::compile(
+            &probe_sched,
+            &probe_qta,
+            &profile,
+            None,
+            DEFAULT_TRACK_HOP_S,
+        );
         let probe_early = probe_track.sample_at(0.06 + 0.30 * 0.30);
         let probe_mid = probe_track.sample_at(0.06 + 0.30 * 0.50);
         let probe_late = probe_track.sample_at(0.06 + 0.30 * 0.90);
@@ -3910,13 +4148,41 @@ mod tests {
         nuclear_fn_dir.prominence = 0.90;
 
         let sched = vec![
-            mk_seg(Phoneme::Silence, 0.00, 0.04, 0.0, false, EventDirectorMod::neutral()),
+            mk_seg(
+                Phoneme::Silence,
+                0.00,
+                0.04,
+                0.0,
+                false,
+                EventDirectorMod::neutral(),
+            ),
             mk_seg(Phoneme::Ee, 0.04, 0.18, 0.85, false, content_dir),
-            mk_seg(Phoneme::Silence, 0.18, 0.22, 0.0, false, EventDirectorMod::neutral()),
+            mk_seg(
+                Phoneme::Silence,
+                0.18,
+                0.22,
+                0.0,
+                false,
+                EventDirectorMod::neutral(),
+            ),
             mk_seg(Phoneme::Ee, 0.22, 0.34, 0.22, false, fn_dir),
-            mk_seg(Phoneme::Silence, 0.34, 0.38, 0.0, false, EventDirectorMod::neutral()),
+            mk_seg(
+                Phoneme::Silence,
+                0.34,
+                0.38,
+                0.0,
+                false,
+                EventDirectorMod::neutral(),
+            ),
             mk_seg(Phoneme::Ee, 0.38, 0.52, 0.85, true, nuclear_fn_dir),
-            mk_seg(Phoneme::Silence, 0.52, 0.58, 0.0, false, EventDirectorMod::neutral()),
+            mk_seg(
+                Phoneme::Silence,
+                0.52,
+                0.58,
+                0.0,
+                false,
+                EventDirectorMod::neutral(),
+            ),
         ];
         let qta = build_qta_targets_from_scheduled(&sched, &profile.habits);
         let track = GlottisTrack::compile(&sched, &qta, &profile, None, DEFAULT_TRACK_HOP_S);
@@ -3997,11 +4263,46 @@ mod tests {
 
         // 1. Pre- and post-obstruent co-production across `/m a s a n/`.
         let obs_sched = vec![
-            mk_seg(Phoneme::M, 0.00, 0.06, 0.30, 1.20, EventDirectorMod::neutral()),
-            mk_seg(Phoneme::Ah, 0.06, 0.22, 0.85, 1.20, EventDirectorMod::neutral()),
-            mk_seg(Phoneme::S, 0.22, 0.31, 0.35, 1.20, EventDirectorMod::neutral()),
-            mk_seg(Phoneme::Ah, 0.31, 0.47, 0.85, 1.20, EventDirectorMod::neutral()),
-            mk_seg(Phoneme::N, 0.47, 0.53, 0.30, 1.20, EventDirectorMod::neutral()),
+            mk_seg(
+                Phoneme::M,
+                0.00,
+                0.06,
+                0.30,
+                1.20,
+                EventDirectorMod::neutral(),
+            ),
+            mk_seg(
+                Phoneme::Ah,
+                0.06,
+                0.22,
+                0.85,
+                1.20,
+                EventDirectorMod::neutral(),
+            ),
+            mk_seg(
+                Phoneme::S,
+                0.22,
+                0.31,
+                0.35,
+                1.20,
+                EventDirectorMod::neutral(),
+            ),
+            mk_seg(
+                Phoneme::Ah,
+                0.31,
+                0.47,
+                0.85,
+                1.20,
+                EventDirectorMod::neutral(),
+            ),
+            mk_seg(
+                Phoneme::N,
+                0.47,
+                0.53,
+                0.30,
+                1.20,
+                EventDirectorMod::neutral(),
+            ),
         ];
         let obs_qta = build_qta_targets_from_scheduled(&obs_sched, &profile.habits);
         let obs_track =
@@ -4054,10 +4355,24 @@ mod tests {
         medial_prom.prominence = 0.90;
 
         let glot_sched = vec![
-            mk_seg(Phoneme::Silence, 0.00, 0.06, 0.0, 1.20, EventDirectorMod::neutral()),
+            mk_seg(
+                Phoneme::Silence,
+                0.00,
+                0.06,
+                0.0,
+                1.20,
+                EventDirectorMod::neutral(),
+            ),
             mk_seg(Phoneme::Eh, 0.06, 0.22, 0.85, 1.20, init_prom),
             mk_seg(Phoneme::Ah, 0.22, 0.38, 0.82, 1.20, init_prom),
-            mk_seg(Phoneme::M, 0.38, 0.44, 0.30, 1.20, EventDirectorMod::neutral()),
+            mk_seg(
+                Phoneme::M,
+                0.38,
+                0.44,
+                0.30,
+                1.20,
+                EventDirectorMod::neutral(),
+            ),
             mk_seg(Phoneme::Ah, 0.44, 0.60, 0.85, 1.20, medial_prom),
         ];
         let glot_qta = build_qta_targets_from_scheduled(&glot_sched, &profile.habits);
@@ -4231,13 +4546,48 @@ mod tests {
         unstr_dir.prominence = 0.55;
 
         let sched = vec![
-            mk_seg(Phoneme::M, 0.00, 0.06, 0.30, false, EventDirectorMod::neutral()),
+            mk_seg(
+                Phoneme::M,
+                0.00,
+                0.06,
+                0.30,
+                false,
+                EventDirectorMod::neutral(),
+            ),
             mk_seg(Phoneme::Ah, 0.06, 0.22, 0.90, true, focal_dir),
-            mk_seg(Phoneme::N, 0.22, 0.28, 0.30, false, EventDirectorMod::neutral()),
+            mk_seg(
+                Phoneme::N,
+                0.22,
+                0.28,
+                0.30,
+                false,
+                EventDirectorMod::neutral(),
+            ),
             mk_seg(Phoneme::Schwa, 0.28, 0.36, 0.18, false, unstr_dir),
-            mk_seg(Phoneme::M, 0.36, 0.42, 0.30, false, EventDirectorMod::neutral()),
-            mk_seg(Phoneme::Ee, 0.42, 0.58, 0.85, false, EventDirectorMod::neutral()),
-            mk_seg(Phoneme::Silence, 0.58, 0.72, 0.0, false, EventDirectorMod::neutral()),
+            mk_seg(
+                Phoneme::M,
+                0.36,
+                0.42,
+                0.30,
+                false,
+                EventDirectorMod::neutral(),
+            ),
+            mk_seg(
+                Phoneme::Ee,
+                0.42,
+                0.58,
+                0.85,
+                false,
+                EventDirectorMod::neutral(),
+            ),
+            mk_seg(
+                Phoneme::Silence,
+                0.58,
+                0.72,
+                0.0,
+                false,
+                EventDirectorMod::neutral(),
+            ),
         ];
         let qta = build_qta_targets_from_scheduled(&sched, &profile.habits);
         let track = GlottisTrack::compile(&sched, &qta, &profile, None, DEFAULT_TRACK_HOP_S);
@@ -4292,7 +4642,10 @@ mod tests {
                     }
                 }
                 let burst_start_af = track.sample_at(seg.start_s).formant.af;
-                let asp_tail_ah = track.sample_at((asp.end_s - 0.0005).max(asp.start_s)).formant.ah;
+                let asp_tail_ah = track
+                    .sample_at((asp.end_s - 0.0005).max(asp.start_s))
+                    .formant
+                    .ah;
                 assert!(
                     burst_start_af < 0.015 && burst_max_af > 0.15 && burst_max_af <= 0.42,
                     "clause-final {:?} burst af must ramp smoothly within <= 0.42: start={burst_start_af:.4}, max={burst_max_af:.4}",
@@ -4327,7 +4680,8 @@ mod tests {
     }
 
     #[test]
-    fn high_arousal_and_prominence_comodulate_vowel_space_and_diaphragm_dynamics_without_clipping() {
+    fn high_arousal_and_prominence_comodulate_vowel_space_and_diaphragm_dynamics_without_clipping()
+    {
         use crate::director::NeuromuscularSynergy;
 
         let base = SpeakerProfile::neutral_male();
