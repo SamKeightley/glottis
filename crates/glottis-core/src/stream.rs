@@ -766,7 +766,7 @@ impl StreamingSynthesizer {
                 &mri_areas,
                 self.target_phoneme,
                 &active_profile.anatomy,
-                false,
+                self.target_phoneme == Phoneme::L && self.accent.lateral_velarization >= 0.5,
                 &mut self.target_areas,
             );
             if self.arkit_target.is_some() {
@@ -886,6 +886,9 @@ impl StreamingSynthesizer {
         self.current_f0_hz += (desired_f0 - self.current_f0_hz) * f0_alpha;
 
         let mut target = self.target_phoneme.target();
+        if self.target_phoneme == Phoneme::H {
+            target.voicing = target.voicing.max(self.accent.h_voicing);
+        }
         target.velum_open =
             (accent_velum_bias(target.velum_open, &self.accent) + arkit_velum_bias).clamp(0.0, 1.0);
         target.lung_pressure_pa = (target.lung_pressure_pa

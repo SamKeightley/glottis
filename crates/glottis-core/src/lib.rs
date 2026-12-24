@@ -32,6 +32,7 @@ pub mod glottis;
 pub mod gtrack;
 pub mod lf_glottis;
 pub mod lungs;
+mod loudness;
 pub mod nlp;
 pub mod performance;
 pub mod post;
@@ -74,7 +75,7 @@ pub use biometrics::{
 };
 pub use consonant_table::{SpeakerConsonant, SpeakerConsonantTable};
 pub use clone::{
-    CloneReport, build_ame_weights, clone_voice_from_samples, compute_qcp_lpc_coeffs,
+    CloneReport, SourceLanguage, build_ame_weights, clone_voice_from_samples, compute_qcp_lpc_coeffs,
     estimate_epilarynx_twang, estimate_subharmonic_ratio, estimate_tract_eigenmodes,
     extract_effort_glottal_wavetables, extract_glottal_manifold, extract_glottal_wavetable,
     apply_measured_identity, measure_speaker_consonants, measure_speaker_pause_s,
