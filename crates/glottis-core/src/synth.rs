@@ -32,6 +32,7 @@ use crate::loudness::{
 use crate::profile::{Anatomy, SpeakerProfile, SpeakingHabits};
 use crate::prosody::{
     Allophone, ArticulationPhase, Phoneme, Utterance, VocalEventKind, schedule_utterance,
+    schedule_utterance_with_accent,
 };
 use crate::qta::build_qta_targets_from_scheduled;
 use crate::rng::Rng;
@@ -574,7 +575,7 @@ impl Synthesizer {
         mut mono_out: Option<&mut Vec<f32>>,
         mut stereo_out: Option<&mut Vec<[f32; 2]>>,
     ) {
-        let scheduled = schedule_utterance(utterance, &self.profile.habits);
+        let scheduled = schedule_utterance_with_accent(utterance, &self.profile.habits, accent);
         if scheduled.is_empty() {
             return;
         }
@@ -645,6 +646,21 @@ impl Synthesizer {
                 frame.ap = [1.0; crate::acoustic_frame::AP_BANDS];
                 frame.log_energy = (frame.log_energy - 0.55).max(-13.8);
                 continue;
+            }
+
+            let event_accent = active_sched.director.accent_code
+                .and_then(|code| AccentPreset::all().get(code as usize).copied())
+                .map_or(base_accent, AccentPreset::setting)
+                .clamped();
+            if active_sched.phoneme == Phoneme::H
+                && active_sched.director.vocal_kind == VocalEventKind::Speech
+                && event_accent.h_voicing > 0.0
+            {
+                frame.voiced = true;
+                frame.f0_hz = qta_contour.f0_hz_at(t_s, working_profile.habits.base_f0_hz);
+                for ap in &mut frame.ap {
+                    *ap = ap.min(1.0 - 0.6 * event_accent.h_voicing);
+                }
             }
 
             if let Some(st) = dir_t {
@@ -1107,7 +1123,7 @@ impl Synthesizer {
         mut mono_out: Option<&mut Vec<f32>>,
         mut stereo_out: Option<&mut Vec<[f32; 2]>>,
     ) {
-        let scheduled = schedule_utterance(utterance, &self.profile.habits);
+        let scheduled = schedule_utterance_with_accent(utterance, &self.profile.habits, accent);
         let Some(last) = scheduled.last() else {
             return;
         };
@@ -1428,7 +1444,8 @@ impl Synthesizer {
             let mut target = active.phoneme.target();
             let mut area_phoneme = active.phoneme;
             let mut stiffness = sample_profile.habits.articulator_stiffness_hz;
-            let mut dark_l = active.allophone == Allophone::DarkL;
+            let mut dark_l = active.allophone == Allophone::DarkL
+                || (active.phoneme == Phoneme::L && active_accent.lateral_velarization >= 0.5);
 
             // Non-speech respiratory vocalization override (sigh, laugh, grunt, throat clear, gasp).
             let non_speech_frame = match active.director.vocal_kind {
@@ -1474,6 +1491,9 @@ impl Synthesizer {
                     (sample_profile.habits.gravel + ns.gravel_boost).clamp(0.0, 1.0);
                 dark_l = false;
             } else {
+                if active.phoneme == Phoneme::H {
+                    target.voicing = target.voicing.max(active_accent.h_voicing);
+                }
                 if !active.phoneme.is_vowel() && active.phoneme != Phoneme::Silence {
                     stiffness *= 1.45;
                 }
@@ -1847,6 +1867,11 @@ impl Synthesizer {
                 // cascade–parallel vocal tract with intra-cycle ΔB1/ΔB2 & subglottal coupling.
                 let tf = g_track.sample_at(t_s);
                 let mut f_frame = tf.formant;
+                if active.phoneme == Phoneme::H && !active.whisper
+                    && active.director.vocal_kind == VocalEventKind::Speech
+                {
+                    f_frame.av = f_frame.av.max(active_accent.h_voicing * 0.4);
+                }
                 let accent_velum = accent_velum_bias(f_frame.velum_open, &active_accent);
                 if accent_velum > f_frame.velum_open + 0.02 && active.phoneme.is_vowel() {
                     let extra = (accent_velum - f_frame.velum_open).clamp(0.0, 0.5);
@@ -2451,6 +2476,31 @@ mod tests {
         let female = Synthesizer::new(SpeakerProfile::neutral_female(), SynthConfig::default())
             .synthesize(&utterance);
         assert_ne!(male.len(), female.len()); // Different speaking rates
+    }
+
+    #[test]
+    fn ukrainian_h_voicing_affects_synthesis_but_not_whispers() {
+        use crate::prosody::PhonemeEvent;
+        let render = |model, whisper, voice_bias| {
+            let mut h = PhonemeEvent::with_duration(Phoneme::H, 0.5, 0.16);
+            h.whisper = whisper;
+            let utterance = Utterance {
+                events: vec![h, PhonemeEvent::with_duration(Phoneme::Ah, 0.5, 0.12)],
+                is_question: false,
+            };
+            let config = SynthConfig { tract_model: model, ..SynthConfig::default() };
+            let accent = ArticulatorySetting {
+                h_voicing: voice_bias,
+                ..ArticulatorySetting::neutral()
+            };
+            Synthesizer::new(SpeakerProfile::neutral_male(), config).synthesize_full(
+                &utterance, None, SpatialConfig::default(), BiometricState::healthy(), accent, 0.0, None,
+            )
+        };
+        for model in [TractModel::Formant, TractModel::Waveguide] {
+            assert_ne!(render(model, false, 0.0), render(model, false, 0.55));
+            assert_eq!(render(model, true, 0.0), render(model, true, 0.55));
+        }
     }
 
     #[test]
