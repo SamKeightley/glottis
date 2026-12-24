@@ -146,9 +146,7 @@ impl SpeakerVowelTable {
 }
 
 fn vowel_index(phoneme: Phoneme) -> Option<usize> {
-    SPEAKER_VOWELS
-        .iter()
-        .position(|candidate| *candidate == phoneme)
+    SPEAKER_VOWELS.iter().position(|candidate| *candidate == phoneme)
 }
 
 #[cfg(test)]

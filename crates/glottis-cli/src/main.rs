@@ -23,14 +23,14 @@ use glottis_core::{
     BiometricState, CharacterGender, DiphoneBank, DirectorState, DirectorTrack, EmotionPreset,
     FULLBAND_ANALYSIS_SR_HZ, GasMedium, GlottalVoiceQuality, GlottalWavetable,
     GlottalWavetableBank, GlottisKind, GlottisTrack, LabSegment, MicProfile, Phoneme, PhonemeEvent,
-    SpatialConfig, SpeakerConsonantTable, SpeakerProfile, SpeakerVowelTable, StoredGlottalSource,
-    StreamingConverter, StreamingSynthesizer, SynthConfig, Synthesizer, TractModel, Utterance,
-    VocoderSynthOptions, VoiceProfile, WallMaterial, analyze_wav_world_for_sr,
-    apply_measured_identity, clone_voice_from_samples, compare_to_reference_audio,
-    compute_speaker_meta_for_sr, convert_voice, forced_align_utterance, measure_speaker_consonants,
-    measure_speaker_pause_s, measure_speaker_vowels, optimize_cloned_profile, parse_alignment_file,
+    SpatialConfig, SpeakerProfile, StoredGlottalSource, StreamingConverter, StreamingSynthesizer, SynthConfig,
+    Synthesizer, TractModel, Utterance, VocoderSynthOptions, WallMaterial,
+    analyze_wav_world_for_sr, apply_measured_identity, clone_voice_from_samples, compare_to_reference_audio,
+    compute_speaker_meta_for_sr, convert_voice, forced_align_utterance, optimize_cloned_profile,
+    measure_speaker_consonants, measure_speaker_pause_s, measure_speaker_vowels, parse_alignment_file,
     run_intelligibility_benchmark, synthesize_world_frames, text_to_diphone_symbols,
-    text_to_utterance, utterance_to_diphone_targets,
+    text_to_utterance, utterance_to_diphone_targets, SpeakerConsonantTable, SpeakerVowelTable,
+    VoiceProfile,
 };
 
 const STREAM_CHUNK_SIZE: usize = 512;
@@ -81,17 +81,11 @@ enum RunMode {
     Benchmark,
     Intelligibility,
     Fdtd2d,
-    CaptureScore {
-        in_wav: String,
-        out_score: String,
-    },
+    CaptureScore { in_wav: String, out_score: String },
     Reperform(String),
     RenderTrack(String),
     Multimodal3d,
-    BuildBank {
-        corpus_dir: String,
-        out_bank: String,
-    },
+    BuildBank { corpus_dir: String, out_bank: String },
     CopySynth(String),
 }
 
@@ -200,328 +194,136 @@ fn print_usage() {
     eprintln!("  glottis-cli [VOICE SOURCE] [PHYSICS & DIRECTOR] [MODE] [OPTIONS]");
     eprintln!();
     eprintln!("VOICE SOURCE (pick one):");
-    eprintln!(
-        "  --clone <voice.wav>         Analyze a reference WAV and clone its vocal anatomy & habits"
-    );
-    eprintln!(
-        "  --optimize-steps <N>        Iterative synthesis-by-analysis refinement steps (default: 0)"
-    );
-    eprintln!(
-        "  --gpu-fit                   Refine cloned Voice DNA via batched GPU evolutionary fitting"
-    );
-    eprintln!(
-        "  --gpu-fit-pop <8..4096>     GPU evolutionary fitter population size (default: 64 with --gpu-fit)"
-    );
+    eprintln!("  --clone <voice.wav>         Analyze a reference WAV and clone its vocal anatomy & habits");
+    eprintln!("  --optimize-steps <N>        Iterative synthesis-by-analysis refinement steps (default: 0)");
+    eprintln!("  --gpu-fit                   Refine cloned Voice DNA via batched GPU evolutionary fitting");
+    eprintln!("  --gpu-fit-pop <8..4096>     GPU evolutionary fitter population size (default: 64 with --gpu-fit)");
     eprintln!("  --load-profile <file>       Load a saved .glottis speaker profile");
-    eprintln!(
-        "  --graft <t>,<g>,<h>         Voice Algebra: combine <tract>,<glottis>,<habits> presets or characters"
-    );
-    eprintln!(
-        "  --profile <name>            Core preset (male, female, narrator, veteran, giant, syrinx, morph)"
-    );
-    eprintln!(
-        "                              or 20 base characters (e.g. chloe, elena, marcus, walter; default: male)"
-    );
-    eprintln!(
-        "  --list-profiles             List all 6 core presets and 20 base character voices and exit"
-    );
+    eprintln!("  --graft <t>,<g>,<h>         Voice Algebra: combine <tract>,<glottis>,<habits> presets or characters");
+    eprintln!("  --profile <name>            Core preset (male, female, narrator, veteran, giant, syrinx, morph)");
+    eprintln!("                              or 20 base characters (e.g. chloe, elena, marcus, walter; default: male)");
+    eprintln!("  --list-profiles             List all 6 core presets and 20 base character voices and exit");
     eprintln!("  --save-profile <file>       Save the resolved/cloned speaker profile to disk");
     eprintln!();
     eprintln!("PHYSICS, BIOMETRICS, ACCENTS & 3D SPATIAL CONTROLS:");
-    eprintln!(
-        "  --gas <name>                Atmosphere: air, helium, sf6, trimix, alpine, alien-dense, martian-co2,"
-    );
+    eprintln!("  --gas <name>                Atmosphere: air, helium, sf6, trimix, alpine, alien-dense, martian-co2,");
     eprintln!("                              cryo-methane, hydrogen-helium (1D & 2D FDTD)");
-    eprintln!(
-        "  --material <name>           Wall metamaterial: mucosa, cello, brass, stone, glass, chitin"
-    );
-    eprintln!(
-        "  --age <5..95>               Physiological age modeling (pediatric growth to presbyphonia)"
-    );
-    eprintln!(
-        "  --emotion <preset>          Acting preset: neutral, authority, whisper, shout, exhausted, terrified, singing"
-    );
-    eprintln!(
-        "  --accent <preset>           Articulatory setting: neutral, american, rp, slavic, twang, french, tough"
-    );
-    eprintln!(
-        "  --congestion <0..1>         Sinus mucosal congestion (hyponasal head-cold turbinate occlusion)"
-    );
-    eprintln!(
-        "  --clench <0..1>             Mandibular jaw clenching (gritted-teeth oral compression)"
-    );
-    eprintln!(
-        "  --hydration <0..1>          Vocal-fold & mucosal hydration (0 = parched, 0.8 = healthy, 1 = lubricated)"
-    );
-    eprintln!(
-        "  --bpm <50..190>             Cardiac pulse rate in BPM (systolic/diastolic F0 & pressure modulation)"
-    );
-    eprintln!(
-        "  --adrenaline <0..1>         Sympathetic arousal drive (6-9 Hz tremor, pitch & breath tension)"
-    );
-    eprintln!(
-        "  --shiver <0..1>             Thermoregulatory cold shivering (7-10 Hz respiratory/laryngeal bursts)"
-    );
-    eprintln!(
-        "  --self-voice <0..1>         Cranial bone-conduction self-voice blend (185/520 Hz skull resonance)"
-    );
-    eprintln!(
-        "  --binaural                  Render 2-channel 3D stereo binaural WAV (Woodworth ITD + head shadow + pinna)"
-    );
-    eprintln!(
-        "  --azimuth <deg>             Binaural horizontal azimuth in degrees (-180..180, default: 0)"
-    );
-    eprintln!(
-        "  --elevation <deg>           Binaural vertical elevation in degrees (-90..90, default: 0)"
-    );
-    eprintln!(
-        "  --distance <meters>         Mic/listener distance in meters (close-mic <0.3m vs Lombard >1.5m)"
-    );
-    eprintln!(
-        "  --angle <degrees>           Speaker head turn in degrees (-180..180, 0 = on-axis)"
-    );
-    eprintln!(
-        "  --syrinx <ratio>            Avian dual-source secondary pitch ratio (e.g. 1.5; 1D & 2D FDTD)"
-    );
-    eprintln!(
-        "  --oq <0.25..0.88>           Klatt glottal Open Quotient override (smaller = pressed, larger = soft)"
-    );
-    eprintln!(
-        "  --sq <1.0..5.0>             Klatt glottal Speed Quotient / opening-to-closing skew override"
-    );
-    eprintln!(
-        "  --tilt <0..28>              Klatt spectral tilt attenuation in dB at 3 kHz (0 = bright, 18 = velvety)"
-    );
-    eprintln!(
-        "  --tension <-1.0..1.0>       Phonation tension continuum (-1 = slack/breathy, 0 = modal, +1 = pressed/tense)"
-    );
-    eprintln!(
-        "  --pharynx-ratio <0.35..0.62> Pharynx-to-tract length ratio (lower = bright oral, higher = deep pharyngeal)"
-    );
-    eprintln!(
-        "  --palatal-vault <-1.0..1.0> Palatal arch height (-1 = flat low palate, +1 = high cathedral vault)"
-    );
-    eprintln!(
-        "  --sibilant-sharpness <-1.0..1.0> Dentition sibilant sharpness (-1 = soft/lispy, +1 = keen bright /s, z, sh/)"
-    );
-    eprintln!(
-        "  --nasality <-0.5..0.5>      Baseline velopharyngeal coupling bias (-0.5 = denasal, +0.5 = warm mask nasality)"
-    );
-    eprintln!(
-        "  --prosody-dynamics <0.4..1.8> Stress-timed rhythmic contrast & metrical dynamics multiplier (default: 1.0)"
-    );
-    eprintln!(
-        "  --drift <0.0..1.0>          Slow 1-3 Hz neuromuscular motor-unit drift & return-phase micro-variation"
-    );
+    eprintln!("  --material <name>           Wall metamaterial: mucosa, cello, brass, stone, glass, chitin");
+    eprintln!("  --age <5..95>               Physiological age modeling (pediatric growth to presbyphonia)");
+    eprintln!("  --emotion <preset>          Acting preset: neutral, authority, whisper, shout, exhausted, terrified, singing");
+    eprintln!("  --accent <preset>           Articulatory setting: neutral, american, rp, slavic, twang, french, tough");
+    eprintln!("  --congestion <0..1>         Sinus mucosal congestion (hyponasal head-cold turbinate occlusion)");
+    eprintln!("  --clench <0..1>             Mandibular jaw clenching (gritted-teeth oral compression)");
+    eprintln!("  --hydration <0..1>          Vocal-fold & mucosal hydration (0 = parched, 0.8 = healthy, 1 = lubricated)");
+    eprintln!("  --bpm <50..190>             Cardiac pulse rate in BPM (systolic/diastolic F0 & pressure modulation)");
+    eprintln!("  --adrenaline <0..1>         Sympathetic arousal drive (6-9 Hz tremor, pitch & breath tension)");
+    eprintln!("  --shiver <0..1>             Thermoregulatory cold shivering (7-10 Hz respiratory/laryngeal bursts)");
+    eprintln!("  --self-voice <0..1>         Cranial bone-conduction self-voice blend (185/520 Hz skull resonance)");
+    eprintln!("  --binaural                  Render 2-channel 3D stereo binaural WAV (Woodworth ITD + head shadow + pinna)");
+    eprintln!("  --azimuth <deg>             Binaural horizontal azimuth in degrees (-180..180, default: 0)");
+    eprintln!("  --elevation <deg>           Binaural vertical elevation in degrees (-90..90, default: 0)");
+    eprintln!("  --distance <meters>         Mic/listener distance in meters (close-mic <0.3m vs Lombard >1.5m)");
+    eprintln!("  --angle <degrees>           Speaker head turn in degrees (-180..180, 0 = on-axis)");
+    eprintln!("  --syrinx <ratio>            Avian dual-source secondary pitch ratio (e.g. 1.5; 1D & 2D FDTD)");
+    eprintln!("  --oq <0.25..0.88>           Klatt glottal Open Quotient override (smaller = pressed, larger = soft)");
+    eprintln!("  --sq <1.0..5.0>             Klatt glottal Speed Quotient / opening-to-closing skew override");
+    eprintln!("  --tilt <0..28>              Klatt spectral tilt attenuation in dB at 3 kHz (0 = bright, 18 = velvety)");
+    eprintln!("  --tension <-1.0..1.0>       Phonation tension continuum (-1 = slack/breathy, 0 = modal, +1 = pressed/tense)");
+    eprintln!("  --pharynx-ratio <0.35..0.62> Pharynx-to-tract length ratio (lower = bright oral, higher = deep pharyngeal)");
+    eprintln!("  --palatal-vault <-1.0..1.0> Palatal arch height (-1 = flat low palate, +1 = high cathedral vault)");
+    eprintln!("  --sibilant-sharpness <-1.0..1.0> Dentition sibilant sharpness (-1 = soft/lispy, +1 = keen bright /s, z, sh/)");
+    eprintln!("  --nasality <-0.5..0.5>      Baseline velopharyngeal coupling bias (-0.5 = denasal, +0.5 = warm mask nasality)");
+    eprintln!("  --prosody-dynamics <0.4..1.8> Stress-timed rhythmic contrast & metrical dynamics multiplier (default: 1.0)");
+    eprintln!("  --drift <0.0..1.0>          Slow 1-3 Hz neuromuscular motor-unit drift & return-phase micro-variation");
     print_dna_usage();
     print_frontier_usage();
     eprintln!();
     eprintln!("MODE:");
-    eprintln!(
-        "  --text <sentence>           Synthesize English text with inline physics/acting tags:"
-    );
-    eprintln!(
-        "                              [stress], [whisper]..[/whisper], [breath], [pause:200ms], [sigh], [laugh],"
-    );
-    eprintln!(
-        "                              [grunt], [gasp], [throat-clear], [sing:a3]..[/sing], [emotion:<name>],"
-    );
-    eprintln!(
-        "                              [gas:<name>]..[/gas], [material:<name>]..[/material], [accent:<name>]..[/accent],"
-    );
-    eprintln!(
-        "                              [cold]..[/cold], [clenched]..[/clenched], [dry]..[/dry], [congestion:0.8],"
-    );
-    eprintln!(
-        "                              [clench:0.7], [hydration:0.2], [bpm:140], [adrenaline:0.8], [self-voice:0.4],"
-    );
-    eprintln!(
-        "                              [azimuth:45], [pitch:+2st], [oq:0.4->0.75], [sq:2.5], [tl:4->18],"
-    );
-    eprintln!(
-        "                              [f0:110->155->95], [larynx:-0.4->+0.3], [twang:0.1->0.7], [rate:0.85]"
-    );
-    eprintln!(
-        "  --export-track <file.gtrack> Export the compiled 2 ms high-resolution acoustic parameter track"
-    );
-    eprintln!(
-        "  --render-track <file.gtrack> Render audio directly from an edited 2 ms .gtrack parameter score"
-    );
+    eprintln!("  --text <sentence>           Synthesize English text with inline physics/acting tags:");
+    eprintln!("                              [stress], [whisper]..[/whisper], [breath], [pause:200ms], [sigh], [laugh],");
+    eprintln!("                              [grunt], [gasp], [throat-clear], [sing:a3]..[/sing], [emotion:<name>],");
+    eprintln!("                              [gas:<name>]..[/gas], [material:<name>]..[/material], [accent:<name>]..[/accent],");
+    eprintln!("                              [cold]..[/cold], [clenched]..[/clenched], [dry]..[/dry], [congestion:0.8],");
+    eprintln!("                              [clench:0.7], [hydration:0.2], [bpm:140], [adrenaline:0.8], [self-voice:0.4],");
+    eprintln!("                              [azimuth:45], [pitch:+2st], [oq:0.4->0.75], [sq:2.5], [tl:4->18],");
+    eprintln!("                              [f0:110->155->95], [larynx:-0.4->+0.3], [twang:0.1->0.7], [rate:0.85]");
+    eprintln!("  --export-track <file.gtrack> Export the compiled 2 ms high-resolution acoustic parameter track");
+    eprintln!("  --render-track <file.gtrack> Render audio directly from an edited 2 ms .gtrack parameter score");
     eprintln!("  --build-bank <dir> <out.gbank>");
-    eprintln!(
-        "                              Build a non-AI Multisyn v2 .gbank bank from wav/ + lab/ (.lab/.TextGrid) or txt/"
-    );
-    eprintln!(
-        "  --align-from <boot.gbank>   Enable pure-Rust Viterbi forced alignment from wav/ + txt/ for --build-bank"
-    );
-    eprintln!(
-        "  --bank-sr <16000|32000>     Override analysis sample rate (default: auto 32 kHz fullband for >=22 kHz WAVs)"
-    );
-    eprintln!(
-        "  --copy-synth <in.wav>       Run pure-DSP WORLD vocoder copy-synthesis (or Fant VTLN conversion with --profile)"
-    );
-    eprintln!(
-        "  --bank <path.gbank>         Explicit .gbank diphone bank for synthesis (auto-discovered in banks/ by default)"
-    );
+    eprintln!("                              Build a non-AI Multisyn v2 .gbank bank from wav/ + lab/ (.lab/.TextGrid) or txt/");
+    eprintln!("  --align-from <boot.gbank>   Enable pure-Rust Viterbi forced alignment from wav/ + txt/ for --build-bank");
+    eprintln!("  --bank-sr <16000|32000>     Override analysis sample rate (default: auto 32 kHz fullband for >=22 kHz WAVs)");
+    eprintln!("  --copy-synth <in.wav>       Run pure-DSP WORLD vocoder copy-synthesis (or Fant VTLN conversion with --profile)");
+    eprintln!("  --bank <path.gbank>         Explicit .gbank diphone bank for synthesis (auto-discovered in banks/ by default)");
     eprintln!("  --engine <auto|diphone|parametric>");
-    eprintln!(
-        "                              Synthesis engine selector (default: auto uses banks/*.gbank when present)"
-    );
-    eprintln!(
-        "  --bank-name <id>            Speaker name metadata for --build-bank (default: corpus directory name)"
-    );
-    eprintln!(
-        "  --bank-female               Mark --build-bank speaker metadata as female (default: male)"
-    );
-    eprintln!(
-        "  --bank-tract-cm <8..40>     Reference vocal-tract length in cm for --build-bank (default: 14.8 F / 17.4 M)"
-    );
-    eprintln!(
-        "  --bank-max-variants <0..256> Max diphone variants per pair (0 = full-corpus contiguous Multisyn, default: 0)"
-    );
-    eprintln!(
-        "  --bank-f0-min <40..400>     Minimum F0 analysis search bound in Hz for --build-bank/--copy-synth"
-    );
-    eprintln!(
-        "  --bank-f0-max <80..700>     Maximum F0 analysis search bound in Hz for --build-bank/--copy-synth"
-    );
-    eprintln!(
-        "  --convert <source.wav>      Speech-to-speech: preserve source acting/prosody with target anatomy"
-    );
-    eprintln!(
-        "  --pipe-convert              Real-time streaming voice conversion: raw LE f32 mono PCM stdin -> stdout (44.1 kHz)"
-    );
-    eprintln!(
-        "  --stream-morph <target>     Stream 512-sample chunks morphing live to a preset across /a e i o u/"
-    );
+    eprintln!("                              Synthesis engine selector (default: auto uses banks/*.gbank when present)");
+    eprintln!("  --bank-name <id>            Speaker name metadata for --build-bank (default: corpus directory name)");
+    eprintln!("  --bank-female               Mark --build-bank speaker metadata as female (default: male)");
+    eprintln!("  --bank-tract-cm <8..40>     Reference vocal-tract length in cm for --build-bank (default: 14.8 F / 17.4 M)");
+    eprintln!("  --bank-max-variants <0..256> Max diphone variants per pair (0 = full-corpus contiguous Multisyn, default: 0)");
+    eprintln!("  --bank-f0-min <40..400>     Minimum F0 analysis search bound in Hz for --build-bank/--copy-synth");
+    eprintln!("  --bank-f0-max <80..700>     Maximum F0 analysis search bound in Hz for --build-bank/--copy-synth");
+    eprintln!("  --convert <source.wav>      Speech-to-speech: preserve source acting/prosody with target anatomy");
+    eprintln!("  --pipe-convert              Real-time streaming voice conversion: raw LE f32 mono PCM stdin -> stdout (44.1 kHz)");
+    eprintln!("  --stream-morph <target>     Stream 512-sample chunks morphing live to a preset across /a e i o u/");
     eprintln!("  --capture-score <in.wav> <out.mscore>");
-    eprintln!(
-        "                              Invert a mono WAV recording into an editable physical .mscore muscle score"
-    );
-    eprintln!(
-        "  --reperform <score.mscore>  Re-perform a .mscore muscle score through the active speaker profile"
-    );
+    eprintln!("                              Invert a mono WAV recording into an editable physical .mscore muscle score");
+    eprintln!("  --reperform <score.mscore>  Re-perform a .mscore muscle score through the active speaker profile");
     eprintln!("  --direct-region <s:e:f0:lar:grav:p:r>");
-    eprintln!(
-        "                              Edit a region of --reperform (start_s:end_s:f0_st:larynx:gravel:pressure:rate)"
-    );
-    eprintln!(
-        "  --multimodal-3d             Inspect 3D multimodal (1,0)/(0,1) cutoffs & 500 Hz vs 6.5 kHz cross-mode energy"
-    );
-    eprintln!(
-        "                              (requires --features gpu; optionally pass --out <path.wav> to render probe WAV)"
-    );
-    eprintln!(
-        "  --benchmark                 Run CPU (and GPU when built with --features gpu) synthesis benchmarks"
-    );
-    eprintln!(
-        "  --intelligibility           Run 12-vowel Peterson-Barney, /r/, /l/, and 13-band LTAS conformance benchmark"
-    );
-    eprintln!(
-        "  --compare-ref <real.wav>    Compare rendered speech (or --compare-wav) against a real human voice WAV"
-    );
-    eprintln!(
-        "  --compare-wav <synth.wav>   Existing WAV file to diff against --compare-ref without re-synthesizing"
-    );
-    eprintln!(
-        "  --fdtd-2d                   Synthesize speech via 2D GPU Yee FDTD track renderer (requires --features gpu)"
-    );
+    eprintln!("                              Edit a region of --reperform (start_s:end_s:f0_st:larynx:gravel:pressure:rate)");
+    eprintln!("  --multimodal-3d             Inspect 3D multimodal (1,0)/(0,1) cutoffs & 500 Hz vs 6.5 kHz cross-mode energy");
+    eprintln!("                              (requires --features gpu; optionally pass --out <path.wav> to render probe WAV)");
+    eprintln!("  --benchmark                 Run CPU (and GPU when built with --features gpu) synthesis benchmarks");
+    eprintln!("  --intelligibility           Run 12-vowel Peterson-Barney, /r/, /l/, and 13-band LTAS conformance benchmark");
+    eprintln!("  --compare-ref <real.wav>    Compare rendered speech (or --compare-wav) against a real human voice WAV");
+    eprintln!("  --compare-wav <synth.wav>   Existing WAV file to diff against --compare-ref without re-synthesizing");
+    eprintln!("  --fdtd-2d                   Synthesize speech via 2D GPU Yee FDTD track renderer (requires --features gpu)");
     eprintln!();
     eprintln!("OUTPUT OPTIONS:");
     eprintln!("  --out <path.wav>            Output WAV path (default: glottis_demo.wav)");
     eprintln!("  --glottis <lf|two-mass|continuum>");
-    eprintln!(
-        "                              Vocal-fold excitation model (default: lf; alias: ribbon)"
-    );
+    eprintln!("                              Vocal-fold excitation model (default: lf; alias: ribbon)");
     eprintln!("  --tract <formant|waveguide|hybrid-waveguide>");
-    eprintln!(
-        "                              Vocal-tract acoustic engine (default: formant; alias: hybrid)"
-    );
-    eprintln!(
-        "  --sample-rate <Hz>          Output sample rate (e.g. 44100, 48000, 96000; default: 44100)"
-    );
+    eprintln!("                              Vocal-tract acoustic engine (default: formant; alias: hybrid)");
+    eprintln!("  --sample-rate <Hz>          Output sample rate (e.g. 44100, 48000, 96000; default: 44100)");
     eprintln!("  --oversample <1|2|4>        Internal physics oversampling factor (default: 2)");
-    eprintln!(
-        "  --wav-i24                   Write 24-bit studio PCM WAV (mono or stereo binaural)"
-    );
-    eprintln!(
-        "  --wav-f32                   Write 32-bit IEEE float WAV instead of 16-bit PCM (mono modes)"
-    );
+    eprintln!("  --wav-i24                   Write 24-bit studio PCM WAV (mono or stereo binaural)");
+    eprintln!("  --wav-f32                   Write 32-bit IEEE float WAV instead of 16-bit PCM (mono modes)");
     eprintln!("  --help                      Show this help message");
 }
 
 fn print_dna_usage() {
     eprintln!("  --mic <flat|condenser|broadcast|intimate|stage>");
-    eprintln!(
-        "                              Studio microphone & acoustic voicing profile (overrides anatomy.mic_profile)"
-    );
-    eprintln!(
-        "  --mucosal-ripple <0..1>     Superior-inferior vocal-fold mucosal-wave ripple amplitude"
-    );
-    eprintln!(
-        "  --glottal-skew <-0.25..0.25> Glottal pulse opening-vs-closing skew bias (Rothenberg/Alku NAQ)"
-    );
-    eprintln!(
-        "  --trachea <9..18>           Subglottal tracheal airway length in cm (shifts Sg1/Sg2 resonances)"
-    );
-    eprintln!(
-        "  --vowel-space <0.75..1.25>  Articulatory vowel-space expansion multiplier (compact vs hyper-articulate)"
-    );
-    eprintln!(
-        "  --tongue-fronting <-1..1>   Habitual tongue fronting/backing posture bias (-1 backed, +1 fronted)"
-    );
-    eprintln!(
-        "  --incisor-gap <0.5..4.0>    Upper-to-lower incisor jet gap in mm (shapes /s, z, sh/ frication)"
-    );
-    eprintln!(
-        "  --tempo-elasticity <0..1>   Foot-level stressed vs unstressed rhythm push/pull elasticity"
-    );
-    eprintln!(
-        "  --onset-softness <0..1>     Voicing onset softness (0 crisp glottal attack, 1 soft breathy onset)"
-    );
-    eprintln!(
-        "  --abduction <0..1>          Pre-voiceless glottal abduction anticipation strength"
-    );
-    eprintln!(
-        "  --declination <0.4..1.8>    Declarative F0 declination slope multiplier across clauses"
-    );
+    eprintln!("                              Studio microphone & acoustic voicing profile (overrides anatomy.mic_profile)");
+    eprintln!("  --mucosal-ripple <0..1>     Superior-inferior vocal-fold mucosal-wave ripple amplitude");
+    eprintln!("  --glottal-skew <-0.25..0.25> Glottal pulse opening-vs-closing skew bias (Rothenberg/Alku NAQ)");
+    eprintln!("  --trachea <9..18>           Subglottal tracheal airway length in cm (shifts Sg1/Sg2 resonances)");
+    eprintln!("  --vowel-space <0.75..1.25>  Articulatory vowel-space expansion multiplier (compact vs hyper-articulate)");
+    eprintln!("  --tongue-fronting <-1..1>   Habitual tongue fronting/backing posture bias (-1 backed, +1 fronted)");
+    eprintln!("  --incisor-gap <0.5..4.0>    Upper-to-lower incisor jet gap in mm (shapes /s, z, sh/ frication)");
+    eprintln!("  --tempo-elasticity <0..1>   Foot-level stressed vs unstressed rhythm push/pull elasticity");
+    eprintln!("  --onset-softness <0..1>     Voicing onset softness (0 crisp glottal attack, 1 soft breathy onset)");
+    eprintln!("  --abduction <0..1>          Pre-voiceless glottal abduction anticipation strength");
+    eprintln!("  --declination <0.4..1.8>    Declarative F0 declination slope multiplier across clauses");
     eprintln!("  --breath-intake <0..1>      Natural phrase-start respiratory inhalation level");
 }
 
 fn print_frontier_usage() {
     eprintln!("  --kargyraa <0..1>           Tuvan Kargyraa F0/2 ventricular subharmonic depth");
-    eprintln!(
-        "  --overtone-hz <400..6000>   Tuvan Sygit/Khoomei whistle overtone lock target frequency (Hz)"
-    );
-    eprintln!(
-        "  --overtone-strength <0..1>  Tuvan whistle overtone lock strength (default: 0.85 with --overtone-hz)"
-    );
+    eprintln!("  --overtone-hz <400..6000>   Tuvan Sygit/Khoomei whistle overtone lock target frequency (Hz)");
+    eprintln!("  --overtone-strength <0..1>  Tuvan whistle overtone lock strength (default: 0.85 with --overtone-hz)");
     eprintln!("  --syrinx-ratio2 <0..4>      Avian tri-source syrinx third harmonic chord ratio");
-    eprintln!(
-        "  --head-motion <0..1>        6-DOF dynamic studio head-sway microphone motion depth"
-    );
-    eprintln!(
-        "  --morph-to <profile>        Perceptual mid-utterance metamorphosis target profile"
-    );
+    eprintln!("  --head-motion <0..1>        6-DOF dynamic studio head-sway microphone motion depth");
+    eprintln!("  --morph-to <profile>        Perceptual mid-utterance metamorphosis target profile");
     eprintln!("  --graft-tract <profile>     Voice Algebra skull/tract geometry source override");
     eprintln!("  --graft-folds <profile>     Voice Algebra vocal-fold oscillator source override");
     eprintln!("  --graft-habits <profile>    Voice Algebra prosodic/motor habits source override");
     eprintln!("  --graft-space <profile>     4-way Voice Algebra acoustic space/wall/mic source");
-    eprintln!(
-        "  --size-scale <0.65..1.80>   4-way Voice Algebra proportional linear anatomical scale"
-    );
-    eprintln!(
-        "  --pitch-shift <-18..18>     4-way Voice Algebra log-frequency pitch shift in semitones"
-    );
-    eprintln!(
-        "  --synergy-arousal <-1..1>   Coupled neuromuscular arousal axis (-1 weary .. +1 urgent)"
-    );
-    eprintln!(
-        "  --synergy-warmth <-1..1>    Coupled neuromuscular warmth axis (-1 stern .. +1 smiling)"
-    );
-    eprintln!(
-        "  --synergy-dominance <-1..1> Coupled neuromuscular dominance axis (-1 intimate .. +1 commanding)"
-    );
+    eprintln!("  --size-scale <0.65..1.80>   4-way Voice Algebra proportional linear anatomical scale");
+    eprintln!("  --pitch-shift <-18..18>     4-way Voice Algebra log-frequency pitch shift in semitones");
+    eprintln!("  --synergy-arousal <-1..1>   Coupled neuromuscular arousal axis (-1 weary .. +1 urgent)");
+    eprintln!("  --synergy-warmth <-1..1>    Coupled neuromuscular warmth axis (-1 stern .. +1 smiling)");
+    eprintln!("  --synergy-dominance <-1..1> Coupled neuromuscular dominance axis (-1 intimate .. +1 commanding)");
     eprintln!("  --synergy-grit <0..1>       Coupled neuromuscular ventricular grit drive");
 }
 
@@ -805,12 +607,7 @@ where
                 cli.tilt_db = parse_f32_range("--tilt", &next_val("--tilt")?, 0.0, 28.0)?;
             }
             "--tension" => {
-                cli.tension = Some(parse_f32_range(
-                    "--tension",
-                    &next_val("--tension")?,
-                    -1.0,
-                    1.0,
-                )?);
+                cli.tension = Some(parse_f32_range("--tension", &next_val("--tension")?, -1.0, 1.0)?);
             }
             "--pharynx-ratio" => {
                 cli.pharynx_ratio = Some(parse_f32_range(
@@ -1240,12 +1037,8 @@ fn run_build_bank(cli: &CliArgs, corpus_dir: &str, out_bank: &str) -> Result<(),
 
     // Pair each WAV with either a `.TextGrid`/`.lab` alignment file OR a `.txt` transcript
     // (for pure-Rust Viterbi forced alignment when `--align-from` is active).
-    let mut pairs: Vec<(
-        String,
-        std::path::PathBuf,
-        Option<std::path::PathBuf>,
-        Option<std::path::PathBuf>,
-    )> = Vec::new();
+    let mut pairs: Vec<(String, std::path::PathBuf, Option<std::path::PathBuf>, Option<std::path::PathBuf>)> =
+        Vec::new();
     let entries = fs::read_dir(&wav_dir)
         .map_err(|err| format!("error reading `{}`: {err}", wav_dir.display()))?;
     for entry in entries.flatten() {
@@ -1392,9 +1185,7 @@ fn run_build_bank(cli: &CliArgs, corpus_dir: &str, out_bank: &str) -> Result<(),
         });
     analyzed.sort_by_key(|(utt_id, _, _)| *utt_id);
     if analyzed.is_empty() {
-        return Err(String::from(
-            "error: failed to analyze any valid utterances",
-        ));
+        return Err(String::from("error: failed to analyze any valid utterances"));
     }
 
     let total_frames: usize = analyzed.iter().map(|(_, _, f)| f.len()).sum();
@@ -1402,8 +1193,13 @@ fn run_build_bank(cli: &CliArgs, corpus_dir: &str, out_bank: &str) -> Result<(),
     for (_, _, frames) in &analyzed {
         all_frames.extend_from_slice(frames);
     }
-    let meta =
-        compute_speaker_meta_for_sr(&all_frames, &speaker_name, is_female, tract_cm, analysis_sr);
+    let meta = compute_speaker_meta_for_sr(
+        &all_frames,
+        &speaker_name,
+        is_female,
+        tract_cm,
+        analysis_sr,
+    );
 
     let utt_refs: Vec<(u16, &[LabSegment], &[glottis_core::AcousticFrame])> = analyzed
         .iter()
@@ -1470,7 +1266,8 @@ fn run_copy_synth(
     accent: ArticulatorySetting,
     config: SynthConfig,
 ) -> Result<(Vec<f32>, String), String> {
-    let wav = read_wav(in_wav).map_err(|err| format!("error reading `{in_wav}`: {err}"))?;
+    let wav = read_wav(in_wav)
+        .map_err(|err| format!("error reading `{in_wav}`: {err}"))?;
     let f0_min = cli.bank_f0_min.unwrap_or(55.0);
     let f0_max = cli.bank_f0_max.unwrap_or(420.0);
     let analysis_sr = cli.bank_sr.unwrap_or(if wav.sample_rate >= 22_050 {
@@ -1691,10 +1488,12 @@ fn apply_voice_algebra(
     cli: &CliArgs,
     base: SpeakerProfile,
 ) -> Result<(SpeakerProfile, bool), String> {
-    let has_four_way =
-        cli.graft_space.is_some() || cli.size_scale.is_some() || cli.pitch_shift_st.is_some();
-    let has_axis_override =
-        cli.graft_tract.is_some() || cli.graft_folds.is_some() || cli.graft_habits.is_some();
+    let has_four_way = cli.graft_space.is_some()
+        || cli.size_scale.is_some()
+        || cli.pitch_shift_st.is_some();
+    let has_axis_override = cli.graft_tract.is_some()
+        || cli.graft_folds.is_some()
+        || cli.graft_habits.is_some();
 
     if !has_four_way && !has_axis_override && cli.graft_spec.is_none() {
         return Ok((base, false));
@@ -1761,7 +1560,9 @@ fn apply_voice_algebra(
     );
     println!(
         "Composed 4-way Voice Algebra `{}` (tract={:.2} cm, F0={:.1} Hz, size={size_scale:.2}x, pitch={pitch_shift_semitones:+.1} st)",
-        composed.name, composed.anatomy.tract_length_cm, composed.habits.base_f0_hz,
+        composed.name,
+        composed.anatomy.tract_length_cm,
+        composed.habits.base_f0_hz,
     );
     Ok((composed, cli.age_years.is_some()))
 }
@@ -1907,10 +1708,7 @@ fn resolve_profile(cli: &CliArgs) -> Result<(SpeakerProfile, ClonedGlottalSource
             println!("  cloned glottal source: stored in profile");
         }
         if loaded.vowels.is_present() {
-            println!(
-                "  speaker vowels: {} stored in profile",
-                loaded.vowels.len()
-            );
+            println!("  speaker vowels: {} stored in profile", loaded.vowels.len());
         }
         if loaded.consonants.is_present() {
             println!(
@@ -2127,8 +1925,8 @@ fn build_binaural_config(cli: &CliArgs) -> BinauralConfig {
 }
 
 fn run_capture_score(in_wav: &str, out_score: &str) -> Result<(), String> {
-    let wav =
-        read_wav(in_wav).map_err(|err| format!("error reading source audio `{in_wav}`: {err}"))?;
+    let wav = read_wav(in_wav)
+        .map_err(|err| format!("error reading source audio `{in_wav}`: {err}"))?;
     let score = capture_muscle_score(&wav.samples, wav.sample_rate);
     let score_text = score.to_score_text();
     fs::write(out_score, score_text)
@@ -2225,7 +2023,10 @@ fn run_multimodal_3d(
 
     println!(
         "=== 3D Multimodal Cross-Mode Inspection (`{}`, L={:.2} cm, c={:.0} cm/s, fs={} Hz) ===",
-        profile.name, mm_cfg.tract_length_cm, mm_cfg.gas_sound_speed_cm_s, sample_rate,
+        profile.name,
+        mm_cfg.tract_length_cm,
+        mm_cfg.gas_sound_speed_cm_s,
+        sample_rate,
     );
 
     for (label, areas) in [("/a/ (vowel)", &ah_areas), ("/s/ (sibilant)", &s_areas)] {
@@ -2330,9 +2131,7 @@ fn run_multimodal_3d(
 fn build_director_and_spatial(cli: &CliArgs) -> (Option<DirectorTrack>, SpatialConfig) {
     let spatial_cfg = SpatialConfig {
         head_angle_deg: cli.angle_deg.unwrap_or(0.0),
-        mic_distance_m: cli
-            .distance_m
-            .unwrap_or(SpatialConfig::default().mic_distance_m),
+        mic_distance_m: cli.distance_m.unwrap_or(SpatialConfig::default().mic_distance_m),
         ..SpatialConfig::default()
     };
     let director = cli.emotion.map(|preset| {
@@ -2423,8 +2222,12 @@ fn run_gpu_fit(
         ..glottis_gpu::fitter::BatchFitConfig::default()
     };
     let started = Instant::now();
-    let fitted =
-        glottis_gpu::fitter::fit_voice_dna_gpu(report, reference_samples, sample_rate_hz, config);
+    let fitted = glottis_gpu::fitter::fit_voice_dna_gpu(
+        report,
+        reference_samples,
+        sample_rate_hz,
+        config,
+    );
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     println!(
         "GPU Voice DNA evolutionary fit complete (pop={}, gens={}, {elapsed_ms:.2} ms): tract={:.2} cm, pharynx={:.3}, nasal={:.2} cm",
@@ -2691,7 +2494,8 @@ fn run_gpu_benchmarks(profile: &SpeakerProfile) {
                 Ok(out) => {
                     let elapsed_s = t0.elapsed().as_secs_f64();
                     let steps_per_s = (fdtd_steps as f64) / elapsed_s.max(1e-9);
-                    let mcell_steps_per_s = (steps_per_s * f64::from(width * height)) / 1_000_000.0;
+                    let mcell_steps_per_s =
+                        (steps_per_s * f64::from(width * height)) / 1_000_000.0;
                     println!(
                         "GPU FDTD 2D (64x32x256):   {:.2} ms | {:.0} steps/s | {:.2} Mcell-steps/s (samples={})",
                         elapsed_s * 1000.0,
@@ -2777,10 +2581,7 @@ fn run_pipe_convert(profile: SpeakerProfile, config: SynthConfig) -> io::Result<
         for (i, &chunk) in chunks.iter().enumerate() {
             in_samples[i] = f32::from_le_bytes(chunk);
         }
-        converter.process_chunk(
-            &in_samples[..sample_count],
-            &mut out_samples[..sample_count],
-        );
+        converter.process_chunk(&in_samples[..sample_count], &mut out_samples[..sample_count]);
         for (i, &sample) in out_samples[..sample_count].iter().enumerate() {
             out_bytes[i * 4..(i + 1) * 4].copy_from_slice(&sample.to_le_bytes());
         }
@@ -3017,17 +2818,19 @@ fn main() -> ExitCode {
                 )
             }
         }
-        RunMode::Multimodal3d => match run_multimodal_3d(&profile, config, cli.out_path_explicit) {
-            Ok(Some(audio)) => (
-                RenderedAudio::Mono(audio),
-                format!("{} (3D multimodal probe)", profile.name),
-            ),
-            Ok(None) => return ExitCode::SUCCESS,
-            Err(msg) => {
-                eprintln!("{msg}");
-                return ExitCode::FAILURE;
+        RunMode::Multimodal3d => {
+            match run_multimodal_3d(&profile, config, cli.out_path_explicit) {
+                Ok(Some(audio)) => (
+                    RenderedAudio::Mono(audio),
+                    format!("{} (3D multimodal probe)", profile.name),
+                ),
+                Ok(None) => return ExitCode::SUCCESS,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    return ExitCode::FAILURE;
+                }
             }
-        },
+        }
         RunMode::StreamMorph(ref target_name) => {
             let dir_state = director.as_ref().map(|track| track.evaluate(0.0));
             match run_stream_morph(
@@ -3248,9 +3051,7 @@ fn main() -> ExitCode {
         }
         RenderedAudio::Stereo(frames) => {
             let write_res = match cli.wav_format {
-                WavFormat::Pcm24 => {
-                    write_wav_stereo_i24(&cli.out_path, config.sample_rate, &frames)
-                }
+                WavFormat::Pcm24 => write_wav_stereo_i24(&cli.out_path, config.sample_rate, &frames),
                 WavFormat::Pcm16 | WavFormat::Float32 => {
                     write_wav_stereo_i16(&cli.out_path, config.sample_rate, &frames)
                 }
@@ -3274,9 +3075,12 @@ fn main() -> ExitCode {
             if let Some(ref ref_wav_path) = cli.compare_ref {
                 let mono_downmix: Vec<f32> =
                     frames.iter().map(|f| f32::midpoint(f[0], f[1])).collect();
-                if let Err(msg) =
-                    run_compare_against_ref(&mono_downmix, config.sample_rate, &label, ref_wav_path)
-                {
+                if let Err(msg) = run_compare_against_ref(
+                    &mono_downmix,
+                    config.sample_rate,
+                    &label,
+                    ref_wav_path,
+                ) {
                     eprintln!("{msg}");
                     return ExitCode::FAILURE;
                 }
@@ -3514,8 +3318,13 @@ mod tests {
         assert_eq!(dp.bank_path.as_deref(), Some("banks/us_female_slt.gbank"));
         assert!(dp.profile_explicit);
 
-        let loaded = parse_args_from(["--load-profile", "speaker.glottis", "--text", "You alive?"])
-            .expect("parse loaded profile");
+        let loaded = parse_args_from([
+            "--load-profile",
+            "speaker.glottis",
+            "--text",
+            "You alive?",
+        ])
+        .expect("parse loaded profile");
         assert!(
             resolve_diphone_bank_path(&loaded, &SpeakerProfile::neutral_male())
                 .expect("resolve loaded profile engine")

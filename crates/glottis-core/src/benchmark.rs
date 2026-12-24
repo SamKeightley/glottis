@@ -166,15 +166,7 @@ impl IntelligibilityReport {
         let _ = writeln!(
             out,
             "{:<18} {:>9} {:>9} {:>8} {:>9} {:>9} {:>9} {:>9} {:>8}",
-            "Profile",
-            "LTAS RMSE",
-            "F3-F1 dB",
-            "Duty %",
-            "Crest dB",
-            "CVR dB",
-            "SII Clar",
-            "/i/ F2",
-            "SylMod"
+            "Profile", "LTAS RMSE", "F3-F1 dB", "Duty %", "Crest dB", "CVR dB", "SII Clar", "/i/ F2", "SylMod"
         );
         let _ = writeln!(out, "{}", "-".repeat(95));
         for p in &self.profiles {
@@ -237,10 +229,9 @@ pub fn measure_13band_ltas_db(samples: &[f32], sample_rate_hz: f32) -> [f32; 13]
         return [0.0; 13];
     }
 
-    let max_abs = samples.iter().fold(
-        0.0_f32,
-        |acc, &s| if s.is_finite() { acc.max(s.abs()) } else { acc },
-    );
+    let max_abs = samples
+        .iter()
+        .fold(0.0_f32, |acc, &s| if s.is_finite() { acc.max(s.abs()) } else { acc });
     if max_abs < 1e-6 {
         return [0.0; 13];
     }
@@ -391,10 +382,9 @@ fn measure_duty_cycle_and_crest(samples: &[f32], sample_rate_hz: f32) -> (f32, f
         return (0.0, 0.0);
     }
 
-    let peak = samples.iter().fold(
-        0.0_f32,
-        |acc, &s| if s.is_finite() { acc.max(s.abs()) } else { acc },
-    );
+    let peak = samples
+        .iter()
+        .fold(0.0_f32, |acc, &s| if s.is_finite() { acc.max(s.abs()) } else { acc });
     if peak < 1e-7 {
         return (0.0, 0.0);
     }
@@ -477,8 +467,7 @@ fn measure_consonant_vowel_ratio_db(
             continue;
         }
 
-        let start_idx =
-            ((ev.start_s * sample_rate_hz).round().max(0.0) as usize).min(samples.len());
+        let start_idx = ((ev.start_s * sample_rate_hz).round().max(0.0) as usize).min(samples.len());
         let end_idx = ((ev.end_s * sample_rate_hz).round().max(0.0) as usize).min(samples.len());
         if end_idx <= start_idx {
             continue;
@@ -560,8 +549,7 @@ fn measure_sii_clarity_and_syllable_mod(samples: &[f32], sample_rate_hz: f32) ->
     let clarity_db = (10.0 * (clar_avg / low_avg).log10()) as f32;
 
     // Syllabic envelope modulation depth (std / mean across non-leading/trailing speech span).
-    let mean_rms =
-        frame_rms_vals.iter().copied().sum::<f32>() / (frame_rms_vals.len().max(1) as f32);
+    let mean_rms = frame_rms_vals.iter().copied().sum::<f32>() / (frame_rms_vals.len().max(1) as f32);
     let mod_depth = if mean_rms > 1e-5 {
         let var = frame_rms_vals
             .iter()
@@ -758,10 +746,7 @@ impl ReferenceComparisonReport {
         let mut out = String::with_capacity(3072);
         let s = &self.synth;
         let r = &self.reference;
-        let _ = writeln!(
-            out,
-            "=== glottis Real-Recording Acoustic Forensic Comparison ==="
-        );
+        let _ = writeln!(out, "=== glottis Real-Recording Acoustic Forensic Comparison ===");
         let _ = writeln!(
             out,
             "Candidate : {} ({:.2}s @ {:.0} Hz, {} voiced / {} unvoiced frames)",
@@ -793,112 +778,22 @@ impl ReferenceComparisonReport {
             "{:<32} {:>9.2} dB {:>12} {:>12}",
             "13-Band LTAS RMSE (Cand vs Ref)", self.ltas_rmse_synth_vs_ref_db, "0.00 dB", "---"
         );
-        row(
-            &mut out,
-            "Byrne (1994) LTAS RMSE",
-            s.byrne_ltas_rmse_db,
-            r.byrne_ltas_rmse_db,
-            "dB",
-        );
-        row(
-            &mut out,
-            "Spectral Tilt (F3 - F1)",
-            s.f3_minus_f1_db,
-            r.f3_minus_f1_db,
-            "dB",
-        );
-        row(
-            &mut out,
-            "SII Clarity (1-3.5k vs <350Hz)",
-            s.sii_clarity_db,
-            r.sii_clarity_db,
-            "dB",
-        );
-        row(
-            &mut out,
-            "Band < 1 kHz (rel total)",
-            s.band_low_db,
-            r.band_low_db,
-            "dB",
-        );
-        row(
-            &mut out,
-            "Band 1-3.5 kHz (rel total)",
-            s.band_clarity_db,
-            r.band_clarity_db,
-            "dB",
-        );
-        row(
-            &mut out,
-            "Band 3.5-8 kHz (rel total)",
-            s.band_presence_db,
-            r.band_presence_db,
-            "dB",
-        );
-        row(
-            &mut out,
-            "Band 8-16 kHz Air (rel total)",
-            s.band_air_db,
-            r.band_air_db,
-            "dB",
-        );
-        row(
-            &mut out,
-            "Voiced 8-16 kHz Air (vs <1k)",
-            s.voiced_air_8k_db,
-            r.voiced_air_8k_db,
-            "dB",
-        );
-        row(
-            &mut out,
-            "Unvoiced-Voiced 8kHz Cliff",
-            s.air_cliff_db,
-            r.air_cliff_db,
-            "dB",
-        );
-        row(
-            &mut out,
-            "Mean Voiced HNR (Praat ACF)",
-            s.mean_voiced_hnr_db,
-            r.mean_voiced_hnr_db,
-            "dB",
-        );
+        row(&mut out, "Byrne (1994) LTAS RMSE", s.byrne_ltas_rmse_db, r.byrne_ltas_rmse_db, "dB");
+        row(&mut out, "Spectral Tilt (F3 - F1)", s.f3_minus_f1_db, r.f3_minus_f1_db, "dB");
+        row(&mut out, "SII Clarity (1-3.5k vs <350Hz)", s.sii_clarity_db, r.sii_clarity_db, "dB");
+        row(&mut out, "Band < 1 kHz (rel total)", s.band_low_db, r.band_low_db, "dB");
+        row(&mut out, "Band 1-3.5 kHz (rel total)", s.band_clarity_db, r.band_clarity_db, "dB");
+        row(&mut out, "Band 3.5-8 kHz (rel total)", s.band_presence_db, r.band_presence_db, "dB");
+        row(&mut out, "Band 8-16 kHz Air (rel total)", s.band_air_db, r.band_air_db, "dB");
+        row(&mut out, "Voiced 8-16 kHz Air (vs <1k)", s.voiced_air_8k_db, r.voiced_air_8k_db, "dB");
+        row(&mut out, "Unvoiced-Voiced 8kHz Cliff", s.air_cliff_db, r.air_cliff_db, "dB");
+        row(&mut out, "Mean Voiced HNR (Praat ACF)", s.mean_voiced_hnr_db, r.mean_voiced_hnr_db, "dB");
         row(&mut out, "Median F0", s.median_f0_hz, r.median_f0_hz, "Hz");
-        row(
-            &mut out,
-            "F0 Excursion (P10-P90)",
-            s.f0_range_semitones,
-            r.f0_range_semitones,
-            "st",
-        );
-        row(
-            &mut out,
-            "Unvoiced / Voiced RMS Ratio",
-            s.unvoiced_to_voiced_db,
-            r.unvoiced_to_voiced_db,
-            "dB",
-        );
-        row(
-            &mut out,
-            "Peak-to-Active Crest Factor",
-            s.crest_factor_db,
-            r.crest_factor_db,
-            "dB",
-        );
-        row(
-            &mut out,
-            "Active Speech Duty Cycle",
-            s.active_duty_cycle * 100.0,
-            r.active_duty_cycle * 100.0,
-            "%",
-        );
-        row(
-            &mut out,
-            "Syllabic Envelope Mod (CV)",
-            s.syllable_mod_depth,
-            r.syllable_mod_depth,
-            "",
-        );
+        row(&mut out, "F0 Excursion (P10-P90)", s.f0_range_semitones, r.f0_range_semitones, "st");
+        row(&mut out, "Unvoiced / Voiced RMS Ratio", s.unvoiced_to_voiced_db, r.unvoiced_to_voiced_db, "dB");
+        row(&mut out, "Peak-to-Active Crest Factor", s.crest_factor_db, r.crest_factor_db, "dB");
+        row(&mut out, "Active Speech Duty Cycle", s.active_duty_cycle * 100.0, r.active_duty_cycle * 100.0, "%");
+        row(&mut out, "Syllabic Envelope Mod (CV)", s.syllable_mod_depth, r.syllable_mod_depth, "");
         let _ = writeln!(
             out,
             "{:<32} {:>12} {:>12} {:>+12}",
@@ -909,7 +804,10 @@ impl ReferenceComparisonReport {
         );
 
         let _ = writeln!(out);
-        let _ = writeln!(out, "13-Band Byrne LTAS Comparison (zero-mean dB):");
+        let _ = writeln!(
+            out,
+            "13-Band Byrne LTAS Comparison (zero-mean dB):"
+        );
         let _ = writeln!(
             out,
             "{:<10} {:>10} {:>10} {:>10}",
@@ -1000,10 +898,9 @@ fn fft_radix2(re: &mut [f64], im: &mut [f64], inverse: bool) {
 /// Counts abrupt `2 ms` stop-pop / transient spikes (`> +18 dB` RMS jump with peak `> 0.15` and
 /// local crest `> 3.2`) on a peak-normalized copy of the waveform.
 fn count_abrupt_pops(samples: &[f32], sample_rate_hz: f32) -> usize {
-    let peak = samples.iter().fold(
-        0.0_f32,
-        |acc, &s| if s.is_finite() { acc.max(s.abs()) } else { acc },
-    );
+    let peak = samples
+        .iter()
+        .fold(0.0_f32, |acc, &s| if s.is_finite() { acc.max(s.abs()) } else { acc });
     if peak < 1e-5 || sample_rate_hz <= 0.0 {
         return 0;
     }
@@ -1060,16 +957,15 @@ pub fn analyze_audio_forensics(
         .sum::<f32>()
         / 13.0)
         .sqrt();
-    let f3_minus_f1_db =
-        f32::midpoint(ltas_13_db[7], ltas_13_db[8]) - f32::midpoint(ltas_13_db[3], ltas_13_db[4]);
+    let f3_minus_f1_db = f32::midpoint(ltas_13_db[7], ltas_13_db[8])
+        - f32::midpoint(ltas_13_db[3], ltas_13_db[4]);
     let (active_duty_cycle, crest_factor_db) = measure_duty_cycle_and_crest(samples, sr);
     let (sii_clarity_db, syllable_mod_depth) = measure_sii_clarity_and_syllable_mod(samples, sr);
     let abrupt_pop_count = count_abrupt_pops(samples, sr);
 
-    let max_abs = samples.iter().fold(
-        0.0_f32,
-        |acc, &s| if s.is_finite() { acc.max(s.abs()) } else { acc },
-    );
+    let max_abs = samples
+        .iter()
+        .fold(0.0_f32, |acc, &s| if s.is_finite() { acc.max(s.abs()) } else { acc });
     if samples.len() < 256 || max_abs < 1e-6 {
         return AudioForensicProfile {
             label,
@@ -1101,9 +997,7 @@ pub fn analyze_audio_forensics(
 
     // 32 ms Hann-windowed frames (16 ms hop) with exact Boersma (1993) Praat window-corrected
     // FFT autocorrelation for HNR, F0, voiced/unvoiced separation, and 4-band spectral energy.
-    let frame_len = ((sr * 0.032).round() as usize)
-        .clamp(256, 2048)
-        .min(samples.len());
+    let frame_len = ((sr * 0.032).round() as usize).clamp(256, 2048).min(samples.len());
     let hop_len = (frame_len / 2).max(1);
     let n_fft = (frame_len * 2).next_power_of_two();
     let denom = ((frame_len - 1).max(1)) as f64;
@@ -1164,11 +1058,7 @@ pub fn analyze_audio_forensics(
             im.fill(0.0);
             for i in 0..frame_len {
                 let s = slice[i];
-                let v = if s.is_finite() {
-                    f64::from(s) - mean
-                } else {
-                    0.0
-                };
+                let v = if s.is_finite() { f64::from(s) - mean } else { 0.0 };
                 re[i] = v * window[i];
             }
             fft_radix2(&mut re, &mut im, false);
@@ -1341,8 +1231,12 @@ pub fn compare_to_reference_audio(
 
     let ltas_band_deltas_db: [f32; 13] =
         std::array::from_fn(|i| synth.ltas_13_db[i] - reference.ltas_13_db[i]);
-    let ltas_rmse_synth_vs_ref_db =
-        (ltas_band_deltas_db.iter().map(|&d| d * d).sum::<f32>() / 13.0).sqrt();
+    let ltas_rmse_synth_vs_ref_db = (ltas_band_deltas_db
+        .iter()
+        .map(|&d| d * d)
+        .sum::<f32>()
+        / 13.0)
+        .sqrt();
 
     let mut diagnostics = Vec::new();
     if synth.abrupt_pop_count > reference.abrupt_pop_count + 1 {
@@ -1564,10 +1458,9 @@ pub fn measure_voiced_f0_span_and_hnr(samples: &[f32], sample_rate_hz: f32) -> (
     } else {
         44_100.0
     };
-    let max_abs = samples.iter().fold(
-        0.0_f32,
-        |acc, &s| if s.is_finite() { acc.max(s.abs()) } else { acc },
-    );
+    let max_abs = samples
+        .iter()
+        .fold(0.0_f32, |acc, &s| if s.is_finite() { acc.max(s.abs()) } else { acc });
     if samples.len() < 512 || max_abs < 1e-6 {
         return (0.0, 0.0, 0.0);
     }
@@ -1612,11 +1505,7 @@ pub fn measure_voiced_f0_span_and_hnr(samples: &[f32], sample_rate_hz: f32) -> (
             im.fill(0.0);
             for i in 0..frame_len {
                 let s = slice[i];
-                let v = if s.is_finite() {
-                    f64::from(s) - mean
-                } else {
-                    0.0
-                };
+                let v = if s.is_finite() { f64::from(s) - mean } else { 0.0 };
                 re[i] = v * window[i];
             }
             fft_radix2(&mut re, &mut im, false);
@@ -1708,10 +1597,9 @@ pub fn measure_hiss_to_core_db(samples: &[f32], sample_rate_hz: f32) -> f32 {
     } else {
         44_100.0
     };
-    let max_abs = samples.iter().fold(
-        0.0_f32,
-        |acc, &s| if s.is_finite() { acc.max(s.abs()) } else { acc },
-    );
+    let max_abs = samples
+        .iter()
+        .fold(0.0_f32, |acc, &s| if s.is_finite() { acc.max(s.abs()) } else { acc });
     if samples.len() < 256 || max_abs < 1e-6 {
         return -100.0;
     }
@@ -1926,12 +1814,13 @@ pub fn measure_band_periodicity(samples: &[f32], sample_rate_hz: f32) -> [f32; 4
         return [0.0; 4];
     }
     let sr = f64::from(sample_rate_hz);
-    let max_abs = samples.iter().fold(
-        0.0_f32,
-        |acc, &s| {
-            if s.is_finite() { acc.max(s.abs()) } else { acc }
-        },
-    );
+    let max_abs = samples.iter().fold(0.0_f32, |acc, &s| {
+        if s.is_finite() {
+            acc.max(s.abs())
+        } else {
+            acc
+        }
+    });
     let win_len = ((sr * 0.035).round() as usize).clamp(128, 4_096);
     if samples.len() < win_len || max_abs < 1e-6 {
         return [0.0; 4];
@@ -2196,7 +2085,8 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn character_catalog_all_20_voices_meet_naturalness_and_pitch_targets() {
-        const DECLARATIVE_TEST_SENTENCE: &str = "The clear studio signal moves across each syllable with natural balance and steady precision.";
+        const DECLARATIVE_TEST_SENTENCE: &str =
+            "The clear studio signal moves across each syllable with natural balance and steady precision.";
 
         let catalog = SpeakerProfile::character_catalog();
         assert_eq!(catalog.len(), 20, "expected all 20 base characters");
@@ -2269,9 +2159,7 @@ mod tests {
             let ltas_mse = ltas[start_band..]
                 .iter()
                 .zip(byrne[start_band..].iter())
-                .map(|(&measured, &target)| {
-                    ((measured - meas_mean) - (target - byrne_mean)).powi(2)
-                })
+                .map(|(&measured, &target)| ((measured - meas_mean) - (target - byrne_mean)).powi(2))
                 .sum::<f32>()
                 / band_count;
             let ltas_rmse_db = ltas_mse.sqrt();
