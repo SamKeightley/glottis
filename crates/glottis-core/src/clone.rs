@@ -14,6 +14,18 @@ use crate::synth::{SynthConfig, Synthesizer};
 use crate::consonant_table::{SpeakerConsonant, SpeakerConsonantTable};
 use crate::vowel_table::{SPEAKER_VOWELS, SpeakerVowel, SpeakerVowelTable};
 
+/// Source vowel inventory used to bucket measured speaker vowels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SourceLanguage {
+    /// Full English vowel inventory.
+    English,
+    /// Six-vowel Ukrainian inventory, mapped to the closest available speaker-vowel slots.
+    Ukrainian,
+    /// Use the full available inventory without language-specific restrictions.
+    #[default]
+    LanguageAgnostic,
+}
+
 /// Speed of sound in warm humid vocal-tract air (cm/s).
 const SOUND_SPEED_CM_S: f32 = 35_000.0;
 /// Internal analysis sample rate (Hz) for clean `QCP-WLP` formant separation through `F4`/`F5`
@@ -2802,6 +2814,17 @@ fn estimate_formants_qcp_with_f4(
     order: usize,
     min_f1_hz: f32,
 ) -> Option<([f32; 3], Option<f32>)> {
+    estimate_formants_qcp_with_f4_and_bandwidths(frame, sr, f0_hz, order, min_f1_hz)
+        .map(|(f123, f4, _)| (f123, f4))
+}
+
+fn estimate_formants_qcp_with_f4_and_bandwidths(
+    frame: &[f32],
+    sr: f32,
+    f0_hz: Option<f32>,
+    order: usize,
+    min_f1_hz: f32,
+) -> Option<([f32; 3], Option<f32>, [f32; 4])> {
     let order = order.clamp(6, MAX_LPC_ORDER);
     let n = frame.len();
     if n <= order + 4 {
@@ -2856,7 +2879,7 @@ fn estimate_formants_qcp_with_f4(
                     let mut roots = [(0.0_f64, 0.0_f64); MAX_LPC_ORDER];
                     find_monic_roots(&coeffs_f64, &mut roots[..order]);
                     if let Some(formants) =
-                        select_formants4_from_roots(&roots[..order], sr, min_f1_hz)
+                        select_formants4_with_bandwidths_from_roots(&roots[..order], sr, min_f1_hz)
                     {
                         return Some(formants);
                     }
@@ -2865,7 +2888,7 @@ fn estimate_formants_qcp_with_f4(
         }
     }
 
-    estimate_formants_lpc_with_order_f4(frame, sr, order, min_f1_hz)
+    estimate_formants_lpc_with_order_and_bandwidths(frame, sr, order, min_f1_hz)
 }
 
 /// Estimates `([F1, F2, F3], Option<F4>)` in Hz via `order`-th-order autocorrelation LPC
@@ -2877,6 +2900,16 @@ fn estimate_formants_lpc_with_order_f4(
     order: usize,
     min_f1_hz: f32,
 ) -> Option<([f32; 3], Option<f32>)> {
+    estimate_formants_lpc_with_order_and_bandwidths(frame, sr, order, min_f1_hz)
+        .map(|(f123, f4, _)| (f123, f4))
+}
+
+fn estimate_formants_lpc_with_order_and_bandwidths(
+    frame: &[f32],
+    sr: f32,
+    order: usize,
+    min_f1_hz: f32,
+) -> Option<([f32; 3], Option<f32>, [f32; 4])> {
     let order = order.clamp(6, MAX_LPC_ORDER);
     let n = frame.len();
     if n <= order + 4 {
@@ -2918,37 +2951,17 @@ fn estimate_formants_lpc_with_order_f4(
     let mut roots = [(0.0_f64, 0.0_f64); MAX_LPC_ORDER];
     find_monic_roots(&a[1..=order], &mut roots[..order]);
 
-    select_formants4_from_roots(&roots[..order], sr, min_f1_hz)
-}
-
-/// Picks `[F1, F2, F3]` from a sorted `(freq_hz, bandwidth_hz)` pole slice respecting physical
-/// vocal-tract formant bands (including female/child `F3` up to `3800 Hz`).
-fn pick_f123_from_poles(poles: &[(f32, f32)], min_f1_hz: f32) -> Option<[f32; 3]> {
-    let f1 = poles
-        .iter()
-        .find(|&&(f, _)| (min_f1_hz..=1150.0).contains(&f))
-        .map(|&(f, _)| f)?;
-    let f2_min = (f1 + 220.0).max(650.0);
-    let f2 = poles
-        .iter()
-        .find(|&&(f, _)| (f2_min..=3150.0).contains(&f))
-        .map(|&(f, _)| f)?;
-    let f3_min = (f2 + 280.0).max(1850.0);
-    let f3 = poles
-        .iter()
-        .find(|&&(f, _)| (f3_min..=3800.0).contains(&f))
-        .map(|&(f, _)| f)?;
-    Some([f1, f2, f3])
+    select_formants4_with_bandwidths_from_roots(&roots[..order], sr, min_f1_hz)
 }
 
 /// Extracts `([F1, F2, F3], Option<F4>)` in Hz from complex LPC roots, merging split poles,
 /// preferring crisp vocal-tract resonances (`bw < 550 Hz`) over broad tilt poles, and tracking
 /// female/child `F3` up to `3800 Hz` and `F4` up to `4750 Hz`.
-fn select_formants4_from_roots(
+fn select_formants4_with_bandwidths_from_roots(
     roots: &[(f64, f64)],
     sr: f32,
     min_f1_hz: f32,
-) -> Option<([f32; 3], Option<f32>)> {
+) -> Option<([f32; 3], Option<f32>, [f32; 4])> {
     let sr_f64 = f64::from(sr);
     let max_freq = (0.48 * sr).min(5_200.0);
     let mut raw_poles: Vec<(f32, f32)> = Vec::with_capacity(roots.len() / 2);
@@ -2990,11 +3003,12 @@ fn select_formants4_from_roots(
         .copied()
         .filter(|&(_, bw)| bw < 550.0)
         .collect();
-    let [f1, f2, f3] = pick_f123_from_poles(&sharp_poles, min_f1_hz)
-        .or_else(|| pick_f123_from_poles(&poles, min_f1_hz))?;
+    let [p1, p2, p3] = pick_formant_poles(&sharp_poles, min_f1_hz)
+        .or_else(|| pick_formant_poles(&poles, min_f1_hz))?;
+    let [f1, f2, f3] = [p1.0, p2.0, p3.0];
 
     let f4_min = (f3 + 320.0).max(2850.0);
-    let f4 = poles
+    let f4_pole = poles
         .iter()
         .find(|&&(f, bw)| {
             bw < 700.0
@@ -3002,9 +3016,32 @@ fn select_formants4_from_roots(
                 && f >= f3 * 1.15
                 && f <= f3 * 1.75
         })
-        .map(|&(f, _)| f);
+        .copied();
+    let f4 = f4_pole.map(|(freq, _)| freq);
+    let bandwidths = [p1.1, p2.1, p3.1, f4_pole.map_or(0.0, |(_, bw)| bw)];
 
-    Some(([f1, f2, f3], f4))
+    Some(([f1, f2, f3], f4, bandwidths))
+}
+
+fn pick_formant_poles(
+    poles: &[(f32, f32)],
+    min_f1_hz: f32,
+) -> Option<[(f32, f32); 3]> {
+    let p1 = poles
+        .iter()
+        .find(|&&(f, _)| (min_f1_hz..=1150.0).contains(&f))
+        .copied()?;
+    let f2_min = (p1.0 + 220.0).max(650.0);
+    let p2 = poles
+        .iter()
+        .find(|&&(f, _)| (f2_min..=3150.0).contains(&f))
+        .copied()?;
+    let f3_min = (p2.0 + 280.0).max(1850.0);
+    let p3 = poles
+        .iter()
+        .find(|&&(f, _)| (f3_min..=3800.0).contains(&f))
+        .copied()?;
+    Some([p1, p2, p3])
 }
 
 /// Finds all complex roots of the monic polynomial `z^p + a[1] z^{p-1} + ... + a[p]`
@@ -3049,13 +3086,12 @@ fn find_monic_roots(coeffs: &[f64], roots: &mut [(f64, f64)]) {
     }
 }
 
-/// Anti-aliased boxcar downsampling of mono audio to `target_sr` if `src_sr > target_sr`.
+/// Boxcar downsampling of mono audio to `target_sr` if `src_sr > target_sr`.
 pub(crate) fn downsample_linear(samples: &[f32], src_sr: f32, target_sr: f32) -> (Vec<f32>, f32) {
     if src_sr <= target_sr * 1.05 {
         return (samples.to_vec(), src_sr);
     }
-    // f32 cannot represent every sample index past 2^24, so a long 48 kHz
-    // reference can round the window start past the end of the buffer.
+    // f32 cannot represent every sample index past 2^24, so use f64 for long input buffers.
     let ratio = f64::from(src_sr) / f64::from(target_sr);
     let window = (ratio.ceil() as usize).max(1);
     let out_len = ((samples.len() as f64) / ratio).floor() as usize;
@@ -3068,6 +3104,56 @@ pub(crate) fn downsample_linear(samples: &[f32], src_sr: f32, target_sr: f32) ->
         let end = (start + window).min(samples.len());
         let avg = samples[start..end].iter().sum::<f32>() / ((end - start).max(1) as f32);
         out.push(avg);
+    }
+    (out, target_sr)
+}
+
+/// Zero-phase Blackman-windowed sinc low-pass resampling before LPC decimation.
+fn downsample_lpc_antialiased(
+    samples: &[f32],
+    src_sr: f32,
+    target_sr: f32,
+) -> (Vec<f32>, f32) {
+    if src_sr <= target_sr {
+        return (samples.to_vec(), src_sr);
+    }
+    let ratio = f64::from(src_sr) / f64::from(target_sr);
+    let out_len = ((samples.len() as f64) / ratio).floor() as usize;
+    let cutoff = 0.42 * f64::from(target_sr) / f64::from(src_sr);
+    const HALF_TAPS: isize = 48;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let center = i as f64 * ratio;
+        let center_index = center.floor() as isize;
+        let frac = center - center_index as f64;
+        let mut weighted = 0.0_f64;
+        let mut weight_sum = 0.0_f64;
+        for tap in -HALF_TAPS..=HALF_TAPS {
+            let offset = tap as f64 - frac;
+            let window_pos = offset / (HALF_TAPS as f64 + 1.0);
+            let window = 0.42
+                + 0.5 * (std::f64::consts::PI * window_pos).cos()
+                + 0.08 * (TAU * window_pos).cos();
+            let arg = TAU * cutoff * offset;
+            let sinc = if arg.abs() < 1e-12 {
+                1.0
+            } else {
+                arg.sin() / arg
+            };
+            let weight = 2.0 * cutoff * sinc * window;
+            let sample_index = center_index + tap;
+            if let Ok(index) = usize::try_from(sample_index)
+                && let Some(&sample) = samples.get(index)
+            {
+                weighted += f64::from(sample) * weight;
+                weight_sum += weight;
+            }
+        }
+        out.push(if weight_sum.abs() > 1e-12 {
+            (weighted / weight_sum) as f32
+        } else {
+            0.0
+        });
     }
     (out, target_sr)
 }
@@ -3221,56 +3307,92 @@ pub fn measure_speaker_consonants(samples: &[f32], sample_rate: u32) -> SpeakerC
 
 /// Measures steady vowel formants from reference audio for storage in a speaker profile.
 ///
-/// Frames are assigned to the nearest canonical vowel after a tract-length scale taken
-/// from the recording's median `F3`. The returned table is what speaking uses later.
+/// The source language selects the vowel inventory used to bucket stable three-hop observations.
 #[must_use]
-pub fn measure_speaker_vowels(samples: &[f32], sample_rate: u32) -> SpeakerVowelTable {
+pub fn measure_speaker_vowels(
+    samples: &[f32],
+    sample_rate: u32,
+    source_language: SourceLanguage,
+) -> SpeakerVowelTable {
     let mut table = SpeakerVowelTable::empty();
     if samples.len() < 256 || sample_rate < 8_000 {
         return table;
     }
     let sr = sample_rate as f32;
-    let (lpc_audio, lpc_sr) = downsample_linear(samples, sr, LPC_TARGET_SR);
+    let (lpc_audio, lpc_sr) = downsample_lpc_antialiased(samples, sr, LPC_TARGET_SR);
+    if sr > LPC_TARGET_SR
+        && compute_rms(&lpc_audio) < compute_rms(samples) * 0.01
+    {
+        return table;
+    }
     let frame_len = ((lpc_sr * 0.040).round() as usize).clamp(256, 1024);
     let hop_len = ((lpc_sr * 0.010).round() as usize).max(32);
     if lpc_audio.len() < frame_len {
         return table;
     }
 
-    let mut observations: Vec<(f32, [f32; 4])> = Vec::new();
+    let mut observations: Vec<Option<([f32; 4], [f32; 4])>> = Vec::new();
     let mut f3_vals = Vec::new();
     let mut start = 0usize;
     while start + frame_len <= lpc_audio.len() {
         let frame = &lpc_audio[start..start + frame_len];
-        if let Some((f0, aperiodicity)) = estimate_pitch_yin(frame, lpc_sr, 60.0, 420.0)
+        let observation = if let Some((f0, aperiodicity)) =
+            estimate_pitch_yin(frame, lpc_sr, 60.0, 420.0)
             && aperiodicity < 0.45
         {
             let order = lpc_order_for_f0(f0, lpc_sr);
             let min_f1 = (f0 * 1.15).clamp(220.0, 340.0);
-            if let Some(([f1, f2, f3], f4_opt)) =
-                estimate_formants_qcp_with_f4(frame, lpc_sr, Some(f0), order, min_f1)
+            if let Some(([f1, f2, f3], f4_opt, bandwidths)) =
+                estimate_formants_qcp_with_f4_and_bandwidths(
+                    frame,
+                    lpc_sr,
+                    Some(f0),
+                    order,
+                    min_f1,
+                )
             {
                 let f4 = f4_opt
                     .filter(|hz| *hz > f3 + 250.0 && (2_700.0..=4_300.0).contains(hz))
                     .unwrap_or(0.0);
-                observations.push((f0, [f1, f2, f3, f4]));
                 f3_vals.push(f3);
+                Some(([f1, f2, f3, f4], bandwidths))
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
+        observations.push(observation);
         start += hop_len;
     }
     let Some(median_f3) = median(&mut f3_vals) else {
         return table;
     };
-    let tract_scale = (median_f3 / 2_500.0).clamp(0.72, 1.45);
+    let reference_f3 = if source_language == SourceLanguage::Ukrainian {
+        2_600.0
+    } else {
+        2_500.0
+    };
+    let tract_scale = (median_f3 / reference_f3).clamp(0.72, 1.45);
 
-    let mut buckets: [Vec<[f32; 4]>; 12] = std::array::from_fn(|_| Vec::new());
-    for &(_, formants) in &observations {
+    let inventory = vowel_inventory(source_language);
+    let mut buckets: [Vec<([f32; 4], [f32; 4])>; 12] = std::array::from_fn(|_| Vec::new());
+    for window in observations.windows(3) {
+        let (Some((previous, _)), Some((current, current_bw)), Some((next, _))) =
+            (window[0], window[1], window[2])
+        else {
+            continue;
+        };
+        if !stable_formant_triplet(previous, current, next) {
+            continue;
+        }
         let mut best = None;
         let mut best_dist = f32::MAX;
-        for (index, phoneme) in SPEAKER_VOWELS.iter().copied().enumerate() {
-            let canon = canonical_vowel_hz(phoneme);
-            let dist = vowel_distance(formants, canon, tract_scale);
+        for &(phoneme, canon) in &inventory {
+            let Some(index) = SPEAKER_VOWELS.iter().position(|&slot| slot == phoneme) else {
+                continue;
+            };
+            let dist = vowel_distance(current, canon, tract_scale);
             if dist < best_dist {
                 best_dist = dist;
                 best = Some(index);
@@ -3279,24 +3401,32 @@ pub fn measure_speaker_vowels(samples: &[f32], sample_rate: u32) -> SpeakerVowel
         if best_dist <= 0.11
             && let Some(index) = best
         {
-            buckets[index].push(formants);
+            buckets[index].push((current, current_bw));
         }
     }
 
     for (index, phoneme) in SPEAKER_VOWELS.iter().copied().enumerate() {
-        if buckets[index].len() < 6 {
+        if buckets[index].len() < 4 {
             continue;
         }
         let mut f1 = Vec::with_capacity(buckets[index].len());
         let mut f2 = Vec::with_capacity(buckets[index].len());
         let mut f3 = Vec::with_capacity(buckets[index].len());
         let mut f4 = Vec::with_capacity(buckets[index].len());
-        for formants in &buckets[index] {
+        let mut b1 = Vec::with_capacity(buckets[index].len());
+        let mut b2 = Vec::with_capacity(buckets[index].len());
+        let mut b3 = Vec::with_capacity(buckets[index].len());
+        let mut b4 = Vec::with_capacity(buckets[index].len());
+        for (formants, bandwidths) in &buckets[index] {
             f1.push(formants[0]);
             f2.push(formants[1]);
             f3.push(formants[2]);
+            b1.push(bandwidths[0]);
+            b2.push(bandwidths[1]);
+            b3.push(bandwidths[2]);
             if formants[3] > 80.0 {
                 f4.push(formants[3]);
+                b4.push(bandwidths[3]);
             }
         }
         let (Some(m1), Some(m2), Some(m3)) = (median(&mut f1), median(&mut f2), median(&mut f3))
@@ -3308,16 +3438,50 @@ pub fn measure_speaker_vowels(samples: &[f32], sample_rate: u32) -> SpeakerVowel
         } else {
             0.0
         };
+        let mb1 = median(&mut b1).unwrap_or(0.0);
+        let mb2 = median(&mut b2).unwrap_or(0.0);
+        let mb3 = median(&mut b3).unwrap_or(0.0);
+        let mb4 = if b4.len() >= 4 {
+            median(&mut b4).unwrap_or(0.0)
+        } else {
+            0.0
+        };
         table.set(
             phoneme,
             SpeakerVowel {
                 f_hz: [m1, m2, m3, m4],
-                b_hz: [0.0; 4],
+                b_hz: [mb1, mb2, mb3, mb4],
                 frames: buckets[index].len().min(u16::MAX as usize) as u16,
             },
         );
     }
     table
+}
+
+fn vowel_inventory(source_language: SourceLanguage) -> Vec<(Phoneme, [f32; 4])> {
+    match source_language {
+        SourceLanguage::English | SourceLanguage::LanguageAgnostic => SPEAKER_VOWELS
+            .iter()
+            .copied()
+            .map(|phoneme| (phoneme, canonical_vowel_hz(phoneme)))
+            .collect(),
+        SourceLanguage::Ukrainian => vec![
+            (Phoneme::Ee, [300.0, 2_500.0, 3_200.0, 4_100.0]),
+            (Phoneme::Ih, [420.0, 1_900.0, 2_600.0, 3_500.0]),
+            (Phoneme::Eh, [550.0, 1_800.0, 2_600.0, 3_500.0]),
+            (Phoneme::Ah, [750.0, 1_200.0, 2_500.0, 3_400.0]),
+            (Phoneme::Aw, [570.0, 950.0, 2_500.0, 3_400.0]),
+            (Phoneme::Oo, [350.0, 900.0, 2_300.0, 3_300.0]),
+        ],
+    }
+}
+
+fn stable_formant_pair(a: [f32; 4], b: [f32; 4]) -> bool {
+    (a[0] - b[0]).abs() <= 45.0 && (a[1] - b[1]).abs() <= 90.0
+}
+
+fn stable_formant_triplet(previous: [f32; 4], current: [f32; 4], next: [f32; 4]) -> bool {
+    stable_formant_pair(previous, current) && stable_formant_pair(current, next)
 }
 
 fn canonical_vowel_hz(phoneme: Phoneme) -> [f32; 4] {
@@ -3340,12 +3504,21 @@ fn canonical_vowel_hz(phoneme: Phoneme) -> [f32; 4] {
 fn vowel_distance(measured: [f32; 4], canonical: [f32; 4], tract_scale: f32) -> f32 {
     let mut dist = 0.0_f32;
     let weights = [1.3_f32, 1.6, 0.7, 0.25];
+    let mut weight_sum = 0.0_f32;
     for index in 0..4 {
+        if measured[index] <= 80.0 {
+            continue;
+        }
         let expected = (canonical[index] * tract_scale).max(80.0);
         let rel = (measured[index] - expected) / expected;
         dist += weights[index] * rel * rel;
+        weight_sum += weights[index];
     }
-    dist
+    if weight_sum > 0.0 {
+        dist / weight_sum
+    } else {
+        f32::MAX
+    }
 }
 
 /// Computes the median of a slice (mutating its order).
@@ -3368,6 +3541,54 @@ mod tests {
     use crate::prosody::{Phoneme, Utterance};
     use crate::synth::{SynthConfig, Synthesizer};
     use crate::text::text_to_utterance;
+
+    fn synthetic_formant_vowel(formants: [f32; 4], sample_rate: u32, duration_s: f32) -> Vec<f32> {
+        let length = (sample_rate as f32 * duration_s) as usize;
+        let radii = [90.0_f32, 120.0, 150.0, 200.0]
+            .map(|bandwidth| (-std::f32::consts::PI * bandwidth / sample_rate as f32).exp());
+        let angles = formants.map(|frequency| {
+            std::f32::consts::TAU * frequency / sample_rate as f32
+        });
+        let mut states = [[0.0_f32; 2]; 4];
+        let mut output = Vec::with_capacity(length);
+        for sample_index in 0..length {
+            let mut value = if sample_index % (sample_rate as usize / 120) == 0 {
+                1.0
+            } else {
+                0.0
+            };
+            for index in 0..4 {
+                let radius = radii[index];
+                let filtered = value
+                    + 2.0 * radius * angles[index].cos() * states[index][0]
+                    - radius * radius * states[index][1];
+                states[index][1] = states[index][0];
+                states[index][0] = filtered;
+                value = filtered;
+            }
+            output.push(value);
+        }
+        let peak = output.iter().copied().map(f32::abs).fold(0.0, f32::max);
+        if peak > 0.0 {
+            output.iter_mut().for_each(|sample| *sample *= 0.8 / peak);
+        }
+        output
+    }
+
+    #[test]
+    fn vowel_candidates_require_three_stable_formant_hops() {
+        let steady = [500.0, 1_500.0, 2_500.0, 3_500.0];
+        assert!(stable_formant_triplet(
+            steady,
+            [520.0, 1_550.0, 2_520.0, 3_510.0],
+            [530.0, 1_580.0, 2_530.0, 3_520.0],
+        ));
+        assert!(!stable_formant_triplet(
+            steady,
+            [550.0, 1_550.0, 2_520.0, 3_510.0],
+            [610.0, 1_580.0, 2_530.0, 3_520.0],
+        ));
+    }
 
     #[test]
     fn slower_reference_keeps_a_speaking_rate_below_the_old_floor() {
@@ -3634,7 +3855,11 @@ mod tests {
         let audio = synth.synthesize(&text_to_utterance(
             "See the father go, and sit on the bird.",
         ));
-        let table = measure_speaker_vowels(&audio, config.sample_rate);
+        let table = measure_speaker_vowels(
+            &audio,
+            config.sample_rate,
+            SourceLanguage::LanguageAgnostic,
+        );
         assert!(
             table.len() >= 4,
             "expected several measured vowels, got {}",
@@ -3648,6 +3873,69 @@ mod tests {
             .expect("front vowel");
         assert!(front.f_hz[1] > ah.f_hz[1] + 400.0);
         assert!(ah.f_hz[0] > front.f_hz[0]);
+    }
+
+    #[test]
+    fn ukrainian_vowel_measurement_uses_six_slots_and_pole_bandwidths() {
+        let sample_rate = 16_000;
+        let ukrainian_formants = [
+            [300.0, 2_500.0, 3_200.0, 4_100.0],
+            [420.0, 1_900.0, 2_600.0, 3_500.0],
+            [550.0, 1_800.0, 2_600.0, 3_500.0],
+            [750.0, 1_200.0, 2_500.0, 3_400.0],
+            [570.0, 950.0, 2_500.0, 3_400.0],
+            [350.0, 900.0, 2_300.0, 3_300.0],
+        ];
+        let mut audio = Vec::new();
+        for formants in ukrainian_formants {
+            audio.extend(synthetic_formant_vowel(formants, sample_rate, 0.35));
+        }
+        let table = measure_speaker_vowels(&audio, sample_rate, SourceLanguage::Ukrainian);
+        assert_eq!(table.len(), 6);
+        for phoneme in [
+            Phoneme::Ee,
+            Phoneme::Ih,
+            Phoneme::Eh,
+            Phoneme::Ah,
+            Phoneme::Aw,
+            Phoneme::Oo,
+        ] {
+            let vowel = table.get(phoneme).unwrap_or_else(|| panic!("missing {phoneme:?}"));
+            assert!(vowel.b_hz[..3].iter().all(|&bandwidth| bandwidth > 0.0));
+        }
+        for english_only in [
+            Phoneme::Ae,
+            Phoneme::Uh,
+            Phoneme::Uu,
+            Phoneme::Oh,
+            Phoneme::Er,
+            Phoneme::Schwa,
+        ] {
+            assert!(table.get(english_only).is_none());
+        }
+    }
+
+    #[test]
+    fn high_frequency_energy_does_not_alias_into_vowel_measurement() {
+        let sample_rate = 48_000_u32;
+        let samples: Vec<f32> = (0..sample_rate)
+            .map(|index| {
+                let time = index as f32 / sample_rate as f32;
+                0.2 * (std::f32::consts::TAU * 9_000.0 * time).sin()
+                    + 0.2 * (std::f32::consts::TAU * 16_500.0 * time).sin()
+                    + 0.2 * (std::f32::consts::TAU * 17_500.0 * time).sin()
+            })
+            .collect();
+        let table = measure_speaker_vowels(
+            &samples,
+            sample_rate,
+            SourceLanguage::LanguageAgnostic,
+        );
+        assert!(
+            !table.is_present(),
+            "out-of-band tones created {} vowel measurements",
+            table.len()
+        );
     }
 
     #[test]
