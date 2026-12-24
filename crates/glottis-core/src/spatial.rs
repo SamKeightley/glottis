@@ -755,7 +755,8 @@ impl HeadMotionModel {
             }
         }
 
-        let osc_dist = 0.68 * (self.phase_slow * TAU).sin() + 0.32 * (self.phase_mid * TAU).sin();
+        let osc_dist =
+            0.68 * (self.phase_slow * TAU).sin() + 0.32 * (self.phase_mid * TAU).sin();
         let osc_yaw =
             0.72 * (self.phase_yaw * TAU).sin() + 0.28 * (self.phase_mid * TAU + 1.1).sin();
         let osc_pitch = 0.50 * (self.phase_slow * TAU + 0.7).sin() - 0.65 * self.nod_pos;
@@ -867,7 +868,12 @@ impl SpatialRadiator {
     }
 
     /// Static 4-radiator acoustic projection without dynamic head-motion modulation.
-    fn process_air_static(&mut self, rad: TractRadiation, config: SpatialConfig, sr: f32) -> f32 {
+    fn process_air_static(
+        &mut self,
+        rad: TractRadiation,
+        config: SpatialConfig,
+        sr: f32,
+    ) -> f32 {
         let angle_deg = if config.head_angle_deg.is_finite() {
             config.head_angle_deg
         } else {
@@ -916,9 +922,9 @@ impl SpatialRadiator {
         } else {
             0.0
         };
-        let with_prox = self
-            .proximity_shelf
-            .process(combined, PROXIMITY_SHELF_HZ, prox_db, sr);
+        let with_prox =
+            self.proximity_shelf
+                .process(combined, PROXIMITY_SHELF_HZ, prox_db, sr);
 
         // Gentle far-field air absorption softening highs beyond 1.0 m.
         if dist_m > 1.0 {
@@ -1203,9 +1209,9 @@ impl BinauralSpatializer {
         } else {
             0.0
         };
-        let with_prox = self
-            .proximity_shelf
-            .process(rear_shaped, PROXIMITY_SHELF_HZ, prox_db, sr);
+        let with_prox =
+            self.proximity_shelf
+                .process(rear_shaped, PROXIMITY_SHELF_HZ, prox_db, sr);
 
         if dist_m > 1.0 {
             let far_norm = ((dist_m - 1.0) / 9.0).clamp(0.0, 1.0);
@@ -1483,8 +1489,8 @@ impl OralMicroAcoustics {
                 let pharynx_band = self.pharynx_bp.process(white_p, 680.0, 2.2, sr_safe);
                 let turbinate_band = self.turbinate_bp.process(white_n, 1_900.0, 2.8, sr_safe);
 
-                let inhale_dist_scale =
-                    (0.30 / dist.max(0.10)).clamp(0.0, 1.5) * ((1.8 - dist) / 1.5).clamp(0.0, 1.0);
+                let inhale_dist_scale = (0.30 / dist.max(0.10)).clamp(0.0, 1.5)
+                    * ((1.8 - dist) / 1.5).clamp(0.0, 1.0);
                 breath_out += (pharynx_band * phar_env * 0.0085
                     + turbinate_band * nasal_env * 0.0042)
                     * inhale_dist_scale;
@@ -1910,11 +1916,13 @@ impl MicProfileFilter {
         let sr = f64::from(sr_hz);
         let q_butterworth = std::f64::consts::FRAC_1_SQRT_2;
         let max_delay = MIC_ER_BUF_LEN - 2;
-        let delay_samples =
-            |sec: f64| -> usize { ((sec * sr).round() as usize).clamp(1, max_delay) };
+        let delay_samples = |sec: f64| -> usize {
+            ((sec * sr).round() as usize).clamp(1, max_delay)
+        };
         let max_ap_delay = MIC_AP_BUF_LEN - 2;
-        let ap_delay_samples =
-            |sec: f64| -> usize { ((sec * sr).round() as usize).clamp(1, max_ap_delay) };
+        let ap_delay_samples = |sec: f64| -> usize {
+            ((sec * sr).round() as usize).clamp(1, max_ap_delay)
+        };
         let one_pole_alpha = |fc_hz: f64| -> f64 {
             let rc = 1.0 / (std::f64::consts::TAU * fc_hz.clamp(200.0, sr * 0.45));
             let dt = 1.0 / sr;
@@ -2211,14 +2219,8 @@ mod tests {
                 lip_late += s * s;
             }
         }
-        assert!(
-            lip_early > 1e-6,
-            "expected audible lip-parting transient, got {lip_early}"
-        );
-        assert!(
-            lip_late < 1e-12,
-            "expected lip-parting transient to finish after 6 ms, got {lip_late}"
-        );
+        assert!(lip_early > 1e-6, "expected audible lip-parting transient, got {lip_early}");
+        assert!(lip_late < 1e-12, "expected lip-parting transient to finish after 6 ms, got {lip_late}");
 
         micro.trigger_tongue_release();
         let mut tongue_energy = 0.0_f32;
@@ -2227,10 +2229,7 @@ mod tests {
             assert!(s.is_finite());
             tongue_energy += s * s;
         }
-        assert!(
-            tongue_energy > 1e-7,
-            "expected tongue-release tick energy, got {tongue_energy}"
-        );
+        assert!(tongue_energy > 1e-7, "expected tongue-release tick energy, got {tongue_energy}");
 
         // Close-mic pause airflow is subtle & non-zero at 10 cm, silent at 1.0 m.
         let mut close_air = 0.0_f32;
@@ -2244,14 +2243,8 @@ mod tests {
             let s = micro_far.step(true, 1.0, &mut rng, sr);
             far_air += s * s;
         }
-        assert!(
-            close_air > 1e-7,
-            "expected subtle close-mic nostril pause airflow, got {close_air}"
-        );
-        assert!(
-            far_air < close_air * 0.05,
-            "expected far-field pause airflow to vanish: far={far_air}"
-        );
+        assert!(close_air > 1e-7, "expected subtle close-mic nostril pause airflow, got {close_air}");
+        assert!(far_air < close_air * 0.05, "expected far-field pause airflow to vanish: far={far_air}");
     }
 
     #[test]
@@ -2585,10 +2578,7 @@ mod tests {
         // Reset clears filter state cleanly.
         stage.reset();
         let silent = stage.process(0.0, MicProfile::StageRoom, sr);
-        assert!(
-            silent.abs() < 1e-9,
-            "expected zero output after reset, got {silent}"
-        );
+        assert!(silent.abs() < 1e-9, "expected zero output after reset, got {silent}");
     }
 
     #[test]
@@ -2627,7 +2617,10 @@ mod tests {
         let bcast_ring = gain_db_vs_flat(MicProfile::BroadcastDynamic, 2_550.0);
         let bcast_pres = gain_db_vs_flat(MicProfile::BroadcastDynamic, 5_000.0);
         assert!(
-            bcast_low > 0.4 && bcast_mid > 1.0 && bcast_ring < bcast_mid - 1.2 && bcast_pres > 1.4,
+            bcast_low > 0.4
+                && bcast_mid > 1.0
+                && bcast_ring < bcast_mid - 1.2
+                && bcast_pres > 1.4,
             "BroadcastDynamic contour mismatch: 135Hz={bcast_low:+.2}, 1.55kHz={bcast_mid:+.2}, 2.55kHz={bcast_ring:+.2}, 5kHz={bcast_pres:+.2}"
         );
 
@@ -2746,7 +2739,10 @@ mod tests {
         let energy_window = |ir: &[f32], start_s: f32, end_s: f32| -> f64 {
             let a = (sr * start_s).round() as usize;
             let b = ((sr * end_s).round() as usize).min(ir.len());
-            ir[a..b].iter().map(|&v| f64::from(v) * f64::from(v)).sum()
+            ir[a..b]
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum()
         };
         let e_close = energy_window(&close_ir, 0.008, 0.045);
         let e_bcast = energy_window(&bcast_ir, 0.008, 0.045);
@@ -2764,7 +2760,10 @@ mod tests {
             *slot = energy_window(&studio_ir, t0, t0 + 0.001);
         }
         let max_bin = bin_energies.iter().copied().fold(0.0_f64, f64::max);
-        let active_bins = bin_energies.iter().filter(|&&e| e > max_bin * 1e-4).count();
+        let active_bins = bin_energies
+            .iter()
+            .filter(|&&e| e > max_bin * 1e-4)
+            .count();
         assert!(
             max_bin > 1e-6 && active_bins >= 12,
             "Schroeder-diffused StudioCondenser ER tail must smoothly fill >= 12/14 1 ms bins across 5..19 ms: active={active_bins}, max_bin={max_bin:.3e}"
@@ -2772,18 +2771,8 @@ mod tests {
 
         // 3. Reset clears both Schroeder allpass delay lines cleanly.
         studio_f.reset();
-        assert!(
-            studio_f
-                .er_ap1_buf
-                .iter()
-                .all(|s| s.to_bits() == 0.0_f32.to_bits())
-        );
-        assert!(
-            studio_f
-                .er_ap2_buf
-                .iter()
-                .all(|s| s.to_bits() == 0.0_f32.to_bits())
-        );
+        assert!(studio_f.er_ap1_buf.iter().all(|s| s.to_bits() == 0.0_f32.to_bits()));
+        assert!(studio_f.er_ap2_buf.iter().all(|s| s.to_bits() == 0.0_f32.to_bits()));
         let zero_out = studio_f.process(0.0, MicProfile::StudioCondenser, sr);
         assert_eq!(zero_out.to_bits(), 0.0_f32.to_bits());
     }
@@ -2936,8 +2925,7 @@ mod tests {
 
             for pose in [p_idle, p_act] {
                 assert!(
-                    pose.distance_delta_m.is_finite()
-                        && pose.distance_delta_m.abs() <= 0.014 + 1e-6
+                    pose.distance_delta_m.is_finite() && pose.distance_delta_m.abs() <= 0.014 + 1e-6
                 );
                 assert!(pose.yaw_deg.is_finite() && pose.yaw_deg.abs() <= 3.8 + 1e-5);
                 assert!(pose.pitch_deg.is_finite() && pose.pitch_deg.abs() <= 2.5 + 1e-5);
@@ -2950,8 +2938,7 @@ mod tests {
             max_roll = max_roll.max(p_act.roll_deg.abs());
 
             if (burst_start..burst_end).contains(&n) {
-                min_lean_delta =
-                    min_lean_delta.min(p_act.distance_delta_m - p_idle.distance_delta_m);
+                min_lean_delta = min_lean_delta.min(p_act.distance_delta_m - p_idle.distance_delta_m);
                 min_pitch_delta = min_pitch_delta.min(p_act.pitch_deg - p_idle.pitch_deg);
             }
         }

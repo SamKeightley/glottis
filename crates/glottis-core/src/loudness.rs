@@ -183,6 +183,7 @@ fn mono_true_peak(samples: &[f32]) -> f64 {
     peak
 }
 
+#[cfg(test)]
 fn linked_true_peak(stereo: &[[f32; 2]]) -> f64 {
     let left: Vec<f32> = stereo.iter().map(|frame| frame[0]).collect();
     let right: Vec<f32> = stereo.iter().map(|frame| frame[1]).collect();
@@ -271,8 +272,6 @@ pub(crate) fn normalize_stereo(samples: &mut [[f32; 2]], sample_rate_hz: f32) {
         return;
     }
     let sample_rate = f64::from(sample_rate_hz.max(8_000.0));
-    let left: Vec<f32> = samples.iter().map(|frame| frame[0]).collect();
-    let right: Vec<f32> = samples.iter().map(|frame| frame[1]).collect();
     for _ in 0..4 {
         let left: Vec<f32> = samples.iter().map(|frame| frame[0]).collect();
         let right: Vec<f32> = samples.iter().map(|frame| frame[1]).collect();

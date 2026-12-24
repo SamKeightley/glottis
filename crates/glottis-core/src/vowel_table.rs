@@ -116,11 +116,37 @@ impl SpeakerVowelTable {
         formants_hz: &mut [f32],
         bandwidths_hz: &mut [f32],
     ) {
+        if formants_hz.len() < 4 || bandwidths_hz.len() < 4 {
+            return;
+        }
+        if self.get(phoneme).is_none() || !phoneme.is_vowel() {
+            return;
+        }
+        let (formant_delta, bandwidth_delta) = self.resolved_deltas(
+            phoneme,
+            anatomy,
+            bio,
+            accent,
+            sample_rate_hz,
+        );
+        Self::apply_deltas(formants_hz, bandwidths_hz, &formant_delta, &bandwidth_delta);
+    }
+
+    pub(crate) fn resolved_deltas(
+        &self,
+        phoneme: Phoneme,
+        anatomy: &Anatomy,
+        bio: &BiometricState,
+        accent: &ArticulatorySetting,
+        sample_rate_hz: f32,
+    ) -> ([f32; 4], [f32; 4]) {
+        let mut formant_delta = [0.0; 4];
+        let mut bandwidth_delta = [0.0; 4];
         let Some(target) = self.get(phoneme) else {
-            return;
+            return (formant_delta, bandwidth_delta);
         };
-        if !phoneme.is_vowel() || formants_hz.len() < 4 || bandwidths_hz.len() < 4 {
-            return;
+        if !phoneme.is_vowel() {
+            return (formant_delta, bandwidth_delta);
         }
         let canonical = FormantFrame::canonical_for_phoneme(phoneme, false);
         let (resolved, resolved_bw, _) =
@@ -130,11 +156,28 @@ impl SpeakerVowelTable {
                 continue;
             }
             let canon = resolved[index].max(80.0);
-            let delta = (target.f_hz[index] - canon).clamp(-0.24 * canon, 0.24 * canon);
-            formants_hz[index] = (formants_hz[index] + delta).clamp(80.0, 8_500.0);
+            formant_delta[index] =
+                (target.f_hz[index] - canon).clamp(-0.24 * canon, 0.24 * canon);
             if target.b_hz[index] > 20.0 {
-                let bw_delta = (target.b_hz[index] - resolved_bw[index]).clamp(-80.0, 80.0);
-                bandwidths_hz[index] = (bandwidths_hz[index] + bw_delta).clamp(30.0, 700.0);
+                bandwidth_delta[index] =
+                    (target.b_hz[index] - resolved_bw[index]).clamp(-80.0, 80.0);
+            }
+        }
+        (formant_delta, bandwidth_delta)
+    }
+
+    pub(crate) fn apply_deltas(
+        formants_hz: &mut [f32],
+        bandwidths_hz: &mut [f32],
+        formant_delta: &[f32; 4],
+        bandwidth_delta: &[f32; 4],
+    ) {
+        for index in 0..4 {
+            formants_hz[index] =
+                (formants_hz[index] + formant_delta[index]).clamp(80.0, 8_500.0);
+            if bandwidth_delta[index] != 0.0 {
+                bandwidths_hz[index] =
+                    (bandwidths_hz[index] + bandwidth_delta[index]).clamp(30.0, 700.0);
             }
         }
         for index in 1..4 {
@@ -146,9 +189,7 @@ impl SpeakerVowelTable {
 }
 
 fn vowel_index(phoneme: Phoneme) -> Option<usize> {
-    SPEAKER_VOWELS
-        .iter()
-        .position(|candidate| *candidate == phoneme)
+    SPEAKER_VOWELS.iter().position(|candidate| *candidate == phoneme)
 }
 
 #[cfg(test)]

@@ -3,7 +3,9 @@
 use std::f64::consts::TAU;
 
 /// Center frequencies (Hz) for the 8-band LTAS timbre equalizer.
-pub const TIMBRE_BANDS_HZ: [f32; 8] = [250.0, 500.0, 800.0, 1250.0, 2000.0, 3150.0, 4500.0, 6300.0];
+pub const TIMBRE_BANDS_HZ: [f32; 8] = [
+    250.0, 500.0, 800.0, 1250.0, 2000.0, 3150.0, 4500.0, 6300.0,
+];
 
 /// Quality factor (`Q`) for each Audio EQ Cookbook peaking-EQ band.
 const BAND_Q: f64 = 1.4;
@@ -149,10 +151,9 @@ pub fn measure_ltas_db(samples: &[f32], sample_rate_hz: f32) -> [f32; 8] {
         return [0.0; 8];
     }
 
-    let max_abs = samples.iter().fold(
-        0.0_f32,
-        |acc, &s| if s.is_finite() { acc.max(s.abs()) } else { acc },
-    );
+    let max_abs = samples
+        .iter()
+        .fold(0.0_f32, |acc, &s| if s.is_finite() { acc.max(s.abs()) } else { acc });
     if max_abs < 1e-6 {
         return [0.0; 8];
     }
@@ -308,10 +309,7 @@ mod tests {
             .enumerate()
             .max_by(|a, b| a.1.total_cmp(b.1))
             .map_or(0, |(idx, _)| idx);
-        assert_eq!(
-            peak_band, 4,
-            "expected 2000 Hz (band 4) to dominate: {ltas:?}"
-        );
+        assert_eq!(peak_band, 4, "expected 2000 Hz (band 4) to dominate: {ltas:?}");
     }
 
     #[test]
