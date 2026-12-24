@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+mod prosody_extract;
+
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -82,6 +84,7 @@ enum RunMode {
     Intelligibility,
     Fdtd2d,
     CaptureScore { in_wav: String, out_score: String },
+    ExtractProsody(String),
     Reperform(String),
     RenderTrack(String),
     Multimodal3d,
@@ -179,6 +182,7 @@ struct CliArgs {
     declination: Option<f32>,
     breath_intake: Option<f32>,
     export_track: Option<String>,
+    out_json: Option<String>,
     compare_ref: Option<String>,
     compare_wav: Option<String>,
     wav_format: WavFormat,
@@ -211,7 +215,7 @@ fn print_usage() {
     eprintln!("  --material <name>           Wall metamaterial: mucosa, cello, brass, stone, glass, chitin");
     eprintln!("  --age <5..95>               Physiological age modeling (pediatric growth to presbyphonia)");
     eprintln!("  --emotion <preset>          Acting preset: neutral, authority, whisper, shout, exhausted, terrified, singing");
-    eprintln!("  --accent <preset>           Articulatory setting: neutral, american, rp, slavic, twang, french, tough");
+    eprintln!("  --accent <preset>           Articulatory setting: neutral, american, rp, slavic, twang, french, tough, ukrainian-zone");
     eprintln!("  --congestion <0..1>         Sinus mucosal congestion (hyponasal head-cold turbinate occlusion)");
     eprintln!("  --clench <0..1>             Mandibular jaw clenching (gritted-teeth oral compression)");
     eprintln!("  --hydration <0..1>          Vocal-fold & mucosal hydration (0 = parched, 0.8 = healthy, 1 = lubricated)");
@@ -268,6 +272,8 @@ fn print_usage() {
     eprintln!("  --stream-morph <target>     Stream 512-sample chunks morphing live to a preset across /a e i o u/");
     eprintln!("  --capture-score <in.wav> <out.mscore>");
     eprintln!("                              Invert a mono WAV recording into an editable physical .mscore muscle score");
+    eprintln!("  --extract-prosody <in.wav> --out-json <file.json>");
+    eprintln!("                              Extract timing, pitch, energy, pauses and estimated delivery");
     eprintln!("  --reperform <score.mscore>  Re-perform a .mscore muscle score through the active speaker profile");
     eprintln!("  --direct-region <s:e:f0:lar:grav:p:r>");
     eprintln!("                              Edit a region of --reperform (start_s:end_s:f0_st:larynx:gravel:pressure:rate)");
@@ -463,6 +469,7 @@ where
         declination: None,
         breath_intake: None,
         export_track: None,
+        out_json: None,
         compare_ref: None,
         compare_wav: None,
         wav_format: WavFormat::Pcm16,
@@ -539,7 +546,7 @@ where
                 let raw = next_val("--accent")?;
                 let parsed = AccentPreset::from_name(&raw).ok_or_else(|| {
                     format!(
-                        "error: unknown --accent `{raw}` (expected: neutral, american, rp, slavic, twang, french, tough)"
+                        "error: unknown --accent `{raw}` (expected: neutral, american, rp, slavic, twang, french, tough, ukrainian-zone)"
                     )
                 })?;
                 cli.accent = Some(parsed);
@@ -598,6 +605,8 @@ where
                 let out_score = next_val("--capture-score <out.mscore>")?;
                 cli.mode = RunMode::CaptureScore { in_wav, out_score };
             }
+            "--extract-prosody" => cli.mode = RunMode::ExtractProsody(next_val("--extract-prosody")?),
+            "--out-json" => cli.out_json = Some(next_val("--out-json")?),
             "--reperform" => cli.mode = RunMode::Reperform(next_val("--reperform")?),
             "--render-track" => cli.mode = RunMode::RenderTrack(next_val("--render-track")?),
             "--export-track" => cli.export_track = Some(next_val("--export-track")?),
@@ -729,6 +738,12 @@ where
         }
     }
 
+    if matches!(cli.mode, RunMode::ExtractProsody(_)) && cli.out_json.is_none() {
+        return Err("error: --extract-prosody requires --out-json <file.json>".into());
+    }
+    if cli.out_json.is_some() && !matches!(cli.mode, RunMode::ExtractProsody(_)) {
+        return Err("error: --out-json requires --extract-prosody <in.wav>".into());
+    }
     Ok(cli)
 }
 
@@ -2614,6 +2629,14 @@ fn main() -> ExitCode {
         run_intelligibility();
         return ExitCode::SUCCESS;
     }
+    if let RunMode::ExtractProsody(ref input) = cli.mode {
+        let output = cli.out_json.as_deref().expect("validated --out-json");
+        if let Err(msg) = prosody_extract::run(input, output) {
+            eprintln!("{msg}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
     if let RunMode::CaptureScore {
         ref in_wav,
         ref out_score,
@@ -2713,6 +2736,7 @@ fn main() -> ExitCode {
         RunMode::ListProfiles
         | RunMode::Intelligibility
         | RunMode::CaptureScore { .. }
+        | RunMode::ExtractProsody(_)
         | RunMode::BuildBank { .. } => {
             unreachable!("handled above")
         }
@@ -3190,6 +3214,16 @@ mod tests {
         assert!((b_cfg.distance_m - 0.8).abs() < 1e-5);
         assert!((b_cfg.head_turn_deg - 30.0).abs() < 1e-5);
         assert!((b_cfg.self_voice_mix - 0.35).abs() < 1e-5);
+    }
+
+    #[test]
+    fn parse_extract_prosody_mode() {
+        let cli = parse_args_from(["--out-json", "prosody.json", "--extract-prosody", "line.wav"])
+            .expect("parse prosody extraction");
+        assert!(matches!(cli.mode, RunMode::ExtractProsody(ref path) if path == "line.wav"));
+        assert_eq!(cli.out_json.as_deref(), Some("prosody.json"));
+        assert!(parse_args_from(["--extract-prosody", "line.wav"]).is_err());
+        assert!(parse_args_from(["--out-json", "prosody.json"]).is_err());
     }
 
     #[test]
