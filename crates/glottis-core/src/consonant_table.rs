@@ -91,9 +91,14 @@ impl SpeakerConsonantTable {
             return;
         }
         let scale = (target.peak_hz / anchor).clamp(0.72, 1.55);
-        for freq in &mut frame.parallel_f {
-            *freq = (*freq * scale).clamp(400.0, 12_000.0);
-        }
+        let constriction_index = match frame.phoneme {
+            Phoneme::S | Phoneme::Z => 4,
+            Phoneme::Sh | Phoneme::Zh => 2,
+            Phoneme::F | Phoneme::V | Phoneme::Th | Phoneme::Dh => 3,
+            _ => return,
+        };
+        frame.parallel_f[constriction_index] =
+            (frame.parallel_f[constriction_index] * scale).clamp(400.0, 12_000.0);
         if frame.fric_zero_hz > 1.0 {
             frame.fric_zero_hz = (frame.fric_zero_hz * scale).clamp(400.0, 11_000.0);
         }
@@ -153,5 +158,22 @@ mod tests {
             "high /s/ stayed capped at {}",
             frame.parallel_f[4]
         );
+    }
+
+    #[test]
+    fn shifting_a_sibilant_preserves_lower_cavity_resonators() {
+        let mut frame = FormantFrame::canonical_for_phoneme(Phoneme::S, false);
+        let lower_cavity = frame.parallel_f[..4].to_vec();
+        let mut table = SpeakerConsonantTable::empty();
+        table.set(
+            Phoneme::S,
+            SpeakerConsonant {
+                peak_hz: frame.parallel_f[4] * 1.12,
+                centroid_hz: frame.parallel_f[4],
+                frames: 9,
+            },
+        );
+        table.apply_to_frame(&mut frame);
+        assert_eq!(&frame.parallel_f[..4], lower_cavity.as_slice());
     }
 }

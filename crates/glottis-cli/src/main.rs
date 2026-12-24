@@ -29,7 +29,8 @@ use glottis_core::{
     compute_speaker_meta_for_sr, convert_voice, forced_align_utterance, optimize_cloned_profile,
     measure_speaker_consonants, measure_speaker_pause_s, measure_speaker_vowels, parse_alignment_file,
     run_intelligibility_benchmark, synthesize_world_frames, text_to_diphone_symbols,
-    text_to_utterance, utterance_to_diphone_targets, SpeakerConsonantTable, SpeakerVowelTable,
+    text_to_utterance, utterance_to_diphone_targets, SourceLanguage, SpeakerConsonantTable,
+    SpeakerVowelTable,
     VoiceProfile,
 };
 
@@ -1668,7 +1669,11 @@ fn resolve_cloned_profile(
         report.profile.anatomy.epilarynx_twang,
     );
     let bank = build_wavetable_bank(&report.effort_wavetables, report.glottal_wavetable.as_ref());
-    let vowels = measure_speaker_vowels(&wav.samples, wav.sample_rate);
+    let vowels = measure_speaker_vowels(
+        &wav.samples,
+        wav.sample_rate,
+        SourceLanguage::LanguageAgnostic,
+    );
     if vowels.is_present() {
         println!("  speaker vowels: {} stored in the profile", vowels.len());
     }
