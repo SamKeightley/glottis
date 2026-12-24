@@ -11524,7 +11524,7 @@ mod tests {
         assert!((clear_ih.director.hydration - 0.8).abs() < 1e-5);
         assert_eq!(clear_ih.director.accent_code, None);
 
-        // Verify all 6 wall materials and all 7 accents parse via inline tags.
+        // Verify all 6 wall materials and all 8 accents parse via inline tags.
         for (tag, expected) in [
             ("[material:mucosa] a", WallMaterial::LivingMucosa),
             ("[material:cello] a", WallMaterial::SpruceCello),
@@ -11549,6 +11549,7 @@ mod tests {
             ("[accent:twang] a", 4_u8),
             ("[accent:french] a", 5_u8),
             ("[accent:tough] a", 6_u8),
+            ("[accent:ukrainian-zone] a", 7_u8),
         ] {
             let u = text_to_utterance(tag);
             let v = u
