@@ -2,6 +2,7 @@
 //! and automatic pre-phrase inhalation breath scheduling.
 
 use crate::articulator::ArticulatorTarget;
+use crate::biometrics::{AccentPreset, ArticulatorySetting};
 use crate::profile::{GasMedium, SpeakingHabits, WallMaterial};
 
 /// English phoneme inventory covering vowels, nasals, liquids, glides, fricatives, and stops.
@@ -254,7 +255,7 @@ pub struct EventDirectorMod {
     pub azimuth_deg: f32,
     /// Optional regional/character accent code (`0` = `Neutral`, `1` = `GeneralAmerican`,
     /// `2` = `ReceivedPronunciation`, `3` = `DarkSlavic`, `4` = `NasalTwang`, `5` = `CrispFrench`,
-    /// `6` = `GrittedTough`).
+    /// `6` = `GrittedTough`, `7` = `UkrainianZone`).
     pub accent_code: Option<u8>,
     /// Optional open quotient (`OQ`) glottal override (`0.25..=0.88`, `None` = automatic).
     pub oq: Option<f32>,
@@ -295,6 +296,7 @@ pub struct EventDirectorMod {
 /// - `4`: `"twang"`
 /// - `5`: `"french"`
 /// - `6`: `"tough"` / `"gritted"`
+/// - `7`: `"ukrainian"` / `"ukrainian-zone"` / `"ua"`
 #[must_use]
 pub fn accent_code_from_name(name: &str) -> Option<u8> {
     match name.trim().to_ascii_lowercase().as_str() {
@@ -305,6 +307,7 @@ pub fn accent_code_from_name(name: &str) -> Option<u8> {
         "twang" | "nasal-twang" | "nasal_twang" | "southern" => Some(4),
         "french" | "crisp-french" | "crisp_french" => Some(5),
         "tough" | "gritted" | "gritted-tough" | "gritted_tough" => Some(6),
+        "ukrainian-zone" | "ukrainian_zone" | "ukrainian" | "ukraine" | "ua" => Some(7),
         _ => None,
     }
 }
@@ -387,7 +390,7 @@ impl EventDirectorMod {
             adrenaline: self.adrenaline.clamp(0.0, 1.0),
             self_voice_mix: self.self_voice_mix.clamp(0.0, 1.0),
             azimuth_deg: self.azimuth_deg.clamp(-180.0, 180.0),
-            accent_code: self.accent_code.map(|c| c.min(6)),
+            accent_code: self.accent_code.map(|c| c.min(7)),
             oq: self.oq.map(|v| v.clamp(0.25, 0.88)),
             sq: self.sq.map(|v| v.clamp(1.0, 5.0)),
             tilt_db: self.tilt_db.map(|v| v.clamp(0.0, 28.0)),
@@ -2465,8 +2468,16 @@ fn finalize_clause(
 /// flapping, dark `/l/`, stress-timed metrical foot compression, polysyllabic shortening,
 /// pre-fortis clipping, progressive pre-boundary lengthening, and nuclear clause focus).
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec<ScheduledPhoneme> {
+    schedule_utterance_with_accent(utterance, habits, ArticulatorySetting::neutral())
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn schedule_utterance_with_accent(
+    utterance: &Utterance,
+    habits: &SpeakingHabits,
+    accent: ArticulatorySetting,
+) -> Vec<ScheduledPhoneme> {
     let rate = habits.speaking_rate.clamp(0.4, 2.5);
     let total_events = utterance.events.len();
     let mut cursor = 0.0_f32;
@@ -2878,8 +2889,13 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             } else {
                 1.0
             };
-            let burst_dur = base_burst / local_rate;
-            let aspiration_dur = (base_aspiration * vot_scale) / local_rate;
+            let event_accent = ev.director.accent_code
+                .and_then(|code| AccentPreset::all().get(code as usize).copied())
+                .map_or(accent, AccentPreset::setting)
+                .clamped();
+            let burst_dur = base_burst * event_accent.vot_scale / local_rate;
+            let aspiration_dur =
+                (base_aspiration * vot_scale * event_accent.vot_scale) / local_rate;
 
             for (phase, dur) in [
                 (ArticulationPhase::Closure, closure_dur),
@@ -2921,9 +2937,13 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
         } else if is_lenited_voiced_obstruent(&utterance.events, idx) {
             Allophone::Lenited
         } else if ev.phoneme == Phoneme::L
-            && !next_ev.is_some_and(|n| {
-                n.director.vocal_kind == VocalEventKind::Speech && n.phoneme.is_vowel()
-            })
+            && (ev.director.accent_code
+                .and_then(|code| AccentPreset::all().get(code as usize).copied())
+                .map_or(accent, AccentPreset::setting)
+                .clamped().lateral_velarization >= 0.5
+                || !next_ev.is_some_and(|n| {
+                    n.director.vocal_kind == VocalEventKind::Speech && n.phoneme.is_vowel()
+                }))
         {
             // Rule 4: Coda / pre-consonantal / final `/l/` is velarized dark `/ɫ/`.
             Allophone::DarkL
@@ -3625,6 +3645,49 @@ mod tests {
     use crate::profile::SpeakerProfile;
 
     #[test]
+    fn ukrainian_accent_shortens_vot_and_velarizes_onset_l() {
+        let utterance = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::P, 0.8),
+                PhonemeEvent::new(Phoneme::Ah, 0.8),
+                PhonemeEvent::new(Phoneme::L, 0.5),
+                PhonemeEvent::new(Phoneme::Ee, 0.5),
+            ],
+            is_question: false,
+        };
+        let habits = SpeakingHabits::default();
+        let neutral = schedule_utterance(&utterance, &habits);
+        let uk = schedule_utterance_with_accent(
+            &utterance, &habits, AccentPreset::UkrainianZone.setting(),
+        );
+        let aspiration = |events: &[ScheduledPhoneme]| {
+            let p = events.iter().find(|e| e.phoneme == Phoneme::P
+                && e.phase == ArticulationPhase::Aspiration).unwrap();
+            p.end_s - p.start_s
+        };
+        assert!((aspiration(&uk) / aspiration(&neutral) - 0.72).abs() < 1e-5);
+        let release = |events: &[ScheduledPhoneme]| {
+            events.iter().filter(|e| e.phoneme == Phoneme::P
+                && matches!(e.phase, ArticulationPhase::Burst | ArticulationPhase::Aspiration))
+                .map(|e| e.end_s - e.start_s).sum::<f32>()
+        };
+        assert!((release(&uk) / release(&neutral) - 0.72).abs() < 1e-5);
+        assert_eq!(neutral.iter().find(|e| e.phoneme == Phoneme::L).unwrap().allophone, Allophone::Default);
+        assert_eq!(uk.iter().find(|e| e.phoneme == Phoneme::L).unwrap().allophone, Allophone::DarkL);
+
+        let mut tagged = utterance.clone();
+        for event in &mut tagged.events {
+            event.director.accent_code = Some(7);
+        }
+        let inline = schedule_utterance(&tagged, &habits);
+        assert!((aspiration(&inline) - aspiration(&uk)).abs() < 1e-6);
+        assert_eq!(inline.iter().find(|e| e.phoneme == Phoneme::L).unwrap().allophone, Allophone::DarkL);
+        tagged.events[0].director.accent_code = Some(0);
+        let overridden = schedule_utterance_with_accent(&tagged, &habits, AccentPreset::UkrainianZone.setting());
+        assert!((aspiration(&overridden) - aspiration(&neutral)).abs() < 1e-6);
+    }
+
+    #[test]
     fn expands_plosives_into_three_phases() {
         let profile = SpeakerProfile::neutral_male();
         let utt = Utterance {
@@ -4022,6 +4085,9 @@ mod tests {
         assert_eq!(accent_code_from_name("french"), Some(5));
         assert_eq!(accent_code_from_name("tough"), Some(6));
         assert_eq!(accent_code_from_name("gritted"), Some(6));
+        assert_eq!(accent_code_from_name("ukrainian-zone"), Some(7));
+        assert_eq!(accent_code_from_name("Ukrainian"), Some(7));
+        assert_eq!(accent_code_from_name("ua"), Some(7));
         assert_eq!(accent_code_from_name("martian"), None);
 
         let a = EventDirectorMod::neutral();
@@ -4050,11 +4116,11 @@ mod tests {
         assert!((b.hydration - 0.0).abs() < 1e-6);
         assert!((b.heart_rate_bpm - 200.0).abs() < 1e-6);
         assert!((b.azimuth_deg - (-180.0)).abs() < 1e-6);
-        assert_eq!(b.accent_code, Some(6));
+        assert_eq!(b.accent_code, Some(7));
 
         let mid = a.lerp(&b, 0.5);
         assert_eq!(mid.wall_material, Some(WallMaterial::BrassHorn));
-        assert_eq!(mid.accent_code, Some(6));
+        assert_eq!(mid.accent_code, Some(7));
         assert!((mid.congestion - 0.5).abs() < 1e-5);
         assert!((mid.jaw_clench - 0.4).abs() < 1e-5);
         assert!((mid.hydration - 0.4).abs() < 1e-5);
