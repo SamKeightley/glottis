@@ -13,6 +13,7 @@ use std::time::Instant;
 use glottis_core::director::NeuromuscularSynergy;
 use glottis_core::lf_glottis::GlottalManifold;
 use glottis_core::performance::{MuscleScore, capture_muscle_score, reperform_muscle_score};
+use glottis_core::post::{PostConfig, Respirator, parse_biometrics, process as post_process};
 use glottis_core::profile::VoiceAlgebraSpec;
 use glottis_core::wav::{
     read_wav, write_wav_f32, write_wav_i16, write_wav_i24, write_wav_stereo_i16,
@@ -87,6 +88,8 @@ enum RunMode {
     Multimodal3d,
     BuildBank { corpus_dir: String, out_bank: String },
     CopySynth(String),
+    PostWav(String),
+    PostStdin,
 }
 
 enum RenderedAudio {
@@ -182,6 +185,11 @@ struct CliArgs {
     compare_ref: Option<String>,
     compare_wav: Option<String>,
     wav_format: WavFormat,
+    post_constriction: f32,
+    post_biometrics: Option<String>,
+    post_respirator: Respirator,
+    post_lufs: f32,
+    post_stdout: bool,
     out_path: String,
     out_path_explicit: bool,
     show_help: bool,
@@ -254,6 +262,12 @@ fn print_usage() {
     eprintln!("  --align-from <boot.gbank>   Enable pure-Rust Viterbi forced alignment from wav/ + txt/ for --build-bank");
     eprintln!("  --bank-sr <16000|32000>     Override analysis sample rate (default: auto 32 kHz fullband for >=22 kHz WAVs)");
     eprintln!("  --copy-synth <in.wav>       Run pure-DSP WORLD vocoder copy-synthesis (or Fant VTLN conversion with --profile)");
+    eprintln!("  --post-wav <in.wav>         Shape voiced audio only; requires --load-profile");
+    eprintln!("  --post-stdin --post-stdout  Process raw 48 kHz little-endian f32 PCM through stdin/stdout");
+    eprintln!("  --constriction <0..1>       Voiced-only constriction amount (default: 0)");
+    eprintln!("  --biometrics <preset|JSON>  Biometric preset or flat BiometricState JSON object");
+    eprintln!("  --respirator <none|gp5|seva> Apply a gas-mask cavity and diaphragm preset");
+    eprintln!("  --lufs <value>              Integrated loudness target (default: -23 LUFS; true peak: -1 dBTP)");
     eprintln!("  --bank <path.gbank>         Explicit .gbank diphone bank for synthesis (auto-discovered in banks/ by default)");
     eprintln!("  --engine <auto|diphone|parametric>");
     eprintln!("                              Synthesis engine selector (default: auto uses banks/*.gbank when present)");
@@ -466,6 +480,11 @@ where
         compare_ref: None,
         compare_wav: None,
         wav_format: WavFormat::Pcm16,
+        post_constriction: 0.0,
+        post_biometrics: None,
+        post_respirator: Respirator::None,
+        post_lufs: -23.0,
+        post_stdout: false,
         out_path: String::from("glottis_demo.wav"),
         out_path_explicit: false,
         show_help: false,
@@ -497,6 +516,27 @@ where
             }
             "--gpu-fit" => cli.gpu_fit = true,
             "--load-profile" => cli.load_profile = Some(next_val("--load-profile")?),
+            "--post-wav" => cli.mode = RunMode::PostWav(next_val("--post-wav")?),
+            "--post-stdin" => cli.mode = RunMode::PostStdin,
+            "--post-stdout" => cli.post_stdout = true,
+            "--constriction" => {
+                cli.post_constriction = parse_f32_range(
+                    "--constriction",
+                    &next_val("--constriction")?,
+                    0.0,
+                    1.0,
+                )?;
+            }
+            "--biometrics" => cli.post_biometrics = Some(next_val("--biometrics")?),
+            "--respirator" => {
+                let raw = next_val("--respirator")?;
+                cli.post_respirator = Respirator::from_name(&raw).ok_or_else(|| {
+                    format!("error: unknown --respirator `{raw}` (expected: none, gp5, seva)")
+                })?;
+            }
+            "--lufs" => {
+                cli.post_lufs = parse_f32_range("--lufs", &next_val("--lufs")?, -70.0, 0.0)?;
+            }
             "--save-profile" => cli.save_profile = Some(next_val("--save-profile")?),
             "--profile" => {
                 cli.profile_name = next_val("--profile")?;
@@ -1598,6 +1638,90 @@ fn write_output_wav(
     result.map_err(|err| format!("error writing `{path}` ({}): {err}", format.label()))
 }
 
+fn run_post_processing(cli: &CliArgs) -> Result<(), String> {
+    let (input, sample_rate) = match &cli.mode {
+        RunMode::PostWav(path) => {
+            if cli.post_stdout {
+                return Err(String::from("--post-stdout is only valid with --post-stdin"));
+            }
+            if !cli.out_path_explicit {
+                return Err(String::from("--post-wav requires --out <out.wav>"));
+            }
+            let wav = read_wav(path)
+                .map_err(|err| format!("error reading post-process WAV `{path}`: {err}"))?;
+            (wav.samples, wav.sample_rate)
+        }
+        RunMode::PostStdin => {
+            if !cli.post_stdout {
+                return Err(String::from("--post-stdin requires --post-stdout"));
+            }
+            let mut bytes = Vec::new();
+            io::stdin()
+                .lock()
+                .read_to_end(&mut bytes)
+                .map_err(|err| format!("error reading raw PCM from stdin: {err}"))?;
+            if bytes.len() % 4 != 0 {
+                return Err(String::from(
+                    "raw 48 kHz f32 PCM input must contain a whole number of samples",
+                ));
+            }
+            let (chunks, _) = bytes.as_chunks::<4>();
+            let samples = chunks
+                .iter()
+                .map(|chunk| f32::from_le_bytes(*chunk))
+                .collect();
+            (samples, 48_000)
+        }
+        _ => return Err(String::from("internal error: post-processing mode not selected")),
+    };
+    let profile_path = cli
+        .load_profile
+        .as_deref()
+        .ok_or_else(|| String::from("post-processing requires --load-profile <speaker.glottis>"))?;
+    let profile = VoiceProfile::load_from_file(profile_path)
+        .map_err(|err| format!("error loading profile `{profile_path}`: {err}"))?;
+    let biometrics = match cli.post_biometrics.as_deref() {
+        Some(value) => parse_biometrics(value)
+            .map_err(|err| format!("error parsing --biometrics: {err}"))?,
+        None => BiometricState::healthy(),
+    };
+    let output = post_process(
+        &input,
+        sample_rate,
+        &PostConfig {
+            constriction: cli.post_constriction,
+            biometrics,
+            pitch_anchor_hz: Some(profile.speaker.habits.base_f0_hz),
+            respirator: cli.post_respirator,
+            target_lufs: cli.post_lufs,
+        },
+    );
+    if matches!(cli.mode, RunMode::PostStdin) {
+        let mut stdout = io::stdout().lock();
+        for chunk in output.chunks(4_096) {
+            let mut bytes = Vec::with_capacity(chunk.len() * 4);
+            for sample in chunk {
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+            stdout
+                .write_all(&bytes)
+                .map_err(|err| format!("error writing raw PCM to stdout: {err}"))?;
+        }
+        stdout
+            .flush()
+            .map_err(|err| format!("error flushing raw PCM to stdout: {err}"))?;
+    } else {
+        write_wav_i24(&cli.out_path, 48_000, &output)
+            .map_err(|err| format!("error writing 24-bit post-process WAV `{}`: {err}", cli.out_path))?;
+        eprintln!(
+            "Post-processed {} samples -> {} (48 kHz mono, 24-bit PCM)",
+            output.len(),
+            cli.out_path
+        );
+    }
+    Ok(())
+}
+
 fn resolve_cloned_profile(
     cli: &CliArgs,
     wav_path: &str,
@@ -2606,6 +2730,15 @@ fn main() -> ExitCode {
         print_usage();
         return ExitCode::SUCCESS;
     }
+    if matches!(cli.mode, RunMode::PostWav(_) | RunMode::PostStdin) {
+        return match run_post_processing(&cli) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("{message}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if matches!(cli.mode, RunMode::ListProfiles) {
         run_list_profiles();
         return ExitCode::SUCCESS;
@@ -2725,6 +2858,7 @@ fn main() -> ExitCode {
                 }
             }
         }
+        RunMode::PostWav(_) | RunMode::PostStdin => return ExitCode::FAILURE,
         RunMode::PipeConvert => {
             if let Err(err) = run_pipe_convert(profile, config) {
                 eprintln!("error in --pipe-convert: {err}");
@@ -3125,6 +3259,41 @@ fn run_compare_wav_files(synth_wav_path: &str, ref_wav_path: &str) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_voiced_only_post_processing_options() {
+        let wav = parse_args_from([
+            "--post-wav",
+            "neural.wav",
+            "--load-profile",
+            "speaker.glottis",
+            "--constriction",
+            "0.7",
+            "--biometrics",
+            "head_cold",
+            "--respirator",
+            "gp5",
+            "--lufs",
+            "-21",
+            "--out",
+            "processed.wav",
+        ])
+        .expect("parse post-wav flags");
+        assert!(matches!(wav.mode, RunMode::PostWav(ref path) if path == "neural.wav"));
+        assert_eq!(wav.post_constriction, 0.7);
+        assert_eq!(wav.post_biometrics.as_deref(), Some("head_cold"));
+        assert_eq!(wav.post_respirator, Respirator::Gp5);
+        assert_eq!(wav.post_lufs, -21.0);
+        assert_eq!(wav.out_path, "processed.wav");
+
+        let pipe = parse_args_from(["--post-stdin", "--post-stdout"])
+            .expect("parse raw PCM modes");
+        assert!(matches!(pipe.mode, RunMode::PostStdin));
+        assert!(pipe.post_stdout);
+        assert!(parse_args_from(["--constriction", "1.1"]).is_err());
+        assert!(parse_args_from(["--lufs", "-80"]).is_err());
+        assert!(parse_args_from(["--respirator", "unknown"]).is_err());
+    }
 
     #[test]
     fn parse_phase_cd_flags_and_build_configs() {

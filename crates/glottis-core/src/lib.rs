@@ -34,6 +34,7 @@ pub mod lf_glottis;
 pub mod lungs;
 pub mod nlp;
 pub mod performance;
+pub mod post;
 pub mod profile;
 pub mod prosody;
 pub mod qta;
@@ -103,6 +104,7 @@ pub use nlp::{
 pub use performance::{
     MuscleFrame, MuscleScore, capture_muscle_score, reperform_muscle_score,
 };
+pub use post::{HnmSplit, PostConfig, Respirator, VoicingFrame, hnm_split, parse_biometrics};
 pub use profile::{
     Anatomy, CharacterGender, CharacterInfo, GasMedium, MicProfile, SpeakerProfile,
     SpeakingHabits, VoiceAlgebraSpec, WallMaterial,
