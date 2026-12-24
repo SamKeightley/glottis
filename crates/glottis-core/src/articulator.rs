@@ -258,13 +258,7 @@ impl FacialRig {
     pub fn lerp(&self, other: &Self, t: f32) -> Self {
         let mix_t = sanitize01(t);
         let mix = |a: f32, b: f32| a + (b - a) * mix_t;
-        let clamp_lh = |v: f32| {
-            if v.is_finite() {
-                v.clamp(-1.0, 1.0)
-            } else {
-                0.0
-            }
-        };
+        let clamp_lh = |v: f32| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
         Self {
             jaw_open: mix(sanitize01(self.jaw_open), sanitize01(other.jaw_open)),
             lip_funnel: mix(sanitize01(self.lip_funnel), sanitize01(other.lip_funnel)),
@@ -495,13 +489,7 @@ pub fn apply_arkit_to_areas(areas: &mut [f32], frame: ArkitFaceFrame) -> f32 {
 /// A default zeroed [`FacialRig`] leaves `areas` unchanged and returns `1.0`.
 #[must_use]
 pub fn apply_facial_rig_to_areas(rig: &FacialRig, areas: &mut [f32]) -> f32 {
-    let clamp01 = |v: f32| {
-        if v.is_finite() {
-            v.clamp(0.0, 1.0)
-        } else {
-            0.0
-        }
-    };
+    let clamp01 = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
     let jaw_open = clamp01(rig.jaw_open);
     let lip_funnel = clamp01(rig.lip_funnel);
     let lip_pucker = clamp01(rig.lip_pucker);
@@ -515,7 +503,9 @@ pub fn apply_facial_rig_to_areas(rig: &FacialRig, areas: &mut [f32]) -> f32 {
     };
 
     // Effective acoustic tract-length scaling factor from lip protrusion/retraction & larynx height.
-    let length_factor = (1.0 - 0.045 * mouth_smile + 0.038 * lip_pucker + 0.024 * lip_funnel
+    let length_factor = (1.0 - 0.045 * mouth_smile
+        + 0.038 * lip_pucker
+        + 0.024 * lip_funnel
         - 0.032 * larynx_height)
         .clamp(0.94, 1.05);
 
@@ -596,8 +586,7 @@ pub fn apply_facial_rig_to_areas(rig: &FacialRig, areas: &mut [f32]) -> f32 {
                 let t = (u - 0.85) / 0.15;
                 let w = t * t * (3.0 - 2.0 * t);
                 let target_log = 0.85_f32.ln();
-                log_a =
-                    log_a * (1.0 - lip_funnel * w * 0.75) + target_log * (lip_funnel * w * 0.75);
+                log_a = log_a * (1.0 - lip_funnel * w * 0.75) + target_log * (lip_funnel * w * 0.75);
             }
         }
 
@@ -669,11 +658,7 @@ mod tests {
             },
             &mut jaw_areas,
         );
-        assert!(
-            jaw_areas[31] > base[31] * 1.5,
-            "jaw_open did not widen oral cavity: {}",
-            jaw_areas[31]
-        );
+        assert!(jaw_areas[31] > base[31] * 1.5, "jaw_open did not widen oral cavity: {}", jaw_areas[31]);
 
         // Mouth smile spreads lips and shortens effective tract length (< 1.0).
         let mut smile_areas = base;
@@ -703,11 +688,7 @@ mod tests {
             (1.02..=1.05).contains(&len_pucker),
             "unexpected pucker length factor: {len_pucker}"
         );
-        assert!(
-            pucker_areas[43] < 0.6,
-            "lip_pucker did not narrow lips: {}",
-            pucker_areas[43]
-        );
+        assert!(pucker_areas[43] < 0.6, "lip_pucker did not narrow lips: {}", pucker_areas[43]);
 
         // Lip close seals lips down near 0.01 cm².
         let mut closed_areas = base;
@@ -718,11 +699,7 @@ mod tests {
             },
             &mut closed_areas,
         );
-        assert!(
-            closed_areas[43] < 0.02,
-            "lip_close did not seal lips: {}",
-            closed_areas[43]
-        );
+        assert!(closed_areas[43] < 0.02, "lip_close did not seal lips: {}", closed_areas[43]);
 
         // Tongue fronting widens pharynx (seg ~15) and narrows front oral zone (seg ~34).
         let mut tongue_areas = base;
@@ -874,11 +851,7 @@ mod tests {
                 ..ArkitFaceFrame::default()
             },
         );
-        assert!(
-            sealed_puff[43] < 0.02,
-            "lip seal broken: {}",
-            sealed_puff[43]
-        );
+        assert!(sealed_puff[43] < 0.02, "lip seal broken: {}", sealed_puff[43]);
         assert!(sealed_puff[32] > base[32] * 1.5);
         assert!(sealed_puff.iter().all(|&a| a.is_finite() && a >= 0.01));
     }

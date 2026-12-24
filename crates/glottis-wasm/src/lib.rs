@@ -260,7 +260,8 @@ impl WasmEngine {
         })?;
         let mut state = preset.to_state();
         state.effort = clamp_finite(effort, 0.0, 1.0, state.effort);
-        state.epilarynx_twang_offset = clamp_finite(twang, -0.5, 1.0, state.epilarynx_twang_offset);
+        state.epilarynx_twang_offset =
+            clamp_finite(twang, -0.5, 1.0, state.epilarynx_twang_offset);
         state.tremor = clamp_finite(tremor, 0.0, 1.0, state.tremor);
         state.vibrato_depth = clamp_finite(vibrato_depth, 0.0, 1.5, state.vibrato_depth);
         state.sing_f0_hz = if sing_f0_hz.is_finite() && sing_f0_hz > 0.0 {
@@ -365,17 +366,20 @@ impl WasmEngine {
     ) {
         let a = &mut self.profile.anatomy;
         a.trachea_length_cm = clamp_finite(trachea_length_cm, 9.0, 18.0, a.trachea_length_cm);
-        a.subglottal_coupling = clamp_finite(subglottal_coupling, 0.0, 1.0, a.subglottal_coupling);
+        a.subglottal_coupling =
+            clamp_finite(subglottal_coupling, 0.0, 1.0, a.subglottal_coupling);
         a.maxillary_sinus_hz =
             clamp_finite(maxillary_sinus_hz, 500.0, 1_100.0, a.maxillary_sinus_hz);
-        a.nasal_tract_damping = clamp_finite(nasal_tract_damping, 0.5, 2.0, a.nasal_tract_damping);
+        a.nasal_tract_damping =
+            clamp_finite(nasal_tract_damping, 0.5, 2.0, a.nasal_tract_damping);
         a.vowel_space_expansion =
             clamp_finite(vowel_space_expansion, 0.75, 1.25, a.vowel_space_expansion);
         a.tongue_fronting_bias =
             clamp_finite(tongue_fronting_bias, -1.0, 1.0, a.tongue_fronting_bias);
         a.incisor_gap_mm = clamp_finite(incisor_gap_mm, 0.5, 4.0, a.incisor_gap_mm);
         a.mucosal_ripple = clamp_finite(mucosal_ripple, 0.0, 1.0, a.mucosal_ripple);
-        a.glottal_skew_bias = clamp_finite(glottal_skew_bias, -0.25, 0.25, a.glottal_skew_bias);
+        a.glottal_skew_bias =
+            clamp_finite(glottal_skew_bias, -0.25, 0.25, a.glottal_skew_bias);
         self.base_profile.anatomy = self.profile.anatomy;
         self.streaming.set_profile(self.profile.clone());
     }
@@ -408,8 +412,10 @@ impl WasmEngine {
         );
         h.abduction_anticipation =
             clamp_finite(abduction_anticipation, 0.0, 1.0, h.abduction_anticipation);
-        h.aspiration_softness = clamp_finite(aspiration_softness, 0.0, 1.0, h.aspiration_softness);
-        h.breath_intake_level = clamp_finite(breath_intake_level, 0.0, 1.0, h.breath_intake_level);
+        h.aspiration_softness =
+            clamp_finite(aspiration_softness, 0.0, 1.0, h.aspiration_softness);
+        h.breath_intake_level =
+            clamp_finite(breath_intake_level, 0.0, 1.0, h.breath_intake_level);
         h.declination_slope = clamp_finite(declination_slope, 0.4, 1.8, h.declination_slope);
         h.accent_peak_alignment =
             clamp_finite(accent_peak_alignment, -1.0, 1.0, h.accent_peak_alignment);
@@ -1326,15 +1332,7 @@ mod tests {
         );
 
         // Non-finite BlendShapes clamp safely and clear_facial_rig restores clean rendering.
-        rigged.set_facial_rig(
-            f32::NAN,
-            f32::INFINITY,
-            -1.0,
-            2.0,
-            0.0,
-            0.0,
-            f32::NEG_INFINITY,
-        );
+        rigged.set_facial_rig(f32::NAN, f32::INFINITY, -1.0, 2.0, 0.0, 0.0, f32::NEG_INFINITY);
         let safe_out = render_stream(&mut rigged, 16);
         assert!(
             safe_out
@@ -1395,10 +1393,7 @@ mod tests {
         engine.set_gas_medium("air").expect("reset to air");
         engine.set_age(8.0);
         let child_len = engine.profile().anatomy.tract_length_cm;
-        assert!(
-            child_len < 15.0,
-            "expected shorter child tract, got {child_len}"
-        );
+        assert!(child_len < 15.0, "expected shorter child tract, got {child_len}");
         let child_stream = render_stream(&mut engine, 32);
         assert_finite_bounded(&child_stream, "age_child");
 
@@ -1419,11 +1414,7 @@ mod tests {
     #[test]
     fn graft_presets_combines_orthogonal_traits_and_renders() {
         let mut engine = WasmEngine::new(44_100);
-        assert!(
-            engine
-                .graft_presets("female", "unknown", "narrator")
-                .is_err()
-        );
+        assert!(engine.graft_presets("female", "unknown", "narrator").is_err());
 
         engine
             .graft_presets("female", "veteran", "narrator")
@@ -1433,15 +1424,10 @@ mod tests {
         let veteran = SpeakerProfile::gravelly_veteran();
         let narrator = SpeakerProfile::crisp_narrator();
 
-        assert!(
-            (engine.profile().anatomy.tract_length_cm - female.anatomy.tract_length_cm).abs()
-                < 1e-4
-        );
+        assert!((engine.profile().anatomy.tract_length_cm - female.anatomy.tract_length_cm).abs() < 1e-4);
         assert!((engine.profile().habits.base_f0_hz - veteran.habits.base_f0_hz).abs() < 1e-4);
         assert!((engine.profile().habits.gravel - veteran.habits.gravel).abs() < 1e-4);
-        assert!(
-            (engine.profile().habits.speaking_rate - narrator.habits.speaking_rate).abs() < 1e-4
-        );
+        assert!((engine.profile().habits.speaking_rate - narrator.habits.speaking_rate).abs() < 1e-4);
 
         engine.set_target(Phoneme::Ah, engine.profile().habits.base_f0_hz, false);
         let streamed = render_stream(&mut engine, 40);
@@ -1453,22 +1439,13 @@ mod tests {
         let mut engine = WasmEngine::new(44_100);
         assert!(!engine.set_wall_material("unobtanium"));
         assert!(engine.set_wall_material("cello"));
-        assert_eq!(
-            engine.profile().anatomy.wall_material,
-            WallMaterial::SpruceCello
-        );
+        assert_eq!(engine.profile().anatomy.wall_material, WallMaterial::SpruceCello);
         assert!(engine.set_wall_material("glass"));
-        assert_eq!(
-            engine.profile().anatomy.wall_material,
-            WallMaterial::CrystalGlass
-        );
+        assert_eq!(engine.profile().anatomy.wall_material, WallMaterial::CrystalGlass);
 
         assert!(!engine.set_accent("klingon"));
         assert!(engine.set_accent("rp"));
-        assert_eq!(
-            engine.accent(),
-            AccentPreset::ReceivedPronunciation.setting()
-        );
+        assert_eq!(engine.accent(), AccentPreset::ReceivedPronunciation.setting());
         assert!(engine.set_accent("slavic"));
         assert_eq!(engine.accent(), AccentPreset::DarkSlavic.setting());
 
@@ -1685,7 +1662,16 @@ mod tests {
         assert!((h.accent_peak_alignment + 0.45).abs() < 1e-5);
         assert!((h.tempo_elasticity - 0.80).abs() < 1e-5);
 
-        engine.set_voice_dna_habits(f32::NAN, 1.5, -0.5, f32::NEG_INFINITY, 2.5, 0.1, 2.0, 1.5);
+        engine.set_voice_dna_habits(
+            f32::NAN,
+            1.5,
+            -0.5,
+            f32::NEG_INFINITY,
+            2.5,
+            0.1,
+            2.0,
+            1.5,
+        );
         let h_clamped = engine.profile().habits;
         assert!((h_clamped.voicing_onset_softness - 0.62).abs() < 1e-5);
         assert!((h_clamped.phrase_final_creak_onset - 0.95).abs() < 1e-5);
@@ -1878,10 +1864,7 @@ mod tests {
             0.0,
         );
         let safe = render_stream(&mut rigged, 16);
-        assert!(
-            safe.iter()
-                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
-        );
+        assert!(safe.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
 
         rigged.clear_facial_rig();
         assert!(rigged.arkit_frame().is_none());

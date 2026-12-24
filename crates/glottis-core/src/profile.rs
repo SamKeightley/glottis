@@ -965,7 +965,10 @@ impl SpeakerProfile {
     /// Huber et al. (1999), Linville (2001), and Xue & Hao (2003).
     #[must_use]
     pub fn character_catalog() -> Vec<CharacterInfo> {
-        CHARACTER_SPECS.iter().map(CharacterSpec::to_info).collect()
+        CHARACTER_SPECS
+            .iter()
+            .map(CharacterSpec::to_info)
+            .collect()
     }
 
     /// Resolves any built-in speaker profile by preset or character name (case-insensitive).
@@ -1238,26 +1241,22 @@ impl SpeakerProfile {
                 (self.anatomy.fold_mass_scale * (1.0 - 0.45 * youth)).clamp(0.4, 3.0);
             out.habits.base_f0_hz =
                 (self.habits.base_f0_hz * (1.0 + 0.78 * youth)).clamp(50.0, 420.0);
-            out.anatomy.larynx_height =
-                (self.anatomy.larynx_height + 0.45 * youth).clamp(-1.0, 1.0);
+            out.anatomy.larynx_height = (self.anatomy.larynx_height + 0.45 * youth).clamp(-1.0, 1.0);
         } else if age > 55.0 {
             // Presbyphonia: glottal bowing/chink, subtle tremor, micro-asymmetry, slower articulators.
             let elder = (age - 55.0) / 40.0; // 0 at 55y -> 1 at 95y
             out.anatomy.glottal_rest_area_cm2 =
                 (self.anatomy.glottal_rest_area_cm2 + 0.016 * elder).clamp(0.005, 0.065);
             out.anatomy.asymmetry = (self.anatomy.asymmetry + 0.14 * elder).clamp(0.0, 0.5);
-            out.anatomy.mucosal_ripple =
-                (self.anatomy.mucosal_ripple + 0.10 * elder).clamp(0.0, 1.0);
+            out.anatomy.mucosal_ripple = (self.anatomy.mucosal_ripple + 0.10 * elder).clamp(0.0, 1.0);
             out.habits.breathiness = (self.habits.breathiness + 0.10 * elder).clamp(0.02, 0.45);
             out.habits.voicing_onset_softness =
                 (self.habits.voicing_onset_softness + 0.12 * elder).clamp(0.0, 1.0);
-            out.habits.jitter_amount =
-                (self.habits.jitter_amount + 0.007 * elder).clamp(0.002, 0.028);
+            out.habits.jitter_amount = (self.habits.jitter_amount + 0.007 * elder).clamp(0.002, 0.028);
             out.habits.shimmer_amount =
                 (self.habits.shimmer_amount + 0.012 * elder).clamp(0.005, 0.05);
             out.habits.tremor_amount = (self.habits.tremor_amount + 0.30 * elder).clamp(0.0, 1.0);
-            out.habits.speaking_rate =
-                (self.habits.speaking_rate * (1.0 - 0.16 * elder)).clamp(0.55, 1.5);
+            out.habits.speaking_rate = (self.habits.speaking_rate * (1.0 - 0.16 * elder)).clamp(0.55, 1.5);
             out.habits.articulator_stiffness_hz =
                 (self.habits.articulator_stiffness_hz * (1.0 - 0.25 * elder)).clamp(10.0, 40.0);
         }
@@ -1489,8 +1488,11 @@ impl SpeakerProfile {
                     other.habits.accent_peak_alignment,
                 )
                 .clamp(-1.0, 1.0),
-                tempo_elasticity: mix(self.habits.tempo_elasticity, other.habits.tempo_elasticity)
-                    .clamp(0.0, 1.0),
+                tempo_elasticity: mix(
+                    self.habits.tempo_elasticity,
+                    other.habits.tempo_elasticity,
+                )
+                .clamp(0.0, 1.0),
                 vot_scale: mix(self.habits.vot_scale, other.habits.vot_scale).clamp(0.65, 1.55),
             },
         }
@@ -1536,16 +1538,10 @@ impl SpeakerProfile {
             5.0,
         );
 
-        out.anatomy.tract_length_cm = log_mix(
-            self.anatomy.tract_length_cm,
-            target.anatomy.tract_length_cm,
-            5.0,
-        );
-        out.anatomy.nasal_length_cm = log_mix(
-            self.anatomy.nasal_length_cm,
-            target.anatomy.nasal_length_cm,
-            4.0,
-        );
+        out.anatomy.tract_length_cm =
+            log_mix(self.anatomy.tract_length_cm, target.anatomy.tract_length_cm, 5.0);
+        out.anatomy.nasal_length_cm =
+            log_mix(self.anatomy.nasal_length_cm, target.anatomy.nasal_length_cm, 4.0);
         out.anatomy.piriform_length_cm = log_mix(
             self.anatomy.piriform_length_cm,
             target.anatomy.piriform_length_cm,
@@ -1580,11 +1576,8 @@ impl SpeakerProfile {
             0.000_01,
         )
         .clamp(0.000_05, 0.02);
-        out.anatomy.fold_mass_scale = log_mix(
-            self.anatomy.fold_mass_scale,
-            target.anatomy.fold_mass_scale,
-            0.1,
-        );
+        out.anatomy.fold_mass_scale =
+            log_mix(self.anatomy.fold_mass_scale, target.anatomy.fold_mass_scale, 0.1);
         out.anatomy.fold_stiffness_scale = log_mix(
             self.anatomy.fold_stiffness_scale,
             target.anatomy.fold_stiffness_scale,
@@ -1799,8 +1792,8 @@ impl SpeakerProfile {
                 "gas_density_g_cm3" => profile.anatomy.gas_density_g_cm3 = parse_f32(val)?,
                 "syrinx_ratio" => profile.anatomy.syrinx_ratio = parse_f32(val)?,
                 "wall_material" => {
-                    profile.anatomy.wall_material =
-                        WallMaterial::from_name(val).unwrap_or(WallMaterial::LivingMucosa);
+                    profile.anatomy.wall_material = WallMaterial::from_name(val)
+                        .unwrap_or(WallMaterial::LivingMucosa);
                 }
                 "trachea_length_cm" => profile.anatomy.trachea_length_cm = parse_f32(val)?,
                 "subglottal_coupling" => profile.anatomy.subglottal_coupling = parse_f32(val)?,
@@ -3317,7 +3310,9 @@ mod tests {
         assert!((parsed.habits.glottal_rd - orig.habits.glottal_rd).abs() < 1e-3);
         assert!((parsed.habits.gravel - orig.habits.gravel).abs() < 1e-3);
         assert!((parsed.habits.subharmonic - orig.habits.subharmonic).abs() < 1e-3);
-        assert!((parsed.anatomy.piriform_length_cm - orig.anatomy.piriform_length_cm).abs() < 1e-3);
+        assert!(
+            (parsed.anatomy.piriform_length_cm - orig.anatomy.piriform_length_cm).abs() < 1e-3
+        );
         assert!((parsed.anatomy.chest_resonance - orig.anatomy.chest_resonance).abs() < 1e-3);
         assert!((parsed.anatomy.room_mix - orig.anatomy.room_mix).abs() < 1e-3);
         for (got, expected) in parsed
@@ -3326,10 +3321,7 @@ mod tests {
             .iter()
             .zip(orig.anatomy.timbre_eq_db)
         {
-            assert!(
-                (got - expected).abs() < 1e-2,
-                "got {got}, expected {expected}"
-            );
+            assert!((got - expected).abs() < 1e-2, "got {got}, expected {expected}");
         }
 
         // Verify backwards-compatible defaults when v2 fields are omitted.
@@ -3354,9 +3346,7 @@ mod tests {
         assert!((vet_parsed.habits.base_f0_hz - vet.habits.base_f0_hz).abs() < 1e-2);
         assert!((vet_parsed.habits.gravel - vet.habits.gravel).abs() < 1e-3);
         assert!((vet_parsed.habits.subharmonic - vet.habits.subharmonic).abs() < 1e-3);
-        assert!(
-            (vet_parsed.anatomy.piriform_length_cm - vet.anatomy.piriform_length_cm).abs() < 1e-3
-        );
+        assert!((vet_parsed.anatomy.piriform_length_cm - vet.anatomy.piriform_length_cm).abs() < 1e-3);
         assert!((vet_parsed.anatomy.chest_resonance - vet.anatomy.chest_resonance).abs() < 1e-3);
         assert!((vet_parsed.anatomy.room_mix - vet.anatomy.room_mix).abs() < 1e-3);
     }
@@ -3469,7 +3459,8 @@ mod tests {
             assert!(a.nasal_length_cm.is_finite() && (9.5..=14.0).contains(&a.nasal_length_cm));
             assert!(a.fold_mass_scale.is_finite() && (0.5..=1.6).contains(&a.fold_mass_scale));
             assert!(
-                a.fold_stiffness_scale.is_finite() && (0.8..=1.3).contains(&a.fold_stiffness_scale)
+                a.fold_stiffness_scale.is_finite()
+                    && (0.8..=1.3).contains(&a.fold_stiffness_scale)
             );
             assert!(a.wall_damping.is_finite() && (0.008..=0.016).contains(&a.wall_damping));
             assert!((1.4..=2.8).contains(&a.piriform_length_cm));
@@ -3484,11 +3475,7 @@ mod tests {
             assert!((-1.0..=1.0).contains(&a.larynx_height));
             assert!((0.0..=0.5).contains(&a.asymmetry));
             assert!((a.age_years - f32::from(info.age_years)).abs() < 1e-6);
-            assert!(
-                a.tract_eigenmodes
-                    .iter()
-                    .all(|&m| (-0.5..=0.5).contains(&m))
-            );
+            assert!(a.tract_eigenmodes.iter().all(|&m| (-0.5..=0.5).contains(&m)));
 
             assert!((80.0..=260.0).contains(&h.base_f0_hz));
             assert!((5.0..=11.0).contains(&h.f0_range_semitones));
@@ -3536,11 +3523,7 @@ mod tests {
                 a.pharynx_ratio.to_bits(),
                 a.tract_eigenmodes.map(f32::to_bits),
             );
-            assert!(
-                fingerprints.insert(fp),
-                "duplicate fingerprint for `{}`",
-                info.id
-            );
+            assert!(fingerprints.insert(fp), "duplicate fingerprint for `{}`", info.id);
             assert!(piriform_lens.insert(a.piriform_length_cm.to_bits()));
             assert!(piriform_asyms.insert(a.piriform_asymmetry_cm.to_bits()));
             assert!(valleculas.insert(a.vallecula_depth_cm.to_bits()));
@@ -3562,22 +3545,10 @@ mod tests {
             let upper = format!("  {}  ", mic.as_str().to_ascii_uppercase());
             assert_eq!(MicProfile::from_name(&upper), Some(mic));
         }
-        assert_eq!(
-            MicProfile::from_name("flat"),
-            Some(MicProfile::FlatReference)
-        );
-        assert_eq!(
-            MicProfile::from_name("studio"),
-            Some(MicProfile::StudioCondenser)
-        );
-        assert_eq!(
-            MicProfile::from_name("sm7b"),
-            Some(MicProfile::BroadcastDynamic)
-        );
-        assert_eq!(
-            MicProfile::from_name("intimate"),
-            Some(MicProfile::CloseIntimate)
-        );
+        assert_eq!(MicProfile::from_name("flat"), Some(MicProfile::FlatReference));
+        assert_eq!(MicProfile::from_name("studio"), Some(MicProfile::StudioCondenser));
+        assert_eq!(MicProfile::from_name("sm7b"), Some(MicProfile::BroadcastDynamic));
+        assert_eq!(MicProfile::from_name("intimate"), Some(MicProfile::CloseIntimate));
         assert_eq!(MicProfile::from_name("stage"), Some(MicProfile::StageRoom));
         assert_eq!(MicProfile::from_name("unknown-mic"), None);
 
@@ -3727,17 +3698,11 @@ mod tests {
         );
         assert!(
             (mid.habits.tempo_elasticity
-                - f32::midpoint(
-                    chloe.habits.tempo_elasticity,
-                    walter.habits.tempo_elasticity
-                ))
+                - f32::midpoint(chloe.habits.tempo_elasticity, walter.habits.tempo_elasticity))
             .abs()
                 < 1e-5
         );
-        assert_eq!(
-            chloe.lerp(&walter, 0.25).anatomy.mic_profile,
-            chloe.anatomy.mic_profile
-        );
+        assert_eq!(chloe.lerp(&walter, 0.25).anatomy.mic_profile, chloe.anatomy.mic_profile);
         assert_eq!(mid.anatomy.mic_profile, walter.anatomy.mic_profile);
 
         let grafted = SpeakerProfile::graft(&chloe, &walter, &aria);
@@ -4127,12 +4092,8 @@ mod tests {
         // Axis 1: skull_tract
         assert!((composite.anatomy.tract_length_cm - chloe.anatomy.tract_length_cm).abs() < 1e-6);
         assert!((composite.anatomy.nasal_length_cm - chloe.anatomy.nasal_length_cm).abs() < 1e-6);
-        assert!(
-            (composite.anatomy.trachea_length_cm - chloe.anatomy.trachea_length_cm).abs() < 1e-6
-        );
-        assert!(
-            (composite.anatomy.maxillary_sinus_hz - chloe.anatomy.maxillary_sinus_hz).abs() < 1e-6
-        );
+        assert!((composite.anatomy.trachea_length_cm - chloe.anatomy.trachea_length_cm).abs() < 1e-6);
+        assert!((composite.anatomy.maxillary_sinus_hz - chloe.anatomy.maxillary_sinus_hz).abs() < 1e-6);
         assert_eq!(
             composite.anatomy.tract_eigenmodes.map(f32::to_bits),
             chloe.anatomy.tract_eigenmodes.map(f32::to_bits)
@@ -4185,12 +4146,8 @@ mod tests {
             },
             "scaled-chloe",
         );
-        assert!(
-            (scaled.anatomy.tract_length_cm - chloe.anatomy.tract_length_cm * 1.25).abs() < 1e-4
-        );
-        assert!(
-            (scaled.anatomy.nasal_length_cm - chloe.anatomy.nasal_length_cm * 1.25).abs() < 1e-4
-        );
+        assert!((scaled.anatomy.tract_length_cm - chloe.anatomy.tract_length_cm * 1.25).abs() < 1e-4);
+        assert!((scaled.anatomy.nasal_length_cm - chloe.anatomy.nasal_length_cm * 1.25).abs() < 1e-4);
         assert!(
             (scaled.anatomy.piriform_length_cm - chloe.anatomy.piriform_length_cm * 1.25).abs()
                 < 1e-4
@@ -4264,8 +4221,12 @@ mod tests {
         assert!((mid.anatomy.piriform_length_cm - (1.4_f32 * 2.8).sqrt()).abs() < 1e-3);
         assert!((mid.anatomy.trachea_length_cm - (9.2_f32 * 18.0).sqrt()).abs() < 1e-3);
         assert!((mid.anatomy.maxillary_sinus_hz - (1_000.0_f32 * 520.0).sqrt()).abs() < 1e-1);
-        assert!((mid.anatomy.gas_sound_speed_cm_s - (35_000.0_f32 * 13_400.0).sqrt()).abs() < 1.0);
-        assert!((mid.anatomy.gas_density_g_cm3 - (0.001_14_f32 * 0.006_17).sqrt()).abs() < 1e-6);
+        assert!(
+            (mid.anatomy.gas_sound_speed_cm_s - (35_000.0_f32 * 13_400.0).sqrt()).abs() < 1.0
+        );
+        assert!(
+            (mid.anatomy.gas_density_g_cm3 - (0.001_14_f32 * 0.006_17).sqrt()).abs() < 1e-6
+        );
 
         // Equal musical octave / formant-ratio increments across quarters t = 0, 0.25, 0.5, 0.75, 1.0.
         let q1 = child.morph_perceptual(&giant, 0.25);
@@ -4312,8 +4273,13 @@ mod tests {
             .iter()
             .map(|&ph| {
                 let frame = FormantFrame::canonical_for_phoneme(ph, false);
-                let (f, _, _) =
-                    FormantTract::resolve_formants(&frame, &david.anatomy, &bio, &accent, 44_100.0);
+                let (f, _, _) = FormantTract::resolve_formants(
+                    &frame,
+                    &david.anatomy,
+                    &bio,
+                    &accent,
+                    44_100.0,
+                );
                 f[1]
             })
             .sum::<f32>()
@@ -4376,10 +4342,8 @@ mod tests {
             );
 
             // 3. Distinct prosodic & articulatory motor habits.
-            let prosody_sep = (a.habits.prosodic_dynamics - b.habits.prosodic_dynamics).abs()
-                / 0.15
-                + (a.habits.articulator_stiffness_hz - b.habits.articulator_stiffness_hz).abs()
-                    / 4.0
+            let prosody_sep = (a.habits.prosodic_dynamics - b.habits.prosodic_dynamics).abs() / 0.15
+                + (a.habits.articulator_stiffness_hz - b.habits.articulator_stiffness_hz).abs() / 4.0
                 + (a.habits.accent_peak_alignment - b.habits.accent_peak_alignment).abs() / 0.30
                 + (a.habits.voicing_onset_softness - b.habits.voicing_onset_softness).abs() / 0.20
                 + (a.habits.tempo_elasticity - b.habits.tempo_elasticity).abs() / 0.15;

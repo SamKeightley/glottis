@@ -83,13 +83,15 @@ pub fn decode_wav(bytes: &[u8]) -> io::Result<WavAudio> {
         offset += chunk_size + (chunk_size & 1);
     }
 
-    let fmt = audio_format
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing fmt chunk in WAV"))?;
+    let fmt = audio_format.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "missing fmt chunk in WAV")
+    })?;
     let channels = usize::from(num_channels.unwrap_or(0));
     let sr = sample_rate.unwrap_or(0);
     let bps = bits_per_sample.unwrap_or(0);
-    let data = data_slice
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing data chunk in WAV"))?;
+    let data = data_slice.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "missing data chunk in WAV")
+    })?;
 
     if channels == 0 || sr == 0 || bps == 0 {
         return Err(io::Error::new(
@@ -116,7 +118,9 @@ pub fn decode_wav(bytes: &[u8]) -> io::Result<WavAudio> {
         for ch_bytes in frame.chunks_exact(bytes_per_sample) {
             let val = match (fmt, bps) {
                 (1, 8) => (f32::from(ch_bytes[0]) - 128.0) / 128.0,
-                (1, 16) => f32::from(i16::from_le_bytes([ch_bytes[0], ch_bytes[1]])) / 32_768.0,
+                (1, 16) => {
+                    f32::from(i16::from_le_bytes([ch_bytes[0], ch_bytes[1]])) / 32_768.0
+                }
                 (1, 24) => {
                     let sign = if ch_bytes[2] & 0x80 != 0 { 0xFF } else { 0x00 };
                     let raw = i32::from_le_bytes([ch_bytes[0], ch_bytes[1], ch_bytes[2], sign]);
@@ -127,7 +131,9 @@ pub fn decode_wav(bytes: &[u8]) -> io::Result<WavAudio> {
                         i32::from_le_bytes([ch_bytes[0], ch_bytes[1], ch_bytes[2], ch_bytes[3]]);
                     (raw as f32) / 2_147_483_648.0
                 }
-                (3, 32) => f32::from_le_bytes([ch_bytes[0], ch_bytes[1], ch_bytes[2], ch_bytes[3]]),
+                (3, 32) => {
+                    f32::from_le_bytes([ch_bytes[0], ch_bytes[1], ch_bytes[2], ch_bytes[3]])
+                }
                 _ => {
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,
@@ -287,8 +293,7 @@ fn quantize_i24_le(sample: f32) -> [u8; 3] {
     } else {
         0.0
     };
-    let quantized =
-        ((f64::from(clamped) * 8_388_607.0).round() as i32).clamp(-8_388_607, 8_388_607);
+    let quantized = ((f64::from(clamped) * 8_388_607.0).round() as i32).clamp(-8_388_607, 8_388_607);
     let bytes = quantized.to_le_bytes();
     [bytes[0], bytes[1], bytes[2]]
 }
@@ -547,14 +552,8 @@ mod tests {
         assert_eq!(&buf[8..12], b"WAVE");
         assert_eq!(u16::from_le_bytes([buf[20], buf[21]]), 1); // PCM
         assert_eq!(u16::from_le_bytes([buf[22], buf[23]]), 1); // Mono
-        assert_eq!(
-            u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]),
-            96_000
-        );
-        assert_eq!(
-            u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]),
-            288_000
-        );
+        assert_eq!(u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]), 96_000);
+        assert_eq!(u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]), 288_000);
         assert_eq!(u16::from_le_bytes([buf[32], buf[33]]), 3); // BlockAlign
         assert_eq!(u16::from_le_bytes([buf[34], buf[35]]), 24); // BitsPerSample
         assert_eq!(&buf[36..40], b"data");
@@ -608,14 +607,8 @@ mod tests {
         assert_eq!(&buf[8..12], b"WAVE");
         assert_eq!(u16::from_le_bytes([buf[20], buf[21]]), 1); // PCM
         assert_eq!(u16::from_le_bytes([buf[22], buf[23]]), 2); // Stereo
-        assert_eq!(
-            u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]),
-            96_000
-        );
-        assert_eq!(
-            u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]),
-            576_000
-        );
+        assert_eq!(u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]), 96_000);
+        assert_eq!(u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]), 576_000);
         assert_eq!(u16::from_le_bytes([buf[32], buf[33]]), 6); // BlockAlign
         assert_eq!(u16::from_le_bytes([buf[34], buf[35]]), 24); // BitsPerSample
         assert_eq!(&buf[36..40], b"data");
