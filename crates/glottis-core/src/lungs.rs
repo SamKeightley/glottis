@@ -111,8 +111,7 @@ impl LungModel {
         } else {
             0.0
         };
-        self.lung_volume_l =
-            (self.lung_volume_l + delta).clamp(MIN_LUNG_VOLUME_L, MAX_LUNG_VOLUME_L);
+        self.lung_volume_l = (self.lung_volume_l + delta).clamp(MIN_LUNG_VOLUME_L, MAX_LUNG_VOLUME_L);
         self.breath_group_elapsed_s = 0.0;
         self.recoil_pressure_pa = Self::compute_recoil(self.volume_fraction());
     }
@@ -215,10 +214,14 @@ impl LungModel {
             (1.0, 0.0, 0.0)
         };
 
-        let subglottal_pressure_pa =
-            (target * group_decay * recoil_support * empty_sag * stress_push * pant_mod
-                + pant_breath_pressure)
-                .clamp(0.0, 3_000.0);
+        let subglottal_pressure_pa = (target
+            * group_decay
+            * recoil_support
+            * empty_sag
+            * stress_push
+            * pant_mod
+            + pant_breath_pressure)
+            .clamp(0.0, 3_000.0);
         let breathiness_boost = (low_vol * 0.22 + pant_breathiness).clamp(0.0, 0.45);
 
         LungOutput {
@@ -334,7 +337,11 @@ pub fn evaluate_pre_speech_breath(u: f32, exertion: f32) -> NonSpeechFrame {
 /// Evaluates the physical control trajectory for a non-speech gesture of type `kind` at
 /// normalized time `progress` in `[0.0, 1.0]` for a speaker with habitual pitch `base_f0_hz`.
 #[must_use]
-pub fn evaluate_non_speech(kind: NonSpeechKind, progress: f32, base_f0_hz: f32) -> NonSpeechFrame {
+pub fn evaluate_non_speech(
+    kind: NonSpeechKind,
+    progress: f32,
+    base_f0_hz: f32,
+) -> NonSpeechFrame {
     let p = if progress.is_finite() {
         progress.clamp(0.0, 1.0)
     } else {
@@ -573,10 +580,7 @@ mod tests {
         assert!(grunt.f0_scale < 0.80, "grunt should have low F0 scale");
         assert!(grunt.gravel_boost > 0.70, "grunt should have high gravel");
         assert!(grunt.lung_pressure_pa > 1_000.0, "grunt should be forceful");
-        assert!(
-            grunt.voicing > 0.75,
-            "grunt should be strongly pressed/voiced"
-        );
+        assert!(grunt.voicing > 0.75, "grunt should be strongly pressed/voiced");
 
         let tc_first = evaluate_non_speech(NonSpeechKind::ThroatClear, 0.24, 130.0);
         let tc_dip = evaluate_non_speech(NonSpeechKind::ThroatClear, 0.48, 130.0);
@@ -589,14 +593,8 @@ mod tests {
         assert!(tc_second.gravel_boost > 0.85 && tc_second.breathiness_boost > 0.55);
 
         let gasp = evaluate_non_speech(NonSpeechKind::Gasp, 0.14, 180.0);
-        assert!(
-            gasp.breathiness_boost > 0.75,
-            "gasp should be highly aspirated"
-        );
-        assert!(
-            gasp.voicing < 0.25,
-            "gasp should be mostly abducted/voiceless"
-        );
+        assert!(gasp.breathiness_boost > 0.75, "gasp should be highly aspirated");
+        assert!(gasp.voicing < 0.25, "gasp should be mostly abducted/voiceless");
         assert!(gasp.jaw_open > 0.70, "gasp should open jaw wide");
 
         // All kinds remain finite for out-of-range / NaN inputs.
@@ -658,11 +656,7 @@ mod tests {
     #[test]
     fn sigh_gasp_and_laugh_envelopes_are_c1_smooth_without_abrupt_clicks() {
         let steps = 1_000usize;
-        for kind in [
-            NonSpeechKind::Sigh,
-            NonSpeechKind::Gasp,
-            NonSpeechKind::Laugh,
-        ] {
+        for kind in [NonSpeechKind::Sigh, NonSpeechKind::Gasp, NonSpeechKind::Laugh] {
             let frames: Vec<NonSpeechFrame> = (0..=steps)
                 .map(|i| evaluate_non_speech(kind, (i as f32) / (steps as f32), 145.0))
                 .collect();
