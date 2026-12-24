@@ -32,6 +32,7 @@ pub mod glottis;
 pub mod gtrack;
 pub mod lf_glottis;
 pub mod lungs;
+mod loudness;
 pub mod nlp;
 pub mod performance;
 pub mod profile;
