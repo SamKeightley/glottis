@@ -278,9 +278,9 @@ impl LfCycleCoeffs {
         // Titze (1988) open-phase mucosal ripple so peak flow normalizes cleanly to `1.0`.
         let peak_t = f64::from(tp);
         let close_t = f64::from(te);
-        let base_peak_u =
-            (omega_g * ((alpha * (peak_t - close_t)).exp() + (-alpha * close_t).exp()))
-                / (neg_sin_te * (alpha * alpha + omega_g * omega_g));
+        let base_peak_u = (omega_g
+            * ((alpha * (peak_t - close_t)).exp() + (-alpha * close_t).exp()))
+            / (neg_sin_te * (alpha * alpha + omega_g * omega_g));
         let ripple_amp = 0.06 * mucosal_rip;
         let rip_peak_u = if ripple_amp > 1e-6 {
             let sin_tp = (std::f64::consts::PI * peak_t / close_t).sin();
@@ -333,8 +333,8 @@ impl LfCycleCoeffs {
         } else {
             let dt = phase - self.te;
             let e_cur = (-self.epsilon * dt).exp();
-            let term = (e_cur - self.exp_neg_eps_tb) / self.epsilon
-                - (1.0 - phase) * self.exp_neg_eps_tb;
+            let term =
+                (e_cur - self.exp_neg_eps_tb) / self.epsilon - (1.0 - phase) * self.exp_neg_eps_tb;
             term * self.inv_one_minus_exp_tb
         };
         (u * self.inv_peak).clamp(0.0, 1.0)
@@ -616,12 +616,9 @@ impl GlottalManifold {
             let theta = std::f64::consts::TAU * (idx as f64) / (PROFILE_MANIFOLD_CYCLES as f64);
             let pert = QcpManifoldPerturb {
                 open_exp_delta: 0.10 * theta.sin() + 0.04 * (2.0 * theta + 0.6).cos(),
-                phi_zero_delta: 0.005 * (theta + 0.9).cos()
-                    + 0.002 * (3.0 * theta + 0.4).sin(),
-                phi_start_delta: 0.007 * (theta + 2.1).sin()
-                    - 0.003 * (2.0 * theta + 1.1).cos(),
-                knee_center_delta: 0.016 * (theta + 1.4).sin()
-                    + 0.006 * (3.0 * theta + 0.8).cos(),
+                phi_zero_delta: 0.005 * (theta + 0.9).cos() + 0.002 * (3.0 * theta + 0.4).sin(),
+                phi_start_delta: 0.007 * (theta + 2.1).sin() - 0.003 * (2.0 * theta + 1.1).cos(),
+                knee_center_delta: 0.016 * (theta + 1.4).sin() + 0.006 * (3.0 * theta + 0.8).cos(),
                 knee_amp_scale: (1.0
                     + 0.18 * (theta + 0.5).cos()
                     + 0.08 * (2.0 * theta + 2.0).sin())
@@ -636,8 +633,7 @@ impl GlottalManifold {
                     + 0.16 * (theta + 1.8).cos()
                     + 0.07 * (3.0 * theta + 2.4).sin())
                 .clamp(0.78, 1.25),
-                stoch_amp_delta: 0.055 * (theta + 0.8).sin()
-                    + 0.025 * (2.0 * theta + 1.9).cos(),
+                stoch_amp_delta: 0.055 * (theta + 0.8).sin() + 0.025 * (2.0 * theta + 1.9).cos(),
                 stoch_peak_delta: 0.008 * (theta + 2.3).cos(),
             };
             let (smooth, env) = synthesize_qcp_cycle_with_perturb(shape, 0.0, pert);
@@ -1309,9 +1305,11 @@ impl LfGlottis {
     pub fn set_wavetable_manifold(&mut self, manifold: &GlottalManifold) {
         self.wavetable = None;
         self.wavetable_bank = None;
-        let Some(sanitized) =
-            GlottalManifold::from_cycles(&manifold.cycles, &manifold.stochastic_envs, manifold.blend)
-        else {
+        let Some(sanitized) = GlottalManifold::from_cycles(
+            &manifold.cycles,
+            &manifold.stochastic_envs,
+            manifold.blend,
+        ) else {
             self.manifold = None;
             self.manifold_pulses.clear();
             self.manifold_idx = 0;
@@ -1420,7 +1418,8 @@ impl LfGlottis {
             self.creak_rd_offset = (0.06 * fry_eff).clamp(0.0, 0.10);
         } else {
             // Strong localized main creak click with slightly crisper closure.
-            self.creak_amp_scale = (1.0 + 0.06 * fry_eff + 0.03 * fry_eff * irreg).clamp(0.92, 1.12);
+            self.creak_amp_scale =
+                (1.0 + 0.06 * fry_eff + 0.03 * fry_eff * irreg).clamp(0.92, 1.12);
             self.creak_f0_scale = (1.0 + 0.02 * fry_eff * irreg).clamp(0.95, 1.05);
             self.creak_ra_scale = (1.0 - 0.14 * fry_eff).clamp(0.78, 1.0);
             self.creak_rd_offset = (-0.10 * fry_eff).clamp(-0.14, 0.0);
@@ -1520,24 +1519,21 @@ impl LfGlottis {
         let pink = self.drift_noise.next_sample(rng).clamp(-1.0, 1.0);
         let alpha_a = (dt / (1.0 / (TAU * 1.40) + dt)).clamp(0.0, 1.0);
         let alpha_b = (dt / (1.0 / (TAU * 2.70) + dt)).clamp(0.0, 1.0);
-        self.drift_lpf_a = (self.drift_lpf_a + (pink * 4.5 - self.drift_lpf_a) * alpha_a)
-            .clamp(-1.0, 1.0);
+        self.drift_lpf_a =
+            (self.drift_lpf_a + (pink * 4.5 - self.drift_lpf_a) * alpha_a).clamp(-1.0, 1.0);
         self.drift_lpf_b = (self.drift_lpf_b
             + ((pink - self.drift_lpf_a * 0.25) * 4.5 - self.drift_lpf_b) * alpha_b)
             .clamp(-1.0, 1.0);
 
         let a_rad = self.drift_phase_a * TAU;
         let b_rad = self.drift_phase_b * TAU;
-        let drift_f0 = (0.55 * (a_rad + 0.7).sin()
-            + 0.25 * (b_rad + 2.1).sin()
-            + 0.20 * self.drift_lpf_a)
-            .clamp(-1.0, 1.0);
-        let drift_rd = (0.35 * (a_rad + 1.9).cos()
-            + 0.45 * (b_rad + 2.1).sin()
-            + 0.20 * self.drift_lpf_b)
-            .clamp(-1.0, 1.0);
-        let drift_oq = (0.45 * (b_rad + 0.4).cos()
-            - 0.35 * (a_rad + 0.7).sin()
+        let drift_f0 =
+            (0.55 * (a_rad + 0.7).sin() + 0.25 * (b_rad + 2.1).sin() + 0.20 * self.drift_lpf_a)
+                .clamp(-1.0, 1.0);
+        let drift_rd =
+            (0.35 * (a_rad + 1.9).cos() + 0.45 * (b_rad + 2.1).sin() + 0.20 * self.drift_lpf_b)
+                .clamp(-1.0, 1.0);
+        let drift_oq = (0.45 * (b_rad + 0.4).cos() - 0.35 * (a_rad + 0.7).sin()
             + 0.20 * self.drift_lpf_a)
             .clamp(-1.0, 1.0);
 
@@ -1711,10 +1707,9 @@ impl LfGlottis {
         // preserving realistic actor clarity (HNR 8–14 dB) while keeping authentic cinema rasp!
         let ra_rough_offset =
             sub * 0.14 * (-sub_signal) + gravel * 0.22 * rough + vent_engage * 0.10 * (-sub2);
-        self.cycle_ra_scale = ((self.cycle_ra_scale + ra_rough_offset)
-            * glot_d.ra_mult
-            * karg_ra_mult)
-            .clamp(0.56, 1.45);
+        self.cycle_ra_scale =
+            ((self.cycle_ra_scale + ra_rough_offset) * glot_d.ra_mult * karg_ra_mult)
+                .clamp(0.56, 1.45);
 
         self.cycle_amp_mod = (1.0
             + sub * 0.10 * sub_signal
@@ -1760,8 +1755,8 @@ impl LfGlottis {
             let cur_idx = self.manifold_idx % len;
             let prev_idx = self.prev_manifold_idx % len;
             let phi_tpl = warp_phase_to_gci(phase_eff, self.lf_coeffs.te);
-            let cur_p = sample_wavetable_cubic(&self.manifold_pulses[cur_idx], phi_tpl)
-                .clamp(0.0, 1.0);
+            let cur_p =
+                sample_wavetable_cubic(&self.manifold_pulses[cur_idx], phi_tpl).clamp(0.0, 1.0);
             let wt = if phase_now < 0.12 && prev_idx != cur_idx {
                 let prev_p = sample_wavetable_cubic(&self.manifold_pulses[prev_idx], phi_tpl)
                     .clamp(0.0, 1.0);
@@ -2112,7 +2107,8 @@ impl LfGlottis {
             * micro_drift_f0_mod)
             .clamp(45.0, 880.0);
         let f0_floor = if fry_strength > 0.06 { 32.0 } else { 45.0 };
-        let effective_f0 = (base_f0 * self.cycle_f0_mod * self.creak_f0_scale).clamp(f0_floor, 880.0);
+        let effective_f0 =
+            (base_f0 * self.cycle_f0_mod * self.creak_f0_scale).clamp(f0_floor, 880.0);
 
         // Gas-density aerodynamic flow scaling (`1.0` for warm air; higher in helium, lower in SF₆).
         let rho = if anatomy.gas_density_g_cm3.is_finite() {
@@ -2132,12 +2128,8 @@ impl LfGlottis {
         let inertance = (self.epilarynx_inertance * rho_rel * (1.0 + 1.8 * twang)).clamp(0.05, 8.0);
         let ratio_f1 = base_f0 / self.tract_f1_hz.max(180.0);
         let reactance = supraglottal_reactance(ratio_f1);
-        let reg_break = register_break_intensity(
-            base_f0,
-            self.tract_f1_hz,
-            twang,
-            habits.vocal_effort,
-        );
+        let reg_break =
+            register_break_intensity(base_f0, self.tract_f1_hz, twang, habits.vocal_effort);
         let above_f1 = ((ratio_f1 - 1.05) / 0.25).clamp(0.0, 1.0);
 
         let (epi_rd_offset, epi_skew_mod, epi_beta, inert_energy_scale) = if reactance > 0.0 {
@@ -2269,9 +2261,9 @@ impl LfGlottis {
         let open_env = pulse.clamp(0.0, 1.0);
         let supra_ac_ratio = (p_supra_ac / pressure_pos.max(450.0)).clamp(-0.55, 0.55);
         let sub_ac_ratio = (p_sub_bwd_ac / pressure_pos.max(450.0)).clamp(-0.55, 0.55);
-        let supra_f1_mod =
-            (1.0 - 0.14 * supra_ac_ratio * open_env + 0.14 * sub_ac_ratio * open_env)
-                .clamp(0.80, 1.20);
+        let supra_f1_mod = (1.0 - 0.14 * supra_ac_ratio * open_env
+            + 0.14 * sub_ac_ratio * open_env)
+            .clamp(0.80, 1.20);
 
         // Dual- and tri-source avian syrinx polyphonic harmonic voices.
         let syrinx_active = anatomy.syrinx_ratio.is_finite() && anatomy.syrinx_ratio > 0.05;
@@ -2336,7 +2328,8 @@ impl LfGlottis {
             );
         }
         if syrinx_active {
-            let syrinx_f0 = (effective_f0 * anatomy.syrinx_ratio.clamp(0.05, 4.0)).clamp(35.0, 1_600.0);
+            let syrinx_f0 =
+                (effective_f0 * anatomy.syrinx_ratio.clamp(0.05, 4.0)).clamp(35.0, 1_600.0);
             self.syrinx_phase = (self.syrinx_phase + syrinx_f0 * dt).fract();
         } else {
             self.syrinx_phase = 0.0;
@@ -2385,8 +2378,7 @@ impl LfGlottis {
             }
             (false, false) => primary_voiced_flow,
         };
-        let unvoiced_flow =
-            (1.0 - self.smooth_voicing) * 320.0 * pressure_norm * aero_flow_factor;
+        let unvoiced_flow = (1.0 - self.smooth_voicing) * 320.0 * pressure_norm * aero_flow_factor;
         let volume_velocity_cm3_s = (voiced_flow + unvoiced_flow).clamp(0.0, 550.0);
 
         // Pitch-synchronous aspiration during voicing + open-glottis aspiration when abducted.
@@ -2396,9 +2388,8 @@ impl LfGlottis {
             1.0
         };
         let rd_breath_boost = ((rd - 1.0).max(0.0) / 1.7) * 0.14;
-        let chink_boost = ((anatomy.glottal_rest_area_cm2 + elder_bow * 0.008) / 0.05)
-            .clamp(0.0, 1.0)
-            * 0.04;
+        let chink_boost =
+            ((anatomy.glottal_rest_area_cm2 + elder_bow * 0.008) / 0.05).clamp(0.0, 1.0) * 0.04;
         let eff_breathiness = habits.breathiness + self.fatigue_level * 0.12 + tension_chink_air;
         let voiced_asp_gain = (eff_breathiness + rd_breath_boost + chink_boost)
             * (0.68 + 0.32 * pulse)
@@ -2437,8 +2428,7 @@ impl LfGlottis {
         self.asp_lpf2 += (self.asp_lpf - self.asp_lpf2) * asp_alpha;
         self.asp_hpf += (self.asp_lpf2 - self.asp_hpf) * asp_hp_alpha;
         let hp_asp = self.asp_lpf2 - self.asp_hpf;
-        let aspiration =
-            hp_asp * self.smooth_voicing + self.asp_lpf2 * (1.0 - self.smooth_voicing);
+        let aspiration = hp_asp * self.smooth_voicing + self.asp_lpf2 * (1.0 - self.smooth_voicing);
 
         // Band-shaped (360–2000 Hz) epilaryngeal / false-fold friction noise smoothly modulated
         // across the glottal cycle (no discontinuous hard step gating) for warm organic gravel.
@@ -2477,8 +2467,7 @@ impl LfGlottis {
         // fry/diplophonia, pitch-synchronous voiced breathiness, and false-fold rasp) for Klatt
         // cascade synthesis. Strictly voiced so unvoiced closures and fricatives stay crystal clean.
         let lf_deriv = self.lf_coeffs.eval_derivative(phase_eff);
-        let wt_direct =
-            self.eval_direct_wavetable_derivative(phase_now, phase_eff, dynamic_effort);
+        let wt_direct = self.eval_direct_wavetable_derivative(phase_now, phase_eff, dynamic_effort);
         let base_primary_deriv = if let Some((wt_deriv, _, wt_blend)) = wt_direct {
             // Preserve the real-human QCP opening dome, mucosal knee, and post-GCI rebound across
             // low/mid glottal harmonics while keeping exact continuous-time analytical Fant LF
@@ -2599,9 +2588,8 @@ impl LfGlottis {
             rng,
             dt,
         );
-        let raw_flow_deriv = aerodynamic_soft_bound(
-            voiced_dsm + voiced_asp * 0.72 + throat_rasp * 1.15,
-        );
+        let raw_flow_deriv =
+            aerodynamic_soft_bound(voiced_dsm + voiced_asp * 0.72 + throat_rasp * 1.15);
         let flow_derivative = if self.voice_quality.tilt_db > 0.05 {
             let tilt_a = klatt_tilt_pole(self.voice_quality.tilt_db, dt);
             self.tilt_lpf = (1.0 - tilt_a) * raw_flow_deriv + tilt_a * self.tilt_lpf;
@@ -2648,13 +2636,12 @@ impl LfGlottis {
 #[inline]
 fn lf_timing_params(rd: f32, skew_mod: f32) -> (f32, f32, f32) {
     let rd_excess = (rd - 0.5).max(0.0);
-    let return_param = (0.009 + 0.0135 * rd_excess + 0.012 * rd_excess * rd_excess)
-        .clamp(0.008, 0.115);
+    let return_param =
+        (0.009 + 0.0135 * rd_excess + 0.012 * rd_excess * rd_excess).clamp(0.008, 0.115);
     let skew_param = ((22.4 + 11.8 * rd) * 0.01 + skew_mod).clamp(0.18, 0.62);
 
     let freq_denom = (0.11 * rd - return_param * (0.5 + 1.2 * skew_param)).max(0.015);
-    let freq_param =
-        ((skew_param / 4.0) * (0.5 + 1.2 * skew_param) / freq_denom).clamp(0.65, 1.65);
+    let freq_param = ((skew_param / 4.0) * (0.5 + 1.2 * skew_param) / freq_denom).clamp(0.65, 1.65);
 
     let close_time = ((1.0 + skew_param) / (2.0 * freq_param)).clamp(0.32, 0.86);
     let peak_time = (close_time / (1.0 + skew_param)).clamp(0.10, close_time - 0.05);
@@ -2919,12 +2906,10 @@ fn synthesize_qcp_cycle_with_perturb(
 
     let rebound_center = (0.085 + 0.020 * shape.fem + pert.rebound_center_delta).clamp(0.055, 0.14);
     let rebound_half_w = 0.072;
-    let rebound_amp = ((0.032
-        + 0.028 * (1.0 - shape.fem)
-        + 0.024 * shape.ripple
-        + 0.010 * effort_step.max(0.0))
-        * pert.rebound_amp_scale)
-        .clamp(0.012, 0.105);
+    let rebound_amp =
+        ((0.032 + 0.028 * (1.0 - shape.fem) + 0.024 * shape.ripple + 0.010 * effort_step.max(0.0))
+            * pert.rebound_amp_scale)
+            .clamp(0.012, 0.105);
     let knee_center = (0.425 - 0.015 * shape.fem + pert.knee_center_delta).clamp(0.36, 0.48);
     let knee_half_w = 0.075;
     let knee_amp =
@@ -2935,10 +2920,7 @@ fn synthesize_qcp_cycle_with_perturb(
     let open_span = (phi_zero - phi_start).max(0.12);
     let close_span = (GCI_BIN_PHASE - phi_zero).max(0.08);
 
-    for (idx, (open_slot, detail_slot)) in open_lobe
-        .iter_mut()
-        .zip(&mut neg_and_detail)
-        .enumerate()
+    for (idx, (open_slot, detail_slot)) in open_lobe.iter_mut().zip(&mut neg_and_detail).enumerate()
     {
         let phi = (idx as f64) / 128.0;
         if phi > phi_start && phi < phi_zero {
@@ -3045,7 +3027,10 @@ mod tests {
         }
 
         let peak = flows.iter().copied().fold(0.0_f32, f32::max);
-        assert!(peak > 100.0, "expected realistic glottal airflow, got {peak}");
+        assert!(
+            peak > 100.0,
+            "expected realistic glottal airflow, got {peak}"
+        );
 
         let thresh = peak * 0.5;
         let mut crossings = Vec::new();
@@ -3223,10 +3208,7 @@ mod tests {
                 "Rd={rd}: peak != 1.0 (got {})",
                 coeffs.eval(coeffs.tp)
             );
-            assert!(
-                coeffs.eval(1.0 - 1e-6).abs() < 1e-3,
-                "Rd={rd}: U_g(1) != 0"
-            );
+            assert!(coeffs.eval(1.0 - 1e-6).abs() < 1e-3, "Rd={rd}: U_g(1) != 0");
 
             // Verify C0 and C1 (slope) continuity across glottal closure instant `te`.
             let u_left = coeffs.eval(coeffs.te - eps);
@@ -3275,7 +3257,11 @@ mod tests {
         assert!((v_mid - 0.5).abs() < 1e-4 && (b_mid - 1.0).abs() < 1e-4);
         assert!((v_hi - 0.9).abs() < 1e-4 && (b_hi - 1.0).abs() < 1e-4);
         assert!((v_qtr - 0.35).abs() < 1e-4);
-        assert!(GlottalWavetableBank::default().blend_for_effort(0.5, 0.25).is_none());
+        assert!(
+            GlottalWavetableBank::default()
+                .blend_for_effort(0.5, 0.25)
+                .is_none()
+        );
 
         // Verify `set_wavetable_bank` alters synthesized flow as vocal effort increases.
         let mut soft_profile = SpeakerProfile::neutral_male();
@@ -3306,7 +3292,13 @@ mod tests {
         let mut mean_soft = 0.0_f64;
         let mut mean_pressed = 0.0_f64;
         for _ in 0..2_000 {
-            let os = g_soft.step(ctrl, &soft_profile.anatomy, &soft_profile.habits, &mut rng_s, dt);
+            let os = g_soft.step(
+                ctrl,
+                &soft_profile.anatomy,
+                &soft_profile.habits,
+                &mut rng_s,
+                dt,
+            );
             let op = g_pressed.step(
                 ctrl,
                 &pressed_profile.anatomy,
@@ -3371,11 +3363,12 @@ mod tests {
         }
 
         let peak_idx = |xs: &[f32]| -> (usize, f32) {
-            xs.iter()
-                .enumerate()
-                .fold((0usize, 0.0_f32), |(bi, bv), (i, &v)| {
+            xs.iter().enumerate().fold(
+                (0usize, 0.0_f32),
+                |(bi, bv), (i, &v)| {
                     if v > bv { (i, v) } else { (bi, bv) }
-                })
+                },
+            )
         };
         let (idx_base, max_base) = peak_idx(&cyc_base);
         let (idx_back, max_back) = peak_idx(&cyc_back);
@@ -3579,7 +3572,10 @@ mod tests {
             let hi = xs.iter().copied().fold(0.0_f32, f32::max);
             hi - lo
         };
-        assert!(range(&clean_mods) < 1e-4, "symmetric clean modal speech should stay steady");
+        assert!(
+            range(&clean_mods) < 1e-4,
+            "symmetric clean modal speech should stay steady"
+        );
         assert!(
             range(&asym_mods) > 0.12,
             "asymmetry should drive bifurcation perturbations: range={:.3}",
@@ -3842,8 +3838,8 @@ mod tests {
         let base = capture(0.0);
         let tilted = capture(12.0);
 
-        let base_ratio =
-            dft_magnitude(&base, 3_000.0, sample_rate) / dft_magnitude(&base, 200.0, sample_rate).max(1e-6);
+        let base_ratio = dft_magnitude(&base, 3_000.0, sample_rate)
+            / dft_magnitude(&base, 200.0, sample_rate).max(1e-6);
         let tilt_ratio = dft_magnitude(&tilted, 3_000.0, sample_rate)
             / dft_magnitude(&tilted, 200.0, sample_rate).max(1e-6);
         let atten_db = 20.0 * (base_ratio / tilt_ratio.max(1e-6)).log10();
@@ -4292,17 +4288,16 @@ mod tests {
             "posterior chink should raise H1/H2 spectral warmth ratio cleanly"
         );
 
-        let dc_mean = (d_chink.iter().map(|&v| f64::from(v)).sum::<f64>()
-            / (d_chink.len() as f64))
-            .abs();
+        let dc_mean =
+            (d_chink.iter().map(|&v| f64::from(v)).sum::<f64>() / (d_chink.len() as f64)).abs();
         assert!(
             dc_mean < 5e-3,
             "Hanson H1 fundamental wave must preserve exact zero DC mean, got {dc_mean:.5}"
         );
 
         // Verify klatt_tilt_pole still delivers exact 10..14 dB attenuation at 3 kHz vs 200 Hz.
-        let ratio_flat = dft_magnitude(&d_chink, 3_000.0, sr)
-            / dft_magnitude(&d_chink, 200.0, sr).max(1e-6);
+        let ratio_flat =
+            dft_magnitude(&d_chink, 3_000.0, sr) / dft_magnitude(&d_chink, 200.0, sr).max(1e-6);
         let ratio_tilt = dft_magnitude(&d_chink_tilted, 3_000.0, sr)
             / dft_magnitude(&d_chink_tilted, 200.0, sr).max(1e-6);
         let tilt_atten_db = 20.0 * (ratio_flat / ratio_tilt.max(1e-6)).log10();
@@ -4785,7 +4780,10 @@ mod tests {
 
         let mean = (deriv_sum / (count as f64)).abs();
         let stoch_rms = (stoch_sq_sum / (count as f64)).sqrt();
-        assert!(mean < 0.03, "DSM LF flow_derivative must be zero-DC: mean={mean:.5}");
+        assert!(
+            mean < 0.03,
+            "DSM LF flow_derivative must be zero-DC: mean={mean:.5}"
+        );
         assert!(
             stoch_rms > 0.003,
             "DSM must emit power-matched stochastic glottal jet energy: rms={stoch_rms:.5}"
@@ -4872,7 +4870,9 @@ mod tests {
         let breathy_fm = measure_steady_fm(&breathy);
         let projected_fm = measure_steady_fm(&projected);
         assert!(
-            breathy_fm < 2_600.0 && (3_000.0..=3_750.0).contains(&modal_fm) && projected_fm > 3_850.0,
+            breathy_fm < 2_600.0
+                && (3_000.0..=3_750.0).contains(&modal_fm)
+                && projected_fm > 3_850.0,
             "F_m must scale physically with voice quality: breathy={breathy_fm:.1}, modal={modal_fm:.1}, projected={projected_fm:.1}"
         );
 
@@ -4892,7 +4892,13 @@ mod tests {
             ..ctrl
         };
         for _ in 0..240 {
-            let _ = g.step(silent, &onset_prof.anatomy, &onset_prof.habits, &mut rng, dt);
+            let _ = g.step(
+                silent,
+                &onset_prof.anatomy,
+                &onset_prof.habits,
+                &mut rng,
+                dt,
+            );
         }
 
         let mut max_onset_te = 0.0_f32;
@@ -5143,73 +5149,80 @@ mod tests {
     #[test]
     fn conversational_low_register_and_low_pressure_activate_creak_while_modal_stays_clean() {
         let dt = 1.0 / 48_000.0_f32;
-        let run_case = |fry: f32, target_f0_hz: f32, lung_pressure_pa: f32| -> (f32, f32, f32, f64) {
-            let mut prof = SpeakerProfile::neutral_male();
-            prof.habits.base_f0_hz = 120.0;
-            prof.habits.jitter_amount = 0.0;
-            prof.habits.shimmer_amount = 0.0;
-            prof.habits.gravel = 0.0;
-            prof.habits.subharmonic = 0.0;
-            prof.habits.breathiness = 0.0;
-            prof.habits.neuromuscular_drift = 0.0;
-            prof.habits.fry_tendency = fry;
+        let run_case =
+            |fry: f32, target_f0_hz: f32, lung_pressure_pa: f32| -> (f32, f32, f32, f64) {
+                let mut prof = SpeakerProfile::neutral_male();
+                prof.habits.base_f0_hz = 120.0;
+                prof.habits.jitter_amount = 0.0;
+                prof.habits.shimmer_amount = 0.0;
+                prof.habits.gravel = 0.0;
+                prof.habits.subharmonic = 0.0;
+                prof.habits.breathiness = 0.0;
+                prof.habits.neuromuscular_drift = 0.0;
+                prof.habits.fry_tendency = fry;
 
-            let mut g = LfGlottis::new();
-            let mut rng = Rng::new(515);
-            let ctrl = GlottalControl {
-                target_f0_hz,
-                lung_pressure_pa,
-                voicing: 1.0,
-                phrase_end_factor: 0.0,
-                supraglottal_pressure_pa: 0.0,
-            };
+                let mut g = LfGlottis::new();
+                let mut rng = Rng::new(515);
+                let ctrl = GlottalControl {
+                    target_f0_hz,
+                    lung_pressure_pa,
+                    voicing: 1.0,
+                    phrase_end_factor: 0.0,
+                    supraglottal_pressure_pa: 0.0,
+                };
 
-            let (mut even_peaks, mut odd_peaks) = (Vec::new(), Vec::new());
-            let (mut cur_peak, mut min_amp, mut min_f0) = (0.0_f32, 1.0_f32, 1.0_f32);
-            let (mut last_idx, mut cur_odd, mut started) = (0_u64, false, false);
-            let (mut dc_acc, mut dc_count, mut cyc_dc, mut cyc_len) = (0.0_f64, 0_usize, 0.0_f64, 0_usize);
+                let (mut even_peaks, mut odd_peaks) = (Vec::new(), Vec::new());
+                let (mut cur_peak, mut min_amp, mut min_f0) = (0.0_f32, 1.0_f32, 1.0_f32);
+                let (mut last_idx, mut cur_odd, mut started) = (0_u64, false, false);
+                let (mut dc_acc, mut dc_count, mut cyc_dc, mut cyc_len) =
+                    (0.0_f64, 0_usize, 0.0_f64, 0_usize);
 
-            for idx in 0..24_000_usize {
-                let out = g.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
-                let st = g.last_cycle_state();
-                assert!(out.excitation.is_finite() && st.flow_derivative.is_finite());
-                if idx < 4_800 {
-                    last_idx = g.cycle_index;
-                    cur_odd = g.creak_odd;
-                    continue;
-                }
-                min_amp = min_amp.min(g.creak_amp_scale);
-                min_f0 = min_f0.min(g.creak_f0_scale);
-                cur_peak = cur_peak.max(out.volume_velocity_cm3_s);
-                cyc_dc += f64::from(st.flow_derivative);
-                cyc_len += 1;
-                if g.cycle_index != last_idx {
-                    last_idx = g.cycle_index;
-                    if started {
-                        if cur_odd {
-                            odd_peaks.push(cur_peak);
-                        } else {
-                            even_peaks.push(cur_peak);
-                        }
-                        dc_acc += cyc_dc;
-                        dc_count += cyc_len;
+                for idx in 0..24_000_usize {
+                    let out = g.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
+                    let st = g.last_cycle_state();
+                    assert!(out.excitation.is_finite() && st.flow_derivative.is_finite());
+                    if idx < 4_800 {
+                        last_idx = g.cycle_index;
+                        cur_odd = g.creak_odd;
+                        continue;
                     }
-                    started = true;
-                    cur_odd = g.creak_odd;
-                    cur_peak = 0.0;
-                    cyc_dc = 0.0;
-                    cyc_len = 0;
+                    min_amp = min_amp.min(g.creak_amp_scale);
+                    min_f0 = min_f0.min(g.creak_f0_scale);
+                    cur_peak = cur_peak.max(out.volume_velocity_cm3_s);
+                    cyc_dc += f64::from(st.flow_derivative);
+                    cyc_len += 1;
+                    if g.cycle_index != last_idx {
+                        last_idx = g.cycle_index;
+                        if started {
+                            if cur_odd {
+                                odd_peaks.push(cur_peak);
+                            } else {
+                                even_peaks.push(cur_peak);
+                            }
+                            dc_acc += cyc_dc;
+                            dc_count += cyc_len;
+                        }
+                        started = true;
+                        cur_odd = g.creak_odd;
+                        cur_peak = 0.0;
+                        cyc_dc = 0.0;
+                        cyc_len = 0;
+                    }
                 }
-            }
-            let peak_ratio = if odd_peaks.is_empty() || even_peaks.is_empty() {
-                1.0
-            } else {
-                let even_m = even_peaks.iter().sum::<f32>() / (even_peaks.len() as f32);
-                let odd_m = odd_peaks.iter().sum::<f32>() / (odd_peaks.len() as f32);
-                even_m.max(odd_m) / even_m.min(odd_m).max(1e-3)
+                let peak_ratio = if odd_peaks.is_empty() || even_peaks.is_empty() {
+                    1.0
+                } else {
+                    let even_m = even_peaks.iter().sum::<f32>() / (even_peaks.len() as f32);
+                    let odd_m = odd_peaks.iter().sum::<f32>() / (odd_peaks.len() as f32);
+                    even_m.max(odd_m) / even_m.min(odd_m).max(1e-3)
+                };
+                (
+                    min_amp,
+                    min_f0,
+                    peak_ratio,
+                    (dc_acc / (dc_count.max(1) as f64)).abs(),
+                )
             };
-            (min_amp, min_f0, peak_ratio, (dc_acc / (dc_count.max(1) as f64)).abs())
-        };
 
         // 1. Modal baseline (base_f0_hz & 900 Pa) and shallow unstressed dip (0.84 * base_f0)
         // must both leave conversational creak at exact 0.0.
@@ -5374,8 +5387,7 @@ mod tests {
             for idx in 0..(warmup + len) {
                 let _ = g.step(ctrl, &prof.anatomy, &prof.habits, &mut rng, dt);
                 assert!(
-                    (g.creak_amp_scale - 1.0).abs() < 1e-6
-                        && (g.creak_f0_scale - 1.0).abs() < 1e-6,
+                    (g.creak_amp_scale - 1.0).abs() < 1e-6 && (g.creak_f0_scale - 1.0).abs() < 1e-6,
                     "elena-like female (fry=0.06) must never engage conv_creak at {pressure_pa} Pa"
                 );
                 if idx >= warmup {
@@ -5417,14 +5429,16 @@ mod tests {
 
                 // Exact zero DC & exact negative peak == -1.0 at GCI bin 77.
                 let dc = tab.derivative.iter().map(|&v| f64::from(v)).sum::<f64>() / 128.0;
-                assert!(dc.abs() < 1e-4, "QCP derivative must be zero-DC, got {dc:.6}");
-                let (min_idx, min_val) = tab
-                    .derivative
-                    .iter()
-                    .enumerate()
-                    .fold((0_usize, f32::INFINITY), |(bi, bv), (i, &v)| {
+                assert!(
+                    dc.abs() < 1e-4,
+                    "QCP derivative must be zero-DC, got {dc:.6}"
+                );
+                let (min_idx, min_val) = tab.derivative.iter().enumerate().fold(
+                    (0_usize, f32::INFINITY),
+                    |(bi, bv), (i, &v)| {
                         if v < bv { (i, v) } else { (bi, bv) }
-                    });
+                    },
+                );
                 assert!(
                     (min_val + 1.0).abs() < 1e-4,
                     "QCP derivative min must equal -1.0, got {min_val:.5}"
@@ -5442,23 +5456,30 @@ mod tests {
 
                 // Integrated flow pulse normalized cleanly in [0, 1].
                 let u_min = tab.samples.iter().copied().fold(f32::INFINITY, f32::min);
-                let u_max = tab.samples.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let u_max = tab
+                    .samples
+                    .iter()
+                    .copied()
+                    .fold(f32::NEG_INFINITY, f32::max);
                 assert!((-1e-5..=1e-3).contains(&u_min) && (u_max - 1.0).abs() < 1e-3);
 
                 // Stochastic envelope: exact unit mean & physiological post-GCI burst peak.
-                let env_mean =
-                    tab.stochastic_env.iter().map(|&v| f64::from(v)).sum::<f64>() / 128.0;
+                let env_mean = tab
+                    .stochastic_env
+                    .iter()
+                    .map(|&v| f64::from(v))
+                    .sum::<f64>()
+                    / 128.0;
                 assert!(
                     (env_mean - 1.0).abs() < 1e-4,
                     "stochastic_env must have unit mean, got {env_mean:.6}"
                 );
-                let (pk_idx, pk_val) = tab
-                    .stochastic_env
-                    .iter()
-                    .enumerate()
-                    .fold((0_usize, 0.0_f32), |(bi, bv), (i, &v)| {
+                let (pk_idx, pk_val) = tab.stochastic_env.iter().enumerate().fold(
+                    (0_usize, 0.0_f32),
+                    |(bi, bv), (i, &v)| {
                         if v > bv { (i, v) } else { (bi, bv) }
-                    });
+                    },
+                );
                 let dome_min = tab.stochastic_env[25..62]
                     .iter()
                     .copied()
@@ -5470,8 +5491,18 @@ mod tests {
             }
         }
 
-        let male_pos = male_bank.modal.derivative.iter().copied().fold(0.0_f32, f32::max);
-        let female_pos = female_bank.modal.derivative.iter().copied().fold(0.0_f32, f32::max);
+        let male_pos = male_bank
+            .modal
+            .derivative
+            .iter()
+            .copied()
+            .fold(0.0_f32, f32::max);
+        let female_pos = female_bank
+            .modal
+            .derivative
+            .iter()
+            .copied()
+            .fold(0.0_f32, f32::max);
         assert!(
             male_pos > female_pos + 0.06
                 && (0.42..=0.65).contains(&male_pos)
@@ -5650,12 +5681,12 @@ mod tests {
             for (cyc, env) in manifold.cycles.iter().zip(&manifold.stochastic_envs) {
                 let dc = cyc.iter().map(|&v| f64::from(v)).sum::<f64>() / 128.0;
                 assert!(dc.abs() < 1e-4, "manifold cycle must be zero-DC: {dc:.6}");
-                let (min_idx, min_val) = cyc
-                    .iter()
-                    .enumerate()
-                    .fold((0_usize, f32::INFINITY), |(bi, bv), (i, &v)| {
-                        if v < bv { (i, v) } else { (bi, bv) }
-                    });
+                let (min_idx, min_val) =
+                    cyc.iter()
+                        .enumerate()
+                        .fold((0_usize, f32::INFINITY), |(bi, bv), (i, &v)| {
+                            if v < bv { (i, v) } else { (bi, bv) }
+                        });
                 assert!(
                     (min_val + 1.0).abs() < 1e-4 && (76..=78).contains(&min_idx),
                     "manifold GCI trough must be -1.0 near bin 77: idx={min_idx}, val={min_val:.4}"
@@ -5867,7 +5898,10 @@ mod tests {
                 rd_steady = g.lf_coeffs.cached_rd;
             }
         }
-        assert!(triggered_peel, "expected 2 wet peel-off onset cycles on voicing start");
+        assert!(
+            triggered_peel,
+            "expected 2 wet peel-off onset cycles on voicing start"
+        );
         assert!(
             (0.55..=0.72).contains(&adduction_at_14ms),
             "arytenoid adduction at 14 ms should approach 1 - 1/e (~0.632), got {adduction_at_14ms:.3}"
@@ -5967,9 +6001,7 @@ mod tests {
         let mag_fifth = dft_magnitude(&flows, f0 * 1.5, sr);
         let mag_off = dft_magnitude(&flows, f0 * 1.13, sr).max(1e-5);
         assert!(
-            mag_root > mag_off * 10.0
-                && mag_third > mag_off * 8.0
-                && mag_fifth > mag_off * 8.0,
+            mag_root > mag_off * 10.0 && mag_third > mag_off * 8.0 && mag_fifth > mag_off * 8.0,
             "tri-source syrinx must radiate 3-part chord peaks (root/3rd/5th): root={mag_root:.2}, third={mag_third:.2}, fifth={mag_fifth:.2}, off={mag_off:.2}"
         );
 

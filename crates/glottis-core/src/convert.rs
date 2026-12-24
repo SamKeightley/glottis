@@ -189,7 +189,8 @@ pub fn convert_voice(
         let raw_f0 = (f_a.target_f0_hz.max(40.0).ln() * (1.0 - frac)
             + f_b.target_f0_hz.max(40.0).ln() * frac)
             .exp();
-        let raw_pressure = (f_a.lung_pressure_pa + (f_b.lung_pressure_pa - f_a.lung_pressure_pa) * frac)
+        let raw_pressure = (f_a.lung_pressure_pa
+            + (f_b.lung_pressure_pa - f_a.lung_pressure_pa) * frac)
             * effort_scale;
         let raw_voicing = (f_a.voicing + (f_b.voicing - f_a.voicing) * frac).clamp(0.0, 1.0);
         let raw_velum = (f_a.velum_open + (f_b.velum_open - f_a.velum_open) * frac).clamp(0.0, 0.5);
@@ -404,8 +405,7 @@ impl StreamingConverter {
     /// Updates the target [`SpeakerProfile`], smoothly morphing anatomy and habits during
     /// subsequent [`Self::process_chunk`] calls without resetting waveguide state.
     pub fn set_target_profile(&mut self, profile: SpeakerProfile) {
-        self.timbre_eq =
-            TimbreEq::from_gains_db(profile.anatomy.timbre_eq_db, self.sample_rate_f);
+        self.timbre_eq = TimbreEq::from_gains_db(profile.anatomy.timbre_eq_db, self.sample_rate_f);
         self.target_profile = profile;
     }
 
@@ -437,7 +437,8 @@ impl StreamingConverter {
             }
             self.samples_since_analysis += 1;
 
-            if self.history_filled >= history_len && self.samples_since_analysis >= self.analysis_hop
+            if self.history_filled >= history_len
+                && self.samples_since_analysis >= self.analysis_hop
             {
                 self.samples_since_analysis = 0;
                 self.analyze_history();
@@ -462,8 +463,10 @@ impl StreamingConverter {
                 self.dt,
             );
 
-            self.tract.set_wall_material(self.profile.anatomy.wall_material);
-            self.tract.set_glottal_area_cm2((glottal.volume_velocity_cm3_s / 1800.0).clamp(0.0, 0.45));
+            self.tract
+                .set_wall_material(self.profile.anatomy.wall_material);
+            self.tract
+                .set_glottal_area_cm2((glottal.volume_velocity_cm3_s / 1800.0).clamp(0.0, 0.45));
             let rad = self.tract.step_audio_coupled(
                 glottal.excitation,
                 glottal.volume_velocity_cm3_s,
@@ -569,8 +572,7 @@ impl StreamingConverter {
 
         let (raw_f0, raw_voicing) = if is_clear_sibilant {
             (None, 0.0)
-        } else if let Some((f0, aperiodicity)) =
-            estimate_pitch_yin(&lpc_audio, lpc_sr, 55.0, 440.0)
+        } else if let Some((f0, aperiodicity)) = estimate_pitch_yin(&lpc_audio, lpc_sr, 55.0, 440.0)
         {
             push_ring(&mut self.f0_history, &mut self.f0_history_pos, f0);
             (Some(f0), (1.0 - aperiodicity * 1.45).clamp(0.20, 1.0))
@@ -583,8 +585,7 @@ impl StreamingConverter {
         let source_median_f0 = median(&mut self.scratch).unwrap_or(target_base_f0);
 
         self.target_f0_hz = if let Some(src_f0) = raw_f0 {
-            let rel_st =
-                (12.0 * (src_f0 / source_median_f0.max(40.0)).log2()).clamp(-12.0, 12.0);
+            let rel_st = (12.0 * (src_f0 / source_median_f0.max(40.0)).log2()).clamp(-12.0, 12.0);
             let transposed = (target_base_f0 * 2.0_f32.powf(rel_st / 12.0)).clamp(48.0, 560.0);
             self.target_f0_hz * 0.25 + transposed * 0.75
         } else {
@@ -698,11 +699,7 @@ fn analyze_source_frames(
         let end = (start + win_len).min(source_samples.len());
         frame_rms.push(compute_rms(&source_samples[start..end]));
     }
-    let max_rms = frame_rms
-        .iter()
-        .copied()
-        .fold(0.0_f32, f32::max)
-        .max(1e-6);
+    let max_rms = frame_rms.iter().copied().fold(0.0_f32, f32::max).max(1e-6);
     let mut sorted_rms = frame_rms.clone();
     sorted_rms.sort_by(f32::total_cmp);
     let noise_floor = sorted_rms[sorted_rms.len() / 10];
@@ -793,8 +790,7 @@ fn analyze_source_frames(
         let spec = spectra[idx];
 
         let target_f0 = if let Some(src_f0) = smooth_f0_track[idx] {
-            let rel_st =
-                (12.0 * (src_f0 / source_median_f0.max(40.0)).log2()).clamp(-14.0, 14.0);
+            let rel_st = (12.0 * (src_f0 / source_median_f0.max(40.0)).log2()).clamp(-14.0, 14.0);
             let transposed = (target_base_f0 * 2.0_f32.powf(rel_st / 12.0)).clamp(45.0, 580.0);
             prev_f0 * 0.20 + transposed * 0.80
         } else {
@@ -909,7 +905,10 @@ fn invert_formants_to_mri_areas(formants_hz: [f32; 3]) -> [f32; MRI_SEGMENTS] {
 }
 
 /// Selects a canonical 44-segment MRI consonant area template matching detected frication cues.
-const fn fricative_mri_template(frication_hz: f32, frication_place: f32) -> &'static [f32; MRI_SEGMENTS] {
+const fn fricative_mri_template(
+    frication_hz: f32,
+    frication_place: f32,
+) -> &'static [f32; MRI_SEGMENTS] {
     if frication_place >= 0.90 {
         mri_area_table(Phoneme::F)
     } else if frication_hz >= 4400.0 {
@@ -1313,13 +1312,12 @@ fn resample_areas_with_anatomy(
 /// Applies studio RMS-aware loudness leveling (~`0.18` active RMS) with smooth soft-knee `tanh`
 /// limiting (peak strictly `< 0.95`, zero NaN/Inf).
 fn normalize_studio_loudness(samples: &mut [f32]) {
-    let peak = samples.iter().fold(0.0_f32, |acc, &s| {
-        if s.is_finite() {
-            acc.max(s.abs())
-        } else {
-            acc
-        }
-    });
+    let peak = samples.iter().fold(
+        0.0_f32,
+        |acc, &s| {
+            if s.is_finite() { acc.max(s.abs()) } else { acc }
+        },
+    );
     if peak <= 1e-6 {
         for s in samples {
             *s = 0.0;
@@ -1377,12 +1375,23 @@ mod tests {
         assert_eq!(male_out.len(), source.len());
         assert_eq!(female_out.len(), source.len());
 
-        assert!(male_out.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
-        assert!(female_out.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+        assert!(
+            male_out
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
+        assert!(
+            female_out
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
 
         let male_rms = compute_rms(&male_out);
         let female_rms = compute_rms(&female_out);
-        assert!(male_rms > 0.01, "expected audible male output, got RMS {male_rms}");
+        assert!(
+            male_rms > 0.01,
+            "expected audible male output, got RMS {male_rms}"
+        );
         assert!(
             female_rms > 0.01,
             "expected audible female output, got RMS {female_rms}"
@@ -1446,7 +1455,11 @@ mod tests {
             is_question: false,
         };
         let src = Synthesizer::new(SpeakerProfile::neutral_male(), config).synthesize(&utt);
-        let frames = analyze_source_frames(&src, config.sample_rate as f32, &SpeakerProfile::neutral_female());
+        let frames = analyze_source_frames(
+            &src,
+            config.sample_rate as f32,
+            &SpeakerProfile::neutral_female(),
+        );
         let fric_frames = frames
             .iter()
             .filter(|f| f.voicing < 0.25 && f.frication_gain > 0.08 && f.frication_hz > 3000.0)
@@ -1471,7 +1484,11 @@ mod tests {
             config,
         );
         assert_eq!(converted.len(), src.len());
-        assert!(converted.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+        assert!(
+            converted
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
     }
 
     #[test]
@@ -1496,7 +1513,9 @@ mod tests {
         }
 
         assert!(
-            output.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+            output
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
             "streaming converter produced non-finite or out-of-range samples"
         );
         let rms = compute_rms(&output);

@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use crate::nlp::{DiscourseAnalysis, DiscourseRole, TokenAnalysis, analyze_discourse};
 use crate::profile::{GasMedium, WallMaterial};
 use crate::prosody::{
-    ClauseKind, DiphthongKind, DiscourseMelody, EventDirectorMod, Phoneme, PhonemeEvent,
-    Utterance, VocalEventKind, accent_code_from_name,
+    ClauseKind, DiphthongKind, DiscourseMelody, EventDirectorMod, Phoneme, PhonemeEvent, Utterance,
+    VocalEventKind, accent_code_from_name,
 };
 
 /// High-frequency function words that are naturally compressed and de-accented in running speech.
@@ -296,8 +296,10 @@ fn apply_voice_quality_preset(
             if let Some(saved) = state.saved_voice {
                 saved.restore(&mut state.director, &mut state.explicit_mask);
             } else {
-                state.saved_voice =
-                    Some(SavedVoiceState::capture(&state.director, state.explicit_mask));
+                state.saved_voice = Some(SavedVoiceState::capture(
+                    &state.director,
+                    state.explicit_mask,
+                ));
             }
             match name {
                 "breathy" => {
@@ -340,11 +342,7 @@ fn apply_voice_quality_preset(
     }
 }
 
-fn apply_automation_span(
-    span: &AutomationSpan,
-    end_event_idx: usize,
-    events: &mut [PhonemeEvent],
-) {
+fn apply_automation_span(span: &AutomationSpan, end_event_idx: usize, events: &mut [PhonemeEvent]) {
     let end = end_event_idx.min(events.len());
     if span.start_event_idx >= end {
         return;
@@ -368,7 +366,11 @@ fn apply_automation_span(
     }
 }
 
-fn close_open_span(kind: AutoKind, state: &mut TagParserState, events: &mut [PhonemeEvent]) -> bool {
+fn close_open_span(
+    kind: AutoKind,
+    state: &mut TagParserState,
+    events: &mut [PhonemeEvent],
+) -> bool {
     let Some(pos) = state.open_spans.iter().rposition(|s| s.kind == kind) else {
         return false;
     };
@@ -685,13 +687,17 @@ fn apply_inline_tag(tag: &str, state: &mut TagParserState, events: &mut Vec<Phon
             }
         }
         "oq" => {
-            if let Some(knots) = parse_knots(val, |s| parse_finite_f32(s).map(|v| v.clamp(0.25, 0.88))) {
+            if let Some(knots) =
+                parse_knots(val, |s| parse_finite_f32(s).map(|v| v.clamp(0.25, 0.88)))
+            {
                 handle_auto_open(AutoKind::Oq, knots, state, events);
                 return true;
             }
         }
         "sq" => {
-            if let Some(knots) = parse_knots(val, |s| parse_finite_f32(s).map(|v| v.clamp(1.0, 5.0))) {
+            if let Some(knots) =
+                parse_knots(val, |s| parse_finite_f32(s).map(|v| v.clamp(1.0, 5.0)))
+            {
                 handle_auto_open(AutoKind::Sq, knots, state, events);
                 return true;
             }
@@ -721,13 +727,17 @@ fn apply_inline_tag(tag: &str, state: &mut TagParserState, events: &mut Vec<Phon
             }
         }
         "twang" => {
-            if let Some(knots) = parse_knots(val, |s| parse_finite_f32(s).map(|v| v.clamp(-0.5, 1.0))) {
+            if let Some(knots) =
+                parse_knots(val, |s| parse_finite_f32(s).map(|v| v.clamp(-0.5, 1.0)))
+            {
                 handle_auto_open(AutoKind::Twang, knots, state, events);
                 return true;
             }
         }
         "larynx" => {
-            if let Some(knots) = parse_knots(val, |s| parse_finite_f32(s).map(|v| v.clamp(-1.0, 1.0))) {
+            if let Some(knots) =
+                parse_knots(val, |s| parse_finite_f32(s).map(|v| v.clamp(-1.0, 1.0)))
+            {
                 handle_auto_open(AutoKind::Larynx, knots, state, events);
                 return true;
             }
@@ -1228,8 +1238,7 @@ fn strip_token_affixes(raw: &str) -> (&str, Option<char>) {
             end = idx + ch.len_utf8();
             break;
         }
-        if trailing_punct.is_none()
-            && matches!(ch, '.' | ',' | '!' | '?' | ';' | ':' | '\u{2014}')
+        if trailing_punct.is_none() && matches!(ch, '.' | ',' | '!' | '?' | ';' | ':' | '\u{2014}')
         {
             trailing_punct = Some(ch);
         }
@@ -1686,7 +1695,11 @@ fn compute_word_stress(
             | DiscourseRole::TagQuestion
             | DiscourseRole::Vocative
             | DiscourseRole::PhrasalParticle => {
-                if is_repeated { 0.45 } else { 0.85 }
+                if is_repeated {
+                    0.45
+                } else {
+                    0.85
+                }
             }
         };
     }
@@ -1898,7 +1911,10 @@ fn apply_medial_schwa_syncope(
             && seen_earlier_vowel
             && i >= 2
             && word_events[i].stress < 0.45
-            && matches!(word_events[i + 1].phoneme, Phoneme::L | Phoneme::N | Phoneme::R)
+            && matches!(
+                word_events[i + 1].phoneme,
+                Phoneme::L | Phoneme::N | Phoneme::R
+            )
             && word_events[i + 2].phoneme.is_vowel()
         {
             word_events.remove(i);
@@ -2261,9 +2277,7 @@ pub fn text_to_utterance(text: &str) -> Utterance {
                 });
                 let next_breaks_ip = next_word_clean.is_some_and(|(ni, nc)| {
                     let rem = count_words_after_in_clause(&parsed, ni);
-                    (words_since_boundary + 1 >= 4
-                        && is_syntactic_boundary_trigger(nc)
-                        && rem >= 2)
+                    (words_since_boundary + 1 >= 4 && is_syntactic_boundary_trigger(nc) && rem >= 2)
                         || (words_since_boundary + 1 >= 4
                             && is_participial_phrase_head(nc)
                             && rem >= 3)
@@ -2273,15 +2287,15 @@ pub fn text_to_utterance(text: &str) -> Utterance {
                 } else {
                     next_word_clean.map(|(_, nc)| nc)
                 };
-                let adj_next_initial =
-                    adj_next_clean.and_then(|nc| word_to_phonemes_with_stress(nc).0.first().copied());
+                let adj_next_initial = adj_next_clean
+                    .and_then(|nc| word_to_phonemes_with_stress(nc).0.first().copied());
                 let adj_next_is_content =
                     adj_next_clean.is_some_and(|nc| !FUNCTION_WORDS.contains(&nc));
 
                 let is_function = FUNCTION_WORDS.contains(&clean.as_str());
                 let seen_before = !is_function && !seen_content_words.insert(clean.clone());
-                let is_repeated = !is_function
-                    && (nlp_tok.is_some_and(|tok| tok.is_given_info) || seen_before);
+                let is_repeated =
+                    !is_function && (nlp_tok.is_some_and(|tok| tok.is_given_info) || seen_before);
                 let forced_stress = tag_state.force_stress_next;
                 let focus_active = tag_state.director.focus_boost > 0.05;
                 let mut alpha_chars = raw.chars().filter(char::is_ascii_alphabetic);
@@ -2916,7 +2930,12 @@ mod lexicon {
         lex("arthur", &[Ah, R, Th, Er], 0),
         lex("article", &[Ah, R, T, Ih, K, Schwa, L], 0),
         lex("articulate", &[Ah, R, T, Ih, K, Y, Schwa, L, Schwa, T], 1),
-        lex2("articulation", &[Ah, R, T, Ih, K, Y, Schwa, L, Eh, Ee, Sh, Schwa, N], 3, 1),
+        lex2(
+            "articulation",
+            &[Ah, R, T, Ih, K, Y, Schwa, L, Eh, Ee, Sh, Schwa, N],
+            3,
+            1,
+        ),
         lex2("artificial", &[Ah, R, T, Schwa, F, Ih, Sh, Schwa, L], 2, 0),
         lex("artist", &[Ah, R, T, Ih, S, T], 0),
         lex("artistic", &[Ah, R, T, Ih, S, T, Ih, K], 1),
@@ -2975,7 +2994,12 @@ mod lexicon {
         lex("aura", &[Aw, R, Schwa], 0),
         lex("authentic", &[Aw, Th, Eh, N, T, Ih, K], 1),
         lex("author", &[Aw, Th, Er], 0),
-        lex2("authoritative", &[Schwa, Th, Aw, R, Schwa, T, Eh, Ee, T, Ih, V], 1, 3),
+        lex2(
+            "authoritative",
+            &[Schwa, Th, Aw, R, Schwa, T, Eh, Ee, T, Ih, V],
+            1,
+            3,
+        ),
         lex("authority", &[Schwa, Th, Aw, R, Ih, T, Ee], 1),
         lex("auto", &[Aw, T, Oh, Uu], 0),
         lex2("automatic", &[Aw, T, Schwa, M, Ae, T, Ih, K], 2, 0),
@@ -3661,7 +3685,12 @@ mod lexicon {
         lex("commit", &[K, Schwa, M, Ih, T], 1),
         lex("committee", &[K, Schwa, M, Ih, T, Ee], 1),
         lex("common", &[K, Ah, M, Schwa, N], 0),
-        lex2("communicate", &[K, Schwa, M, Y, Oo, N, Schwa, K, Eh, Ee, T], 1, 3),
+        lex2(
+            "communicate",
+            &[K, Schwa, M, Y, Oo, N, Schwa, K, Eh, Ee, T],
+            1,
+            3,
+        ),
         lex("community", &[K, Schwa, M, Y, Oo, N, Schwa, T, Ee], 1),
         lex("commute", &[K, Schwa, M, Y, Oo, T], 1),
         lex("compact", &[K, Schwa, M, P, Ae, K, T], 1),
@@ -3670,7 +3699,11 @@ mod lexicon {
         lex("compare", &[K, Schwa, M, P, Eh, R], 1),
         lex("compass", &[K, Uh, M, P, Schwa, S], 0),
         lex("compassion", &[K, Schwa, M, P, Ae, Sh, Schwa, N], 1),
-        lex("compatible", &[K, Schwa, M, P, Ae, T, Schwa, B, Schwa, L], 1),
+        lex(
+            "compatible",
+            &[K, Schwa, M, P, Ae, T, Schwa, B, Schwa, L],
+            1,
+        ),
         lex("compel", &[K, Schwa, M, P, Eh, L], 1),
         lex2("compensate", &[K, Ah, M, P, Schwa, N, S, Eh, Ee, T], 0, 2),
         lex("compete", &[K, Schwa, M, P, Ee, T], 1),
@@ -3683,7 +3716,12 @@ mod lexicon {
         lex("complete", &[K, Schwa, M, P, L, Ee, T], 1),
         lex("completely", &[K, Schwa, M, P, L, Ee, T, L, Ee], 1),
         lex("complex", &[K, Ah, M, P, L, Eh, K, S], 1),
-        lex2("complicated", &[K, Ah, M, P, L, Schwa, K, Eh, Ee, T, Ih, D], 0, 2),
+        lex2(
+            "complicated",
+            &[K, Ah, M, P, L, Schwa, K, Eh, Ee, T, Ih, D],
+            0,
+            2,
+        ),
         lex("comply", &[K, Schwa, M, P, L, Ah, Ee], 1),
         lex("component", &[K, Schwa, M, P, Oh, Uu, N, Schwa, N, T], 1),
         lex("compose", &[K, Schwa, M, P, Oh, Uu, Z], 1),
@@ -3697,7 +3735,12 @@ mod lexicon {
         lex("conceal", &[K, Schwa, N, S, Ee, L], 1),
         lex("concede", &[K, Schwa, N, S, Ee, D], 1),
         lex("conceive", &[K, Schwa, N, S, Ee, V], 1),
-        lex2("concentrate", &[K, Ah, N, S, Schwa, N, T, R, Eh, Ee, T], 0, 2),
+        lex2(
+            "concentrate",
+            &[K, Ah, N, S, Schwa, N, T, R, Eh, Ee, T],
+            0,
+            2,
+        ),
         lex("concept", &[K, Ah, N, S, Eh, P, T], 0),
         lex("concern", &[K, Schwa, N, S, Er, N], 1),
         lex("concert", &[K, Ah, N, S, Er, T], 0),
@@ -3720,9 +3763,17 @@ mod lexicon {
         lex("confront", &[K, Schwa, N, F, R, Uh, N, T], 1),
         lex("confuse", &[K, Schwa, N, F, Y, Oo, Z], 1),
         lex("confusion", &[K, Schwa, N, F, Y, Oo, Zh, Schwa, N], 1),
-        lex("congestion", &[K, Schwa, N, D, Zh, Eh, S, T, Sh, Schwa, N], 1),
+        lex(
+            "congestion",
+            &[K, Schwa, N, D, Zh, Eh, S, T, Sh, Schwa, N],
+            1,
+        ),
         lex("congress", &[K, Ah, Ng, G, R, Schwa, S], 0),
-        lex("conjunction", &[K, Schwa, N, D, Zh, Uh, Ng, K, Sh, Schwa, N], 1),
+        lex(
+            "conjunction",
+            &[K, Schwa, N, D, Zh, Uh, Ng, K, Sh, Schwa, N],
+            1,
+        ),
         lex("connect", &[K, Schwa, N, Eh, K, T], 1),
         lex("connection", &[K, Schwa, N, Eh, K, Sh, Schwa, N], 1),
         lex("conquer", &[K, Ah, Ng, K, Er], 0),
@@ -3747,7 +3798,12 @@ mod lexicon {
         lex2("contact", &[K, Ah, N, T, Ae, K, T], 0, 1),
         lex("contain", &[K, Schwa, N, T, Eh, Ee, N], 1),
         lex("container", &[K, Schwa, N, T, Eh, Ee, N, Er], 1),
-        lex2("contemporary", &[K, Schwa, N, T, Eh, M, P, Er, Eh, R, Ee], 1, 3),
+        lex2(
+            "contemporary",
+            &[K, Schwa, N, T, Eh, M, P, Er, Eh, R, Ee],
+            1,
+            3,
+        ),
         lex("content", &[K, Ah, N, T, Eh, N, T], 0),
         lex("contest", &[K, Ah, N, T, Eh, S, T], 0),
         lex("context", &[K, Ah, N, T, Eh, K, S, T], 0),
@@ -3763,7 +3819,12 @@ mod lexicon {
         lex2("controversy", &[K, Ah, N, T, R, Schwa, V, Er, S, Ee], 0, 2),
         lex("convenient", &[K, Schwa, N, V, Ee, N, Y, Schwa, N, T], 1),
         lex("convention", &[K, Schwa, N, V, Eh, N, Sh, Schwa, N], 1),
-        lex2("conversation", &[K, Ah, N, V, Er, S, Eh, Ee, Sh, Schwa, N], 2, 0),
+        lex2(
+            "conversation",
+            &[K, Ah, N, V, Er, S, Eh, Ee, Sh, Schwa, N],
+            2,
+            0,
+        ),
         lex("converse", &[K, Schwa, N, V, Er, S], 1),
         lex("convert", &[K, Schwa, N, V, Er, T], 1),
         lex("convey", &[K, Schwa, N, V, Eh, Ee], 1),
@@ -3773,7 +3834,12 @@ mod lexicon {
         lex("cookie", &[K, Uu, K, Ee], 0),
         lex("cool", &[K, Oo, L], 0),
         lex2("cooperate", &[K, Oh, Uu, Ah, P, Er, Eh, Ee, T], 2, 4),
-        lex2("coordinate", &[K, Oh, Uu, Aw, R, D, Schwa, N, Eh, Ee, T], 2, 4),
+        lex2(
+            "coordinate",
+            &[K, Oh, Uu, Aw, R, D, Schwa, N, Eh, Ee, T],
+            2,
+            4,
+        ),
         lex("cop", &[K, Ah, P], 0),
         lex("cope", &[K, Oh, Uu, P], 0),
         lex("copper", &[K, Ah, P, Er], 0),
@@ -4007,7 +4073,12 @@ mod lexicon {
         lex("demo", &[D, Eh, M, Oh, Uu], 0),
         lex("democracy", &[D, Ih, M, Ah, K, R, Schwa, S, Ee], 1),
         lex("demon", &[D, Ee, M, Schwa, N], 0),
-        lex2("demonstrate", &[D, Eh, M, Schwa, N, S, T, R, Eh, Ee, T], 0, 2),
+        lex2(
+            "demonstrate",
+            &[D, Eh, M, Schwa, N, S, T, R, Eh, Ee, T],
+            0,
+            2,
+        ),
         lex("den", &[D, Eh, N], 0),
         lex("denial", &[D, Ih, N, Ah, Ee, Schwa, L], 1),
         lex("denim", &[D, Eh, N, Ih, M], 0),
@@ -4044,7 +4115,12 @@ mod lexicon {
         lex("desperate", &[D, Eh, S, P, Er, Schwa, T], 0),
         lex("despite", &[D, Ih, S, P, Ah, Ee, T], 1),
         lex("dessert", &[D, Ih, Z, Er, T], 1),
-        lex2("destination", &[D, Eh, S, T, Schwa, N, Eh, Ee, Sh, Schwa, N], 2, 0),
+        lex2(
+            "destination",
+            &[D, Eh, S, T, Schwa, N, Eh, Ee, Sh, Schwa, N],
+            2,
+            0,
+        ),
         lex("destiny", &[D, Eh, S, T, Schwa, N, Ee], 0),
         lex("destroy", &[D, Ih, S, T, R, Aw, Ee], 1),
         lex("destruction", &[D, Ih, S, T, R, Uh, K, Sh, Schwa, N], 1),
@@ -4169,7 +4245,12 @@ mod lexicon {
         lex("doctor", &[D, Ah, K, T, Er], 0),
         lex("doctrine", &[D, Ah, K, T, R, Ih, N], 0),
         lex("document", &[D, Ah, K, Y, Schwa, M, Schwa, N, T], 0),
-        lex2("documentary", &[D, Ah, K, Y, Schwa, M, Eh, N, T, Er, Ee], 2, 0),
+        lex2(
+            "documentary",
+            &[D, Ah, K, Y, Schwa, M, Eh, N, T, Er, Ee],
+            2,
+            0,
+        ),
         lex("dodge", &[D, Ah, D, Zh], 0),
         lex("does", &[D, Uh, Z], 0),
         lex("doesn't", &[D, Uh, Z, Schwa, N, T], 0),
@@ -4300,7 +4381,12 @@ mod lexicon {
         lex("edition", &[Ih, D, Ih, Sh, Schwa, N], 1),
         lex("editor", &[Eh, D, Ih, T, Er], 0),
         lex2("educate", &[Eh, D, Zh, Schwa, K, Eh, Ee, T], 0, 2),
-        lex2("education", &[Eh, D, Zh, Schwa, K, Eh, Ee, Sh, Schwa, N], 2, 0),
+        lex2(
+            "education",
+            &[Eh, D, Zh, Schwa, K, Eh, Ee, Sh, Schwa, N],
+            2,
+            0,
+        ),
         lex("edward", &[Eh, D, W, Er, D], 0),
         lex("ee", &[Ee], 0),
         lex("eee", &[Ee], 0),
@@ -4329,7 +4415,12 @@ mod lexicon {
         lex("elect", &[Ih, L, Eh, K, T], 1),
         lex("election", &[Ih, L, Eh, K, Sh, Schwa, N], 1),
         lex("electric", &[Ih, L, Eh, K, T, R, Ih, K], 1),
-        lex2("electricity", &[Ih, L, Eh, K, T, R, Ih, S, Schwa, T, Ee], 2, 1),
+        lex2(
+            "electricity",
+            &[Ih, L, Eh, K, T, R, Ih, S, Schwa, T, Ee],
+            2,
+            1,
+        ),
         lex2("electron", &[Ih, L, Eh, K, T, R, Ah, N], 1, 2),
         lex("electronic", &[Ih, L, Eh, K, T, R, Ah, N, Ih, K], 2),
         lex("elegant", &[Eh, L, Schwa, G, Schwa, N, T], 0),
@@ -4516,13 +4607,22 @@ mod lexicon {
         lex("expand", &[Ih, K, S, P, Ae, N, D], 1),
         lex("expansion", &[Ih, K, S, P, Ae, N, Sh, Schwa, N], 1),
         lex("expect", &[Ih, K, S, P, Eh, K, T], 1),
-        lex2("expedition", &[Eh, K, S, P, Schwa, D, Ih, Sh, Schwa, N], 2, 0),
+        lex2(
+            "expedition",
+            &[Eh, K, S, P, Schwa, D, Ih, Sh, Schwa, N],
+            2,
+            0,
+        ),
         lex("expel", &[Ih, K, S, P, Eh, L], 1),
         lex("expense", &[Ih, K, S, P, Eh, N, S], 1),
         lex("expensive", &[Ih, K, S, P, Eh, N, S, Ih, V], 1),
         lex("experience", &[Ih, K, S, P, Ih, R, Ee, Schwa, N, S], 1),
         lex("experienced", &[Ih, K, S, P, Ih, R, Ee, Schwa, N, S, T], 1),
-        lex("experiment", &[Ih, K, S, P, Eh, R, Schwa, M, Schwa, N, T], 1),
+        lex(
+            "experiment",
+            &[Ih, K, S, P, Eh, R, Schwa, M, Schwa, N, T],
+            1,
+        ),
         lex("expert", &[Eh, K, S, P, Er, T], 0),
         lex("expire", &[Ih, K, S, P, Ah, Ee, Er], 1),
         lex("explain", &[Ih, K, S, P, L, Eh, Ee, N], 1),
@@ -4546,7 +4646,12 @@ mod lexicon {
         lex("extinct", &[Ih, K, S, T, Ih, Ng, K, T], 1),
         lex("extra", &[Eh, K, S, T, R, Schwa], 0),
         lex("extract", &[Ih, K, S, T, R, Ae, K, T], 1),
-        lex2("extraordinary", &[Ih, K, S, T, R, Aw, R, D, Schwa, N, Eh, R, Ee], 1, 3),
+        lex2(
+            "extraordinary",
+            &[Ih, K, S, T, R, Aw, R, D, Schwa, N, Eh, R, Ee],
+            1,
+            3,
+        ),
         lex("extreme", &[Ih, K, S, T, R, Ee, M], 1),
         lex("eye", &[Ah, Ee], 0),
         lex2("eyebrow", &[Ah, Ee, B, R, Ah, Oo], 0, 2),
@@ -4857,7 +4962,12 @@ mod lexicon {
         lex("fun", &[F, Uh, N], 0),
         lex("function", &[F, Uh, Ng, K, Sh, Schwa, N], 0),
         lex("fund", &[F, Uh, N, D], 0),
-        lex2("fundamental", &[F, Uh, N, D, Schwa, M, Eh, N, T, Schwa, L], 2, 0),
+        lex2(
+            "fundamental",
+            &[F, Uh, N, D, Schwa, M, Eh, N, T, Schwa, L],
+            2,
+            0,
+        ),
         lex("funeral", &[F, Y, Oo, N, Er, Schwa, L], 0),
         lex("fungus", &[F, Uh, Ng, G, Schwa, S], 0),
         lex("funnel", &[F, Uh, N, Schwa, L], 0),
@@ -4915,8 +5025,18 @@ mod lexicon {
         lex("general", &[D, Zh, Eh, N, Er, Schwa, L], 0),
         lex("generally", &[D, Zh, Eh, N, Er, Schwa, L, Ee], 0),
         lex2("generate", &[D, Zh, Eh, N, Er, Eh, Ee, T], 0, 2),
-        lex2("generation", &[D, Zh, Eh, N, Er, Eh, Ee, Sh, Schwa, N], 2, 0),
-        lex2("generations", &[D, Zh, Eh, N, Er, Eh, Ee, Sh, Schwa, N, Z], 2, 0),
+        lex2(
+            "generation",
+            &[D, Zh, Eh, N, Er, Eh, Ee, Sh, Schwa, N],
+            2,
+            0,
+        ),
+        lex2(
+            "generations",
+            &[D, Zh, Eh, N, Er, Eh, Ee, Sh, Schwa, N, Z],
+            2,
+            0,
+        ),
         lex2("generator", &[D, Zh, Eh, N, Er, Eh, Ee, T, Er], 0, 2),
         lex("generic", &[D, Zh, Schwa, N, Eh, R, Ih, K], 1),
         lex("generous", &[D, Zh, Eh, N, Er, Schwa, S], 0),
@@ -5022,7 +5142,12 @@ mod lexicon {
         lex("grammar", &[G, R, Ae, M, Er], 0),
         lex("grand", &[G, R, Ae, N, D], 0),
         lex2("grandfather", &[G, R, Ae, N, D, F, Ah, Dh, Er], 0, 1),
-        lex2("grandfatherly", &[G, R, Ae, N, D, F, Ah, Dh, Er, L, Ee], 0, 1),
+        lex2(
+            "grandfatherly",
+            &[G, R, Ae, N, D, F, Ah, Dh, Er, L, Ee],
+            0,
+            1,
+        ),
         lex2("grandmother", &[G, R, Ae, N, D, M, Uh, Dh, Er], 0, 1),
         lex("granite", &[G, R, Ae, N, Ih, T], 0),
         lex("grant", &[G, R, Ae, N, T], 0),
@@ -5270,7 +5395,12 @@ mod lexicon {
         lex("hop", &[H, Ah, P], 0),
         lex("hope", &[H, Oh, Uu, P], 0),
         lex("horizon", &[H, Er, Ah, Ee, Z, Schwa, N], 1),
-        lex2("horizontal", &[H, Aw, R, Schwa, Z, Ah, N, T, Schwa, L], 2, 0),
+        lex2(
+            "horizontal",
+            &[H, Aw, R, Schwa, Z, Ah, N, T, Schwa, L],
+            2,
+            0,
+        ),
         lex2("hormone", &[H, Aw, R, M, Oh, Uu, N], 0, 1),
         lex("horn", &[H, Aw, R, N], 0),
         lex("horrible", &[H, Aw, R, Schwa, B, Schwa, L], 0),
@@ -5370,7 +5500,12 @@ mod lexicon {
         lex("image", &[Ih, M, Ih, D, Zh], 0),
         lex("imagery", &[Ih, M, Ih, D, Zh, Er, Ee], 0),
         lex2("imaginary", &[Ih, M, Ae, D, Zh, Schwa, N, Eh, R, Ee], 1, 3),
-        lex2("imagination", &[Ih, M, Ae, D, Zh, Schwa, N, Eh, Ee, Sh, Schwa, N], 3, 1),
+        lex2(
+            "imagination",
+            &[Ih, M, Ae, D, Zh, Schwa, N, Eh, Ee, Sh, Schwa, N],
+            3,
+            1,
+        ),
         lex("imagine", &[Ih, M, Ae, D, Zh, Ih, N], 1),
         lex2("imitate", &[Ih, M, Schwa, T, Eh, Ee, T], 0, 2),
         lex("immediate", &[Ih, M, Ee, D, Ee, Schwa, T], 1),
@@ -5408,7 +5543,12 @@ mod lexicon {
         lex("increase", &[Ih, N, K, R, Ee, S], 1),
         lex("incredible", &[Ih, N, K, R, Eh, D, Schwa, B, Schwa, L], 1),
         lex("indeed", &[Ih, N, D, Ee, D], 1),
-        lex2("independent", &[Ih, N, D, Schwa, P, Eh, N, D, Schwa, N, T], 2, 0),
+        lex2(
+            "independent",
+            &[Ih, N, D, Schwa, P, Eh, N, D, Schwa, N, T],
+            2,
+            0,
+        ),
         lex2("index", &[Ih, N, D, Eh, K, S], 0, 1),
         lex("india", &[Ih, N, D, Ee, Schwa], 0),
         lex("indian", &[Ih, N, D, Ee, Schwa, N], 0),
@@ -5416,7 +5556,12 @@ mod lexicon {
         lex("indie", &[Ih, N, D, Ee], 0),
         lex2("indigo", &[Ih, N, D, Ih, G, Oh, Uu], 0, 2),
         lex2("indirect", &[Ih, N, D, Er, Eh, K, T], 2, 0),
-        lex2("individual", &[Ih, N, D, Schwa, V, Ih, D, Zh, Oo, Schwa, L], 2, 0),
+        lex2(
+            "individual",
+            &[Ih, N, D, Schwa, V, Ih, D, Zh, Oo, Schwa, L],
+            2,
+            0,
+        ),
         lex2("indoor", &[Ih, N, D, Aw, R], 0, 1),
         lex("induce", &[Ih, N, D, Oo, S], 1),
         lex("indulge", &[Ih, N, D, Uh, L, D, Zh], 1),
@@ -5434,9 +5579,19 @@ mod lexicon {
         lex("influence", &[Ih, N, F, L, Oo, Schwa, N, S], 0),
         lex("inform", &[Ih, N, F, Aw, R, M], 1),
         lex("informal", &[Ih, N, F, Aw, R, M, Schwa, L], 1),
-        lex2("information", &[Ih, N, F, Er, M, Eh, Ee, Sh, Schwa, N], 2, 0),
+        lex2(
+            "information",
+            &[Ih, N, F, Er, M, Eh, Ee, Sh, Schwa, N],
+            2,
+            0,
+        ),
         lex2("infrared", &[Ih, N, F, R, Schwa, R, Eh, D], 2, 0),
-        lex2("infrastructure", &[Ih, N, F, R, Schwa, S, T, R, Uh, K, T, Sh, Er], 0, 2),
+        lex2(
+            "infrastructure",
+            &[Ih, N, F, R, Schwa, S, T, R, Uh, K, T, Sh, Er],
+            0,
+            2,
+        ),
         lex("infuse", &[Ih, N, F, Y, Oo, Z], 1),
         lex("ingenious", &[Ih, N, D, Zh, Ee, N, Y, Schwa, S], 1),
         lex("ingredient", &[Ih, N, G, R, Ee, D, Ee, Schwa, N, T], 1),
@@ -5473,7 +5628,12 @@ mod lexicon {
         lex("instead", &[Ih, N, S, T, Eh, D], 1),
         lex("instinct", &[Ih, N, S, T, Ih, Ng, K, T], 0),
         lex2("institute", &[Ih, N, S, T, Schwa, T, Oo, T], 0, 2),
-        lex2("institution", &[Ih, N, S, T, Schwa, T, Oo, Sh, Schwa, N], 2, 0),
+        lex2(
+            "institution",
+            &[Ih, N, S, T, Schwa, T, Oo, Sh, Schwa, N],
+            2,
+            0,
+        ),
         lex("instruct", &[Ih, N, S, T, R, Uh, K, T], 1),
         lex("instruction", &[Ih, N, S, T, R, Uh, K, Sh, Schwa, N], 1),
         lex("instrument", &[Ih, N, S, T, R, Schwa, M, Schwa, N, T], 0),
@@ -5488,7 +5648,11 @@ mod lexicon {
         lex2("integrate", &[Ih, N, T, Schwa, G, R, Eh, Ee, T], 0, 2),
         lex("integrity", &[Ih, N, T, Eh, G, R, Schwa, T, Ee], 1),
         lex2("intellect", &[Ih, N, T, Schwa, L, Eh, K, T], 0, 2),
-        lex("intelligent", &[Ih, N, T, Eh, L, Schwa, D, Zh, Schwa, N, T], 1),
+        lex(
+            "intelligent",
+            &[Ih, N, T, Eh, L, Schwa, D, Zh, Schwa, N, T],
+            1,
+        ),
         lex("intend", &[Ih, N, T, Eh, N, D], 1),
         lex("intense", &[Ih, N, T, Eh, N, S], 1),
         lex("intensity", &[Ih, N, T, Eh, N, S, Schwa, T, Ee], 1),
@@ -5500,9 +5664,19 @@ mod lexicon {
         lex2("interface", &[Ih, N, T, Er, F, Eh, Ee, S], 0, 2),
         lex2("interfere", &[Ih, N, T, Er, F, Ih, R], 2, 0),
         lex("interior", &[Ih, N, T, Ih, R, Ee, Er], 1),
-        lex2("intermediate", &[Ih, N, T, Er, M, Ee, D, Ee, Schwa, T], 2, 0),
+        lex2(
+            "intermediate",
+            &[Ih, N, T, Er, M, Ee, D, Ee, Schwa, T],
+            2,
+            0,
+        ),
         lex("internal", &[Ih, N, T, Er, N, Schwa, L], 1),
-        lex2("international", &[Ih, N, T, Er, N, Ae, Sh, Schwa, N, Schwa, L], 2, 0),
+        lex2(
+            "international",
+            &[Ih, N, T, Er, N, Ae, Sh, Schwa, N, Schwa, L],
+            2,
+            0,
+        ),
         lex2("internet", &[Ih, N, T, Er, N, Eh, T], 0, 2),
         lex("interpret", &[Ih, N, T, Er, P, R, Ih, T], 1),
         lex2("interrupt", &[Ih, N, T, Er, Uh, P, T], 2, 0),
@@ -5512,11 +5686,21 @@ mod lexicon {
         lex2("interview", &[Ih, N, T, Er, V, Y, Oo], 0, 2),
         lex("intimate", &[Ih, N, T, Schwa, M, Schwa, T], 0),
         lex("into", &[Ih, N, T, Oo], 0),
-        lex2("intonation", &[Ih, N, T, Schwa, N, Eh, Ee, Sh, Schwa, N], 2, 0),
+        lex2(
+            "intonation",
+            &[Ih, N, T, Schwa, N, Eh, Ee, Sh, Schwa, N],
+            2,
+            0,
+        ),
         lex("intricate", &[Ih, N, T, R, Ih, K, Schwa, T], 0),
         lex("intrigue", &[Ih, N, T, R, Ee, G], 1),
         lex2("introduce", &[Ih, N, T, R, Schwa, D, Oo, S], 2, 0),
-        lex2("introduction", &[Ih, N, T, R, Schwa, D, Uh, K, Sh, Schwa, N], 2, 0),
+        lex2(
+            "introduction",
+            &[Ih, N, T, R, Schwa, D, Uh, K, Sh, Schwa, N],
+            2,
+            0,
+        ),
         lex("intrude", &[Ih, N, T, R, Oo, D], 1),
         lex2("intuition", &[Ih, N, T, Oo, Ih, Sh, Schwa, N], 2, 0),
         lex("invade", &[Ih, N, V, Eh, Ee, D], 1),
@@ -5528,7 +5712,12 @@ mod lexicon {
         lex2("inverse", &[Ih, N, V, Er, S], 0, 1),
         lex("invert", &[Ih, N, V, Er, T], 1),
         lex("invest", &[Ih, N, V, Eh, S, T], 1),
-        lex2("investigate", &[Ih, N, V, Eh, S, T, Schwa, G, Eh, Ee, T], 1, 3),
+        lex2(
+            "investigate",
+            &[Ih, N, V, Eh, S, T, Schwa, G, Eh, Ee, T],
+            1,
+            3,
+        ),
         lex("invisible", &[Ih, N, V, Ih, Z, Schwa, B, Schwa, L], 1),
         lex("invite", &[Ih, N, V, Ah, Ee, T], 1),
         lex("invoke", &[Ih, N, V, Oh, Uu, K], 1),
@@ -5637,7 +5826,12 @@ mod lexicon {
     ];
 
     const LEX_K: &[LexEntry] = &[
-        lex2("kaleidoscope", &[K, Schwa, L, Ah, Ee, D, Schwa, S, K, Oh, Uu, P], 1, 4),
+        lex2(
+            "kaleidoscope",
+            &[K, Schwa, L, Ah, Ee, D, Schwa, S, K, Oh, Uu, P],
+            1,
+            4,
+        ),
         lex2("kangaroo", &[K, Ae, Ng, G, Er, Oo], 2, 0),
         lex2("karaoke", &[K, Eh, R, Ee, Oh, Uu, K, Ee], 2, 0),
         lex("karate", &[K, Er, Ah, T, Ee], 1),
@@ -5672,7 +5866,12 @@ mod lexicon {
         lex("kin", &[K, Ih, N], 0),
         lex("kind", &[K, Ah, Ee, N, D], 0),
         lex("kinda", &[K, Ah, Ee, N, D, Schwa], 0),
-        lex2("kindergarten", &[K, Ih, N, D, Er, G, Ah, R, T, Schwa, N], 0, 2),
+        lex2(
+            "kindergarten",
+            &[K, Ih, N, D, Er, G, Ah, R, T, Schwa, N],
+            0,
+            2,
+        ),
         lex("kindle", &[K, Ih, N, D, Schwa, L], 0),
         lex("kindly", &[K, Ah, Ee, N, D, L, Ee], 0),
         lex("kindness", &[K, Ah, Ee, N, D, N, Schwa, S], 0),
@@ -5810,8 +6009,17 @@ mod lexicon {
         lex2("legendary", &[L, Eh, D, Zh, Schwa, N, D, Eh, R, Ee], 0, 2),
         lex("legible", &[L, Eh, D, Zh, Schwa, B, Schwa, L], 0),
         lex("legion", &[L, Ee, D, Zh, Schwa, N], 0),
-        lex2("legislation", &[L, Eh, D, Zh, Ih, S, L, Eh, Ee, Sh, Schwa, N], 2, 0),
-        lex("legitimate", &[L, Schwa, D, Zh, Ih, T, Schwa, M, Schwa, T], 1),
+        lex2(
+            "legislation",
+            &[L, Eh, D, Zh, Ih, S, L, Eh, Ee, Sh, Schwa, N],
+            2,
+            0,
+        ),
+        lex(
+            "legitimate",
+            &[L, Schwa, D, Zh, Ih, T, Schwa, M, Schwa, T],
+            1,
+        ),
         lex("leisure", &[L, Ee, Zh, Er], 0),
         lex("lemme", &[L, Eh, M, Ee], 0),
         lex("lemon", &[L, Eh, M, Schwa, N], 0),
@@ -5906,7 +6114,12 @@ mod lexicon {
         lex("location", &[L, Oh, Uu, K, Eh, Ee, Sh, Schwa, N], 2),
         lex("lock", &[L, Ah, K], 0),
         lex("locker", &[L, Ah, K, Er], 0),
-        lex2("locomotive", &[L, Oh, Uu, K, Schwa, M, Oh, Uu, T, Ih, V], 3, 0),
+        lex2(
+            "locomotive",
+            &[L, Oh, Uu, K, Schwa, M, Oh, Uu, T, Ih, V],
+            3,
+            0,
+        ),
         lex("lodge", &[L, Ah, D, Zh], 0),
         lex("loft", &[L, Aw, F, T], 0),
         lex("lofty", &[L, Aw, F, T, Ee], 0),
@@ -5986,7 +6199,11 @@ mod lexicon {
         lex("magician", &[M, Schwa, D, Zh, Ih, Sh, Schwa, N], 1),
         lex("magnet", &[M, Ae, G, N, Ih, T], 0),
         lex("magnetic", &[M, Ae, G, N, Eh, T, Ih, K], 1),
-        lex("magnificent", &[M, Ae, G, N, Ih, F, Schwa, S, Schwa, N, T], 1),
+        lex(
+            "magnificent",
+            &[M, Ae, G, N, Ih, F, Schwa, S, Schwa, N, T],
+            1,
+        ),
         lex2("magnify", &[M, Ae, G, N, Schwa, F, Ah, Ee], 0, 2),
         lex2("magnitude", &[M, Ae, G, N, Schwa, T, Oo, D], 0, 2),
         lex("maid", &[M, Eh, Ee, D], 0),
@@ -6019,14 +6236,24 @@ mod lexicon {
         lex("maneuver", &[M, Schwa, N, Oo, V, Er], 1),
         lex("mango", &[M, Ae, Ng, G, Oh, Uu], 0),
         lex2("manifest", &[M, Ae, N, Schwa, F, Eh, S, T], 0, 2),
-        lex2("manipulate", &[M, Schwa, N, Ih, P, Y, Schwa, L, Eh, Ee, T], 1, 3),
+        lex2(
+            "manipulate",
+            &[M, Schwa, N, Ih, P, Y, Schwa, L, Eh, Ee, T],
+            1,
+            3,
+        ),
         lex2("mankind", &[M, Ae, N, K, Ah, Ee, N, D], 1, 0),
         lex("manner", &[M, Ae, N, Er], 0),
         lex("manor", &[M, Ae, N, Er], 0),
         lex("mansion", &[M, Ae, N, Sh, Schwa, N], 0),
         lex("mantle", &[M, Ae, N, T, Schwa, L], 0),
         lex("manual", &[M, Ae, N, Y, Oo, Schwa, L], 0),
-        lex2("manufacture", &[M, Ae, N, Y, Schwa, F, Ae, K, T, Sh, Er], 2, 0),
+        lex2(
+            "manufacture",
+            &[M, Ae, N, Y, Schwa, F, Ae, K, T, Sh, Er],
+            2,
+            0,
+        ),
         lex2("manuscript", &[M, Ae, N, Y, Schwa, S, K, R, Ih, P, T], 0, 2),
         lex("many", &[M, Eh, N, Ee], 0),
         lex("map", &[M, Ae, P], 0),
@@ -6150,17 +6377,32 @@ mod lexicon {
         lex("messenger", &[M, Eh, S, Schwa, N, D, Zh, Er], 0),
         lex("met", &[M, Eh, T], 0),
         lex("meta", &[M, Eh, T, Schwa], 0),
-        lex2("metabolism", &[M, Schwa, T, Ae, B, Schwa, L, Ih, Z, Schwa, M], 1, 3),
+        lex2(
+            "metabolism",
+            &[M, Schwa, T, Ae, B, Schwa, L, Ih, Z, Schwa, M],
+            1,
+            3,
+        ),
         lex("metal", &[M, Eh, T, Schwa, L], 0),
         lex("metallic", &[M, Schwa, T, Ae, L, Ih, K], 1),
-        lex2("metamaterial", &[M, Eh, T, Schwa, M, Schwa, T, Ih, R, Ee, Schwa, L], 3, 0),
+        lex2(
+            "metamaterial",
+            &[M, Eh, T, Schwa, M, Schwa, T, Ih, R, Ee, Schwa, L],
+            3,
+            0,
+        ),
         lex2("metaphor", &[M, Eh, T, Schwa, F, Aw, R], 0, 2),
         lex("meteor", &[M, Ee, T, Ee, Er], 0),
         lex("meter", &[M, Ee, T, Er], 0),
         lex("method", &[M, Eh, Th, Schwa, D], 0),
         lex("metric", &[M, Eh, T, R, Ih, K], 0),
         lex("metro", &[M, Eh, T, R, Oh, Uu], 0),
-        lex2("metropolitan", &[M, Eh, T, R, Schwa, P, Ah, L, Schwa, T, Schwa, N], 2, 0),
+        lex2(
+            "metropolitan",
+            &[M, Eh, T, R, Schwa, P, Ah, L, Schwa, T, Schwa, N],
+            2,
+            0,
+        ),
         lex("mezzo", &[M, Eh, T, S, Oh, Uu], 0),
         lex("mia", &[M, Ee, Schwa], 0),
         lex("mic", &[M, Ah, Ee, K], 0),
@@ -6169,7 +6411,12 @@ mod lexicon {
         lex("michelle", &[M, Ih, Sh, Eh, L], 1),
         lex("micro", &[M, Ah, Ee, K, R, Oh, Uu], 0),
         lex2("microphone", &[M, Ah, Ee, K, R, Schwa, F, Oh, Uu, N], 0, 3),
-        lex2("microscope", &[M, Ah, Ee, K, R, Schwa, S, K, Oh, Uu, P], 0, 3),
+        lex2(
+            "microscope",
+            &[M, Ah, Ee, K, R, Schwa, S, K, Oh, Uu, P],
+            0,
+            3,
+        ),
         lex2("microwave", &[M, Ah, Ee, K, R, Schwa, W, Eh, Ee, V], 0, 3),
         lex("mid", &[M, Ih, D], 0),
         lex("middle", &[M, Ih, D, Schwa, L], 0),
@@ -6726,8 +6973,17 @@ mod lexicon {
         lex("parser", &[P, Ah, R, S, Er], 0),
         lex("part", &[P, Ah, R, T], 0),
         lex("partial", &[P, Ah, R, Sh, Schwa, L], 0),
-        lex("participant", &[P, Ah, R, T, Ih, S, Schwa, P, Schwa, N, T], 1),
-        lex2("participate", &[P, Ah, R, T, Ih, S, Schwa, P, Eh, Ee, T], 1, 3),
+        lex(
+            "participant",
+            &[P, Ah, R, T, Ih, S, Schwa, P, Schwa, N, T],
+            1,
+        ),
+        lex2(
+            "participate",
+            &[P, Ah, R, T, Ih, S, Schwa, P, Eh, Ee, T],
+            1,
+            3,
+        ),
         lex("particle", &[P, Ah, R, T, Ih, K, Schwa, L], 0),
         lex("particular", &[P, Er, T, Ih, K, Y, Schwa, L, Er], 1),
         lex("partly", &[P, Ah, R, T, L, Ee], 0),
@@ -6829,7 +7085,12 @@ mod lexicon {
         lex("persist", &[P, Er, S, Ih, S, T], 1),
         lex("person", &[P, Er, S, Schwa, N], 0),
         lex("personal", &[P, Er, S, Schwa, N, Schwa, L], 0),
-        lex2("personality", &[P, Er, S, Schwa, N, Ae, L, Schwa, T, Ee], 2, 0),
+        lex2(
+            "personality",
+            &[P, Er, S, Schwa, N, Ae, L, Schwa, T, Ee],
+            2,
+            0,
+        ),
         lex2("personnel", &[P, Er, S, Schwa, N, Eh, L], 2, 0),
         lex("perspective", &[P, Er, S, P, Eh, K, T, Ih, V], 1),
         lex("persuade", &[P, Er, S, W, Eh, Ee, D], 1),
@@ -6990,7 +7251,12 @@ mod lexicon {
         lex2("popcorn", &[P, Ah, P, K, Aw, R, N], 0, 1),
         lex("pope", &[P, Oh, Uu, P], 0),
         lex("popular", &[P, Ah, P, Y, Schwa, L, Er], 0),
-        lex2("population", &[P, Ah, P, Y, Schwa, L, Eh, Ee, Sh, Schwa, N], 2, 0),
+        lex2(
+            "population",
+            &[P, Ah, P, Y, Schwa, L, Eh, Ee, Sh, Schwa, N],
+            2,
+            0,
+        ),
         lex("porcelain", &[P, Aw, R, S, Schwa, L, Ih, N], 0),
         lex("porch", &[P, Aw, R, T, Sh], 0),
         lex("pore", &[P, Aw, R], 0),
@@ -7007,7 +7273,12 @@ mod lexicon {
         lex("position", &[P, Schwa, Z, Ih, Sh, Schwa, N], 1),
         lex("positive", &[P, Ah, Z, Schwa, T, Ih, V], 0),
         lex("possess", &[P, Schwa, Z, Eh, S], 1),
-        lex2("possibility", &[P, Ah, S, Schwa, B, Ih, L, Schwa, T, Ee], 2, 0),
+        lex2(
+            "possibility",
+            &[P, Ah, S, Schwa, B, Ih, L, Schwa, T, Ee],
+            2,
+            0,
+        ),
         lex("possible", &[P, Ah, S, Schwa, B, Schwa, L], 0),
         lex("possibly", &[P, Ah, S, Schwa, B, L, Ee], 0),
         lex("post", &[P, Oh, Uu, S, T], 0),
@@ -7051,7 +7322,12 @@ mod lexicon {
         lex2("prefix", &[P, R, Ee, F, Ih, K, S], 0, 1),
         lex("pregnant", &[P, R, Eh, G, N, Schwa, N, T], 0),
         lex("prejudice", &[P, R, Eh, D, Zh, Schwa, D, Ih, S], 0),
-        lex2("preliminary", &[P, R, Ih, L, Ih, M, Schwa, N, Eh, R, Ee], 1, 3),
+        lex2(
+            "preliminary",
+            &[P, R, Ih, L, Ih, M, Schwa, N, Eh, R, Ee],
+            1,
+            3,
+        ),
         lex2("prelude", &[P, R, Eh, L, Y, Oo, D], 0, 1),
         lex("premier", &[P, R, Ih, M, Ih, R], 1),
         lex("premiere", &[P, R, Ih, M, Ih, R], 1),
@@ -7061,7 +7337,12 @@ mod lexicon {
         lex("prescribe", &[P, R, Ih, S, K, R, Ah, Ee, B], 1),
         lex("presence", &[P, R, Eh, Z, Schwa, N, S], 0),
         lex("present", &[P, R, Eh, Z, Schwa, N, T], 0),
-        lex2("presentation", &[P, R, Eh, Z, Schwa, N, T, Eh, Ee, Sh, Schwa, N], 2, 0),
+        lex2(
+            "presentation",
+            &[P, R, Eh, Z, Schwa, N, T, Eh, Ee, Sh, Schwa, N],
+            2,
+            0,
+        ),
         lex("presenter", &[P, R, Ih, Z, Eh, N, T, Er], 1),
         lex("preserve", &[P, R, Ih, Z, Er, V], 1),
         lex2("preset", &[P, R, Ee, S, Eh, T], 0, 1),
@@ -7101,7 +7382,12 @@ mod lexicon {
         lex("private", &[P, R, Ah, Ee, V, Schwa, T], 0),
         lex("privilege", &[P, R, Ih, V, Schwa, L, Ih, D, Zh], 0),
         lex("prize", &[P, R, Ah, Ee, Z], 0),
-        lex2("probability", &[P, R, Ah, B, Schwa, B, Ih, L, Schwa, T, Ee], 2, 0),
+        lex2(
+            "probability",
+            &[P, R, Ah, B, Schwa, B, Ih, L, Schwa, T, Ee],
+            2,
+            0,
+        ),
         lex("probable", &[P, R, Ah, B, Schwa, B, Schwa, L], 0),
         lex("probably", &[P, R, Ah, B, Schwa, B, L, Ee], 0),
         lex("probe", &[P, R, Oh, Uu, B], 0),
@@ -7116,7 +7402,11 @@ mod lexicon {
         lex("product", &[P, R, Ah, D, Uh, K, T], 0),
         lex("production", &[P, R, Schwa, D, Uh, K, Sh, Schwa, N], 1),
         lex("profession", &[P, R, Schwa, F, Eh, Sh, Schwa, N], 1),
-        lex("professional", &[P, R, Schwa, F, Eh, Sh, Schwa, N, Schwa, L], 1),
+        lex(
+            "professional",
+            &[P, R, Schwa, F, Eh, Sh, Schwa, N, Schwa, L],
+            1,
+        ),
         lex("professor", &[P, R, Schwa, F, Eh, S, Er], 1),
         lex2("profile", &[P, R, Oh, Uu, F, Ah, Ee, L], 0, 2),
         lex("profit", &[P, R, Ah, F, Ih, T], 0),
@@ -7133,10 +7423,20 @@ mod lexicon {
         lex("prompt", &[P, R, Ah, M, P, T], 0),
         lex("prone", &[P, R, Oh, Uu, N], 0),
         lex("pronounce", &[P, R, Schwa, N, Ah, Oo, N, S], 1),
-        lex2("pronunciation", &[P, R, Schwa, N, Uh, N, S, Ee, Eh, Ee, Sh, Schwa, N], 3, 1),
+        lex2(
+            "pronunciation",
+            &[P, R, Schwa, N, Uh, N, S, Ee, Eh, Ee, Sh, Schwa, N],
+            3,
+            1,
+        ),
         lex("proof", &[P, R, Oo, F], 0),
         lex("prop", &[P, R, Ah, P], 0),
-        lex2("propaganda", &[P, R, Ah, P, Schwa, G, Ae, N, D, Schwa], 2, 0),
+        lex2(
+            "propaganda",
+            &[P, R, Ah, P, Schwa, G, Ae, N, D, Schwa],
+            2,
+            0,
+        ),
         lex2("propagate", &[P, R, Ah, P, Schwa, G, Eh, Ee, T], 0, 2),
         lex("propel", &[P, R, Schwa, P, Eh, L], 1),
         lex("proper", &[P, R, Ah, P, Er], 0),
@@ -7175,11 +7475,21 @@ mod lexicon {
         lex("psych", &[S, Ah, Ee, K], 0),
         lex("psyche", &[S, Ah, Ee, K, Ee], 0),
         lex("psychic", &[S, Ah, Ee, K, Ih, K], 0),
-        lex2("psychological", &[S, Ah, Ee, K, Schwa, L, Ah, D, Zh, Ih, K, Schwa, L], 3, 0),
+        lex2(
+            "psychological",
+            &[S, Ah, Ee, K, Schwa, L, Ah, D, Zh, Ih, K, Schwa, L],
+            3,
+            0,
+        ),
         lex2("psychology", &[S, Ah, Ee, K, Ah, L, Schwa, D, Zh, Ee], 2, 0),
         lex("pub", &[P, Uh, B], 0),
         lex("public", &[P, Uh, B, L, Ih, K], 0),
-        lex2("publication", &[P, Uh, B, L, Schwa, K, Eh, Ee, Sh, Schwa, N], 2, 0),
+        lex2(
+            "publication",
+            &[P, Uh, B, L, Schwa, K, Eh, Ee, Sh, Schwa, N],
+            2,
+            0,
+        ),
         lex("publicity", &[P, Uh, B, L, Ih, S, Schwa, T, Ee], 1),
         lex("publish", &[P, Uh, B, L, Ih, Sh], 0),
         lex("pudding", &[P, Uu, D, Ih, Ng], 0),
@@ -7194,7 +7504,12 @@ mod lexicon {
         lex("pun", &[P, Uh, N], 0),
         lex("punch", &[P, Uh, N, T, Sh], 0),
         lex("punctual", &[P, Uh, Ng, K, T, Sh, Oo, Schwa, L], 0),
-        lex2("punctuation", &[P, Uh, Ng, K, T, Sh, Oo, Eh, Ee, Sh, Schwa, N], 2, 0),
+        lex2(
+            "punctuation",
+            &[P, Uh, Ng, K, T, Sh, Oo, Eh, Ee, Sh, Schwa, N],
+            2,
+            0,
+        ),
         lex("punish", &[P, Uh, N, Ih, Sh], 0),
         lex("pupil", &[P, Y, Oo, P, Schwa, L], 0),
         lex("puppet", &[P, Uh, P, Ih, T], 0),
@@ -7398,7 +7713,12 @@ mod lexicon {
         lex("rejoice", &[R, Ih, D, Zh, Aw, Ee, S], 1),
         lex("relate", &[R, Ih, L, Eh, Ee, T], 1),
         lex("relation", &[R, Ih, L, Eh, Ee, Sh, Schwa, N], 1),
-        lex2("relationship", &[R, Ih, L, Eh, Ee, Sh, Schwa, N, Sh, Ih, P], 1, 4),
+        lex2(
+            "relationship",
+            &[R, Ih, L, Eh, Ee, Sh, Schwa, N, Sh, Ih, P],
+            1,
+            4,
+        ),
         lex("relative", &[R, Eh, L, Schwa, T, Ih, V], 0),
         lex("relax", &[R, Ih, L, Ae, K, S], 1),
         lex("relaxed", &[R, Ih, L, Ae, K, S, T], 1),
@@ -7446,7 +7766,12 @@ mod lexicon {
         lex2("reproduce", &[R, Ee, P, R, Schwa, D, Oo, S], 2, 0),
         lex2("reptile", &[R, Eh, P, T, Ah, Ee, L], 0, 1),
         lex("republic", &[R, Ih, P, Uh, B, L, Ih, K], 1),
-        lex2("reputation", &[R, Eh, P, Y, Schwa, T, Eh, Ee, Sh, Schwa, N], 2, 0),
+        lex2(
+            "reputation",
+            &[R, Eh, P, Y, Schwa, T, Eh, Ee, Sh, Schwa, N],
+            2,
+            0,
+        ),
         lex("request", &[R, Ih, K, W, Eh, S, T], 1),
         lex("require", &[R, Ih, K, W, Ah, Ee, Er], 1),
         lex("rescue", &[R, Eh, S, K, Y, Oo], 0),
@@ -7476,7 +7801,11 @@ mod lexicon {
         lex2("respiratory", &[R, Eh, S, P, Er, Schwa, T, Aw, R, Ee], 0, 3),
         lex("respond", &[R, Ih, S, P, Ah, N, D], 1),
         lex("response", &[R, Ih, S, P, Ah, N, S], 1),
-        lex("responsible", &[R, Ih, S, P, Ah, N, S, Schwa, B, Schwa, L], 1),
+        lex(
+            "responsible",
+            &[R, Ih, S, P, Ah, N, S, Schwa, B, Schwa, L],
+            1,
+        ),
         lex("rest", &[R, Eh, S, T], 0),
         lex2("restaurant", &[R, Eh, S, T, Er, Ah, N, T], 0, 2),
         lex("restore", &[R, Ih, S, T, Aw, R], 1),
@@ -7979,7 +8308,11 @@ mod lexicon {
         lex("sign", &[S, Ah, Ee, N], 0),
         lex("signal", &[S, Ih, G, N, Schwa, L], 0),
         lex("signature", &[S, Ih, G, N, Schwa, T, Sh, Er], 0),
-        lex("significant", &[S, Ih, G, N, Ih, F, Schwa, K, Schwa, N, T], 1),
+        lex(
+            "significant",
+            &[S, Ih, G, N, Ih, F, Schwa, K, Schwa, N, T],
+            1,
+        ),
         lex2("signify", &[S, Ih, G, N, Schwa, F, Ah, Ee], 0, 2),
         lex("silence", &[S, Ah, Ee, L, Schwa, N, S], 0),
         lex("silent", &[S, Ah, Ee, L, Schwa, N, T], 0),
@@ -8000,8 +8333,18 @@ mod lexicon {
         lex2("simplify", &[S, Ih, M, P, L, Schwa, F, Ah, Ee], 0, 2),
         lex("simply", &[S, Ih, M, P, L, Ee], 0),
         lex2("simulate", &[S, Ih, M, Y, Schwa, L, Eh, Ee, T], 0, 2),
-        lex2("simulation", &[S, Ih, M, Y, Schwa, L, Eh, Ee, Sh, Schwa, N], 2, 0),
-        lex2("simultaneous", &[S, Ah, Ee, M, Schwa, L, T, Eh, Ee, N, Ee, Schwa, S], 3, 0),
+        lex2(
+            "simulation",
+            &[S, Ih, M, Y, Schwa, L, Eh, Ee, Sh, Schwa, N],
+            2,
+            0,
+        ),
+        lex2(
+            "simultaneous",
+            &[S, Ah, Ee, M, Schwa, L, T, Eh, Ee, N, Ee, Schwa, S],
+            3,
+            0,
+        ),
         lex("sin", &[S, Ih, N], 0),
         lex("since", &[S, Ih, N, S], 0),
         lex("sincere", &[S, Ih, N, S, Ih, R], 1),
@@ -8209,7 +8552,12 @@ mod lexicon {
         lex("soothe", &[S, Oo, Dh], 0),
         lex("sophia", &[S, Oh, Uu, F, Ee, Schwa], 2),
         lex("sophie", &[S, Oh, Uu, F, Ee], 0),
-        lex2("sophisticated", &[S, Schwa, F, Ih, S, T, Schwa, K, Eh, Ee, T, Ih, D], 1, 3),
+        lex2(
+            "sophisticated",
+            &[S, Schwa, F, Ih, S, T, Schwa, K, Eh, Ee, T, Ih, D],
+            1,
+            3,
+        ),
         lex2("sophomore", &[S, Ah, F, M, Aw, R], 0, 1),
         lex("soprano", &[S, Schwa, P, R, Ae, N, Oh, Uu], 1),
         lex("sorcerer", &[S, Aw, R, S, Er, Er], 0),
@@ -8521,7 +8869,11 @@ mod lexicon {
         lex2("submarine", &[S, Uh, B, M, Er, Ee, N], 0, 2),
         lex("submerge", &[S, Schwa, B, M, Er, D, Zh], 1),
         lex("submit", &[S, Schwa, B, M, Ih, T], 1),
-        lex("subordinate", &[S, Schwa, B, Aw, R, D, Schwa, N, Schwa, T], 1),
+        lex(
+            "subordinate",
+            &[S, Schwa, B, Aw, R, D, Schwa, N, Schwa, T],
+            1,
+        ),
         lex("subscribe", &[S, Schwa, B, S, K, R, Ah, Ee, B], 1),
         lex("subsequent", &[S, Uh, B, S, Schwa, K, W, Schwa, N, T], 0),
         lex("subside", &[S, Schwa, B, S, Ah, Ee, D], 1),
@@ -8553,7 +8905,11 @@ mod lexicon {
         lex2("suffocate", &[S, Uh, F, Schwa, K, Eh, Ee, T], 0, 2),
         lex("sugar", &[Sh, Uu, G, Er], 0),
         lex("suggest", &[S, Schwa, G, D, Zh, Eh, S, T], 1),
-        lex("suggestion", &[S, Schwa, G, D, Zh, Eh, S, T, Sh, Schwa, N], 1),
+        lex(
+            "suggestion",
+            &[S, Schwa, G, D, Zh, Eh, S, T, Sh, Schwa, N],
+            1,
+        ),
         lex("suit", &[S, Oo, T], 0),
         lex("suitable", &[S, Oo, T, Schwa, B, Schwa, L], 0),
         lex2("suitcase", &[S, Oo, T, K, Eh, Ee, S], 0, 1),
@@ -8661,7 +9017,12 @@ mod lexicon {
         lex("synthesis", &[S, Ih, N, Th, Schwa, S, Ih, S], 0),
         lex2("synthesize", &[S, Ih, N, Th, Schwa, S, Ah, Ee, Z], 0, 2),
         lex2("synthesized", &[S, Ih, N, Th, Schwa, S, Ah, Ee, Z, D], 0, 2),
-        lex2("synthesizer", &[S, Ih, N, Th, Schwa, S, Ah, Ee, Z, Er], 0, 2),
+        lex2(
+            "synthesizer",
+            &[S, Ih, N, Th, Schwa, S, Ah, Ee, Z, Er],
+            0,
+            2,
+        ),
         lex("syrinx", &[S, Ih, R, Ih, Ng, K, S], 0),
         lex("syrup", &[S, Ih, R, Schwa, P], 0),
         lex("system", &[S, Ih, S, T, Schwa, M], 0),
@@ -9005,7 +9366,11 @@ mod lexicon {
         lex("tractor", &[T, R, Ae, K, T, Er], 0),
         lex("trade", &[T, R, Eh, Ee, D], 0),
         lex("tradition", &[T, R, Schwa, D, Ih, Sh, Schwa, N], 1),
-        lex("traditional", &[T, R, Schwa, D, Ih, Sh, Schwa, N, Schwa, L], 1),
+        lex(
+            "traditional",
+            &[T, R, Schwa, D, Ih, Sh, Schwa, N, Schwa, L],
+            1,
+        ),
         lex("traffic", &[T, R, Ae, F, Ih, K], 0),
         lex("tragedy", &[T, R, Ae, D, Zh, Schwa, D, Ee], 0),
         lex("tragic", &[T, R, Ae, D, Zh, Ih, K], 0),
@@ -9189,7 +9554,12 @@ mod lexicon {
         lex2("undermine", &[Uh, N, D, Er, M, Ah, Ee, N], 2, 0),
         lex2("underneath", &[Uh, N, D, Er, N, Ee, Th], 2, 0),
         lex2("understand", &[Uh, N, D, Er, S, T, Ae, N, D], 2, 0),
-        lex2("understanding", &[Uh, N, D, Er, S, T, Ae, N, D, Ih, Ng], 2, 0),
+        lex2(
+            "understanding",
+            &[Uh, N, D, Er, S, T, Ae, N, D, Ih, Ng],
+            2,
+            0,
+        ),
         lex2("understood", &[Uh, N, D, Er, S, T, Uu, D], 2, 0),
         lex2("undertake", &[Uh, N, D, Er, T, Eh, Ee, K], 2, 0),
         lex2("underwear", &[Uh, N, D, Er, W, Eh, R], 0, 2),
@@ -9198,7 +9568,11 @@ mod lexicon {
         lex("uneasy", &[Uh, N, Ee, Z, Ee], 1),
         lex("unfair", &[Uh, N, F, Eh, R], 1),
         lex("unfold", &[Uh, N, F, Oh, Uu, L, D], 1),
-        lex("unfortunate", &[Uh, N, F, Aw, R, T, Sh, Schwa, N, Schwa, T], 1),
+        lex(
+            "unfortunate",
+            &[Uh, N, F, Aw, R, T, Sh, Schwa, N, Schwa, T],
+            1,
+        ),
         lex2("unhurried", &[Uh, N, H, Er, Ee, D], 1, 0),
         lex2("unicode", &[Y, Oo, N, Schwa, K, Oh, Uu, D], 0, 2),
         lex2("unicorn", &[Y, Oo, N, Schwa, K, Aw, R, N], 0, 2),
@@ -9213,7 +9587,12 @@ mod lexicon {
         lex("unity", &[Y, Oo, N, Schwa, T, Ee], 0),
         lex2("universal", &[Y, Oo, N, Schwa, V, Er, S, Schwa, L], 2, 0),
         lex2("universe", &[Y, Oo, N, Schwa, V, Er, S], 0, 2),
-        lex2("university", &[Y, Oo, N, Schwa, V, Er, S, Schwa, T, Ee], 2, 0),
+        lex2(
+            "university",
+            &[Y, Oo, N, Schwa, V, Er, S, Schwa, T, Ee],
+            2,
+            0,
+        ),
         lex("unknown", &[Uh, N, N, Oh, Uu, N], 1),
         lex("unless", &[Uh, N, L, Eh, S], 1),
         lex("unlikely", &[Uh, N, L, Ah, Ee, K, L, Ee], 1),
@@ -9397,7 +9776,12 @@ mod lexicon {
         lex("vitamin", &[V, Ah, Ee, T, Schwa, M, Ih, N], 0),
         lex("vivid", &[V, Ih, V, Ih, D], 0),
         lex("vixen", &[V, Ih, K, S, Schwa, N], 0),
-        lex2("vocabulary", &[V, Oh, Uu, K, Ae, B, Y, Schwa, L, Eh, R, Ee], 2, 4),
+        lex2(
+            "vocabulary",
+            &[V, Oh, Uu, K, Ae, B, Y, Schwa, L, Eh, R, Ee],
+            2,
+            4,
+        ),
         lex("vocal", &[V, Oh, Uu, K, Schwa, L], 0),
         lex("vocation", &[V, Oh, Uu, K, Eh, Ee, Sh, Schwa, N], 2),
         lex("vodka", &[V, Ah, D, K, Schwa], 0),
@@ -9841,8 +10225,7 @@ const fn is_ascii_vowel_byte(b: u8) -> bool {
 }
 
 fn has_ascii_vowel(s: &str) -> bool {
-    s.bytes()
-        .any(|b| is_ascii_vowel_byte(b) || b == b'y')
+    s.bytes().any(|b| is_ascii_vowel_byte(b) || b == b'y')
 }
 
 fn count_vowel_groups(s: &str) -> usize {
@@ -10444,9 +10827,7 @@ fn estimate_oov_stress(word: &str, phs: &[Phoneme]) -> (usize, Option<usize>) {
         "con", "com", "dis", "per", "pre", "pro", "sub", "be", "de", "en", "ex", "im", "in", "ob",
         "re", "un", "a",
     ];
-    const FINAL_STRESS_SUFFIXES: &[&str] = &[
-        "eer", "ee", "ese", "esque", "ette", "ique", "oon",
-    ];
+    const FINAL_STRESS_SUFFIXES: &[&str] = &["eer", "ee", "ese", "esque", "ette", "ique", "oon"];
     const PENULT_SUFFIXES: &[&str] = &[
         "tion", "sion", "cion", "cious", "tious", "cial", "tial", "ics", "ic", "ian", "ious",
         "eous",
@@ -10627,7 +11008,11 @@ fn match_g2p_quad_or_tri(bytes: &[u8], i: usize, out: &mut Vec<Phoneme>) -> Opti
         return Some(4);
     }
     if rem.starts_with(b"sion") {
-        let fric = if prev.is_some_and(is_ascii_vowel_byte) { Zh } else { Sh };
+        let fric = if prev.is_some_and(is_ascii_vowel_byte) {
+            Zh
+        } else {
+            Sh
+        };
         out.extend_from_slice(&[fric, Schwa, N]);
         return Some(4);
     }
@@ -10640,7 +11025,11 @@ fn match_g2p_quad_or_tri(bytes: &[u8], i: usize, out: &mut Vec<Phoneme>) -> Opti
         return Some(4);
     }
     if rem.starts_with(b"sure") && i > 0 {
-        let fric = if prev.is_some_and(is_ascii_vowel_byte) { Zh } else { Sh };
+        let fric = if prev.is_some_and(is_ascii_vowel_byte) {
+            Zh
+        } else {
+            Sh
+        };
         out.extend_from_slice(&[fric, Er]);
         return Some(4);
     }
@@ -10655,7 +11044,9 @@ fn match_g2p_trigraph(
     prev: Option<u8>,
     out: &mut Vec<Phoneme>,
 ) -> Option<usize> {
-    use Phoneme::{Ah, Aw, D, Ee, Eh, Er, F, G, Ih, K, L, N, Oh, Oo, R, S, Schwa, Sh, T, Uu, Y, Zh};
+    use Phoneme::{
+        Ah, Aw, D, Ee, Eh, Er, F, G, Ih, K, L, N, Oh, Oo, R, S, Schwa, Sh, T, Uu, Y, Zh,
+    };
 
     let head = rem.get(..3)?;
     let exact_end = rem.len() == 3;
@@ -10729,10 +11120,7 @@ fn match_g2p_digraph(bytes: &[u8], i: usize, out: &mut Vec<Phoneme>) -> Option<u
         }
         b"ps" if i == 0 => Some(&[S]),
         b"gh" => Some(if i == 0 { &[G] } else { &[] }),
-        b"le"
-            if i + 2 == len
-                && prev.is_some_and(|p| !is_ascii_vowel_byte(p) && p != b'l') =>
-        {
+        b"le" if i + 2 == len && prev.is_some_and(|p| !is_ascii_vowel_byte(p) && p != b'l') => {
             Some(&[Schwa, L])
         }
         b"ph" => Some(&[F]),
@@ -10829,13 +11217,12 @@ fn match_g2p_single_vowel(bytes: &[u8], i: usize, out: &mut Vec<Phoneme>) -> boo
     let next = bytes.get(i + 1).copied();
     let next2 = bytes.get(i + 2).copied();
 
-    let has_silent_e = (i + 3 == len
-        && next.is_some_and(|c| !is_ascii_vowel_byte(c))
-        && next2 == Some(b'e'))
-        || (i + 4 == len
-            && next.is_some_and(|c| !is_ascii_vowel_byte(c))
-            && next2 == Some(b'l')
-            && bytes[i + 3] == b'e');
+    let has_silent_e =
+        (i + 3 == len && next.is_some_and(|c| !is_ascii_vowel_byte(c)) && next2 == Some(b'e'))
+            || (i + 4 == len
+                && next.is_some_and(|c| !is_ascii_vowel_byte(c))
+                && next2 == Some(b'l')
+                && bytes[i + 3] == b'e');
     let rest = &bytes[i + 1..];
     let before_latinate_palatal = rest.starts_with(b"tion")
         || rest.starts_with(b"sion")
@@ -10852,7 +11239,11 @@ fn match_g2p_single_vowel(bytes: &[u8], i: usize, out: &mut Vec<Phoneme>) -> boo
                 out.push(Ae);
             }
         }
-        b'e' => out.push(if has_silent_e || before_latinate_palatal { Ee } else { Eh }),
+        b'e' => out.push(if has_silent_e || before_latinate_palatal {
+            Ee
+        } else {
+            Eh
+        }),
         b'i' => {
             if has_silent_e {
                 out.extend_from_slice(&[Ah, Ee]);
@@ -10910,7 +11301,11 @@ fn match_g2p_single(bytes: &[u8], i: usize, out: &mut Vec<Phoneme>) -> usize {
     if !match_g2p_single_vowel(bytes, i, out) {
         match cur {
             b'b' => out.push(B),
-            b'c' => out.push(if matches!(next, Some(b'e' | b'i' | b'y')) { S } else { K }),
+            b'c' => out.push(if matches!(next, Some(b'e' | b'i' | b'y')) {
+                S
+            } else {
+                K
+            }),
             b'd' => out.push(D),
             b'f' => out.push(F),
             b'g' => {
@@ -10950,7 +11345,11 @@ fn match_g2p_single(bytes: &[u8], i: usize, out: &mut Vec<Phoneme>) -> usize {
         }
     }
 
-    if next == Some(cur) && !is_ascii_vowel_byte(cur) { 2 } else { 1 }
+    if next == Some(cur) && !is_ascii_vowel_byte(cur) {
+        2
+    } else {
+        1
+    }
 }
 
 #[cfg(test)]
@@ -10989,7 +11388,11 @@ mod tests {
                 Phoneme::N
             ]
         );
-        assert!(phones("SIRCAA").windows(2).any(|pair| pair == [Phoneme::K, Phoneme::Ah]));
+        assert!(
+            phones("SIRCAA")
+                .windows(2)
+                .any(|pair| pair == [Phoneme::K, Phoneme::Ah])
+        );
         assert!(phones("stalker").starts_with(&[Phoneme::S, Phoneme::T, Phoneme::Aw, Phoneme::K]));
     }
 
@@ -11063,10 +11466,9 @@ mod tests {
                 .any(|e| e.phoneme == Phoneme::Silence && e.duration_s == Some(0.020))
         );
         assert!(
-            !utt_single
-                .events
-                .iter()
-                .any(|e| matches!(e.phoneme, Phoneme::W | Phoneme::Y) && e.duration_s == Some(0.032))
+            !utt_single.events.iter().any(
+                |e| matches!(e.phoneme, Phoneme::W | Phoneme::Y) && e.duration_s == Some(0.032)
+            )
         );
     }
 
@@ -11205,8 +11607,14 @@ mod tests {
 
         assert_eq!(lookup_lexicon("i'd"), Some((&[Ah, Ee, D][..], 0, None)));
         assert_eq!(lookup_lexicon("id"), Some((&[Ah, Ee, D][..], 0, None)));
-        assert_eq!(lookup_lexicon("where's"), Some((&[W, Eh, R, Z][..], 0, None)));
-        assert_eq!(lookup_lexicon("wheres"), Some((&[W, Eh, R, Z][..], 0, None)));
+        assert_eq!(
+            lookup_lexicon("where's"),
+            Some((&[W, Eh, R, Z][..], 0, None))
+        );
+        assert_eq!(
+            lookup_lexicon("wheres"),
+            Some((&[W, Eh, R, Z][..], 0, None))
+        );
         assert_eq!(
             lookup_lexicon("guarantee"),
             Some((&[G, Eh, R, Schwa, N, T, Ee][..], 2, Some(0)))
@@ -11235,20 +11643,33 @@ mod tests {
         use crate::profile::SpeakerProfile;
         use crate::prosody::{ClauseKind, schedule_utterance};
 
-        let utt = text_to_utterance(
-            "I'd pay. But where's the guarantee you actually let my men go?",
-        );
+        let utt =
+            text_to_utterance("I'd pay. But where's the guarantee you actually let my men go?");
         let sched = schedule_utterance(&utt, &SpeakerProfile::gravelly_veteran().habits);
         let has_stmt = sched.iter().any(|s| s.clause_kind == ClauseKind::Statement);
-        let has_wh = sched.iter().any(|s| s.clause_kind == ClauseKind::WhQuestion);
+        let has_wh = sched
+            .iter()
+            .any(|s| s.clause_kind == ClauseKind::WhQuestion);
         assert!(has_stmt, "expected statement clause on `I'd pay.`");
         assert!(has_wh, "expected WH-question clause on `But where's ...?`");
 
         let multi = text_to_utterance("Hello! How does my voice sound today? Is it clear?");
         let m_sched = schedule_utterance(&multi, &SpeakerProfile::neutral_female().habits);
-        assert!(m_sched.iter().any(|s| s.clause_kind == ClauseKind::Exclamation));
-        assert!(m_sched.iter().any(|s| s.clause_kind == ClauseKind::WhQuestion));
-        assert!(m_sched.iter().any(|s| s.clause_kind == ClauseKind::YesNoQuestion));
+        assert!(
+            m_sched
+                .iter()
+                .any(|s| s.clause_kind == ClauseKind::Exclamation)
+        );
+        assert!(
+            m_sched
+                .iter()
+                .any(|s| s.clause_kind == ClauseKind::WhQuestion)
+        );
+        assert!(
+            m_sched
+                .iter()
+                .any(|s| s.clause_kind == ClauseKind::YesNoQuestion)
+        );
     }
 
     #[test]
@@ -11339,9 +11760,8 @@ mod tests {
         let habits = SpeakerProfile::neutral_male().habits;
 
         // Unreleased stops + affricate + nuclear accent in dramatic benchmark sentence.
-        let utt = text_to_utterance(
-            "I'd pay. But where's the guarantee you actually let my men go?",
-        );
+        let utt =
+            text_to_utterance("I'd pay. But where's the guarantee you actually let my men go?");
         let sched = schedule_utterance(&utt, &habits);
 
         // "I'd pay" -> D before P is unreleased; "let my" -> T before M is unreleased.
@@ -11487,7 +11907,10 @@ mod tests {
             .iter()
             .find(|e| e.phoneme == Phoneme::Oh)
             .expect("missing /oh/ in hello");
-        assert_eq!(hello_oh.director.wall_material, Some(WallMaterial::SpruceCello));
+        assert_eq!(
+            hello_oh.director.wall_material,
+            Some(WallMaterial::SpruceCello)
+        );
         assert!((hello_oh.director.congestion - 0.8).abs() < 1e-5);
         assert!((hello_oh.director.jaw_clench - 0.7).abs() < 1e-5);
         assert!((hello_oh.director.hydration - 0.2).abs() < 1e-5);
@@ -11504,7 +11927,10 @@ mod tests {
             .iter()
             .find(|e| e.phoneme == Phoneme::Er)
             .expect("missing /er/ in world");
-        assert_eq!(world_er.director.wall_material, Some(WallMaterial::BrassHorn));
+        assert_eq!(
+            world_er.director.wall_material,
+            Some(WallMaterial::BrassHorn)
+        );
         assert!((world_er.director.congestion - 0.85).abs() < 1e-5);
         assert!((world_er.director.jaw_clench - 0.80).abs() < 1e-5);
         assert!((world_er.director.hydration - 0.15).abs() < 1e-5);
@@ -11639,7 +12065,10 @@ mod tests {
         let rate_utt = text_to_utterance("[rate:0.75] hello [/rate] world");
         let rate_speech = speech_of(&rate_utt);
         let rate_phs: Vec<Phoneme> = rate_speech.iter().map(|e| e.phoneme).collect();
-        assert_eq!(rate_phs, plain_phs, "rate tags must not leak as spoken words");
+        assert_eq!(
+            rate_phs, plain_phs,
+            "rate tags must not leak as spoken words"
+        );
         let hello_len = speech_of(&text_to_utterance("hello")).len();
         for ev in &rate_speech[..hello_len] {
             assert!((ev.director.rate_scale - 0.75).abs() < 1e-5);
@@ -11849,10 +12278,18 @@ mod tests {
         );
         assert!((curve_speech[0].director.register_tension - (-0.5)).abs() < 1e-5);
         assert!((curve_speech.last().expect("last").director.register_tension - 0.7).abs() < 1e-5);
-        assert!(curve_speech.windows(2).all(|w| w[1].director.register_tension > w[0].director.register_tension));
+        assert!(
+            curve_speech
+                .windows(2)
+                .all(|w| w[1].director.register_tension > w[0].director.register_tension)
+        );
         assert!((curve_speech[0].director.nasality - 0.0).abs() < 1e-5);
         assert!((curve_speech.last().expect("last").director.nasality - 0.4).abs() < 1e-5);
-        assert!(curve_speech.windows(2).all(|w| w[1].director.nasality > w[0].director.nasality));
+        assert!(
+            curve_speech
+                .windows(2)
+                .all(|w| w[1].director.nasality > w[0].director.nasality)
+        );
 
         // 3. Static `[tension:-0.8]` / `[nasality:0.35]` and contrastive `[focus]...[/focus]`.
         let focus_utt = text_to_utterance(
@@ -11911,7 +12348,10 @@ mod tests {
             let vc = phs.iter().filter(|p| p.is_vowel()).count();
             assert!(pri < vc, "invalid primary stress for {word}");
             let sec_idx = sec.unwrap_or_else(|| panic!("expected secondary stress for {word}"));
-            assert!(sec_idx < vc && sec_idx != pri, "invalid secondary stress for {word}");
+            assert!(
+                sec_idx < vc && sec_idx != pri,
+                "invalid secondary stress for {word}"
+            );
         }
 
         // 2. Inflectional `-s/-es` allomorphic voicing: /s/ vs /z/ vs /ɪz/.
@@ -11932,7 +12372,10 @@ mod tests {
         // 4. Chomsky-Halle stress-shifting suffixes (`-tion`, `-ic`, `-ity`, `-ee`).
         let (creation_phs, creation_pri, _) = word_to_phonemes_with_stress("creation");
         assert!(creation_phs.ends_with(&[Sh, Schwa, N]));
-        assert_eq!(creation_pri, 1, "primary stress in `creation` falls before -tion");
+        assert_eq!(
+            creation_pri, 1,
+            "primary stress in `creation` falls before -tion"
+        );
 
         let (atomic_phs, atomic_pri, _) = word_to_phonemes_with_stress("atomic");
         assert!(atomic_phs.ends_with(&[M, Ih, K]));
@@ -11940,12 +12383,22 @@ mod tests {
 
         let (reality_phs, reality_pri, _) = word_to_phonemes_with_stress("reality");
         assert!(reality_phs.ends_with(&[Ae, L, Schwa, T, Ee]));
-        assert_eq!(reality_pri, 1, "primary stress in `reality` falls before -ity");
+        assert_eq!(
+            reality_pri, 1,
+            "primary stress in `reality` falls before -ity"
+        );
 
         let (trainee_phs, trainee_pri, trainee_sec) = word_to_phonemes_with_stress("trainee");
         assert!(trainee_phs.ends_with(&[N, Ee]));
-        assert_eq!(trainee_pri, 2, "primary stress in `trainee` falls on final -ee");
-        assert_eq!(trainee_sec, Some(0), "secondary stress in `trainee` falls on syllable 0");
+        assert_eq!(
+            trainee_pri, 2,
+            "primary stress in `trainee` falls on final -ee"
+        );
+        assert_eq!(
+            trainee_sec,
+            Some(0),
+            "secondary stress in `trainee` falls on syllable 0"
+        );
 
         // 5. Productive prefixes (`un-`, `re-`, `over-`) preserve root stress + prefix secondary.
         let (unhappy_phs, unhappy_pri, unhappy_sec) = word_to_phonemes_with_stress("unhappy");
@@ -12042,8 +12495,18 @@ mod tests {
                     .any(|s| s.phoneme == Zh && s.allophone == Allophone::AffricateFric),
             "expected coalescent /dʒ/ affricate in `did you`"
         );
-        assert!(text_to_utterance("miss you").events.iter().any(|e| e.phoneme == Sh));
-        assert!(text_to_utterance("as you").events.iter().any(|e| e.phoneme == Zh));
+        assert!(
+            text_to_utterance("miss you")
+                .events
+                .iter()
+                .any(|e| e.phoneme == Sh)
+        );
+        assert!(
+            text_to_utterance("as you")
+                .events
+                .iter()
+                .any(|e| e.phoneme == Zh)
+        );
 
         // 2. Nasal place assimilation: N -> M before P/B/M; N -> Ng before K/G.
         let in_place: Vec<Phoneme> = text_to_utterance("in place")
@@ -12127,7 +12590,11 @@ mod tests {
                     "word `{}` placed in wrong bucket",
                     entry.word
                 );
-                assert!(!entry.phonemes.is_empty(), "empty phonemes for `{}`", entry.word);
+                assert!(
+                    !entry.phonemes.is_empty(),
+                    "empty phonemes for `{}`",
+                    entry.word
+                );
                 let vc = entry.phonemes.iter().filter(|p| p.is_vowel()).count();
                 assert!(
                     usize::from(entry.primary) < vc,
@@ -12256,10 +12723,19 @@ mod tests {
         assert_eq!(expand_numeric_token("30"), Some(vec!["thirty"]));
         assert_eq!(expand_numeric_token("40"), Some(vec!["forty"]));
         assert_eq!(expand_numeric_token("60"), Some(vec!["sixty"]));
-        assert_eq!(expand_numeric_token("1905"), Some(vec!["nineteen", "oh", "five"]));
-        assert_eq!(expand_numeric_token("1995"), Some(vec!["nineteen", "ninety", "five"]));
+        assert_eq!(
+            expand_numeric_token("1905"),
+            Some(vec!["nineteen", "oh", "five"])
+        );
+        assert_eq!(
+            expand_numeric_token("1995"),
+            Some(vec!["nineteen", "ninety", "five"])
+        );
         assert_eq!(expand_numeric_token("2000"), Some(vec!["two", "thousand"]));
-        assert_eq!(expand_numeric_token("2026"), Some(vec!["twenty", "twenty", "six"]));
+        assert_eq!(
+            expand_numeric_token("2026"),
+            Some(vec!["twenty", "twenty", "six"])
+        );
         assert_eq!(
             expand_numeric_token("1,500"),
             Some(vec!["one", "thousand", "five", "hundred"])
@@ -12364,7 +12840,10 @@ mod tests {
             "pacify",
             "harmonize",
         ] {
-            assert!(lookup_lexicon(oov).is_none(), "`{oov}` must remain OOV for this test");
+            assert!(
+                lookup_lexicon(oov).is_none(),
+                "`{oov}` must remain OOV for this test"
+            );
         }
 
         // Silent letters: kn-, gn-, wr-, -mb#, -stle#.
@@ -12387,26 +12866,41 @@ mod tests {
 
         let (comm_phs, comm_pri, _) = word_to_phonemes_with_stress("commotion");
         assert_eq!(comm_phs, vec![K, Ah, M, Oh, Uu, Sh, Schwa, N]);
-        assert_eq!(comm_pri, 1, "penultimate stress before `-tion` in `commotion`");
+        assert_eq!(
+            comm_pri, 1,
+            "penultimate stress before `-tion` in `commotion`"
+        );
 
         let (atr_phs, atr_pri, _) = word_to_phonemes_with_stress("atrocious");
         assert_eq!(atr_phs, vec![Ae, T, R, Oh, Uu, Sh, Schwa, S]);
-        assert_eq!(atr_pri, 1, "penultimate stress before `-cious` in `atrocious`");
+        assert_eq!(
+            atr_pri, 1,
+            "penultimate stress before `-cious` in `atrocious`"
+        );
 
         let (ver_phs, ver_pri, _) = word_to_phonemes_with_stress("veracity");
         assert_eq!(ver_phs, vec![V, Eh, R, Ae, S, Ih, T, Ee]);
         assert_eq!(ver_pri, 1, "stress immediately before `-ity` in `veracity`");
 
         let (_, tk_pri, tk_sec) = word_to_phonemes_with_stress("telekinetic");
-        assert_eq!(tk_pri, 3, "penultimate stress before `-ic` in `telekinetic`");
+        assert_eq!(
+            tk_pri, 3,
+            "penultimate stress before `-ic` in `telekinetic`"
+        );
         assert_eq!(tk_sec, Some(0));
 
         let (_, pac_pri, pac_sec) = word_to_phonemes_with_stress("pacify");
-        assert_eq!(pac_pri, 0, "antepenultimate stress before `-ify` in `pacify`");
+        assert_eq!(
+            pac_pri, 0,
+            "antepenultimate stress before `-ify` in `pacify`"
+        );
         assert_eq!(pac_sec, Some(2));
 
         let (_, harm_pri, harm_sec) = word_to_phonemes_with_stress("harmonize");
-        assert_eq!(harm_pri, 0, "antepenultimate stress before `-ize` in `harmonize`");
+        assert_eq!(
+            harm_pri, 0,
+            "antepenultimate stress before `-ize` in `harmonize`"
+        );
         assert_eq!(harm_sec, Some(2));
     }
 
@@ -12446,13 +12940,29 @@ mod tests {
                 (Aw, DiphthongKind::Oi),
             ]
         );
-        assert_eq!(ph_diph("I'd"), vec![(Ah, DiphthongKind::Ai), (D, DiphthongKind::None)]);
-        assert_eq!(ph_diph("pay"), vec![(P, DiphthongKind::None), (Eh, DiphthongKind::Ei)]);
-        assert_eq!(ph_diph("go"), vec![(G, DiphthongKind::None), (Oh, DiphthongKind::Ou)]);
-        assert_eq!(ph_diph("now"), vec![(N, DiphthongKind::None), (Ah, DiphthongKind::Au)]);
+        assert_eq!(
+            ph_diph("I'd"),
+            vec![(Ah, DiphthongKind::Ai), (D, DiphthongKind::None)]
+        );
+        assert_eq!(
+            ph_diph("pay"),
+            vec![(P, DiphthongKind::None), (Eh, DiphthongKind::Ei)]
+        );
+        assert_eq!(
+            ph_diph("go"),
+            vec![(G, DiphthongKind::None), (Oh, DiphthongKind::Ou)]
+        );
+        assert_eq!(
+            ph_diph("now"),
+            vec![(N, DiphthongKind::None), (Ah, DiphthongKind::Au)]
+        );
         assert_eq!(
             ph_diph("voice"),
-            vec![(V, DiphthongKind::None), (Aw, DiphthongKind::Oi), (S, DiphthongKind::None)]
+            vec![
+                (V, DiphthongKind::None),
+                (Aw, DiphthongKind::Oi),
+                (S, DiphthongKind::None)
+            ]
         );
 
         // 2. Hiatus-safe words: "chloe" -> [K, L, Oh(Ou), Ee(None)], "create", "chaos", "real".
@@ -12542,27 +13052,45 @@ mod tests {
             words
         };
         let vowel_stresses = |word: &[PhonemeEvent]| -> Vec<f32> {
-            word.iter().filter(|e| e.phoneme.is_vowel()).map(|e| e.stress).collect()
+            word.iter()
+                .filter(|e| e.phoneme.is_vowel())
+                .map(|e| e.stress)
+                .collect()
         };
 
         // 1. Noun/verb heteronym stress shift ("reCORD the REcord", "proTEST the PROtest").
         let rec_words = split_words(&text_to_utterance("We should record the record."));
         let verb_rec = vowel_stresses(&rec_words[2]);
         let noun_rec = vowel_stresses(&rec_words[4]);
-        assert!(verb_rec[1] > verb_rec[0] * 2.0, "verb `record`: {verb_rec:?}");
-        assert!(noun_rec[0] > noun_rec[1] * 2.0, "noun `record`: {noun_rec:?}");
+        assert!(
+            verb_rec[1] > verb_rec[0] * 2.0,
+            "verb `record`: {verb_rec:?}"
+        );
+        assert!(
+            noun_rec[0] > noun_rec[1] * 2.0,
+            "noun `record`: {noun_rec:?}"
+        );
 
         let prot_words = split_words(&text_to_utterance("They will protest the protest."));
         let verb_prot = vowel_stresses(&prot_words[2]);
         let noun_prot = vowel_stresses(&prot_words[4]);
-        assert!(verb_prot[1] > verb_prot[0] * 2.0, "verb `protest`: {verb_prot:?}");
-        assert!(noun_prot[0] > noun_prot[1] * 2.0, "noun `protest`: {noun_prot:?}");
+        assert!(
+            verb_prot[1] > verb_prot[0] * 2.0,
+            "verb `protest`: {verb_prot:?}"
+        );
+        assert!(
+            noun_prot[0] > noun_prot[1] * 2.0,
+            "noun `protest`: {noun_prot:?}"
+        );
 
         // 2. Parenthetical aside ("I'm Elena, thirty." & numeric alignment "I'm Elena, 30.").
         for line in ["I'm Elena, thirty.", "I'm Elena, 30."] {
             let words = split_words(&text_to_utterance(line));
             let age = words.last().expect("age word");
-            assert_eq!(age[0].director.discourse_melody, DiscourseMelody::Parenthetical);
+            assert_eq!(
+                age[0].director.discourse_melody,
+                DiscourseMelody::Parenthetical
+            );
             assert!(age[0].director.rate_scale > 1.03);
             assert!(age[0].director.register_tension < -0.05);
             assert_eq!(age[0].director.tilt_db, None);
@@ -12570,9 +13098,18 @@ mod tests {
 
         // 3. List intonation ("It sounds natural, warm, and easy.").
         let list_words = split_words(&text_to_utterance("It sounds natural, warm, and easy."));
-        assert_eq!(list_words[2][0].director.discourse_melody, DiscourseMelody::ListItem);
-        assert_eq!(list_words[3][0].director.discourse_melody, DiscourseMelody::ListItem);
-        assert_eq!(list_words[5][0].director.discourse_melody, DiscourseMelody::ListFinal);
+        assert_eq!(
+            list_words[2][0].director.discourse_melody,
+            DiscourseMelody::ListItem
+        );
+        assert_eq!(
+            list_words[3][0].director.discourse_melody,
+            DiscourseMelody::ListItem
+        );
+        assert_eq!(
+            list_words[5][0].director.discourse_melody,
+            DiscourseMelody::ListFinal
+        );
         assert!((0.30..=0.50).contains(&list_words[5][0].director.focus_boost));
 
         // 4. Contrast pivot & target + mid-clause rhetorical pre-pause.
@@ -12591,19 +13128,28 @@ mod tests {
                 && e.duration_s.is_some_and(|d| (0.025..=0.085).contains(&d))
         }));
         let mid_words = split_words(&mid_contrast);
-        assert_eq!(mid_words[4][0].director.discourse_melody, DiscourseMelody::ContrastTarget);
+        assert_eq!(
+            mid_words[4][0].director.discourse_melody,
+            DiscourseMelody::ContrastTarget
+        );
 
         // 5. Tag questions ("zero neural networks, right?") & Vocatives ("Hello dear, ...").
-        let tag_words =
-            split_words(&text_to_utterance("Pure physics, zero neural networks, right?"));
+        let tag_words = split_words(&text_to_utterance(
+            "Pure physics, zero neural networks, right?",
+        ));
         assert_eq!(
-            tag_words.last().expect("right")[0].director.discourse_melody,
+            tag_words.last().expect("right")[0]
+                .director
+                .discourse_melody,
             DiscourseMelody::TagQuestion
         );
         assert!(tag_words[3][0].director.prominence > tag_words[4][0].director.prominence + 0.15);
 
         let voc_words = split_words(&text_to_utterance("Hello dear, good morning."));
-        assert_eq!(voc_words[0][0].director.discourse_melody, DiscourseMelody::Vocative);
+        assert_eq!(
+            voc_words[0][0].director.discourse_melody,
+            DiscourseMelody::Vocative
+        );
     }
 
     #[test]
@@ -12647,19 +13193,8 @@ mod tests {
         // 1. Word-final post-obstruent syllabic /l̩/ and /n̩/ mark `is_syllabic = true`
         //    and schedule `Allophone::Syllabic`.
         for word in [
-            "little",
-            "button",
-            "gentle",
-            "people",
-            "simple",
-            "subtle",
-            "listen",
-            "written",
-            "broken",
-            "open",
-            "mountain",
-            "garden",
-            "settles",
+            "little", "button", "gentle", "people", "simple", "subtle", "listen", "written",
+            "broken", "open", "mountain", "garden", "settles",
         ] {
             let utt = text_to_utterance(word);
             assert!(
@@ -12680,12 +13215,28 @@ mod tests {
         let btn_utt = text_to_utterance("button");
         assert!(!btn_utt.events.iter().any(|e| e.phoneme == Phoneme::Schwa));
         let btn_sched = schedule_utterance(&btn_utt, &habits);
-        assert!(btn_sched.iter().any(|s| s.phoneme == Phoneme::T && s.allophone == Allophone::Glottalized));
-        assert!(btn_sched.iter().any(|s| s.phoneme == Phoneme::N && s.allophone == Allophone::Syllabic));
+        assert!(
+            btn_sched
+                .iter()
+                .any(|s| s.phoneme == Phoneme::T && s.allophone == Allophone::Glottalized)
+        );
+        assert!(
+            btn_sched
+                .iter()
+                .any(|s| s.phoneme == Phoneme::N && s.allophone == Allophone::Syllabic)
+        );
 
         let lit_sched = schedule_utterance(&text_to_utterance("little"), &habits);
-        assert!(lit_sched.iter().any(|s| s.phoneme == Phoneme::T && s.allophone == Allophone::Flapped));
-        assert!(lit_sched.iter().any(|s| s.phoneme == Phoneme::L && s.allophone == Allophone::Syllabic));
+        assert!(
+            lit_sched
+                .iter()
+                .any(|s| s.phoneme == Phoneme::T && s.allophone == Allophone::Flapped)
+        );
+        assert!(
+            lit_sched
+                .iter()
+                .any(|s| s.phoneme == Phoneme::L && s.allophone == Allophone::Syllabic)
+        );
 
         // 2. Medial schwa syncope compresses weak medial syllables in conversational speech,
         //    while careful/emphasized speech preserves full articulation.
@@ -12696,10 +13247,26 @@ mod tests {
                 .filter(|e| e.phoneme.is_vowel())
                 .count()
         };
-        assert_eq!(vowel_count("natural"), 2, "conversational `natural` syncopates to 2 syllables");
-        assert_eq!(vowel_count("[stress] natural"), 3, "stressed `natural` preserves all 3 vowels");
-        assert_eq!(vowel_count("different"), 2, "conversational `different` syncopates to 2 syllables");
-        assert_eq!(vowel_count("[rate:0.75] different"), 3, "slow `different` preserves full articulation");
+        assert_eq!(
+            vowel_count("natural"),
+            2,
+            "conversational `natural` syncopates to 2 syllables"
+        );
+        assert_eq!(
+            vowel_count("[stress] natural"),
+            3,
+            "stressed `natural` preserves all 3 vowels"
+        );
+        assert_eq!(
+            vowel_count("different"),
+            2,
+            "conversational `different` syncopates to 2 syllables"
+        );
+        assert_eq!(
+            vowel_count("[rate:0.75] different"),
+            3,
+            "slow `different` preserves full articulation"
+        );
         assert_eq!(vowel_count("family"), 2);
         assert_eq!(vowel_count("listening"), 2);
         assert_eq!(vowel_count("actually"), 3);
@@ -12710,7 +13277,10 @@ mod tests {
         use Phoneme::{Ae, D, Ee, Eh, Er, F, Ih, K, L, M, N, Ng, R, S, Schwa, T, Uh, V, W, Z};
 
         // `"steady"` and its full family must realize `-ea-` as `/ɛ/` (`Eh`), never `/i/` (`Ee`).
-        assert_eq!(word_to_phonemes_with_stress("steady"), (vec![S, T, Eh, D, Ee], 0, None));
+        assert_eq!(
+            word_to_phonemes_with_stress("steady"),
+            (vec![S, T, Eh, D, Ee], 0, None)
+        );
         assert_eq!(
             word_to_phonemes_with_stress("steadier"),
             (vec![S, T, Eh, D, Ee, Er], 0, None)
@@ -12799,12 +13369,20 @@ mod tests {
                 }
             }
         }
-        assert_eq!(stmt_totals.len(), 2, "expected `.` and `!` inter-sentence breaths");
+        assert_eq!(
+            stmt_totals.len(),
+            2,
+            "expected `.` and `!` inter-sentence breaths"
+        );
         assert!(
             stmt_totals.iter().all(|&d| d >= 0.400),
             "sentence `.`/`!` silence+breath must be >= 400 ms, got {stmt_totals:?}"
         );
-        assert_eq!(quest_totals.len(), 1, "expected `?` inter-sentence reflective breath");
+        assert_eq!(
+            quest_totals.len(),
+            1,
+            "expected `?` inter-sentence reflective breath"
+        );
         assert!(
             quest_totals[0] >= 0.540,
             "question `?` silence+breath must be >= 540 ms, got {:.3} s",
@@ -12836,17 +13414,31 @@ mod tests {
 
     #[test]
     fn pronounces_vowel_probes_and_script_a_benchmark_words_accurately() {
-        use Phoneme::{Ah, B, D, Dh, Ee, Eh, Er, Ih, K, L, M, N, Ng, Oo, R, S, Schwa, T, Uh, W, Y, Zh};
+        use Phoneme::{
+            Ah, B, D, Dh, Ee, Eh, Er, Ih, K, L, M, N, Ng, Oo, R, S, Schwa, T, Uh, W, Y, Zh,
+        };
 
         // Vowel probes must render exact open /ɑ/, high front /i/, and high back /u/ (never /æ h/).
         for probe in ["ah", "aah", "aaah"] {
-            assert_eq!(word_to_phonemes(probe), vec![Ah], "probe `{probe}` must map to [Ah]");
+            assert_eq!(
+                word_to_phonemes(probe),
+                vec![Ah],
+                "probe `{probe}` must map to [Ah]"
+            );
         }
         for probe in ["ee", "eee", "eeee"] {
-            assert_eq!(word_to_phonemes(probe), vec![Ee], "probe `{probe}` must map to [Ee]");
+            assert_eq!(
+                word_to_phonemes(probe),
+                vec![Ee],
+                "probe `{probe}` must map to [Ee]"
+            );
         }
         for probe in ["oo", "ooo", "oooo", "ooh"] {
-            assert_eq!(word_to_phonemes(probe), vec![Oo], "probe `{probe}` must map to [Oo]");
+            assert_eq!(
+                word_to_phonemes(probe),
+                vec![Oo],
+                "probe `{probe}` must map to [Oo]"
+            );
         }
 
         let probe_utt = text_to_utterance("Ah... Ee... Oo...");
@@ -12920,16 +13512,22 @@ mod tests {
         for phrase in ["would you", "did you", "could you", "would your"] {
             let sc = schedule_utterance(&text_to_utterance(phrase), &habits);
             assert!(
-                sc.iter().any(|s| s.phoneme == D && s.allophone == Allophone::AffricateStop)
-                    && sc.iter().any(|s| s.phoneme == Zh && s.allophone == Allophone::AffricateFric),
+                sc.iter()
+                    .any(|s| s.phoneme == D && s.allophone == Allophone::AffricateStop)
+                    && sc
+                        .iter()
+                        .any(|s| s.phoneme == Zh && s.allophone == Allophone::AffricateFric),
                 "expected smooth /dʒ/ coalescence in `{phrase}`"
             );
         }
         for phrase in ["let you", "get you", "that you", "get your"] {
             let sc = schedule_utterance(&text_to_utterance(phrase), &habits);
             assert!(
-                sc.iter().any(|s| s.phoneme == T && s.allophone == Allophone::AffricateStop)
-                    && sc.iter().any(|s| s.phoneme == Sh && s.allophone == Allophone::AffricateFric),
+                sc.iter()
+                    .any(|s| s.phoneme == T && s.allophone == Allophone::AffricateStop)
+                    && sc
+                        .iter()
+                        .any(|s| s.phoneme == Sh && s.allophone == Allophone::AffricateFric),
                 "expected smooth /tʃ/ coalescence in `{phrase}`"
             );
         }
@@ -12941,7 +13539,9 @@ mod tests {
         for phrase in ["the air", "every afternoon"] {
             let utt = text_to_utterance(phrase);
             assert!(
-                utt.events.iter().any(|e| e.phoneme == Y && !e.director.word_initial),
+                utt.events
+                    .iter()
+                    .any(|e| e.phoneme == Y && !e.director.word_initial),
                 "expected intrusive /j/ linking glide in `{phrase}`"
             );
             let sc = schedule_utterance(&utt, &habits);
@@ -12958,7 +13558,9 @@ mod tests {
         for phrase in ["you actually", "through every"] {
             let utt = text_to_utterance(phrase);
             assert!(
-                utt.events.iter().any(|e| e.phoneme == W && !e.director.word_initial),
+                utt.events
+                    .iter()
+                    .any(|e| e.phoneme == W && !e.director.word_initial),
                 "expected intrusive /w/ linking glide in `{phrase}`"
             );
             let sc = schedule_utterance(&utt, &habits);
