@@ -69,7 +69,11 @@ impl AcousticFrame {
     /// and log-`F0` space (preserving voicing cleanly across voiced/unvoiced boundaries).
     #[must_use]
     pub fn lerp(&self, other: &Self, t: f32) -> Self {
-        let w = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+        let w = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let inv = 1.0 - w;
         let mcep = std::array::from_fn(|k| self.mcep[k] * inv + other.mcep[k] * w);
         let ap = std::array::from_fn(|b| (self.ap[b] * inv + other.ap[b] * w).clamp(0.0, 1.0));
