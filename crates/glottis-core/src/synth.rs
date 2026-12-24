@@ -2,6 +2,7 @@
 //! respiratory lung biomechanics, multi-speed gestural articulators, two-way coupled
 //! vocal folds, in-tract aeroacoustics, and 4-radiator spatial physics.
 
+#[cfg(test)]
 use std::collections::VecDeque;
 
 use crate::acoustic_frame::{AcousticFrame, FRAME_HOP_S};
@@ -25,6 +26,9 @@ use crate::glottis::{
 use crate::gtrack::{DEFAULT_TRACK_HOP_S, GlottisTrack};
 use crate::lf_glottis::{GlottalManifold, GlottalWavetable, GlottalWavetableBank, LfGlottis};
 use crate::lungs::{LungModel, NonSpeechKind, evaluate_non_speech};
+use crate::loudness::{
+    normalize_mono as normalize_mono_loudness, normalize_stereo as normalize_stereo_loudness,
+};
 use crate::profile::{Anatomy, SpeakerProfile, SpeakingHabits};
 use crate::prosody::{
     Allophone, ArticulationPhase, Phoneme, Utterance, VocalEventKind, schedule_utterance,
@@ -957,22 +961,15 @@ impl Synthesizer {
                 f_frame.fnz = (f_frame.fnz + 240.0 * extra).clamp(f_frame.fnp, 1200.0);
                 f_frame.bnz = (f_frame.bnz + 55.0 * extra).clamp(f_frame.bnp, 260.0);
             }
-            let (mut resolved_f, mut resolved_b, _) = FormantTract::resolve_formants(
-                &f_frame,
-                &sample_profile.anatomy,
-                &base_bio,
-                &base_accent,
-                sub_sr,
-            );
-            self.vowel_table.apply_to_resolved(
-                f_frame.phoneme,
-                &sample_profile.anatomy,
-                &base_bio,
-                &base_accent,
-                sub_sr,
-                &mut resolved_f,
-                &mut resolved_b,
-            );
+            let (resolved_f, resolved_b, resolved_scale) = formant_engine
+                .resolve_formants_smoothed(
+                    &f_frame,
+                    &sample_profile.anatomy,
+                    &base_bio,
+                    &base_accent,
+                    sub_sr,
+                    sample_rate_hz,
+                );
             glottis.set_tract_f1_hz(resolved_f[0]);
             glottis.set_epilarynx_inertance(
                 (1.0 + 1.4 * sample_profile.anatomy.epilarynx_twang).clamp(0.5, 3.0),
@@ -1033,7 +1030,7 @@ impl Synthesizer {
                 );
                 last_glottal_flow = glottal.volume_velocity_cm3_s;
                 let cyc = glottis.last_cycle_state();
-                let sub_rad = formant_engine.step_hires(
+                let sub_rad = formant_engine.step_hires_resolved(
                     &f_frame,
                     cyc.flow_derivative,
                     glottal.volume_velocity_cm3_s,
@@ -1046,6 +1043,9 @@ impl Synthesizer {
                     &base_bio,
                     &base_accent,
                     sub_sr,
+                    resolved_f,
+                    resolved_b,
+                    resolved_scale,
                     &mut rng,
                 );
                 last_supraglottal_bwd = sub_rad.supraglottal_bwd;
@@ -1880,22 +1880,15 @@ impl Synthesizer {
                     f_frame.bnz = (f_frame.bnz + 55.0 * extra).clamp(f_frame.bnp, 260.0);
                 }
 
-                let (mut resolved_f, mut resolved_b, _) = FormantTract::resolve_formants(
-                    &f_frame,
-                    &sample_profile.anatomy,
-                    &active_bio,
-                    &active_accent,
-                    sub_sr,
-                );
-                self.vowel_table.apply_to_resolved(
-                    f_frame.phoneme,
-                    &sample_profile.anatomy,
-                    &active_bio,
-                    &active_accent,
-                    sub_sr,
-                    &mut resolved_f,
-                    &mut resolved_b,
-                );
+                let (resolved_f, resolved_b, resolved_scale) = formant_engine
+                    .resolve_formants_smoothed(
+                        &f_frame,
+                        &sample_profile.anatomy,
+                        &active_bio,
+                        &active_accent,
+                        sub_sr,
+                        sample_rate_hz,
+                    );
                 glottis.set_tract_f1_hz(resolved_f[0]);
                 glottis.set_epilarynx_inertance(
                     (1.0 + 1.4 * sample_profile.anatomy.epilarynx_twang).clamp(0.5, 3.0),
@@ -1957,7 +1950,7 @@ impl Synthesizer {
                     );
                     last_glottal_flow = glottal.volume_velocity_cm3_s;
                     let cyc = glottis.last_cycle_state();
-                    let sub_rad = formant_engine.step_hires(
+                    let sub_rad = formant_engine.step_hires_resolved(
                         &f_frame,
                         cyc.flow_derivative,
                         glottal.volume_velocity_cm3_s,
@@ -1970,6 +1963,9 @@ impl Synthesizer {
                         &active_bio,
                         &active_accent,
                         sub_sr,
+                        resolved_f,
+                        resolved_b,
+                        resolved_scale,
                         &mut rng,
                     );
                     last_supraglottal_bwd = sub_rad.supraglottal_bwd;
@@ -1994,21 +1990,13 @@ impl Synthesizer {
                         || FormantFrame::canonical_for_phoneme(area_phoneme, dark_l),
                         |g_track| g_track.sample_at(t_s).formant,
                     );
-                    let (mut resolved_f, mut resolved_b, _) = FormantTract::resolve_formants(
+                    let (resolved_f, _, _) = formant_engine.resolve_formants_smoothed(
                         &f_frame,
                         &sample_profile.anatomy,
                         &active_bio,
                         &active_accent,
                         sample_rate_hz,
-                    );
-                    self.vowel_table.apply_to_resolved(
-                        f_frame.phoneme,
-                        &sample_profile.anatomy,
-                        &active_bio,
-                        &active_accent,
                         sample_rate_hz,
-                        &mut resolved_f,
-                        &mut resolved_b,
                     );
                     Some([resolved_f[0], resolved_f[1], resolved_f[2]])
                 } else {
@@ -2338,6 +2326,7 @@ fn estimate_phoneme_f1_hz(phoneme: Phoneme, tract_length_cm: f32, gas_c_cm_s: f3
 /// Strictly linear safety guard below `0.90`; smooth asymptotic soft-knee compression in
 /// `[0.90, 0.98)` only if a sample ever exceeds `0.90`.
 #[inline]
+#[cfg(test)]
 fn limiter_safety_guard(x: f32) -> f32 {
     if !x.is_finite() {
         return 0.0;
@@ -2352,6 +2341,7 @@ fn limiter_safety_guard(x: f32) -> f32 {
 
 /// Applies one causal O(N) moving-average smoothing pass of window length `win` in `f64`
 /// precision, padding indices before `0` with `src[0]` so initial peaks stay strictly bounded.
+#[cfg(test)]
 fn causal_boxcar_smooth(src: &[f32], win: usize, dst: &mut [f32]) {
     let n = src.len();
     if n == 0 {
@@ -2376,6 +2366,7 @@ fn causal_boxcar_smooth(src: &[f32], win: usize, dst: &mut [f32]) {
 ///
 /// Guarantees `gain[i] * abs_scaled[i] <= 0.89` at every sample with zero waveshaper distortion
 /// and exact `1.0` unity transparency whenever peaks remain below `0.89`.
+#[cfg(test)]
 fn compute_lookahead_gain_envelope(abs_scaled: &[f32], sample_rate_hz: f32) -> Vec<f32> {
     const CEILING: f32 = 0.89;
     let n = abs_scaled.len();
@@ -2437,153 +2428,6 @@ fn compute_lookahead_gain_envelope(abs_scaled: &[f32], sample_rate_hz: f32) -> V
     g_env
 }
 
-/// Look-ahead peak ceiling kept just below the `0.90` safety-guard knee.
-const LOUDNESS_PEAK_CEILING: f32 = 0.89;
-/// Active-RMS window in which the original within-utterance contour is left alone.
-const LOUDNESS_RMS_FLOOR: f32 = 0.12;
-const LOUDNESS_RMS_CEILING: f32 = 0.32;
-/// Quiet renders are lifted toward this floor, never through the peak ceiling.
-const LOUDNESS_QUIET_TARGET: f32 = 0.16;
-/// Over-loud renders are reduced toward this level, then peak-limited.
-const LOUDNESS_LOUD_TARGET: f32 = 0.28;
-
-/// Gentle contour-preserving gain: unity inside `[0.12, 0.32]` active RMS, lift quiet
-/// material toward `0.16`, and ease loud material toward `0.28`. Boosts never drive the
-/// pre-limit peak above the `0.89` ceiling.
-fn contour_preserving_loudness_gain(active_rms: f32, peak: f32) -> f32 {
-    let rms = active_rms.max(1e-5);
-    let mut gain = if rms < LOUDNESS_RMS_FLOOR {
-        LOUDNESS_QUIET_TARGET / rms
-    } else if rms > LOUDNESS_RMS_CEILING {
-        LOUDNESS_LOUD_TARGET / rms
-    } else {
-        1.0
-    };
-    if peak > 1e-6 && gain > 1.0 {
-        gain = gain.min(LOUDNESS_PEAK_CEILING / peak);
-    }
-    gain
-}
-
-fn measure_mono_active_rms_and_peak(output: &[f32]) -> (f32, f32, u64) {
-    let peak = output.iter().fold(0.0_f32, |acc, &s| {
-        if s.is_finite() {
-            acc.max(s.abs())
-        } else {
-            acc
-        }
-    });
-    let gate = peak * 0.04;
-    let mut active_sq_sum = 0.0_f64;
-    let mut active_count = 0u64;
-    for &s in output {
-        if s.is_finite() && s.abs() >= gate {
-            active_sq_sum += f64::from(s) * f64::from(s);
-            active_count += 1;
-        }
-    }
-    let active_rms = if active_count > 0 {
-        (active_sq_sum / (active_count as f64)).sqrt() as f32
-    } else {
-        0.0
-    };
-    (active_rms, peak, active_count)
-}
-
-fn measure_stereo_active_rms_and_peak(output: &[[f32; 2]]) -> (f32, f32, u64) {
-    let peak = output.iter().fold(0.0_f32, |acc, &[l, r]| {
-        let ml = if l.is_finite() { l.abs() } else { 0.0 };
-        let mr = if r.is_finite() { r.abs() } else { 0.0 };
-        acc.max(ml).max(mr)
-    });
-    let gate = peak * 0.04;
-    let mut active_sq_sum = 0.0_f64;
-    let mut active_count = 0u64;
-    for &[l, r] in output {
-        let fl = if l.is_finite() { l } else { 0.0 };
-        let fr = if r.is_finite() { r } else { 0.0 };
-        if fl.abs().max(fr.abs()) >= gate {
-            active_sq_sum +=
-                f64::midpoint(f64::from(fl) * f64::from(fl), f64::from(fr) * f64::from(fr));
-            active_count += 1;
-        }
-    }
-    let active_rms = if active_count > 0 {
-        (active_sq_sum / (active_count as f64)).sqrt() as f32
-    } else {
-        0.0
-    };
-    (active_rms, peak, active_count)
-}
-
-/// Contour-preserving loudness with a peak safety ceiling: gentle RMS-window gain plus
-/// zero-distortion look-ahead limiting (`0.89` ceiling, `[-0.98, 0.98]` guard).
-fn normalize_mono_loudness(output: &mut [f32], sample_rate_hz: f32) {
-    let (active_rms, peak, active_count) = measure_mono_active_rms_and_peak(output);
-    if active_count > 0 && peak > 1e-6 {
-        let loudness_gain = contour_preserving_loudness_gain(active_rms, peak);
-        let abs_scaled: Vec<f32> = output
-            .iter()
-            .map(|&s| {
-                if s.is_finite() {
-                    (s * loudness_gain).abs()
-                } else {
-                    0.0
-                }
-            })
-            .collect();
-        let gain_env = compute_lookahead_gain_envelope(&abs_scaled, sample_rate_hz);
-        for (sample, &g) in output.iter_mut().zip(&gain_env) {
-            let scaled = if sample.is_finite() {
-                *sample * loudness_gain * g
-            } else {
-                0.0
-            };
-            *sample = limiter_safety_guard(scaled);
-        }
-    }
-}
-
-/// Stereo-linked contour-preserving loudness with the same peak ceiling, preserving exact
-/// binaural ILD balance (`max(|L|, |R|)` linked detector).
-fn normalize_stereo_loudness(output: &mut [[f32; 2]], sample_rate_hz: f32) {
-    let (active_rms, peak, active_count) = measure_stereo_active_rms_and_peak(output);
-    if active_count > 0 && peak > 1e-6 {
-        let loudness_gain = contour_preserving_loudness_gain(active_rms, peak);
-        let abs_scaled: Vec<f32> = output
-            .iter()
-            .map(|&[l, r]| {
-                let ml = if l.is_finite() {
-                    (l * loudness_gain).abs()
-                } else {
-                    0.0
-                };
-                let mr = if r.is_finite() {
-                    (r * loudness_gain).abs()
-                } else {
-                    0.0
-                };
-                ml.max(mr)
-            })
-            .collect();
-        let gain_env = compute_lookahead_gain_envelope(&abs_scaled, sample_rate_hz);
-        for ([l, r], &g) in output.iter_mut().zip(&gain_env) {
-            let sl = if l.is_finite() {
-                *l * loudness_gain * g
-            } else {
-                0.0
-            };
-            let sr = if r.is_finite() {
-                *r * loudness_gain * g
-            } else {
-                0.0
-            };
-            *l = limiter_safety_guard(sl);
-            *r = limiter_safety_guard(sr);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2603,32 +2447,8 @@ mod tests {
         (samples.iter().map(|s| s * s).sum::<f32>() / (samples.len() as f32)).sqrt()
     }
 
-    fn apply_legacy_hard_rms_lock(samples: &mut [f32]) {
-        let peak = samples
-            .iter()
-            .copied()
-            .fold(0.0_f32, |acc, s| acc.max(s.abs()));
-        let gate = peak * 0.04;
-        let mut sq = 0.0_f64;
-        let mut n = 0u64;
-        for &s in samples.iter() {
-            if s.abs() >= gate {
-                sq += f64::from(s) * f64::from(s);
-                n += 1;
-            }
-        }
-        if n == 0 || peak <= 1e-6 {
-            return;
-        }
-        let active_rms = (sq / (n as f64)).sqrt() as f32;
-        let gain = (0.23 / active_rms.max(1e-5)).min(1.65 / peak);
-        for s in samples.iter_mut() {
-            *s *= gain;
-        }
-    }
-
     #[test]
-    fn contour_preserving_loudness_keeps_relative_levels_and_peak_ceiling() {
+    fn lufs_loudness_normalization_handles_quiet_and_loud_material() {
         let sr = 44_100.0_f32;
         let n = 8_820_usize;
         let make_sine = |amp: f32| -> Vec<f32> {
@@ -2637,79 +2457,15 @@ mod tests {
                 .collect()
         };
 
-        // Two in-window gain regimes: the old hard RMS lock collapsed both to ~0.23.
-        let quieter = make_sine(0.20); // active RMS ≈ 0.141
-        let louder = make_sine(0.40); // active RMS ≈ 0.283
-        let original_ratio = test_buffer_rms(&louder) / test_buffer_rms(&quieter).max(1e-9);
-
-        let mut legacy_quiet = quieter.clone();
-        let mut legacy_loud = louder.clone();
-        apply_legacy_hard_rms_lock(&mut legacy_quiet);
-        apply_legacy_hard_rms_lock(&mut legacy_loud);
-        let legacy_ratio =
-            test_buffer_rms(&legacy_loud) / test_buffer_rms(&legacy_quiet).max(1e-9);
-
-        let mut new_quiet = quieter.clone();
-        let mut new_loud = louder.clone();
-        normalize_mono_loudness(&mut new_quiet, sr);
-        normalize_mono_loudness(&mut new_loud, sr);
-        let new_ratio = test_buffer_rms(&new_loud) / test_buffer_rms(&new_quiet).max(1e-9);
-
-        assert!(
-            new_quiet.iter().all(|s| s.is_finite() && s.abs() <= 1.0)
-                && new_loud.iter().all(|s| s.is_finite() && s.abs() <= 1.0),
-            "contour-preserving loudness must keep every sample inside [-1, 1]"
-        );
-        let quiet_peak = new_quiet.iter().copied().fold(0.0_f32, |a, s| a.max(s.abs()));
-        let loud_peak = new_loud.iter().copied().fold(0.0_f32, |a, s| a.max(s.abs()));
-        assert!(
-            quiet_peak <= 1.0 && loud_peak <= 1.0,
-            "peaks must stay <= 1.0, got quiet={quiet_peak:.4} loud={loud_peak:.4}"
-        );
-
-        let original_err = (original_ratio - 1.0).abs();
-        let legacy_err = (legacy_ratio - original_ratio).abs();
-        let new_err = (new_ratio - original_ratio).abs();
-        assert!(
-            original_err > 0.4,
-            "test fixtures must start with a clear relative loudness gap, ratio={original_ratio:.3}"
-        );
-        assert!(
-            new_err + 0.15 < legacy_err,
-            "new loudness path must keep relative difference better than the old hard RMS lock: original={original_ratio:.3}, new={new_ratio:.3}, legacy={legacy_ratio:.3}"
-        );
-        assert!(
-            (new_ratio - original_ratio).abs() < 0.08,
-            "in-window contours should keep their relative loudness, original={original_ratio:.3}, new={new_ratio:.3}"
-        );
-
-        // Very quiet render: lift toward the floor without crossing the peak ceiling.
-        let mut whisper = make_sine(0.08);
-        normalize_mono_loudness(&mut whisper, sr);
-        let whisper_rms = test_buffer_rms(&whisper);
-        let whisper_peak = whisper.iter().copied().fold(0.0_f32, |a, s| a.max(s.abs()));
-        assert!(
-            whisper.iter().all(|s| s.abs() <= 1.0) && whisper_peak <= 0.91,
-            "quiet lift must still honor the peak ceiling, peak={whisper_peak:.4}"
-        );
-        assert!(
-            whisper_rms > 0.10 && whisper_rms < 0.20,
-            "quiet render should rise toward the 0.16 floor, rms={whisper_rms:.4}"
-        );
-
-        // Very loud render: ease down toward 0.28 without clipping.
-        let mut shout = make_sine(0.70);
-        normalize_mono_loudness(&mut shout, sr);
-        let shout_rms = test_buffer_rms(&shout);
-        let shout_peak = shout.iter().copied().fold(0.0_f32, |a, s| a.max(s.abs()));
-        assert!(
-            shout.iter().all(|s| s.abs() <= 1.0) && shout_peak <= 0.91,
-            "loud reduction must still honor the peak ceiling, peak={shout_peak:.4}"
-        );
-        assert!(
-            shout_rms < 0.33 && shout_rms > 0.22,
-            "loud render should ease toward 0.28, rms={shout_rms:.4}"
-        );
+        for mut audio in [make_sine(0.08), make_sine(0.70)] {
+            audio[n / 2] = 1.0;
+            normalize_mono_loudness(&mut audio, sr);
+            let peak = audio.iter().copied().fold(0.0_f32, |a, s| a.max(s.abs()));
+            let rms = test_buffer_rms(&audio);
+            assert!(audio.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+            assert!(peak <= 0.91, "true-peak ceiling, peak={peak:.4}");
+            assert!(rms > 0.02 && rms < 0.7, "unexpected normalized RMS={rms:.4}");
+        }
     }
 
     #[test]
