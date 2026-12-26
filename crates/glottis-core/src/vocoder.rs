@@ -36,6 +36,8 @@ pub const VOCODER_SPEC_BINS: usize = VOCODER_FFT_SIZE / 2 + 1;
 
 /// Fullband studio vocoder FFT length at `32_000 Hz` (`32.0 ms` minimum-phase impulse response).
 pub const FULLBAND_FFT_SIZE: usize = 1024;
+/// Voiced post-processor (`48 kHz`, `30 ms` = `1440`-sample window) linear autocorrelation FFT size.
+const AUTOCORR_48K_FFT_SIZE: usize = 4096;
 
 /// Number of non-negative frequency bins (`DC..=Nyquist`) for [`FULLBAND_FFT_SIZE`].
 pub const FULLBAND_SPEC_BINS: usize = FULLBAND_FFT_SIZE / 2 + 1;
@@ -135,6 +137,11 @@ fn fft1024_tables() -> &'static FftTables<{ FULLBAND_FFT_SIZE / 2 }> {
     TABLES.get_or_init(build_fft_tables)
 }
 
+fn fft4096_tables() -> &'static FftTables<{ AUTOCORR_48K_FFT_SIZE / 2 }> {
+    static TABLES: OnceLock<FftTables<{ AUTOCORR_48K_FFT_SIZE / 2 }>> = OnceLock::new();
+    TABLES.get_or_init(build_fft_tables)
+}
+
 fn build_bark_dct_tables(nyquist_hz: f64, bins: usize) -> BarkDctTables {
     let bark_max = hz_to_bark(nyquist_hz);
     let mut norm_freq = vec![0.0_f64; bins].into_boxed_slice();
@@ -220,6 +227,10 @@ fn fft_core(re: &mut [f64], im: &mut [f64], inverse: bool) {
             let t = fft1024_tables();
             Some((&t.cos_lut, &t.sin_lut))
         }
+        AUTOCORR_48K_FFT_SIZE => {
+            let t = fft4096_tables();
+            Some((&t.cos_lut, &t.sin_lut))
+        }
         _ => None,
     };
 
@@ -227,34 +238,46 @@ fn fft_core(re: &mut [f64], im: &mut [f64], inverse: bool) {
     while len <= n {
         let half = len >> 1;
         let step = n / len;
-        let ang_step = sign * TAU / (len as f64);
-
-        for k in 0..half {
-            let (w_re, w_im) = if let Some((cos_lut, sin_lut)) = lut {
-                let idx = k * step;
-                (cos_lut[idx], sign * sin_lut[idx])
-            } else {
-                let (s, c) = (ang_step * (k as f64)).sin_cos();
-                (c, s)
-            };
-
-            let mut base = 0usize;
-            while base < n {
-                let idx_a = base + k;
-                let idx_b = idx_a + half;
-                let b_re = re[idx_b];
-                let b_im = im[idx_b];
-                let t_re = w_re * b_re - w_im * b_im;
-                let t_im = w_re * b_im + w_im * b_re;
-                let a_re = re[idx_a];
-                let a_im = im[idx_a];
-
-                re[idx_a] = a_re + t_re;
-                im[idx_a] = a_im + t_im;
-                re[idx_b] = a_re - t_re;
-                im[idx_b] = a_im - t_im;
-
-                base += len;
+        if let Some((cos_lut, sin_lut)) = lut {
+            for chunk_start in (0..n).step_by(len) {
+                let (re_lo, re_hi) = re[chunk_start..chunk_start + len].split_at_mut(half);
+                let (im_lo, im_hi) = im[chunk_start..chunk_start + len].split_at_mut(half);
+                for k in 0..half {
+                    let idx = k * step;
+                    let w_re = cos_lut[idx];
+                    let w_im = sign * sin_lut[idx];
+                    let b_re = re_hi[k];
+                    let b_im = im_hi[k];
+                    let t_re = w_re * b_re - w_im * b_im;
+                    let t_im = w_re * b_im + w_im * b_re;
+                    let a_re = re_lo[k];
+                    let a_im = im_lo[k];
+                    re_lo[k] = a_re + t_re;
+                    im_lo[k] = a_im + t_im;
+                    re_hi[k] = a_re - t_re;
+                    im_hi[k] = a_im - t_im;
+                }
+            }
+        } else {
+            let ang_step = sign * TAU / (len as f64);
+            for k in 0..half {
+                let (w_im, w_re) = (ang_step * (k as f64)).sin_cos();
+                let mut base = 0usize;
+                while base < n {
+                    let idx_a = base + k;
+                    let idx_b = idx_a + half;
+                    let b_re = re[idx_b];
+                    let b_im = im[idx_b];
+                    let t_re = w_re * b_re - w_im * b_im;
+                    let t_im = w_re * b_im + w_im * b_re;
+                    let a_re = re[idx_a];
+                    let a_im = im[idx_a];
+                    re[idx_a] = a_re + t_re;
+                    im[idx_a] = a_im + t_im;
+                    re[idx_b] = a_re - t_re;
+                    im[idx_b] = a_im - t_im;
+                    base += len;
+                }
             }
         }
         len <<= 1;
