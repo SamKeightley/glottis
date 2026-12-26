@@ -430,7 +430,11 @@ pub fn apply_nasal_congestion(nasal_areas: &mut [f32], congestion: f32) {
 
     let last_f = (len - 1).max(1) as f32;
     for (idx, area) in nasal_areas.iter_mut().enumerate() {
-        let u = if len == 1 { 0.65 } else { (idx as f32) / last_f };
+        let u = if len == 1 {
+            0.65
+        } else {
+            (idx as f32) / last_f
+        };
         // Anterior/middle turbinate engorgement peaks around u = 0.65 along the nasal tract.
         let dist = (u - 0.65) / 0.32;
         let turbinate_bell = (-1.6 * dist * dist).exp();
@@ -1176,8 +1180,14 @@ mod tests {
     fn exertion_preset_scales_heart_rate_adrenaline_dryness_and_shiver() {
         let rest = BiometricState::exertion_preset(0.0);
         assert_eq!(rest, BiometricState::healthy());
-        assert_eq!(BiometricState::exertion_preset(-0.5), BiometricState::healthy());
-        assert_eq!(BiometricState::exertion_preset(f32::NAN), BiometricState::healthy());
+        assert_eq!(
+            BiometricState::exertion_preset(-0.5),
+            BiometricState::healthy()
+        );
+        assert_eq!(
+            BiometricState::exertion_preset(f32::NAN),
+            BiometricState::healthy()
+        );
 
         let jog = BiometricState::exertion_preset(0.5);
         let sprint = BiometricState::exertion_preset(1.0);

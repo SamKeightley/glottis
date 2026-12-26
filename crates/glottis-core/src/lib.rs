@@ -20,6 +20,7 @@ pub mod acoustic_frame;
 pub mod aero;
 pub mod area_tables;
 pub mod articulator;
+pub mod audit;
 pub mod benchmark;
 pub mod biometrics;
 pub mod clone;
@@ -34,8 +35,10 @@ pub mod lf_glottis;
 pub mod lungs;
 pub mod nlp;
 pub mod performance;
+pub mod phone_check;
 pub mod profile;
 pub mod prosody;
+pub mod psola;
 pub mod qta;
 pub mod rng;
 pub mod spatial;
@@ -71,27 +74,29 @@ pub use biometrics::{
     DEFAULT_BIOMETRIC_SLEW_S, HydrationEffects, accent_velum_bias, apply_articulatory_setting,
     apply_jaw_clench, apply_nasal_congestion, cardiac_modulation, hydration_effects,
 };
-pub use consonant_table::{SpeakerConsonant, SpeakerConsonantTable};
 pub use clone::{
-    CloneReport, build_ame_weights, clone_voice_from_samples, compute_qcp_lpc_coeffs,
-    estimate_epilarynx_twang, estimate_subharmonic_ratio, estimate_tract_eigenmodes,
-    extract_effort_glottal_wavetables, extract_glottal_manifold, extract_glottal_wavetable,
-    apply_measured_identity, measure_speaker_consonants, measure_speaker_pause_s,
+    CloneReport, apply_measured_identity, build_ame_weights, clone_voice_from_samples,
+    compute_qcp_lpc_coeffs, estimate_epilarynx_twang, estimate_subharmonic_ratio,
+    estimate_tract_eigenmodes, extract_effort_glottal_wavetables, extract_glottal_manifold,
+    extract_glottal_wavetable, measure_speaker_consonants, measure_speaker_pause_s,
     measure_speaker_vot_scale, measure_speaker_vowels, optimize_cloned_profile,
 };
+pub use consonant_table::{SpeakerConsonant, SpeakerConsonantTable};
 pub use convert::{StreamingConverter, convert_voice};
 pub use diphone::{
     DiphoneBank, DiphoneSelectStats, DiphoneSymbol, DiphoneUnit, GBANK_MAGIC, GBANK_VERSION,
-    LabSegment, SelectedDiphone, TargetSegment, forced_align_utterance, parse_alignment_file,
-    parse_cmu_arctic_lab, parse_praat_textgrid, text_to_diphone_symbols,
-    utterance_to_diphone_targets,
+    LabSegment, SelectedDiphone, TargetSegment, forced_align_confidence, forced_align_text,
+    forced_align_utterance, parse_alignment_file, parse_cmu_arctic_lab, parse_praat_textgrid,
+    text_to_diphone_symbols, utterance_to_diphone_targets,
 };
 pub use director::{DirectorState, DirectorTrack, EmotionPreset, NeuromuscularSynergy};
 pub use formant::{
     FormantFrame, FormantTrack, FormantTract, IntraCycleCoupling, OversampleDecimator,
 };
 pub use glottis::{ContinuumGlottis, GlottalCycleState, GlottalVoiceQuality, RIBBON_STRIPS};
-pub use gtrack::{DEFAULT_TRACK_HOP_S, GlottisTrack, TrackFrame, phoneme_from_code, phoneme_to_code};
+pub use gtrack::{
+    DEFAULT_TRACK_HOP_S, GlottisTrack, TrackFrame, phoneme_from_code, phoneme_to_code,
+};
 pub use lf_glottis::{GlottalManifold, GlottalWavetable, GlottalWavetableBank, LfGlottis};
 pub use lungs::{
     LungModel, LungOutput, NonSpeechFrame, NonSpeechKind, evaluate_non_speech,
@@ -100,12 +105,10 @@ pub use lungs::{
 pub use nlp::{
     AffectiveTone, DiscourseAnalysis, DiscourseRole, PosTag, TokenAnalysis, analyze_discourse,
 };
-pub use performance::{
-    MuscleFrame, MuscleScore, capture_muscle_score, reperform_muscle_score,
-};
+pub use performance::{MuscleFrame, MuscleScore, capture_muscle_score, reperform_muscle_score};
 pub use profile::{
-    Anatomy, CharacterGender, CharacterInfo, GasMedium, MicProfile, SpeakerProfile,
-    SpeakingHabits, VoiceAlgebraSpec, WallMaterial,
+    Anatomy, CharacterGender, CharacterInfo, GasMedium, MicProfile, SpeakerProfile, SpeakingHabits,
+    VoiceAlgebraSpec, WallMaterial,
 };
 pub use prosody::{
     Allophone, ArticulationPhase, ClauseKind, DiphthongKind, DiscourseMelody, EventDirectorMod,
@@ -124,8 +127,6 @@ pub use synth::{GlottisKind, SynthConfig, Synthesizer, TractModel};
 pub use text::{parse_pitch_spec_hz, text_to_utterance};
 pub use timbre::TimbreEq;
 pub use tract::{NoiseSpec, TractNoiseInjection, TractRadiation};
-pub use voice_profile::{StoredGlottalSource, VoiceProfile};
-pub use vowel_table::{SpeakerVowel, SpeakerVowelTable};
 pub use vocoder::{
     BARK_BINS, FULLBAND_BARK_BINS, FULLBAND_FFT_SIZE, FULLBAND_SPEC_BINS, VOCODER_FFT_SIZE,
     VOCODER_SPEC_BINS, VocoderSynthOptions, analyze_wav_world, analyze_wav_world_for_sr,
@@ -133,3 +134,5 @@ pub use vocoder::{
     log_spectrum_to_mcep_for_sr, mcep_to_log_spectrum_at_hz_for_sr, synthesize_world_frames,
     warp_fant_vtln_hz,
 };
+pub use voice_profile::{StoredGlottalSource, VoiceProfile};
+pub use vowel_table::{SpeakerVowel, SpeakerVowelTable};

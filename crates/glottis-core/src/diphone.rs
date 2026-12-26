@@ -21,8 +21,8 @@ use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use crate::acoustic_frame::{
-    ANALYSIS_SR_HZ, AP_BANDS, AcousticFrame, BankSpeakerMeta, FRAME_HOP_S,
-    FULLBAND_ANALYSIS_SR_HZ, MCEP_ORDER,
+    ANALYSIS_SR_HZ, AP_BANDS, AcousticFrame, BankSpeakerMeta, FRAME_HOP_S, FULLBAND_ANALYSIS_SR_HZ,
+    MCEP_ORDER,
 };
 use crate::profile::{SpeakerProfile, SpeakingHabits};
 use crate::prosody::{
@@ -55,8 +55,11 @@ pub const QUANTIZED_FRAME_BYTES: usize = MCEP_ORDER * 2 + AP_BANDS + 2 + 2;
 /// Exact encoded byte size of one compact unit descriptor inside a `.gbank` v2 file (`17` bytes).
 const UNIT_DESCRIPTOR_BYTES_V2: usize = 17;
 
-/// Maximum retained frames per half-diphone during corpus harvesting (`450 ms` at `5 ms/frame`).
-const MAX_HALF_FRAMES: usize = 90;
+/// Maximum retained frames per half-diphone during corpus harvesting (`200 ms` at `5 ms/frame`).
+const MAX_HALF_FRAMES: usize = 40;
+
+/// Maximum retained frames per half-diphone for plosives (`110 ms` at `5 ms/frame`).
+const MAX_PLOSIVE_HALF_FRAMES: usize = 22;
 
 /// Minimum retained frames per half-diphone during corpus harvesting (`10 ms`).
 const MIN_HALF_FRAMES: usize = 2;
@@ -103,7 +106,7 @@ const ENERGY_Q_SCALE: f32 = 1024.0;
 
 /// Viterbi join-cost bonus awarded when two units are consecutive in the same recording.
 /// Strongly prefers multi-phone / whole-word / whole-phrase unbroken human runs.
-const CONTIGUOUS_JOIN_BONUS: f32 = -3.4;
+const CONTIGUOUS_JOIN_BONUS: f32 = -6.8;
 
 /// Minimum voiced frequency threshold in Hz used when computing micro-`F0` statistics.
 const MIN_VOICED_F0_HZ: f32 = 35.0;
@@ -649,7 +652,11 @@ fn collapse_scheduled_to_raw(scheduled: &[ScheduledPhoneme]) -> Vec<RawTarget> {
 
     while idx < scheduled.len() {
         let cur = scheduled[idx];
-        let start_s = if cur.start_s.is_finite() { cur.start_s } else { 0.0 };
+        let start_s = if cur.start_s.is_finite() {
+            cur.start_s
+        } else {
+            0.0
+        };
         let mut end_s = if cur.end_s.is_finite() {
             cur.end_s.max(start_s)
         } else {
@@ -662,7 +669,8 @@ fn collapse_scheduled_to_raw(scheduled: &[ScheduledPhoneme]) -> Vec<RawTarget> {
         if cur.allophone == Allophone::AffricateStop
             && matches!(cur.phoneme, Phoneme::T | Phoneme::D)
         {
-            let (seg, next_idx) = consume_affricate_span(scheduled, idx, start_s, end_s, max_stress);
+            let (seg, next_idx) =
+                consume_affricate_span(scheduled, idx, start_s, end_s, max_stress);
             push_raw_target(&mut raw, seg);
             idx = next_idx;
             continue;
@@ -1085,8 +1093,13 @@ fn parse_textgrid_short_tiers(text: &str) -> Vec<TextGridTier> {
     };
     idx += 1;
 
-    let mut tiers = Vec::with_capacity(num_tiers);
-    for _ in 0..num_tiers {
+    let max_tiers = lines.len().saturating_sub(idx) / 5;
+    let bounded_tiers = num_tiers.min(max_tiers);
+    let mut tiers = Vec::with_capacity(bounded_tiers);
+    for _ in 0..bounded_tiers {
+        if idx + 4 >= lines.len() {
+            break;
+        }
         let Some(cls) = lines.get(idx).and_then(|s| extract_praat_quoted(s)) else {
             break;
         };
@@ -1099,8 +1112,10 @@ fn parse_textgrid_short_tiers(text: &str) -> Vec<TextGridTier> {
         };
         idx += 5;
         if cls.eq_ignore_ascii_case("IntervalTier") {
-            let mut intervals = Vec::with_capacity(count);
-            for _ in 0..count {
+            let max_intervals = lines.len().saturating_sub(idx) / 3;
+            let bounded_count = count.min(max_intervals);
+            let mut intervals = Vec::with_capacity(bounded_count);
+            for _ in 0..bounded_count {
                 if idx + 2 >= lines.len() {
                     break;
                 }
@@ -1118,6 +1133,9 @@ fn parse_textgrid_short_tiers(text: &str) -> Vec<TextGridTier> {
         } else {
             // TextTier (point tier): 2 lines per point (`number`, `mark`).
             idx = idx.saturating_add(count.saturating_mul(2));
+            if idx >= lines.len() {
+                break;
+            }
         }
     }
     tiers
@@ -1129,8 +1147,10 @@ fn select_phone_tier(tiers: &[TextGridTier]) -> Option<&TextGridTier> {
     }
     if let Some(exact) = tiers.iter().find(|(name, _)| {
         let low = name.trim().to_ascii_lowercase();
-        matches!(low.as_str(), "phones" | "phone" | "phonemes" | "phoneme" | "arpabet")
-            || low.contains("phone")
+        matches!(
+            low.as_str(),
+            "phones" | "phone" | "phonemes" | "phoneme" | "arpabet"
+        ) || low.contains("phone")
     }) {
         return Some(exact);
     }
@@ -1287,9 +1307,7 @@ impl DiphoneUnit {
         self.start_feat = slice
             .first()
             .map_or([0.0; JOIN_FEAT_DIM], extract_join_feat);
-        self.end_feat = slice
-            .last()
-            .map_or([0.0; JOIN_FEAT_DIM], extract_join_feat);
+        self.end_feat = slice.last().map_or([0.0; JOIN_FEAT_DIM], extract_join_feat);
         self.start_energy = slice.first().map_or(-13.8, |f| f.log_energy);
         self.end_energy = slice.last().map_or(-13.8, |f| f.log_energy);
         self.start_voiced = slice.first().is_some_and(|f| f.voiced);
@@ -1414,6 +1432,8 @@ pub struct DiphoneBank {
     pair_ranges: Vec<(u32, u32)>,
     /// `O(1)` contiguous-successor lookup aligned with [`Self::units`] (`u32::MAX` = none).
     contig_next: Vec<u32>,
+    /// Optional source utterance excluded from unit selection (honest held-out evaluation).
+    excluded_utt: Option<u16>,
 }
 
 impl DiphoneBank {
@@ -1453,9 +1473,7 @@ impl DiphoneBank {
             let left = units[cursor].left;
             let right = units[cursor].right;
             let start = cursor;
-            while cursor < units.len()
-                && units[cursor].left == left
-                && units[cursor].right == right
+            while cursor < units.len() && units[cursor].left == left && units[cursor].right == right
             {
                 cursor += 1;
             }
@@ -1469,6 +1487,7 @@ impl DiphoneBank {
             units,
             pair_ranges,
             contig_next,
+            excluded_utt: None,
         }
     }
 
@@ -1568,6 +1587,77 @@ impl DiphoneBank {
             }
         }
 
+        if utterances.len() >= 40 {
+            purge_acoustic_outlier_candidates(&raw_pool, &mut buckets);
+        }
+        Self::finish_harvest(meta, &raw_pool, None, 0, buckets, max_variants_per_pair).0
+    }
+
+    /// Harvests a Multisyn `.gbank` v2 [`DiphoneBank`] exactly like
+    /// [`Self::build_from_utterances`] while compacting each utterance's real recorded PCM
+    /// (`hop_samples` samples per 5 ms frame at `meta.sample_rate`) in lockstep with
+    /// `frame_pool`, returning `(bank, pcm)` with `pcm.len() == frame_pool.len() * hop_samples`.
+    #[must_use]
+    #[allow(clippy::type_complexity)]
+    pub fn build_from_utterances_with_pcm(
+        meta: BankSpeakerMeta,
+        utterances: &[(u16, &[LabSegment], &[AcousticFrame], &[i16])],
+        hop_samples: usize,
+        max_variants_per_pair: usize,
+    ) -> (Self, Vec<i16>) {
+        let hop = hop_samples.max(1);
+        let plain: Vec<(u16, &[LabSegment], &[AcousticFrame])> =
+            utterances.iter().map(|&(id, l, f, _)| (id, l, f)).collect();
+        let (avg_dur, avg_energy) = compute_corpus_symbol_stats(&plain);
+        let total_raw_frames: usize = utterances.iter().map(|(_, _, f, _)| f.len()).sum();
+        let mut raw_pool: Vec<AcousticFrame> = Vec::with_capacity(total_raw_frames);
+        let mut raw_pcm: Vec<i16> = Vec::with_capacity(total_raw_frames.saturating_mul(hop));
+        let mut buckets: Vec<Vec<HarvestedCandidate>> =
+            (0..NUM_DIPHONE_PAIRS).map(|_| Vec::new()).collect();
+
+        for &(utt_id, labs, frames, pcm) in utterances {
+            if labs.len() < 2 || frames.is_empty() {
+                continue;
+            }
+            let local_cands =
+                harvest_utterance_candidates(utt_id, labs, frames, &avg_dur, &avg_energy);
+            if local_cands.is_empty() {
+                continue;
+            }
+            let utt_pool_offset = raw_pool.len() as u32;
+            raw_pool.extend_from_slice(frames);
+            let want = frames.len() * hop;
+            let take = pcm.len().min(want);
+            raw_pcm.extend_from_slice(&pcm[..take]);
+            raw_pcm.resize(raw_pcm.len() + (want - take), 0);
+            for mut cand in local_cands {
+                cand.unit.frame_start = cand.unit.frame_start.saturating_add(utt_pool_offset);
+                let slot = DiphoneSymbol::pair_index(cand.unit.left, cand.unit.right);
+                buckets[slot].push(cand);
+            }
+        }
+
+        if utterances.len() >= 40 {
+            purge_acoustic_outlier_candidates(&raw_pool, &mut buckets);
+        }
+        Self::finish_harvest(
+            meta,
+            &raw_pool,
+            Some(&raw_pcm),
+            hop,
+            buckets,
+            max_variants_per_pair,
+        )
+    }
+
+    fn finish_harvest(
+        meta: BankSpeakerMeta,
+        raw_pool: &[AcousticFrame],
+        raw_pcm: Option<&[i16]>,
+        hop_samples: usize,
+        mut buckets: Vec<Vec<HarvestedCandidate>>,
+        max_variants_per_pair: usize,
+    ) -> (Self, Vec<i16>) {
         let mut retained: Vec<DiphoneUnit> = Vec::new();
         if max_variants_per_pair == 0 {
             for bucket in buckets {
@@ -1596,8 +1686,18 @@ impl DiphoneBank {
             }
         }
 
-        let compact_pool = compact_frame_pool(&raw_pool, &mut retained);
-        Self::from_pool_and_units(meta, compact_pool, retained)
+        let (compact_pool, compact_pcm) =
+            compact_frame_pool_with_pcm(raw_pool, raw_pcm, hop_samples, &mut retained);
+        (
+            Self::from_pool_and_units(meta, compact_pool, retained),
+            compact_pcm,
+        )
+    }
+
+    /// Excludes one source utterance (`utt_id`) from all future unit selection (or restores
+    /// the full inventory with `None`) for honest held-out resynthesis evaluation.
+    pub fn set_excluded_utterance(&mut self, utt_id: Option<u16>) {
+        self.excluded_utt = utt_id;
     }
 
     /// Serializes this [`DiphoneBank`] into the compact binary `.gbank` v2 format
@@ -1613,10 +1713,14 @@ impl DiphoneBank {
         out.extend_from_slice(GBANK_MAGIC);
         out.extend_from_slice(&GBANK_VERSION.to_le_bytes());
 
-        let name_bytes = self.meta.name.as_bytes();
-        let name_len = name_bytes.len().min(usize::from(u16::MAX)) as u16;
+        let mut name_end = self.meta.name.len().min(usize::from(u16::MAX));
+        while name_end > 0 && !self.meta.name.is_char_boundary(name_end) {
+            name_end -= 1;
+        }
+        let name_bytes = &self.meta.name.as_bytes()[..name_end];
+        let name_len = name_bytes.len() as u16;
         out.extend_from_slice(&name_len.to_le_bytes());
-        out.extend_from_slice(&name_bytes[..usize::from(name_len)]);
+        out.extend_from_slice(name_bytes);
 
         let flags: u8 = u8::from(self.meta.is_female);
         out.push(flags);
@@ -1662,7 +1766,9 @@ impl DiphoneBank {
         let mut rd = ByteReader::new(bytes);
         let magic = rd.read_bytes(8)?;
         if magic != GBANK_MAGIC {
-            return Err(String::from("invalid .gbank magic header (expected GLOTBANK)"));
+            return Err(String::from(
+                "invalid .gbank magic header (expected GLOTBANK)",
+            ));
         }
         let version = rd.read_u16()?;
         if version != GBANK_VERSION {
@@ -1697,6 +1803,12 @@ impl DiphoneBank {
         let mut units = Vec::with_capacity(unit_count);
         for unit_idx in 0..unit_count {
             units.push(read_unit_descriptor_v2(&mut rd, &frame_pool, unit_idx)?);
+        }
+        if rd.remaining() != 0 {
+            return Err(format!(
+                "corrupt .gbank: {} trailing bytes after unit table",
+                rd.remaining()
+            ));
         }
 
         Ok(Self::from_pool_and_units(meta, frame_pool, units))
@@ -1756,6 +1868,13 @@ impl DiphoneBank {
         if requests.is_empty() {
             return (Vec::new(), DiphoneSelectStats::default());
         }
+        if let Some(ex) = self.excluded_utt {
+            for pool in &mut raw_pools {
+                if pool.iter().any(|&(i, _)| self.units[i].utt_id != ex) {
+                    pool.retain(|&(i, _)| self.units[i].utt_id != ex);
+                }
+            }
+        }
 
         let (active_pools, lattice) = self.run_viterbi_beam(&requests, &raw_pools);
         let selected = self.backtrack_viterbi_path(&requests, &active_pools, &lattice);
@@ -1783,7 +1902,7 @@ impl DiphoneBank {
             let next_idx = next_u as usize;
             let u = &self.units[next_idx];
             if u.left == next_req.left && u.right == next_req.right {
-                bonus += 2.5;
+                bonus += 3.6;
                 cur_idx = next_idx;
             } else {
                 break;
@@ -1822,6 +1941,7 @@ impl DiphoneBank {
         scored.into_iter().map(|(idx, pen, _)| (idx, pen)).collect()
     }
 
+    #[allow(clippy::too_many_lines)]
     fn run_viterbi_beam(
         &self,
         requests: &[DiphoneRequest],
@@ -1875,6 +1995,7 @@ impl DiphoneBank {
                         let u = &self.units[next_idx];
                         if u.left == cur_req.left
                             && u.right == cur_req.right
+                            && self.excluded_utt != Some(u.utt_id)
                             && !cur_pool.iter().any(|&(idx, _)| idx == next_idx)
                         {
                             cur_pool.push((next_idx, 0.0_f32));
@@ -2008,10 +2129,7 @@ impl DiphoneBank {
         if targets.is_empty() {
             return Vec::new();
         }
-        let total_dur_s = targets
-            .last()
-            .map_or(0.0, |seg| seg.end_s)
-            .max(0.0);
+        let total_dur_s = targets.last().map_or(0.0, |seg| seg.end_s).max(0.0);
         let selected = self.select_units_viterbi(targets);
         if selected.is_empty() {
             let n_frames = (total_dur_s / FRAME_HOP_S).round().max(1.0) as usize;
@@ -2194,7 +2312,12 @@ impl DiphoneBank {
         }
 
         // 4. Hybrid Natural Micro-F0 + Exact Time-Locked Macro QTA Intonation Fusion.
-        let mut frames = apply_hybrid_qta_f0(&track, qta_contour, profile);
+        let own_speaker = self.meta.name == profile.name
+            || profile.name.strip_prefix("clone:") == Some(self.meta.name.as_str());
+        let anchor_f0 = own_speaker
+            .then_some(self.meta.base_f0_hz)
+            .filter(|f| f.is_finite() && *f > 40.0);
+        let mut frames = apply_hybrid_qta_f0(&track, qta_contour, profile, anchor_f0);
 
         // 5. Living Phrase-Arc Voice Quality (soft glottal onset, stressed focus support,
         //    phrase-final subglottal declination, breathy offset, tilt_db, and declarative creak).
@@ -2235,8 +2358,7 @@ impl DiphoneBank {
             .iter()
             .map(|frame| {
                 if frame.voiced && frame.f0_hz > MIN_VOICED_F0_HZ && ref_f0 > MIN_VOICED_F0_HZ {
-                    (12.0 * (frame.f0_hz / ref_f0).log2())
-                        .clamp(-MAX_MICRO_F0_ST, MAX_MICRO_F0_ST)
+                    (12.0 * (frame.f0_hz / ref_f0).log2()).clamp(-MAX_MICRO_F0_ST, MAX_MICRO_F0_ST)
                 } else {
                     0.0
                 }
@@ -2301,8 +2423,8 @@ impl DiphoneBank {
         }
 
         let scale = out_f / nat_f;
-        let first_left_nat = usize::from(first_u.boundary_frame)
-            .clamp(1, usize::from(first_u.frame_len).max(1));
+        let first_left_nat =
+            usize::from(first_u.boundary_frame).clamp(1, usize::from(first_u.frame_len).max(1));
         let last_right_nat = usize::from(last_u.frame_len)
             .saturating_sub(usize::from(last_u.boundary_frame))
             .max(1);
@@ -2356,7 +2478,11 @@ impl DiphoneBank {
                     bridge,
                     first_pool,
                     second_pool,
-                    if bridge == DiphoneSymbol::Ax { 2.2 } else { 2.6 },
+                    if bridge == DiphoneSymbol::Ax {
+                        2.2
+                    } else {
+                        2.6
+                    },
                     out_requests,
                     out_pools,
                 );
@@ -2386,7 +2512,11 @@ impl DiphoneBank {
                     bridge,
                     first_pool,
                     second_pool,
-                    if bridge == DiphoneSymbol::Ax { 3.0 } else { 3.8 },
+                    if bridge == DiphoneSymbol::Ax {
+                        3.0
+                    } else {
+                        3.8
+                    },
                     out_requests,
                     out_pools,
                 );
@@ -2809,6 +2939,7 @@ fn compute_segment_cut_points(
 /// Harvests all clean diphone candidates from one utterance using single deterministic phone
 /// cut points (`42%` inside quiet plosive closures, `50%` on all other non-pause phones) so
 /// consecutive harvested diphones share exact non-overlapping boundaries `prev_end == cur_start`.
+#[allow(clippy::too_many_lines)]
 fn harvest_utterance_candidates(
     utt_id: u16,
     labs: &[LabSegment],
@@ -2861,17 +2992,26 @@ fn harvest_utterance_candidates(
         }
         let left_half_len = bound_f - cut_start;
         let right_half_len = cut_end - bound_f;
+        let max_left = if left.is_plosive() {
+            MAX_PLOSIVE_HALF_FRAMES
+        } else {
+            MAX_HALF_FRAMES
+        };
+        let max_right = if right.is_plosive() {
+            MAX_PLOSIVE_HALF_FRAMES
+        } else {
+            MAX_HALF_FRAMES
+        };
         if left_half_len < MIN_HALF_FRAMES
             || right_half_len < MIN_HALF_FRAMES
-            || left_half_len > MAX_HALF_FRAMES
-            || right_half_len > MAX_HALF_FRAMES
+            || left_half_len > max_left
+            || right_half_len > max_right
         {
             continue;
         }
 
         let slice = &frames[cut_start..cut_end];
-        if slice.len() > usize::from(u16::MAX)
-            || !slice_is_clean(slice, left, right, left_half_len)
+        if slice.len() > usize::from(u16::MAX) || !slice_is_clean(slice, left, right, left_half_len)
         {
             continue;
         }
@@ -2941,26 +3081,41 @@ fn slice_is_clean(
             return false;
         }
     }
-    // Reject silent/corrupted vowel halves.
-    if left.is_vowel() {
-        let max_e = slice[..boundary]
-            .iter()
-            .map(|f| f.log_energy)
-            .fold(f32::NEG_INFINITY, f32::max);
-        if max_e < -11.5 {
+    let check_half = |half: &[AcousticFrame], sym: DiphoneSymbol| -> bool {
+        if half.is_empty() {
             return false;
         }
-    }
-    if right.is_vowel() {
-        let max_e = slice[boundary..]
-            .iter()
-            .map(|f| f.log_energy)
-            .fold(f32::NEG_INFINITY, f32::max);
-        if max_e < -11.5 {
-            return false;
+        if sym.is_vowel() {
+            let max_e = half
+                .iter()
+                .map(|f| f.log_energy)
+                .fold(f32::NEG_INFINITY, f32::max);
+            if max_e < -11.5 {
+                return false;
+            }
+            if half.len() >= 3 {
+                let voiced = half.iter().filter(|f| f.voiced).count();
+                if voiced * 100 < half.len() * 45 {
+                    return false;
+                }
+            }
+        } else if matches!(
+            sym,
+            DiphoneSymbol::S
+                | DiphoneSymbol::Sh
+                | DiphoneSymbol::F
+                | DiphoneSymbol::Th
+                | DiphoneSymbol::Ch
+        ) && half.len() >= 3
+        {
+            let voiced = half.iter().filter(|f| f.voiced).count();
+            if voiced * 100 > half.len() * 45 {
+                return false;
+            }
         }
-    }
-    true
+        true
+    };
+    check_half(&slice[..boundary], left) && check_half(&slice[boundary..], right)
 }
 
 fn estimate_harvest_stress(
@@ -3032,20 +3187,18 @@ fn score_candidate_quality(
 
     // Penalize unvoiced dropouts inside vowel halves.
     if left.is_vowel() && boundary > 0 {
-        let voiced_frac = slice[..boundary].iter().filter(|f| f.voiced).count() as f32
-            / boundary as f32;
+        let voiced_frac =
+            slice[..boundary].iter().filter(|f| f.voiced).count() as f32 / boundary as f32;
         penalty += 1.5 * (1.0 - voiced_frac);
-        let mean_e = slice[..boundary].iter().map(|f| f.log_energy).sum::<f32>()
-            / boundary as f32;
+        let mean_e = slice[..boundary].iter().map(|f| f.log_energy).sum::<f32>() / boundary as f32;
         penalty += 0.25 * (mean_e - avg_energy[left.index()]).abs();
     }
     if right.is_vowel() && slice.len() > boundary {
         let r_len = slice.len() - boundary;
-        let voiced_frac = slice[boundary..].iter().filter(|f| f.voiced).count() as f32
-            / r_len as f32;
+        let voiced_frac =
+            slice[boundary..].iter().filter(|f| f.voiced).count() as f32 / r_len as f32;
         penalty += 1.5 * (1.0 - voiced_frac);
-        let mean_e = slice[boundary..].iter().map(|f| f.log_energy).sum::<f32>()
-            / r_len as f32;
+        let mean_e = slice[boundary..].iter().map(|f| f.log_energy).sum::<f32>() / r_len as f32;
         penalty += 0.25 * (mean_e - avg_energy[right.index()]).abs();
     }
 
@@ -3189,14 +3342,38 @@ fn select_diverse_variants_chain_preserving(
 /// Compacts `raw_pool` down to the exact union of frame ranges referenced by `units`, merging
 /// adjacent or overlapping spans so contiguous multi-phone chains stay 100% contiguous and
 /// unreferenced silence/pruned frames consume zero bytes in `.gbank` v2 files.
-fn compact_frame_pool(raw_pool: &[AcousticFrame], units: &mut [DiphoneUnit]) -> Vec<AcousticFrame> {
+fn compact_frame_pool_with_pcm(
+    raw_pool: &[AcousticFrame],
+    raw_pcm: Option<&[i16]>,
+    hop_samples: usize,
+    units: &mut [DiphoneUnit],
+) -> (Vec<AcousticFrame>, Vec<i16>) {
+    let Some(pcm) = raw_pcm else {
+        return (compact_frame_pool(raw_pool, units, None), Vec::new());
+    };
+    let mut out_pcm: Vec<i16> = Vec::new();
+    let pool = compact_frame_pool(
+        raw_pool,
+        units,
+        Some((pcm, hop_samples.max(1), &mut out_pcm)),
+    );
+    (pool, out_pcm)
+}
+
+fn compact_frame_pool(
+    raw_pool: &[AcousticFrame],
+    units: &mut [DiphoneUnit],
+    mut pcm_io: Option<(&[i16], usize, &mut Vec<i16>)>,
+) -> Vec<AcousticFrame> {
     if units.is_empty() || raw_pool.is_empty() {
         return Vec::new();
     }
     let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(units.len());
     for unit in units.iter() {
         let s = (unit.frame_start as usize).min(raw_pool.len());
-        let e = s.saturating_add(usize::from(unit.frame_len)).min(raw_pool.len());
+        let e = s
+            .saturating_add(usize::from(unit.frame_len))
+            .min(raw_pool.len());
         if e > s {
             ranges.push((s, e));
         }
@@ -3223,6 +3400,12 @@ fn compact_frame_pool(raw_pool: &[AcousticFrame], units: &mut [DiphoneUnit]) -> 
     for (s, e) in merged {
         let new_start = compact_pool.len();
         compact_pool.extend_from_slice(&raw_pool[s..e]);
+        if let Some((pcm, hop, out_pcm)) = pcm_io.as_mut() {
+            let ps = (s * *hop).min(pcm.len());
+            let pe = (e * *hop).min(pcm.len());
+            out_pcm.extend_from_slice(&pcm[ps..pe]);
+            out_pcm.resize(compact_pool.len() * *hop, 0);
+        }
         span_map.push((s, e, new_start));
     }
 
@@ -3322,7 +3505,11 @@ fn build_target_requests(targets: &[TargetSegment]) -> Vec<DiphoneRequest> {
             };
             left_dur_full.min(cap).max(2.0 * FRAME_HOP_S)
         } else {
-            let frac = if left_seg.symbol.is_plosive() { 0.58 } else { 0.50 };
+            let frac = if left_seg.symbol.is_plosive() {
+                0.58
+            } else {
+                0.50
+            };
             (left_dur_full * frac).max(2.0 * FRAME_HOP_S)
         };
 
@@ -3334,7 +3521,11 @@ fn build_target_requests(targets: &[TargetSegment]) -> Vec<DiphoneRequest> {
             };
             right_dur_full.min(cap).max(2.0 * FRAME_HOP_S)
         } else {
-            let frac = if right_seg.symbol.is_plosive() { 0.42 } else { 0.50 };
+            let frac = if right_seg.symbol.is_plosive() {
+                0.42
+            } else {
+                0.50
+            };
             (right_dur_full * frac).max(2.0 * FRAME_HOP_S)
         };
 
@@ -3381,15 +3572,35 @@ fn apply_hybrid_qta_f0(
     track: &[TrackSample],
     qta_contour: &QtaContour,
     profile: &SpeakerProfile,
+    anchor_f0_hz: Option<f32>,
 ) -> Vec<AcousticFrame> {
     let raw_deltas: Vec<f32> = track.iter().map(|s| s.micro_delta_st).collect();
     let voiced_mask: Vec<bool> = track.iter().map(|s| s.frame.voiced).collect();
     let smooth_deltas = smooth_micro_f0_deltas(&raw_deltas, &voiced_mask);
 
-    let base_f0 = if profile.habits.base_f0_hz.is_finite() && profile.habits.base_f0_hz > 24.0 {
+    let profile_f0 = if profile.habits.base_f0_hz.is_finite() && profile.habits.base_f0_hz > 24.0 {
         profile.habits.base_f0_hz
     } else {
         120.0
+    };
+    let base_f0 = anchor_f0_hz.unwrap_or(profile_f0);
+
+    // Zero-mean the macro declination contour around the speaker's true median pitch so
+    // phrase declination never drags the whole utterance several semitones down into fry.
+    let mut macro_sum = 0.0_f64;
+    let mut macro_cnt = 0usize;
+    for sample in track {
+        if sample.frame.voiced {
+            let st = (qta_contour.semitones_at(sample.target_t_s) * MACRO_F0_EXCURSION_SCALE)
+                .clamp(-7.5, 8.5);
+            macro_sum += f64::from(st);
+            macro_cnt += 1;
+        }
+    }
+    let macro_offset = if macro_cnt > 0 {
+        (0.85 * macro_sum / (macro_cnt as f64)) as f32
+    } else {
+        0.0
     };
 
     track
@@ -3400,7 +3611,7 @@ fn apply_hybrid_qta_f0(
             if frame.voiced {
                 let raw_macro_st = qta_contour.semitones_at(sample.target_t_s);
                 let scaled_macro_st =
-                    (raw_macro_st * MACRO_F0_EXCURSION_SCALE).clamp(-7.5, 8.5);
+                    (raw_macro_st * MACRO_F0_EXCURSION_SCALE).clamp(-7.5, 8.5) - macro_offset;
                 let weight = if sample.micro_f0_weight > 0.0 {
                     sample.micro_f0_weight
                 } else {
@@ -3875,8 +4086,7 @@ fn render_scaled_unit(
         .map(|&frame| {
             let delta_st =
                 if frame.voiced && frame.f0_hz > MIN_VOICED_F0_HZ && ref_f0 > MIN_VOICED_F0_HZ {
-                    (12.0 * (frame.f0_hz / ref_f0).log2())
-                        .clamp(-MAX_MICRO_F0_ST, MAX_MICRO_F0_ST)
+                    (12.0 * (frame.f0_hz / ref_f0).log2()).clamp(-MAX_MICRO_F0_ST, MAX_MICRO_F0_ST)
                 } else {
                     0.0
                 };
@@ -3897,8 +4107,20 @@ fn render_scaled_unit(
         scaled_half_frame_count(sel.target_right, right_slice.len(), target_right_dur_s);
 
     let mut out = Vec::with_capacity(left_out_n + right_out_n);
-    resample_half_frames(left_slice, left_out_n, sel.start_s, sel.boundary_s, &mut out);
-    resample_half_frames(right_slice, right_out_n, sel.boundary_s, sel.end_s, &mut out);
+    resample_half_frames(
+        left_slice,
+        left_out_n,
+        sel.start_s,
+        sel.boundary_s,
+        &mut out,
+    );
+    resample_half_frames(
+        right_slice,
+        right_out_n,
+        sel.boundary_s,
+        sel.end_s,
+        &mut out,
+    );
     (out, left_out_n, right_out_n)
 }
 
@@ -4073,11 +4295,7 @@ fn smooth_join_boundary(
     }
 }
 
-fn append_with_cosine_crossfade(
-    dst: &mut Vec<TrackSample>,
-    src: &[TrackSample],
-    max_xfade: usize,
-) {
+fn append_with_cosine_crossfade(dst: &mut Vec<TrackSample>, src: &[TrackSample], max_xfade: usize) {
     if src.is_empty() {
         return;
     }
@@ -4160,9 +4378,7 @@ fn write_quantized_frame(out: &mut Vec<u8>, frame: &AcousticFrame) {
     } else {
         -13.8
     };
-    let q_e = (e_val * ENERGY_Q_SCALE)
-        .round()
-        .clamp(-32_767.0, 32_767.0) as i16;
+    let q_e = (e_val * ENERGY_Q_SCALE).round().clamp(-32_767.0, 32_767.0) as i16;
     out.extend_from_slice(&q_e.to_le_bytes());
 }
 
@@ -4275,8 +4491,8 @@ fn read_unit_descriptor_v2(
     ))
 }
 
-/// Diagonal Gaussian + Bernoulli-voicing acoustic model for one [`DiphoneSymbol`] used by the
-/// zero-dependency Viterbi forced aligner ([`forced_align_utterance`]).
+/// Diagonal Gaussian + Bernoulli-voicing + aperiodicity acoustic model for one
+/// [`DiphoneSymbol`] used by the zero-dependency Viterbi forced aligner.
 #[derive(Debug, Clone, Copy)]
 struct SymbolAcousticModel {
     mcep_mean: [f32; ALIGN_MCEP_DIMS],
@@ -4284,6 +4500,22 @@ struct SymbolAcousticModel {
     voiced_prob: f32,
     energy_mean: f32,
     energy_var: f32,
+    ap_mid_mean: f32,
+    ap_mid_var: f32,
+    ap_hi_mean: f32,
+    ap_hi_var: f32,
+    is_pau: bool,
+    /// Frame energy below which non-silence phones are penalized (deep silence floor).
+    silence_floor_e: f32,
+    /// Penalty per nat of energy below `silence_floor_e`.
+    silence_weight: f32,
+}
+
+#[inline]
+fn frame_ap_summary(frame: &AcousticFrame) -> (f32, f32) {
+    let mid = f32::midpoint(frame.ap[1], frame.ap[2]).clamp(0.0, 1.0);
+    let hi = f32::midpoint(frame.ap[3], frame.ap[4]).clamp(0.0, 1.0);
+    (mid, hi)
 }
 
 impl SymbolAcousticModel {
@@ -4291,18 +4523,32 @@ impl SymbolAcousticModel {
         if sym == DiphoneSymbol::Pau {
             Self {
                 mcep_mean: [0.0; ALIGN_MCEP_DIMS],
-                mcep_var: [1.5; ALIGN_MCEP_DIMS],
-                voiced_prob: 0.03,
+                mcep_var: [4.0; ALIGN_MCEP_DIMS],
+                voiced_prob: 0.02,
                 energy_mean: -12.5,
-                energy_var: 4.0,
+                energy_var: 2.5,
+                ap_mid_mean: 0.92,
+                ap_mid_var: 0.08,
+                ap_hi_mean: 0.95,
+                ap_hi_var: 0.08,
+                is_pau: true,
+                silence_floor_e: -100.0,
+                silence_weight: 0.0,
             }
         } else if sym.is_vowel() || sym.is_nasal() || sym.is_liquid_glide() {
             Self {
                 mcep_mean: *speech_mean,
                 mcep_var: [2.5; ALIGN_MCEP_DIMS],
-                voiced_prob: 0.90,
+                voiced_prob: 0.92,
                 energy_mean: -3.0,
                 energy_var: 4.0,
+                ap_mid_mean: 0.14,
+                ap_mid_var: 0.06,
+                ap_hi_mean: 0.35,
+                ap_hi_var: 0.10,
+                is_pau: false,
+                silence_floor_e: -100.0,
+                silence_weight: 0.0,
             }
         } else if matches!(
             sym,
@@ -4318,17 +4564,31 @@ impl SymbolAcousticModel {
             Self {
                 mcep_mean: *speech_mean,
                 mcep_var: [2.5; ALIGN_MCEP_DIMS],
-                voiced_prob: 0.60,
+                voiced_prob: 0.62,
                 energy_mean: -5.0,
                 energy_var: 5.0,
+                ap_mid_mean: 0.45,
+                ap_mid_var: 0.12,
+                ap_hi_mean: 0.68,
+                ap_hi_var: 0.12,
+                is_pau: false,
+                silence_floor_e: -100.0,
+                silence_weight: 0.0,
             }
         } else {
             Self {
                 mcep_mean: *speech_mean,
                 mcep_var: [2.5; ALIGN_MCEP_DIMS],
-                voiced_prob: 0.12,
+                voiced_prob: 0.08,
                 energy_mean: -6.0,
                 energy_var: 6.0,
+                ap_mid_mean: 0.84,
+                ap_mid_var: 0.08,
+                ap_hi_mean: 0.92,
+                ap_hi_var: 0.06,
+                is_pau: false,
+                silence_floor_e: -100.0,
+                silence_weight: 0.0,
             }
         }
     }
@@ -4341,7 +4601,12 @@ impl SymbolAcousticModel {
             let var = self.mcep_var[d];
             cep_nll += f32::midpoint((diff * diff) / var, var.ln());
         }
-        let e_diff = frame.log_energy - self.energy_mean;
+        let e_diff = if self.is_pau {
+            // One-sided: silence may be arbitrarily quiet, only louder-than-floor costs.
+            (frame.log_energy - self.energy_mean).max(0.0)
+        } else {
+            frame.log_energy - self.energy_mean
+        };
         let energy_nll = f32::midpoint((e_diff * e_diff) / self.energy_var, self.energy_var.ln());
         let vp = if frame.voiced {
             self.voiced_prob
@@ -4349,13 +4614,27 @@ impl SymbolAcousticModel {
             1.0 - self.voiced_prob
         };
         let voice_nll = -vp.clamp(0.01, 0.99).ln();
-        0.35 * cep_nll + 1.5 * energy_nll + 2.5 * voice_nll
+        let (ap_mid, ap_hi) = frame_ap_summary(frame);
+        let d_mid = ap_mid - self.ap_mid_mean;
+        let d_hi = ap_hi - self.ap_hi_mean;
+        let ap_nll = f32::midpoint((d_mid * d_mid) / self.ap_mid_var, self.ap_mid_var.ln())
+            + f32::midpoint((d_hi * d_hi) / self.ap_hi_var, self.ap_hi_var.ln());
+
+        if self.is_pau {
+            // Silence is identified by low energy, unvoiced status, and high aperiodicity rather
+            // than vocal-tract cepstrum.
+            0.05 * cep_nll + 2.4 * energy_nll + 4.2 * voice_nll + 0.8 * ap_nll
+        } else {
+            // Deep-silence penalty: speech phones must not swallow long pauses.
+            let silence_pen =
+                self.silence_weight * (self.silence_floor_e - frame.log_energy).max(0.0);
+            0.30 * cep_nll + 2.0 * energy_nll + 4.0 * voice_nll + 1.4 * ap_nll + silence_pen
+        }
     }
 }
 
-/// Converts raw English text into a canonical [`DiphoneSymbol`] sequence wrapped in leading
-/// and trailing [`DiphoneSymbol::Pau`] using `glottis`'s native zero-dependency G2P and
-/// prosody scheduler (ready for [`forced_align_utterance`]).
+/// Converts raw text (English or Ukrainian Cyrillic) into a canonical [`DiphoneSymbol`]
+/// sequence wrapped in leading and trailing [`DiphoneSymbol::Pau`].
 #[must_use]
 pub fn text_to_diphone_symbols(text: &str) -> Vec<DiphoneSymbol> {
     if text.trim().is_empty() {
@@ -4377,18 +4656,166 @@ pub fn text_to_diphone_symbols(text: &str) -> Vec<DiphoneSymbol> {
     symbols
 }
 
+/// Converts raw text (English or Ukrainian Cyrillic) into forced-alignment tokens
+/// `(symbol, is_optional_pau)`, inserting a skippable optional [`DiphoneSymbol::Pau`] at every
+/// word and clause boundary so dramatic pauses are absorbed cleanly while run-together words
+/// skip silence with zero frames.
+fn text_to_align_tokens(text: &str) -> Vec<(DiphoneSymbol, bool)> {
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+    let utt = crate::text::text_to_utterance(text);
+    let scheduled = schedule_utterance(&utt, &SpeakingHabits::default());
+    let targets = utterance_to_diphone_targets(&utt, &scheduled);
+    if targets.is_empty() {
+        return Vec::new();
+    }
+
+    // Collect start times of word-initial non-pause events to insert optional inter-word `Pau`.
+    let mut word_starts: Vec<f32> = Vec::new();
+    for sched in &scheduled {
+        if sched.director.word_initial
+            && !matches!(sched.phoneme, Phoneme::Silence | Phoneme::Breath)
+            && word_starts
+                .last()
+                .is_none_or(|&w| sched.start_s > w + 0.004)
+        {
+            word_starts.push(sched.start_s);
+        }
+    }
+
+    let mut tokens: Vec<(DiphoneSymbol, bool)> =
+        Vec::with_capacity(targets.len() + word_starts.len() + 2);
+    tokens.push((DiphoneSymbol::Pau, false));
+    let mut word_cursor = 0usize;
+    let mut seen_speech = false;
+
+    for target in &targets {
+        if target.symbol == DiphoneSymbol::Pau {
+            if seen_speech && tokens.last().is_some_and(|&(s, _)| s != DiphoneSymbol::Pau) {
+                tokens.push((DiphoneSymbol::Pau, true));
+            }
+            continue;
+        }
+        while word_cursor < word_starts.len() && word_starts[word_cursor] < target.start_s - 0.008 {
+            word_cursor += 1;
+        }
+        let is_new_word = word_cursor < word_starts.len()
+            && (word_starts[word_cursor] - target.start_s).abs() <= 0.008;
+        if is_new_word {
+            word_cursor += 1;
+            if seen_speech && tokens.last().is_some_and(|&(s, _)| s != DiphoneSymbol::Pau) {
+                tokens.push((DiphoneSymbol::Pau, true));
+            }
+        }
+        tokens.push((target.symbol, false));
+        seen_speech = true;
+    }
+
+    if tokens.last().is_some_and(|&(s, _)| s == DiphoneSymbol::Pau) {
+        if let Some(last) = tokens.last_mut() {
+            last.1 = false;
+        }
+    } else {
+        tokens.push((DiphoneSymbol::Pau, false));
+    }
+    tokens
+}
+
+/// Evaluates objective alignment confidence (`0.0..=1.0`) from voicing agreement between
+/// aligned phone classes and measured `frame.voiced`, plus plausible phone-duration ratios.
+#[must_use]
+pub fn forced_align_confidence(frames: &[AcousticFrame], labs: &[LabSegment]) -> f32 {
+    if frames.is_empty() || labs.len() < 2 {
+        return 0.0;
+    }
+    let mut voice_checked = 0u64;
+    let mut voice_matched = 0u64;
+    let mut speech_segs = 0u64;
+    let mut dur_ok_segs = 0u64;
+
+    for seg in labs {
+        if seg.symbol == DiphoneSymbol::Pau {
+            continue;
+        }
+        speech_segs += 1;
+        let dur = seg.duration_s();
+        let max_ok = if seg.symbol.is_vowel() {
+            0.38
+        } else if seg.symbol.is_plosive() {
+            0.22
+        } else {
+            0.26
+        };
+        if (0.015..=max_ok).contains(&dur) {
+            dur_ok_segs += 1;
+        }
+
+        let lo = ((seg.start_s / FRAME_HOP_S).round().max(0.0) as usize).min(frames.len());
+        let hi = ((seg.end_s / FRAME_HOP_S).round().max(0.0) as usize).min(frames.len());
+        if hi <= lo {
+            continue;
+        }
+        let expected_voiced =
+            if seg.symbol.is_vowel() || seg.symbol.is_nasal() || seg.symbol.is_liquid_glide() {
+                Some(true)
+            } else if matches!(
+                seg.symbol,
+                DiphoneSymbol::P
+                    | DiphoneSymbol::T
+                    | DiphoneSymbol::K
+                    | DiphoneSymbol::S
+                    | DiphoneSymbol::Sh
+                    | DiphoneSymbol::F
+                    | DiphoneSymbol::Th
+                    | DiphoneSymbol::Ch
+            ) {
+                Some(false)
+            } else {
+                None
+            };
+        if let Some(exp_v) = expected_voiced {
+            for f in &frames[lo..hi] {
+                voice_checked += 1;
+                if f.voiced == exp_v {
+                    voice_matched += 1;
+                }
+            }
+        }
+    }
+
+    if speech_segs == 0 {
+        return 0.0;
+    }
+    let voice_acc = if voice_checked > 0 {
+        (voice_matched as f32) / (voice_checked as f32)
+    } else {
+        0.5
+    };
+    let dur_ok = (dur_ok_segs as f32) / (speech_segs as f32);
+    (0.65 * voice_acc + 0.35 * dur_ok).clamp(0.0, 1.0)
+}
+
+/// Pure-Rust zero-dependency Bakis HMM Viterbi forced aligner with optional skippable
+/// inter-word silence arcs and utterance confidence scoring (`0.0..=1.0`).
+#[must_use]
+pub fn forced_align_text(
+    frames: &[AcousticFrame],
+    text: &str,
+    bootstrap_bank: &DiphoneBank,
+) -> (Vec<LabSegment>, f32) {
+    let tokens = text_to_align_tokens(text);
+    if frames.is_empty() || tokens.len() < 3 {
+        return (Vec::new(), 0.0);
+    }
+    let labs = forced_align_tokens_inner(frames, &tokens, bootstrap_bank);
+    let conf = forced_align_confidence(frames, &labs);
+    (labs, conf)
+}
+
 /// Pure-Rust zero-dependency HMM Viterbi forced aligner that aligns a 5 ms [`AcousticFrame`]
 /// utterance against a target [`DiphoneSymbol`] transcription using diagonal Gaussian acoustic
 /// models bootstrapped from `bootstrap_bank`.
-///
-/// Performs:
-/// 1. Diagonal Gaussian (`mcep[0..14]`, `log_energy`) + Bernoulli voicing model estimation for
-///    all 41 [`DiphoneSymbol`]s from `bootstrap_bank` (with phonetic-substitute & physical
-///    fallbacks for rare symbols),
-/// 2. Pass 1 exact left-to-right monotonic HMM Viterbi alignment (`O(T * S)` time, minimum
-///    duration = `2` frames for speech phones, `1` frame for `Pau`),
-/// 3. One speaker-adapted re-estimation pass blending 50% utterance-adapted means with 50%
-///    bootstrap priors, followed by Pass 2 exact Viterbi alignment returning `Vec<LabSegment>`.
 #[must_use]
 pub fn forced_align_utterance(
     frames: &[AcousticFrame],
@@ -4398,29 +4825,94 @@ pub fn forced_align_utterance(
     if frames.is_empty() || symbols.is_empty() {
         return Vec::new();
     }
+    let last_idx = symbols.len().saturating_sub(1);
+    let tokens: Vec<(DiphoneSymbol, bool)> = symbols
+        .iter()
+        .enumerate()
+        .map(|(i, &sym)| (sym, sym == DiphoneSymbol::Pau && i > 0 && i < last_idx))
+        .collect();
+    forced_align_tokens_inner(frames, &tokens, bootstrap_bank)
+}
 
-    let prior_models = build_bootstrap_acoustic_models(bootstrap_bank);
+fn forced_align_tokens_inner(
+    frames: &[AcousticFrame],
+    tokens: &[(DiphoneSymbol, bool)],
+    bootstrap_bank: &DiphoneBank,
+) -> Vec<LabSegment> {
+    let mut prior_models = build_bootstrap_acoustic_models(bootstrap_bank);
+    calibrate_pau_model_for_utterance(&mut prior_models[DiphoneSymbol::Pau.index()], frames);
+    let floor_e = prior_models[DiphoneSymbol::Pau.index()].energy_mean;
+    for (idx, model) in prior_models.iter_mut().enumerate() {
+        let sym = DiphoneSymbol::ALL[idx];
+        if sym != DiphoneSymbol::Pau {
+            model.silence_floor_e = floor_e + 1.5;
+            model.silence_weight = if sym.is_plosive() { 1.0 } else { 3.0 };
+        }
+    }
+
     let mut pass1_models = prior_models;
-    apply_utterance_channel_shift(&mut pass1_models, frames, symbols);
+    let symbols_only: Vec<DiphoneSymbol> = tokens.iter().map(|&(s, _)| s).collect();
+    apply_utterance_channel_shift(&mut pass1_models, frames, &symbols_only);
 
-    let pass1_ranges = run_forced_align_viterbi(frames, symbols, &pass1_models);
-    if pass1_ranges.len() != symbols.len() {
+    let pass1_ranges = run_forced_align_viterbi_tokens(frames, tokens, &pass1_models);
+    if pass1_ranges.len() != tokens.len() {
         return Vec::new();
     }
 
     // Speaker-adapted re-estimation pass: blend 50% utterance-aligned means with 50% priors.
-    let adapted_models = adapt_models_to_utterance(&prior_models, frames, symbols, &pass1_ranges);
-    let pass2_ranges = run_forced_align_viterbi(frames, symbols, &adapted_models);
+    let adapted_models =
+        adapt_models_to_utterance(&prior_models, frames, &symbols_only, &pass1_ranges);
+    let pass2_ranges = run_forced_align_viterbi_tokens(frames, tokens, &adapted_models);
 
-    pass2_ranges
-        .into_iter()
-        .zip(symbols.iter().copied())
-        .map(|((start_f, end_f), symbol)| LabSegment {
-            symbol,
-            start_s: start_f as f32 * FRAME_HOP_S,
-            end_s: end_f as f32 * FRAME_HOP_S,
-        })
-        .collect()
+    let mut out: Vec<LabSegment> = Vec::with_capacity(tokens.len());
+    for ((start_f, end_f), &(symbol, _)) in pass2_ranges.into_iter().zip(tokens) {
+        if end_f <= start_f {
+            // Optional inter-word `Pau` skipped cleanly by Viterbi (`0` frames).
+            continue;
+        }
+        let start_s = start_f as f32 * FRAME_HOP_S;
+        let end_s = end_f as f32 * FRAME_HOP_S;
+        if let Some(prev) = out.last_mut()
+            && prev.symbol == DiphoneSymbol::Pau
+            && symbol == DiphoneSymbol::Pau
+        {
+            prev.end_s = end_s;
+        } else {
+            out.push(LabSegment {
+                symbol,
+                start_s,
+                end_s,
+            });
+        }
+    }
+    out
+}
+
+fn calibrate_pau_model_for_utterance(
+    pau_model: &mut SymbolAcousticModel,
+    frames: &[AcousticFrame],
+) {
+    let mut energies: Vec<f32> = frames
+        .iter()
+        .filter(|f| f.log_energy.is_finite())
+        .map(|f| f.log_energy)
+        .collect();
+    if energies.len() < 6 {
+        return;
+    }
+    energies.sort_by(f32::total_cmp);
+    let p10 = energies[energies.len() / 10];
+    let p90 = energies[(energies.len() * 9) / 10];
+    // Floor sits at utterance p10 silence, always safely below speech energy.
+    let floor_e = p10.min(p90 - 4.5).clamp(-13.8, -8.0);
+    pau_model.energy_mean = floor_e;
+    pau_model.energy_var = 2.2;
+    pau_model.voiced_prob = 0.02;
+    pau_model.ap_mid_mean = 0.90;
+    pau_model.ap_mid_var = 0.08;
+    pau_model.ap_hi_mean = 0.94;
+    pau_model.ap_hi_var = 0.08;
+    pau_model.is_pau = true;
 }
 
 struct BootstrapAccum {
@@ -4428,6 +4920,10 @@ struct BootstrapAccum {
     sq_mcep: [[f64; ALIGN_MCEP_DIMS]; NUM_DIPHONE_SYMBOLS],
     sum_e: [f64; NUM_DIPHONE_SYMBOLS],
     sq_e: [f64; NUM_DIPHONE_SYMBOLS],
+    sum_ap_mid: [f64; NUM_DIPHONE_SYMBOLS],
+    sq_ap_mid: [f64; NUM_DIPHONE_SYMBOLS],
+    sum_ap_hi: [f64; NUM_DIPHONE_SYMBOLS],
+    sq_ap_hi: [f64; NUM_DIPHONE_SYMBOLS],
     voiced_cnt: [u64; NUM_DIPHONE_SYMBOLS],
     counts: [u64; NUM_DIPHONE_SYMBOLS],
     speech_sum: [f64; ALIGN_MCEP_DIMS],
@@ -4441,6 +4937,10 @@ impl BootstrapAccum {
             sq_mcep: [[0.0; ALIGN_MCEP_DIMS]; NUM_DIPHONE_SYMBOLS],
             sum_e: [0.0; NUM_DIPHONE_SYMBOLS],
             sq_e: [0.0; NUM_DIPHONE_SYMBOLS],
+            sum_ap_mid: [0.0; NUM_DIPHONE_SYMBOLS],
+            sq_ap_mid: [0.0; NUM_DIPHONE_SYMBOLS],
+            sum_ap_hi: [0.0; NUM_DIPHONE_SYMBOLS],
+            sq_ap_hi: [0.0; NUM_DIPHONE_SYMBOLS],
             voiced_cnt: [0; NUM_DIPHONE_SYMBOLS],
             counts: [0; NUM_DIPHONE_SYMBOLS],
             speech_sum: [0.0; ALIGN_MCEP_DIMS],
@@ -4478,6 +4978,13 @@ impl BootstrapAccum {
         let e = f64::from(f.log_energy);
         self.sum_e[s] += e;
         self.sq_e[s] += e * e;
+        let (ap_mid, ap_hi) = frame_ap_summary(f);
+        let am = f64::from(ap_mid);
+        let ah = f64::from(ap_hi);
+        self.sum_ap_mid[s] += am;
+        self.sq_ap_mid[s] += am * am;
+        self.sum_ap_hi[s] += ah;
+        self.sq_ap_hi[s] += ah * ah;
         if f.voiced {
             self.voiced_cnt[s] += 1;
         }
@@ -4505,6 +5012,7 @@ fn build_bootstrap_acoustic_models(
     });
 
     for s in 0..NUM_DIPHONE_SYMBOLS {
+        let is_pau = s == DiphoneSymbol::Pau.index();
         let n = acc.counts[s];
         if n >= 2 {
             let nf = n as f64;
@@ -4512,19 +5020,30 @@ fn build_bootstrap_acoustic_models(
             let mut mcep_var = [1.0_f32; ALIGN_MCEP_DIMS];
             for d in 0..ALIGN_MCEP_DIMS {
                 let mu = acc.sum_mcep[s][d] / nf;
-                let var = (acc.sq_mcep[s][d] / nf - mu * mu).max(0.25);
+                let var = (acc.sq_mcep[s][d] / nf - mu * mu).max(0.35);
                 mcep_mean[d] = mu as f32;
                 mcep_var[d] = var as f32;
             }
             let e_mu = acc.sum_e[s] / nf;
-            let e_var = (acc.sq_e[s] / nf - e_mu * e_mu).max(0.50);
-            let vp = ((acc.voiced_cnt[s] as f64 + 0.5) / (nf + 1.0)).clamp(0.03, 0.97) as f32;
+            let e_var = (acc.sq_e[s] / nf - e_mu * e_mu).max(0.55);
+            let ap_mid_mu = acc.sum_ap_mid[s] / nf;
+            let ap_mid_var = (acc.sq_ap_mid[s] / nf - ap_mid_mu * ap_mid_mu).max(0.04);
+            let ap_hi_mu = acc.sum_ap_hi[s] / nf;
+            let ap_hi_var = (acc.sq_ap_hi[s] / nf - ap_hi_mu * ap_hi_mu).max(0.04);
+            let vp = ((acc.voiced_cnt[s] as f64 + 0.5) / (nf + 1.0)).clamp(0.02, 0.98) as f32;
             models[s] = SymbolAcousticModel {
                 mcep_mean,
                 mcep_var,
                 voiced_prob: vp,
                 energy_mean: e_mu as f32,
                 energy_var: e_var as f32,
+                ap_mid_mean: ap_mid_mu as f32,
+                ap_mid_var: ap_mid_var as f32,
+                ap_hi_mean: ap_hi_mu as f32,
+                ap_hi_var: ap_hi_var as f32,
+                is_pau,
+                silence_floor_e: -100.0,
+                silence_weight: 0.0,
             };
         } else if n == 1 {
             let mcep_mean = std::array::from_fn(|d| acc.sum_mcep[s][d] as f32);
@@ -4534,6 +5053,13 @@ fn build_bootstrap_acoustic_models(
                 voiced_prob: if acc.voiced_cnt[s] > 0 { 0.85 } else { 0.15 },
                 energy_mean: acc.sum_e[s] as f32,
                 energy_var: 2.0,
+                ap_mid_mean: acc.sum_ap_mid[s] as f32,
+                ap_mid_var: 0.08,
+                ap_hi_mean: acc.sum_ap_hi[s] as f32,
+                ap_hi_var: 0.08,
+                is_pau,
+                silence_floor_e: -100.0,
+                silence_weight: 0.0,
             };
         }
     }
@@ -4545,6 +5071,7 @@ fn build_bootstrap_acoustic_models(
             for &sub in phonetic_substitutes(sym) {
                 if acc.counts[sub.index()] > 0 {
                     models[s] = snapshot[sub.index()];
+                    models[s].is_pau = sym == DiphoneSymbol::Pau;
                     break;
                 }
             }
@@ -4552,6 +5079,182 @@ fn build_bootstrap_acoustic_models(
     }
 
     models
+}
+
+fn mean_half_emission_cost(half: &[AcousticFrame], model: &SymbolAcousticModel) -> f32 {
+    if half.is_empty() {
+        return 0.0;
+    }
+    let sum: f32 = half.iter().map(|f| model.emission_cost(f)).sum();
+    sum / (half.len() as f32)
+}
+
+fn half_mislabel_excess(
+    half: &[AcousticFrame],
+    sym: DiphoneSymbol,
+    models: &[SymbolAcousticModel; NUM_DIPHONE_SYMBOLS],
+    observed: &[bool; NUM_DIPHONE_SYMBOLS],
+) -> (f32, f32) {
+    if sym == DiphoneSymbol::Pau || half.is_empty() {
+        return (0.0, 0.0);
+    }
+    let own_cost = mean_half_emission_cost(half, &models[sym.index()]);
+    let own_cls = sym.context_class();
+    let mut best_other = f32::INFINITY;
+    for (idx, &other) in DiphoneSymbol::ALL.iter().enumerate() {
+        if !observed[idx] || other == DiphoneSymbol::Pau || other.context_class() == own_cls {
+            continue;
+        }
+        let c = mean_half_emission_cost(half, &models[idx]);
+        if c < best_other {
+            best_other = c;
+        }
+    }
+    let excess = if best_other.is_finite() {
+        (own_cost - best_other).max(0.0)
+    } else {
+        0.0
+    };
+    (own_cost, excess)
+}
+
+/// Removes forced-alignment outlier units from dense diphone buckets (`len >= 5`) in large
+/// corpora (`>= 40` utterances) by comparing each unit's acoustic frames against the speaker's
+/// own corpus-wide per-symbol Gaussian/voicing/aperiodicity models.
+#[allow(clippy::too_many_lines)]
+fn purge_acoustic_outlier_candidates(
+    raw_pool: &[AcousticFrame],
+    buckets: &mut [Vec<HarvestedCandidate>],
+) {
+    let mut acc = BootstrapAccum {
+        sum_mcep: [[0.0; ALIGN_MCEP_DIMS]; NUM_DIPHONE_SYMBOLS],
+        sq_mcep: [[0.0; ALIGN_MCEP_DIMS]; NUM_DIPHONE_SYMBOLS],
+        sum_e: [0.0; NUM_DIPHONE_SYMBOLS],
+        sq_e: [0.0; NUM_DIPHONE_SYMBOLS],
+        sum_ap_mid: [0.0; NUM_DIPHONE_SYMBOLS],
+        sq_ap_mid: [0.0; NUM_DIPHONE_SYMBOLS],
+        sum_ap_hi: [0.0; NUM_DIPHONE_SYMBOLS],
+        sq_ap_hi: [0.0; NUM_DIPHONE_SYMBOLS],
+        voiced_cnt: [0; NUM_DIPHONE_SYMBOLS],
+        counts: [0; NUM_DIPHONE_SYMBOLS],
+        speech_sum: [0.0; ALIGN_MCEP_DIMS],
+        speech_cnt: 0,
+    };
+
+    for bucket in buckets.iter() {
+        for cand in bucket {
+            let s = cand.unit.frame_start as usize;
+            let e = s
+                .saturating_add(usize::from(cand.unit.frame_len))
+                .min(raw_pool.len());
+            if e <= s {
+                continue;
+            }
+            let slice = &raw_pool[s..e];
+            let bound = usize::from(cand.unit.boundary_frame).min(slice.len());
+            for frame in &slice[..bound] {
+                acc.push(cand.unit.left, frame);
+            }
+            for frame in &slice[bound..] {
+                acc.push(cand.unit.right, frame);
+            }
+        }
+    }
+
+    let mut global_speech_mean = [0.0_f32; ALIGN_MCEP_DIMS];
+    if acc.speech_cnt > 0 {
+        for (d, slot) in global_speech_mean.iter_mut().enumerate() {
+            *slot = (acc.speech_sum[d] / acc.speech_cnt as f64) as f32;
+        }
+    }
+    let mut models = std::array::from_fn(|i| {
+        SymbolAcousticModel::default_for(DiphoneSymbol::ALL[i], &global_speech_mean)
+    });
+    let mut observed = [false; NUM_DIPHONE_SYMBOLS];
+    for s in 0..NUM_DIPHONE_SYMBOLS {
+        let n = acc.counts[s];
+        if n >= 8 {
+            observed[s] = true;
+            let nf = n as f64;
+            let mut mcep_mean = [0.0_f32; ALIGN_MCEP_DIMS];
+            let mut mcep_var = [1.0_f32; ALIGN_MCEP_DIMS];
+            for d in 0..ALIGN_MCEP_DIMS {
+                let mu = acc.sum_mcep[s][d] / nf;
+                let var = (acc.sq_mcep[s][d] / nf - mu * mu).max(0.35);
+                mcep_mean[d] = mu as f32;
+                mcep_var[d] = var as f32;
+            }
+            let e_mu = acc.sum_e[s] / nf;
+            let e_var = (acc.sq_e[s] / nf - e_mu * e_mu).max(0.55);
+            let ap_mid_mu = acc.sum_ap_mid[s] / nf;
+            let ap_mid_var = (acc.sq_ap_mid[s] / nf - ap_mid_mu * ap_mid_mu).max(0.04);
+            let ap_hi_mu = acc.sum_ap_hi[s] / nf;
+            let ap_hi_var = (acc.sq_ap_hi[s] / nf - ap_hi_mu * ap_hi_mu).max(0.04);
+            let vp = ((acc.voiced_cnt[s] as f64 + 0.5) / (nf + 1.0)).clamp(0.02, 0.98) as f32;
+            models[s] = SymbolAcousticModel {
+                mcep_mean,
+                mcep_var,
+                voiced_prob: vp,
+                energy_mean: e_mu as f32,
+                energy_var: e_var as f32,
+                ap_mid_mean: ap_mid_mu as f32,
+                ap_mid_var: ap_mid_var as f32,
+                ap_hi_mean: ap_hi_mu as f32,
+                ap_hi_var: ap_hi_var as f32,
+                is_pau: s == DiphoneSymbol::Pau.index(),
+                silence_floor_e: -100.0,
+                silence_weight: 0.0,
+            };
+        }
+    }
+
+    for bucket in buckets.iter_mut() {
+        let len = bucket.len();
+        if len < 5 {
+            continue;
+        }
+        let mut scored: Vec<(usize, f32, f32)> = Vec::with_capacity(len);
+        for (idx, cand) in bucket.iter().enumerate() {
+            let s = cand.unit.frame_start as usize;
+            let e = s
+                .saturating_add(usize::from(cand.unit.frame_len))
+                .min(raw_pool.len());
+            if e <= s {
+                scored.push((idx, f32::INFINITY, f32::INFINITY));
+                continue;
+            }
+            let slice = &raw_pool[s..e];
+            let bound = usize::from(cand.unit.boundary_frame).min(slice.len());
+            let (l_fit, l_exc) =
+                half_mislabel_excess(&slice[..bound], cand.unit.left, &models, &observed);
+            let (r_fit, r_exc) =
+                half_mislabel_excess(&slice[bound..], cand.unit.right, &models, &observed);
+            let mislabel = l_exc + r_exc;
+            let rank = mislabel + 0.45 * (l_fit + r_fit) - 0.5 * cand.quality;
+            scored.push((idx, rank, mislabel));
+        }
+        scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+        // Only drop gross cross-class mislabels so clean utterances keep unbroken contiguous
+        // multi-phone chains (no percentage cap that would punch holes in good recordings).
+        let min_keep = 4usize.min(len);
+        let mut keep_flags = vec![false; len];
+        let mut kept = 0usize;
+        for &(idx, _, mislabel) in &scored {
+            if kept >= min_keep && mislabel > 7.5 {
+                continue;
+            }
+            keep_flags[idx] = true;
+            kept += 1;
+        }
+
+        let mut cur_i = 0usize;
+        bucket.retain(|_| {
+            let keep = keep_flags[cur_i];
+            cur_i += 1;
+            keep
+        });
+    }
 }
 
 fn apply_utterance_channel_shift(
@@ -4563,7 +5266,7 @@ fn apply_utterance_channel_shift(
     let mut utt_e = 0.0_f64;
     let mut utt_cnt = 0_u64;
     for frame in frames {
-        if frame.log_energy > -10.5 && frame.log_energy.is_finite() {
+        if frame.log_energy > -9.5 && frame.log_energy.is_finite() {
             for (d, slot) in utt_mcep.iter_mut().enumerate() {
                 *slot += f64::from(frame.mcep[d]);
             }
@@ -4615,6 +5318,8 @@ fn adapt_models_to_utterance(
 ) -> [SymbolAcousticModel; NUM_DIPHONE_SYMBOLS] {
     let mut sum_mcep = [[0.0_f64; ALIGN_MCEP_DIMS]; NUM_DIPHONE_SYMBOLS];
     let mut sum_e = [0.0_f64; NUM_DIPHONE_SYMBOLS];
+    let mut sum_ap_m = [0.0_f64; NUM_DIPHONE_SYMBOLS];
+    let mut sum_ap_h = [0.0_f64; NUM_DIPHONE_SYMBOLS];
     let mut voiced_cnt = [0_u64; NUM_DIPHONE_SYMBOLS];
     let mut counts = [0_u64; NUM_DIPHONE_SYMBOLS];
 
@@ -4627,6 +5332,9 @@ fn adapt_models_to_utterance(
                 sum_mcep[s][d] += f64::from(frame.mcep[d]);
             }
             sum_e[s] += f64::from(frame.log_energy);
+            let (am, ah) = frame_ap_summary(frame);
+            sum_ap_m[s] += f64::from(am);
+            sum_ap_h[s] += f64::from(ah);
             if frame.voiced {
                 voiced_cnt[s] += 1;
             }
@@ -4636,6 +5344,9 @@ fn adapt_models_to_utterance(
 
     let mut adapted = *priors;
     for s in 0..NUM_DIPHONE_SYMBOLS {
+        if s == DiphoneSymbol::Pau.index() {
+            continue;
+        }
         let n = counts[s];
         if n >= 2 {
             let nf = n as f64;
@@ -4645,74 +5356,134 @@ fn adapt_models_to_utterance(
             }
             let utt_e = (sum_e[s] / nf) as f32;
             adapted[s].energy_mean = f32::midpoint(priors[s].energy_mean, utt_e);
-            let utt_vp = ((voiced_cnt[s] as f64 + 0.5) / (nf + 1.0)).clamp(0.03, 0.97) as f32;
+            let utt_ap_mid = (sum_ap_m[s] / nf) as f32;
+            let utt_ap_hi = (sum_ap_h[s] / nf) as f32;
+            adapted[s].ap_mid_mean = f32::midpoint(priors[s].ap_mid_mean, utt_ap_mid);
+            adapted[s].ap_hi_mean = f32::midpoint(priors[s].ap_hi_mean, utt_ap_hi);
+            let utt_vp = ((voiced_cnt[s] as f64 + 0.5) / (nf + 1.0)).clamp(0.02, 0.98) as f32;
             adapted[s].voiced_prob = f32::midpoint(priors[s].voiced_prob, utt_vp);
         }
     }
     adapted
 }
 
-/// Exact `O(T * S)` left-to-right monotonic HMM Viterbi forced alignment using 2-substate
-/// expansion for speech phones (`min_dur = 2` frames) and 1 state for `Pau` (`min_dur = 1`).
-fn run_forced_align_viterbi(
+#[inline]
+const fn align_substate_params(sym: DiphoneSymbol, is_optional_pau: bool) -> (usize, f32, f32) {
+    // Returns `(num_substates, self_loop_cost, advance_cost)`.
+    if matches!(sym, DiphoneSymbol::Pau) {
+        if is_optional_pau {
+            (1, 0.04, 2.4)
+        } else {
+            (1, 0.03, 0.25)
+        }
+    } else if sym.is_plosive() || matches!(sym, DiphoneSymbol::Ax) {
+        // Short closures/taps/schwa: 2 substates (min 10 ms), firmer self-loop decay (~55 ms).
+        (2, 0.34, 0.30)
+    } else if sym.is_vowel()
+        || matches!(
+            sym,
+            DiphoneSymbol::S
+                | DiphoneSymbol::Z
+                | DiphoneSymbol::Sh
+                | DiphoneSymbol::Zh
+                | DiphoneSymbol::Ch
+                | DiphoneSymbol::Jh
+        )
+    {
+        // Full vowels & sibilants: 3 substates (min 15 ms), natural ~90 ms Erlang-3 duration.
+        (3, 0.18, 0.30)
+    } else {
+        // Nasals, liquids, weak fricatives: 3 substates (min 15 ms), natural ~65 ms duration.
+        (3, 0.26, 0.30)
+    }
+}
+
+/// Exact `O(T * S)` left-to-right Bakis HMM Viterbi forced alignment with 2/3-substate
+/// duration-penalized topology and optional skippable inter-word `Pau` arcs (`backptr == 2`).
+#[allow(clippy::too_many_lines)]
+fn run_forced_align_viterbi_tokens(
     frames: &[AcousticFrame],
-    symbols: &[DiphoneSymbol],
+    tokens: &[(DiphoneSymbol, bool)],
     models: &[SymbolAcousticModel; NUM_DIPHONE_SYMBOLS],
 ) -> Vec<(usize, usize)> {
     let n_frames = frames.len();
-    let n_syms = symbols.len();
-    if n_frames == 0 || n_syms == 0 {
+    let n_toks = tokens.len();
+    if n_frames == 0 || n_toks == 0 {
         return Vec::new();
     }
 
-    // Build expanded sub-state chain: `(sym_idx, can_self_loop)`.
-    let min_needed: usize = symbols
+    let mandatory_min_bakis: usize = tokens
         .iter()
-        .map(|&s| if s == DiphoneSymbol::Pau { 1 } else { 2 })
+        .map(|&(sym, opt)| {
+            if opt {
+                0
+            } else {
+                align_substate_params(sym, false).0
+            }
+        })
         .sum();
-    let enforce_min2 = n_frames >= min_needed;
-    if !enforce_min2 && n_frames < n_syms {
-        // Degenerate ultra-short audio fallback: proportional monotonic allocation.
-        let mut ranges = Vec::with_capacity(n_syms);
-        for i in 0..n_syms {
-            let lo = (i * n_frames) / n_syms;
-            let hi = ((i + 1) * n_frames) / n_syms;
-            ranges.push((lo, hi));
+    let mandatory_min_2: usize = tokens
+        .iter()
+        .map(|&(sym, opt)| {
+            if opt {
+                0
+            } else if sym == DiphoneSymbol::Pau {
+                1
+            } else {
+                2
+            }
+        })
+        .sum();
+    let mandatory_count: usize = tokens.iter().filter(|&&(_, opt)| !opt).count();
+
+    if n_frames < mandatory_count {
+        let mut ranges = vec![(0usize, 0usize); n_toks];
+        let mut cur_m = 0usize;
+        for (i, &(_, opt)) in tokens.iter().enumerate() {
+            if opt {
+                continue;
+            }
+            let lo = (cur_m * n_frames) / mandatory_count.max(1);
+            let hi = ((cur_m + 1) * n_frames) / mandatory_count.max(1);
+            ranges[i] = (lo, hi);
+            cur_m += 1;
         }
         return ranges;
     }
 
-    let mut state_sym: Vec<usize> = Vec::with_capacity(if enforce_min2 { min_needed } else { n_syms });
-    let mut state_self_loop: Vec<bool> = Vec::with_capacity(state_sym.capacity());
-    let mut state_adv_cost: Vec<f32> = Vec::with_capacity(state_sym.capacity());
+    let sub_cap = if n_frames >= mandatory_min_bakis {
+        3usize
+    } else if n_frames >= mandatory_min_2 {
+        2usize
+    } else {
+        1usize
+    };
 
-    for (sym_idx, &sym) in symbols.iter().enumerate() {
-        if enforce_min2 && sym != DiphoneSymbol::Pau {
-            // Sub-state 0: mandatory entry (must advance to sub-state 1 on next frame).
-            state_sym.push(sym_idx);
-            state_self_loop.push(false);
-            state_adv_cost.push(0.15);
-            // Sub-state 1: hold state (can self-loop or advance to next symbol).
-            state_sym.push(sym_idx);
-            state_self_loop.push(true);
-            state_adv_cost.push(0.0);
-        } else {
-            state_sym.push(sym_idx);
-            state_self_loop.push(true);
-            state_adv_cost.push(0.15);
+    let mut state_tok: Vec<usize> = Vec::with_capacity(n_toks * sub_cap);
+    let mut state_stay_cost: Vec<f32> = Vec::with_capacity(n_toks * sub_cap);
+    let mut state_adv_cost: Vec<f32> = Vec::with_capacity(n_toks * sub_cap);
+    let mut state_is_opt_pau: Vec<bool> = Vec::with_capacity(n_toks * sub_cap);
+
+    for (tok_idx, &(sym, is_opt)) in tokens.iter().enumerate() {
+        let (raw_subs, stay_c, adv_c) = align_substate_params(sym, is_opt);
+        let subs = raw_subs.min(sub_cap).max(1);
+        for sub in 0..subs {
+            state_tok.push(tok_idx);
+            state_stay_cost.push(stay_c);
+            state_adv_cost.push(if sub == 0 { adv_c } else { 0.15 });
+            state_is_opt_pau.push(is_opt && sym == DiphoneSymbol::Pau);
         }
     }
 
-    let n_states = state_sym.len();
+    let n_states = state_tok.len();
     let mut prev_dp = vec![f32::INFINITY; n_states];
     let mut cur_dp = vec![f32::INFINITY; n_states];
-    // `backptr[t * n_states + k]`: `0` = stayed in `k`, `1` = transitioned from `k - 1`.
+    // `backptr`: `0` = stayed in `k`, `1` = from `k - 1`, `2` = skipped optional `Pau` at `k - 1`.
     let mut backptr = vec![0_u8; n_frames * n_states];
 
-    prev_dp[0] = models[symbols[state_sym[0]].index()].emission_cost(&frames[0]);
+    prev_dp[0] = models[tokens[state_tok[0]].0.index()].emission_cost(&frames[0]);
 
     for (t, frame) in frames.iter().enumerate().skip(1) {
-        // Precompute emission cost per unique symbol once per frame (`<= 41` ops).
         let mut sym_emit = [0.0_f32; NUM_DIPHONE_SYMBOLS];
         for (s_idx, slot) in sym_emit.iter_mut().enumerate() {
             *slot = models[s_idx].emission_cost(frame);
@@ -4721,48 +5492,54 @@ fn run_forced_align_viterbi(
         let row_off = t * n_states;
 
         for k in 0..n_states {
-            let stay_cost = if state_self_loop[k] {
-                prev_dp[k]
-            } else {
-                f32::INFINITY
-            };
-            let adv_cost = if k > 0 {
-                prev_dp[k - 1] + state_adv_cost[k]
-            } else {
-                f32::INFINITY
-            };
-            let (best_prev, from_prev) = if adv_cost < stay_cost {
-                (adv_cost, 1_u8)
-            } else {
-                (stay_cost, 0_u8)
-            };
+            let mut best_prev = prev_dp[k] + state_stay_cost[k];
+            let mut best_bp = 0_u8;
+
+            if k > 0 {
+                let adv = prev_dp[k - 1] + state_adv_cost[k];
+                if adv < best_prev {
+                    best_prev = adv;
+                    best_bp = 1_u8;
+                }
+            }
+            if k >= 2 && state_is_opt_pau[k - 1] {
+                let skip = prev_dp[k - 2] + state_adv_cost[k];
+                if skip < best_prev {
+                    best_prev = skip;
+                    best_bp = 2_u8;
+                }
+            }
             if best_prev.is_finite() {
-                let emit = sym_emit[symbols[state_sym[k]].index()];
+                let emit = sym_emit[tokens[state_tok[k]].0.index()];
                 cur_dp[k] = best_prev + emit;
-                backptr[row_off + k] = from_prev;
+                backptr[row_off + k] = best_bp;
             }
         }
         std::mem::swap(&mut prev_dp, &mut cur_dp);
     }
 
-    // Backtrack from final state `n_states - 1` at frame `n_frames - 1`.
-    let mut frame_syms = vec![0usize; n_frames];
+    let mut frame_toks = vec![0usize; n_frames];
     let mut k = n_states - 1;
     for t in (0..n_frames).rev() {
-        frame_syms[t] = state_sym[k];
-        if t > 0 && backptr[t * n_states + k] == 1 && k > 0 {
-            k -= 1;
+        frame_toks[t] = state_tok[k];
+        if t > 0 {
+            let bp = backptr[t * n_states + k];
+            if bp == 2 && k >= 2 {
+                k -= 2;
+            } else if bp == 1 && k >= 1 {
+                k -= 1;
+            }
         }
     }
 
-    let mut ranges = vec![(0usize, 0usize); n_syms];
-    let mut seen = vec![false; n_syms];
-    for (t, &sym_idx) in frame_syms.iter().enumerate() {
-        if !seen[sym_idx] {
-            ranges[sym_idx].0 = t;
-            seen[sym_idx] = true;
+    let mut ranges = vec![(0usize, 0usize); n_toks];
+    let mut seen = vec![false; n_toks];
+    for (t, &tok_idx) in frame_toks.iter().enumerate() {
+        if !seen[tok_idx] {
+            ranges[tok_idx].0 = t;
+            seen[tok_idx] = true;
         }
-        ranges[sym_idx].1 = t + 1;
+        ranges[tok_idx].1 = t + 1;
     }
     ranges
 }
@@ -4832,7 +5609,13 @@ mod tests {
     use crate::prosody::{PhonemeEvent, schedule_utterance};
     use crate::qta::PitchTarget;
 
-    fn make_frame(mcep0: f32, mcep1: f32, f0_hz: f32, log_energy: f32, voiced: bool) -> AcousticFrame {
+    fn make_frame(
+        mcep0: f32,
+        mcep1: f32,
+        f0_hz: f32,
+        log_energy: f32,
+        voiced: bool,
+    ) -> AcousticFrame {
         let mut mcep = [0.0_f32; MCEP_ORDER];
         mcep[0] = mcep0;
         mcep[1] = mcep1;
@@ -4890,7 +5673,10 @@ mod tests {
             assert!(sym.context_class() <= 8);
         }
         assert_eq!(DiphoneSymbol::from_u8(NUM_DIPHONE_SYMBOLS as u8), None);
-        assert_eq!(DiphoneSymbol::from_arpabet("ssil"), Some(DiphoneSymbol::Pau));
+        assert_eq!(
+            DiphoneSymbol::from_arpabet("ssil"),
+            Some(DiphoneSymbol::Pau)
+        );
         assert_eq!(DiphoneSymbol::from_arpabet("SIL"), Some(DiphoneSymbol::Pau));
         assert_eq!(DiphoneSymbol::from_arpabet("unknown"), None);
 
@@ -5032,10 +5818,15 @@ mod tests {
         }
 
         // Verify file save/load roundtrip and corrupt-buffer error handling.
-        let tmp_path = std::env::temp_dir().join("glottis_diphone_roundtrip_test.gbank");
+        let tmp_path = std::env::temp_dir().join(format!(
+            "glottis_diphone_roundtrip_test_{}.gbank",
+            std::process::id()
+        ));
         let tmp_str = tmp_path.to_string_lossy().into_owned();
-        bank.save_to_file(&tmp_str).expect("save_to_file should succeed");
-        let from_disk = DiphoneBank::load_from_file(&tmp_str).expect("load_from_file should succeed");
+        bank.save_to_file(&tmp_str)
+            .expect("save_to_file should succeed");
+        let from_disk =
+            DiphoneBank::load_from_file(&tmp_str).expect("load_from_file should succeed");
         let _ = std::fs::remove_file(&tmp_path);
         assert_eq!(from_disk.units.len(), 2);
 
@@ -5044,6 +5835,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn viterbi_prefers_contiguous_units_and_low_spectral_join_cost() {
         let const_u = |left, right, stress, lctx, rctx, utt, seg, m0, e, voiced| {
             DiphoneUnit::new(
@@ -5063,12 +5855,78 @@ mod tests {
         let bank = DiphoneBank::from_units(
             BankSpeakerMeta::default(),
             vec![
-                const_u(DiphoneSymbol::Pau, DiphoneSymbol::Aa, 1, 0, 5, 21, 0, 1.0, -3.0, true),
-                const_u(DiphoneSymbol::Aa, DiphoneSymbol::T, 1, 0, 0, 34, 5, 1.0, -3.0, true),
-                const_u(DiphoneSymbol::T, DiphoneSymbol::Pau, 2, 3, 0, 45, 9, 1.0, -3.0, true),
-                const_u(DiphoneSymbol::Pau, DiphoneSymbol::Aa, 1, 0, 5, 7, 0, 1.0, -3.0, true),
-                const_u(DiphoneSymbol::Aa, DiphoneSymbol::T, 1, 0, 0, 7, 1, 1.0, -3.0, true),
-                const_u(DiphoneSymbol::T, DiphoneSymbol::Pau, 2, 3, 0, 7, 2, 1.0, -3.0, true),
+                const_u(
+                    DiphoneSymbol::Pau,
+                    DiphoneSymbol::Aa,
+                    1,
+                    0,
+                    5,
+                    21,
+                    0,
+                    1.0,
+                    -3.0,
+                    true,
+                ),
+                const_u(
+                    DiphoneSymbol::Aa,
+                    DiphoneSymbol::T,
+                    1,
+                    0,
+                    0,
+                    34,
+                    5,
+                    1.0,
+                    -3.0,
+                    true,
+                ),
+                const_u(
+                    DiphoneSymbol::T,
+                    DiphoneSymbol::Pau,
+                    2,
+                    3,
+                    0,
+                    45,
+                    9,
+                    1.0,
+                    -3.0,
+                    true,
+                ),
+                const_u(
+                    DiphoneSymbol::Pau,
+                    DiphoneSymbol::Aa,
+                    1,
+                    0,
+                    5,
+                    7,
+                    0,
+                    1.0,
+                    -3.0,
+                    true,
+                ),
+                const_u(
+                    DiphoneSymbol::Aa,
+                    DiphoneSymbol::T,
+                    1,
+                    0,
+                    0,
+                    7,
+                    1,
+                    1.0,
+                    -3.0,
+                    true,
+                ),
+                const_u(
+                    DiphoneSymbol::T,
+                    DiphoneSymbol::Pau,
+                    2,
+                    3,
+                    0,
+                    7,
+                    2,
+                    1.0,
+                    -3.0,
+                    true,
+                ),
             ],
         );
         let targets = vec![
@@ -5090,10 +5948,54 @@ mod tests {
         let bank_join = DiphoneBank::from_units(
             BankSpeakerMeta::default(),
             vec![
-                const_u(DiphoneSymbol::Pau, DiphoneSymbol::Iy, 1, 0, 7, 10, 0, 2.0, -2.5, true),
-                const_u(DiphoneSymbol::Iy, DiphoneSymbol::N, 1, 0, 0, 11, 0, 2.05, -2.55, true),
-                const_u(DiphoneSymbol::Iy, DiphoneSymbol::N, 1, 0, 0, 12, 0, -4.5, -9.5, false),
-                const_u(DiphoneSymbol::N, DiphoneSymbol::Pau, 2, 1, 0, 13, 0, 2.0, -2.6, true),
+                const_u(
+                    DiphoneSymbol::Pau,
+                    DiphoneSymbol::Iy,
+                    1,
+                    0,
+                    7,
+                    10,
+                    0,
+                    2.0,
+                    -2.5,
+                    true,
+                ),
+                const_u(
+                    DiphoneSymbol::Iy,
+                    DiphoneSymbol::N,
+                    1,
+                    0,
+                    0,
+                    11,
+                    0,
+                    2.05,
+                    -2.55,
+                    true,
+                ),
+                const_u(
+                    DiphoneSymbol::Iy,
+                    DiphoneSymbol::N,
+                    1,
+                    0,
+                    0,
+                    12,
+                    0,
+                    -4.5,
+                    -9.5,
+                    false,
+                ),
+                const_u(
+                    DiphoneSymbol::N,
+                    DiphoneSymbol::Pau,
+                    2,
+                    1,
+                    0,
+                    13,
+                    0,
+                    2.0,
+                    -2.6,
+                    true,
+                ),
             ],
         );
         let targets_b = vec![
@@ -5254,7 +6156,12 @@ mod tests {
             assert!(frame.log_energy.is_finite());
             assert!(frame.f0_hz.is_finite());
             assert!(frame.mcep.iter().all(|v| v.is_finite()));
-            assert!(frame.ap.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+            assert!(
+                frame
+                    .ap
+                    .iter()
+                    .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            );
         }
 
         // Raised-cosine 4-frame crossfade keeps largest single-frame step well below half of 4.0.
@@ -5284,6 +6191,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn build_from_utterances_protects_plosive_bursts_and_caps_variants() {
         // Synthesize 5 utterances with `[Pau(100ms), Aa(100ms), T(100ms), Iy(100ms), Pau(100ms)]`
         // (`20` frames per segment at `5 ms/frame`).
@@ -5322,7 +6230,11 @@ mod tests {
                 let is_pau = !(20..80).contains(&idx);
                 let is_t = (40..60).contains(&idx);
                 frames.push(make_frame(
-                    if is_pau { 0.0 } else { 1.0 + 0.1 * f32::from(utt) },
+                    if is_pau {
+                        0.0
+                    } else {
+                        1.0 + 0.1 * f32::from(utt)
+                    },
                     0.2,
                     120.0 + f32::from(utt),
                     if is_pau {
@@ -5348,7 +6260,11 @@ mod tests {
         assert_eq!(bank.covered_pair_count(), 4);
 
         // Max variants per pair capped at 3.
-        assert_eq!(bank.units_for_pair(DiphoneSymbol::Aa, DiphoneSymbol::T).len(), 3);
+        assert_eq!(
+            bank.units_for_pair(DiphoneSymbol::Aa, DiphoneSymbol::T)
+                .len(),
+            3
+        );
 
         // `(Pau, Aa)`: left Pau capped to 3 frames, right Aa cut at 50% (10 frames).
         let pau_aa = &bank.units_for_pair(DiphoneSymbol::Pau, DiphoneSymbol::Aa)[0];
@@ -5542,8 +6458,14 @@ mod tests {
         let has_warm_tail = frames[frames.len() / 2..]
             .iter()
             .any(|f| f.voiced && f.tilt_db < -0.5);
-        assert!(has_bright_focus, "expected positive tilt_db on stressed vowel nuclei");
-        assert!(has_warm_tail, "expected negative tilt_db on declarative final tail");
+        assert!(
+            has_bright_focus,
+            "expected positive tilt_db on stressed vowel nuclei"
+        );
+        assert!(
+            has_warm_tail,
+            "expected negative tilt_db on declarative final tail"
+        );
     }
 
     #[test]
@@ -5552,13 +6474,41 @@ mod tests {
         // Build one complete 5-phone utterance `[Pau, Dh, Ax, K, Ae, T, Pau]` (6 contiguous
         // diphones) plus fragmented utterances in a 32 kHz fullband v2 bank.
         let full_labs = [
-            LabSegment { symbol: DiphoneSymbol::Pau, start_s: 0.00, end_s: 0.08 },
-            LabSegment { symbol: DiphoneSymbol::Dh, start_s: 0.08, end_s: 0.16 },
-            LabSegment { symbol: DiphoneSymbol::Ax, start_s: 0.16, end_s: 0.26 },
-            LabSegment { symbol: DiphoneSymbol::K, start_s: 0.26, end_s: 0.36 },
-            LabSegment { symbol: DiphoneSymbol::Ae, start_s: 0.36, end_s: 0.48 },
-            LabSegment { symbol: DiphoneSymbol::T, start_s: 0.48, end_s: 0.58 },
-            LabSegment { symbol: DiphoneSymbol::Pau, start_s: 0.58, end_s: 0.68 },
+            LabSegment {
+                symbol: DiphoneSymbol::Pau,
+                start_s: 0.00,
+                end_s: 0.08,
+            },
+            LabSegment {
+                symbol: DiphoneSymbol::Dh,
+                start_s: 0.08,
+                end_s: 0.16,
+            },
+            LabSegment {
+                symbol: DiphoneSymbol::Ax,
+                start_s: 0.16,
+                end_s: 0.26,
+            },
+            LabSegment {
+                symbol: DiphoneSymbol::K,
+                start_s: 0.26,
+                end_s: 0.36,
+            },
+            LabSegment {
+                symbol: DiphoneSymbol::Ae,
+                start_s: 0.36,
+                end_s: 0.48,
+            },
+            LabSegment {
+                symbol: DiphoneSymbol::T,
+                start_s: 0.48,
+                end_s: 0.58,
+            },
+            LabSegment {
+                symbol: DiphoneSymbol::Pau,
+                start_s: 0.58,
+                end_s: 0.68,
+            },
         ];
         // Distinct frame-by-frame mcep[0] fingerprint so we can prove unbroken exact slicing.
         let full_frames: Vec<AcousticFrame> = (0..136)
@@ -5573,8 +6523,18 @@ mod tests {
                 make_frame(
                     signature,
                     0.25,
-                    if is_pau || is_unvoiced { 0.0 } else { 132.0 + 0.1 * (i as f32) },
-                    if is_pau { -13.8 } else if is_unvoiced { -6.0 } else { -2.2 },
+                    if is_pau || is_unvoiced {
+                        0.0
+                    } else {
+                        132.0 + 0.1 * (i as f32)
+                    },
+                    if is_pau {
+                        -13.8
+                    } else if is_unvoiced {
+                        -6.0
+                    } else {
+                        -2.2
+                    },
                     !is_pau && !is_unvoiced,
                 )
             })
@@ -5582,11 +6542,31 @@ mod tests {
 
         // Add competing non-contiguous utterances covering individual pairs + a second chain.
         let alt_labs = [
-            LabSegment { symbol: DiphoneSymbol::Pau, start_s: 0.00, end_s: 0.06 },
-            LabSegment { symbol: DiphoneSymbol::S, start_s: 0.06, end_s: 0.16 },
-            LabSegment { symbol: DiphoneSymbol::Ae, start_s: 0.16, end_s: 0.28 },
-            LabSegment { symbol: DiphoneSymbol::T, start_s: 0.28, end_s: 0.38 },
-            LabSegment { symbol: DiphoneSymbol::Pau, start_s: 0.38, end_s: 0.46 },
+            LabSegment {
+                symbol: DiphoneSymbol::Pau,
+                start_s: 0.00,
+                end_s: 0.06,
+            },
+            LabSegment {
+                symbol: DiphoneSymbol::S,
+                start_s: 0.06,
+                end_s: 0.16,
+            },
+            LabSegment {
+                symbol: DiphoneSymbol::Ae,
+                start_s: 0.16,
+                end_s: 0.28,
+            },
+            LabSegment {
+                symbol: DiphoneSymbol::T,
+                start_s: 0.28,
+                end_s: 0.38,
+            },
+            LabSegment {
+                symbol: DiphoneSymbol::Pau,
+                start_s: 0.38,
+                end_s: 0.46,
+            },
         ];
         let alt_frames: Vec<AcousticFrame> = (0..92)
             .map(|i| {
@@ -5596,7 +6576,13 @@ mod tests {
                     if is_pau { 0.0 } else { -1.8 },
                     -0.3,
                     if is_pau || is_unvoiced { 0.0 } else { 125.0 },
-                    if is_pau { -13.8 } else if is_unvoiced { -5.8 } else { -2.3 },
+                    if is_pau {
+                        -13.8
+                    } else if is_unvoiced {
+                        -5.8
+                    } else {
+                        -2.3
+                    },
                     !is_pau && !is_unvoiced,
                 )
             })
@@ -5659,8 +6645,8 @@ mod tests {
 
         let first_u = &bank.units[selected[0].unit_index];
         let last_u = &bank.units[selected[selected.len() - 1].unit_index];
-        let expected_slice = &bank.frame_pool
-            [first_u.frame_start as usize..(last_u.frame_start as usize + usize::from(last_u.frame_len))];
+        let expected_slice = &bank.frame_pool[first_u.frame_start as usize
+            ..(last_u.frame_start as usize + usize::from(last_u.frame_len))];
         assert_eq!(synth_frames.len(), expected_slice.len());
         for (got, exp) in synth_frames.iter().zip(expected_slice) {
             assert!(
@@ -5893,7 +6879,11 @@ item []:
             expected_bounds.push((sym, start_s, end_s));
             for k in 0..len {
                 let jitter = 0.04 * ((k % 3) as f32 - 1.0);
-                let shift = if sym == DiphoneSymbol::Pau { 0.0 } else { 0.35 + jitter };
+                let shift = if sym == DiphoneSymbol::Pau {
+                    0.0
+                } else {
+                    0.35 + jitter
+                };
                 frames.push(proto(sym, shift));
             }
             cursor += len;
@@ -5968,8 +6958,25 @@ item []:
             "expected exact `(Pau, Jh)` bridge for missing `(Z, Jh)` instead of `(Z, D)`"
         );
         assert!(
-            !selected.iter().any(|s| bank.units[s.unit_index].right == DiphoneSymbol::D),
+            !selected
+                .iter()
+                .any(|s| bank.units[s.unit_index].right == DiphoneSymbol::D),
             "must never corrupt affricate `Jh` into stop `D` when exact `(Pau, Jh)` exists"
         );
+    }
+
+    #[test]
+    fn short_textgrid_extreme_counts_and_gbank_trailing_bytes_fail_safely() {
+        let evil_tiers = "File type = \"ooTextFile\"\nObject class = \"TextGrid\"\n0\n1\n<exists>\n999999999999999\n";
+        assert_eq!(parse_praat_textgrid(evil_tiers).len(), 0);
+
+        let evil_intervals =
+            "ooTextFile\n<exists>\n1\n\"IntervalTier\"\n\"phones\"\n0\n1\n999999999999999\n";
+        assert_eq!(parse_praat_textgrid(evil_intervals).len(), 0);
+
+        let bank = DiphoneBank::from_units(BankSpeakerMeta::default(), Vec::new());
+        let mut bytes = bank.save_to_bytes();
+        bytes.push(0xFF);
+        assert!(DiphoneBank::load_from_bytes(&bytes).is_err());
     }
 }

@@ -8,18 +8,21 @@
 //! arbitrary time regions via [`MuscleScore::direct_region`], and physically re-performed through
 //! any target [`SpeakerProfile`].
 
-use std::f32::consts::{PI, TAU};
 use std::fmt::Write as _;
 
-use crate::area_tables::{
-    AreaSpringBank, MIN_VOWEL_AREA_CM2, NOMINAL_PHARYNX_RATIO, mri_area_table,
-};
+use crate::area_tables::{AreaSpringBank, mri_area_table};
 use crate::clone::{
     LPC_TARGET_SR, compute_rms, downsample_linear, estimate_formants_qcp, estimate_pitch_yin,
     median,
 };
+use crate::convert::{
+    CANONICAL_F3_HZ, MIN_AREA_CM2, SpectralSummary, analyze_frame_spectrum, classify_frication,
+    estimate_nasal_velum, fricative_mri_template, invert_formants_to_mri_areas, lerp_log_areas,
+    median_filter_formants, median_filter_option_f32, normalize_studio_loudness,
+    resample_areas_with_anatomy, smooth_areas_log,
+};
 use crate::glottis::GlottalControl;
-use crate::profile::{Anatomy, SpeakerProfile};
+use crate::profile::SpeakerProfile;
 use crate::prosody::Phoneme;
 use crate::rng::Rng;
 use crate::spatial::{SpatialConfig, SpatialRadiator};
@@ -31,32 +34,6 @@ use crate::tract::{
 
 /// Default analysis frame hop duration in seconds (`10 ms`).
 const DEFAULT_FRAME_HOP_S: f32 = 0.010;
-/// Minimum cross-sectional area floor (cm²) for safe log-area interpolation.
-const MIN_AREA_CM2: f32 = 1e-4;
-/// Canonical neutral adult male median `F3` (Hz) used for vocal-tract length normalization.
-const CANONICAL_F3_HZ: f32 = 2520.0;
-
-/// 12 calibrated adult-male MRI vowel prototypes and canonical `(F1, F2, F3)` targets (Hz).
-const VOWEL_PROTOTYPES: [(Phoneme, [f32; 3]); 12] = [
-    (Phoneme::Ah, [730.0, 1090.0, 2440.0]),
-    (Phoneme::Ae, [660.0, 1720.0, 2410.0]),
-    (Phoneme::Ee, [270.0, 2290.0, 3010.0]),
-    (Phoneme::Ih, [390.0, 1990.0, 2550.0]),
-    (Phoneme::Eh, [530.0, 1840.0, 2480.0]),
-    (Phoneme::Uh, [640.0, 1190.0, 2390.0]),
-    (Phoneme::Oo, [300.0, 870.0, 2240.0]),
-    (Phoneme::Uu, [440.0, 1020.0, 2240.0]),
-    (Phoneme::Oh, [480.0, 900.0, 2400.0]),
-    (Phoneme::Aw, [570.0, 840.0, 2410.0]),
-    (Phoneme::Er, [490.0, 1350.0, 1690.0]),
-    (Phoneme::Schwa, [500.0, 1500.0, 2500.0]),
-];
-
-/// Log-spaced Goertzel spectral probe frequencies (Hz) spanning `250 Hz` to `9.2 kHz`.
-const SPECTRAL_PROBES_HZ: [f32; 14] = [
-    250.0, 400.0, 630.0, 950.0, 1400.0, 2000.0, 2600.0, 3300.0, 4100.0, 5000.0, 6000.0, 7000.0,
-    8200.0, 9200.0,
-];
 
 /// Single time-aligned physical vocal-tract and aerodynamic control frame inverted from audio.
 #[derive(Debug, Clone, PartialEq)]
@@ -278,22 +255,28 @@ impl MuscleScore {
                     ));
                 }
                 let mut target_areas = [2.0_f32; DEFAULT_TRACT_SEGMENTS];
-                for (seg, (&tok, slot)) in area_tokens
-                    .iter()
-                    .zip(target_areas.iter_mut())
-                    .enumerate()
+                for (seg, (&tok, slot)) in
+                    area_tokens.iter().zip(target_areas.iter_mut()).enumerate()
                 {
-                    let val = tok.trim().parse::<f32>().map_err(|err| {
-                        format!("line {line_no}: invalid area[{seg}]: {err}")
-                    })?;
+                    let val = tok
+                        .trim()
+                        .parse::<f32>()
+                        .map_err(|err| format!("line {line_no}: invalid area[{seg}]: {err}"))?;
                     if !val.is_finite() {
                         return Err(format!("line {line_no}: non-finite area[{seg}]"));
                     }
                     *slot = val.clamp(MIN_AREA_CM2, 14.0);
                 }
 
+                let time_s = parse_finite(scalars[0], "time_s")?;
+                if !(0.0..=3600.0).contains(&time_s) {
+                    return Err(format!(
+                        "line {line_no}: `time_s` must be in 0.0..=3600.0 seconds"
+                    ));
+                }
+
                 frames.push(MuscleFrame {
-                    time_s: parse_finite(scalars[0], "time_s")?.max(0.0),
+                    time_s,
                     f0_hz: parse_finite(scalars[1], "f0_hz")?.clamp(40.0, 800.0),
                     voicing: parse_finite(scalars[2], "voicing")?.clamp(0.0, 1.0),
                     lung_pressure_pa: parse_finite(scalars[3], "lung_pressure_pa")?
@@ -303,8 +286,7 @@ impl MuscleScore {
                     frication_gain: parse_finite(scalars[6], "frication_gain")?.clamp(0.0, 1.5),
                     frication_hz: parse_finite(scalars[7], "frication_hz")?.clamp(800.0, 9000.0),
                     frication_q: parse_finite(scalars[8], "frication_q")?.clamp(1.0, 6.0),
-                    frication_place: parse_finite(scalars[9], "frication_place")?
-                        .clamp(0.4, 0.98),
+                    frication_place: parse_finite(scalars[9], "frication_place")?.clamp(0.4, 0.98),
                     gravel: parse_finite(scalars[10], "gravel")?.clamp(0.0, 1.0),
                     target_areas,
                 });
@@ -321,8 +303,10 @@ impl MuscleScore {
                         let parsed = val.parse::<f32>().map_err(|err| {
                             format!("line {line_no}: invalid `frame_hop_s`: {err}")
                         })?;
-                        if !parsed.is_finite() || parsed <= 0.0 {
-                            return Err(format!("line {line_no}: `frame_hop_s` must be positive"));
+                        if !parsed.is_finite() || parsed <= 0.0 || parsed > 0.1 {
+                            return Err(format!(
+                                "line {line_no}: `frame_hop_s` must be in (0.0, 0.1]"
+                            ));
                         }
                         frame_hop_s = parsed;
                     }
@@ -338,9 +322,9 @@ impl MuscleScore {
                         source_f0_mean_hz = parsed.clamp(40.0, 800.0);
                     }
                     "frames" => {
-                        let expected = val.parse::<usize>().map_err(|err| {
-                            format!("line {line_no}: invalid `frames`: {err}")
-                        })?;
+                        let expected = val
+                            .parse::<usize>()
+                            .map_err(|err| format!("line {line_no}: invalid `frames`: {err}"))?;
                         frames.reserve(expected.min(120_000));
                     }
                     _ => {}
@@ -359,17 +343,6 @@ impl MuscleScore {
             frames,
         })
     }
-}
-
-/// Summary of full-band spectral descriptors computed over a 25 ms Hann-windowed frame.
-#[derive(Debug, Clone, Copy)]
-struct SpectralSummary {
-    centroid_hz: f32,
-    spread_q: f32,
-    hf_lf_ratio: f32,
-    hf_peak_hz: f32,
-    nasal_low_ratio: f32,
-    zcr_hz: f32,
 }
 
 /// Captures a complete physical [`MuscleScore`] directly from mono input audio via acoustic-to-
@@ -422,11 +395,7 @@ pub fn capture_muscle_score(samples: &[f32], sample_rate: u32) -> MuscleScore {
         let end = (start + win_len).min(samples.len());
         frame_rms.push(compute_rms(&samples[start..end]));
     }
-    let max_rms = frame_rms
-        .iter()
-        .copied()
-        .fold(0.0_f32, f32::max)
-        .max(1e-6);
+    let max_rms = frame_rms.iter().copied().fold(0.0_f32, f32::max).max(1e-6);
     let mut sorted_rms = frame_rms.clone();
     sorted_rms.sort_by(f32::total_cmp);
     let noise_floor = sorted_rms[sorted_rms.len() / 10];
@@ -465,7 +434,7 @@ pub fn capture_muscle_score(samples: &[f32], sample_rate: u32) -> MuscleScore {
         };
         spectra.push(spec);
 
-        if rms < vad_gate {
+        if !rms.is_finite() || rms < vad_gate {
             continue;
         }
 
@@ -571,7 +540,7 @@ pub fn capture_muscle_score(samples: &[f32], sample_rate: u32) -> MuscleScore {
             frication_q,
             frication_place,
             target_areas,
-        ) = if rms < vad_gate {
+        ) = if !rms.is_finite() || rms < vad_gate {
             let mut relaxed = [2.0_f32; DEFAULT_TRACT_SEGMENTS];
             lerp_log_areas(&prev_areas, &schwa_mri, 0.18, &mut relaxed);
             let lar = prev_larynx * 0.85;
@@ -624,7 +593,12 @@ pub fn capture_muscle_score(samples: &[f32], sample_rate: u32) -> MuscleScore {
     }
 
     // Zero-phase 3-tap log-area temporal smoothing across matching voicing spans.
-    smooth_score_areas_log(&mut frames);
+    smooth_areas_log(
+        &mut frames,
+        |f| f.voicing,
+        |f| &f.target_areas,
+        |f| &mut f.target_areas,
+    );
 
     MuscleScore {
         sample_rate: sr,
@@ -654,11 +628,16 @@ pub fn reperform_muscle_score(
         return Vec::new();
     }
 
-    let out_sr = config.sample_rate.max(8_000);
+    let out_sr = config.sample_rate.clamp(8_000, 192_000);
     let out_sr_f = out_sr as f32;
     let dt = 1.0 / out_sr_f;
-    let total_dur_s = score.duration_s().max(DEFAULT_FRAME_HOP_S);
-    let total_samples = (total_dur_s * out_sr_f).ceil().max(1.0) as usize;
+    let raw_dur_s = score.duration_s();
+    if !raw_dur_s.is_finite() || raw_dur_s > 3600.0 {
+        return Vec::new();
+    }
+    let total_dur_s = raw_dur_s.max(DEFAULT_FRAME_HOP_S);
+    let max_samples = (out_sr as usize).saturating_mul(3600);
+    let total_samples = ((total_dur_s * out_sr_f).ceil().max(1.0) as usize).min(max_samples);
 
     // Scale waveguide segments with both tract length and gas sound speed.
     let gas_c = target_profile
@@ -747,16 +726,14 @@ pub fn reperform_muscle_score(
         };
 
         // Semitone-linear F0 interpolation preserves smooth expressive intonation glides.
-        let interp_src_f0 = (f_a.f0_hz.max(40.0).ln() * (1.0 - frac)
-            + f_b.f0_hz.max(40.0).ln() * frac)
-            .exp();
+        let interp_src_f0 =
+            (f_a.f0_hz.max(40.0).ln() * (1.0 - frac) + f_b.f0_hz.max(40.0).ln() * frac).exp();
         let raw_f0 = (interp_src_f0 * pitch_ratio).clamp(40.0, 650.0);
         let raw_pressure = (f_a.lung_pressure_pa
             + (f_b.lung_pressure_pa - f_a.lung_pressure_pa) * frac)
             * effort_scale;
         let raw_voicing = (f_a.voicing + (f_b.voicing - f_a.voicing) * frac).clamp(0.0, 1.0);
-        let raw_velum =
-            (f_a.velum_open + (f_b.velum_open - f_a.velum_open) * frac).clamp(0.0, 0.5);
+        let raw_velum = (f_a.velum_open + (f_b.velum_open - f_a.velum_open) * frac).clamp(0.0, 0.5);
         let interp_larynx =
             (f_a.larynx_height + (f_b.larynx_height - f_a.larynx_height) * frac).clamp(-1.0, 1.0);
         let interp_gravel = (f_a.gravel + (f_b.gravel - f_a.gravel) * frac).clamp(0.0, 1.0);
@@ -832,470 +809,6 @@ pub fn reperform_muscle_score(
     output
 }
 
-/// Converts frequency in Hz to Zwicker (1961) Bark critical-band units.
-#[inline]
-fn hz_to_bark(hz: f32) -> f32 {
-    let f = if hz.is_finite() { hz.max(0.0) } else { 0.0 };
-    13.0 * (0.00076 * f).atan() + 3.5 * ((f / 7500.0).powi(2)).atan()
-}
-
-/// Maps tract-length-normalized `[F1, F2, F3]` (Hz) to a 44-segment MRI vocal-tract area profile
-/// via smooth Bark-space inverse-distance weighting over the 12 calibrated MRI vowels in log-area
-/// space.
-fn invert_formants_to_mri_areas(formants_hz: [f32; 3]) -> [f32; DEFAULT_TRACT_SEGMENTS] {
-    let b1 = hz_to_bark(formants_hz[0].clamp(200.0, 1200.0));
-    let b2 = hz_to_bark(formants_hz[1].clamp(600.0, 3100.0));
-    let b3 = hz_to_bark(formants_hz[2].clamp(1400.0, 4200.0));
-
-    let mut log_accum = [0.0_f32; DEFAULT_TRACT_SEGMENTS];
-    let mut weight_sum = 0.0_f32;
-
-    for &(phoneme, [pf1, pf2, pf3]) in &VOWEL_PROTOTYPES {
-        let db1 = b1 - hz_to_bark(pf1);
-        let db2 = b2 - hz_to_bark(pf2);
-        let db3 = b3 - hz_to_bark(pf3);
-        let dist_sq = 1.25 * db1 * db1 + 1.35 * db2 * db2 + 0.55 * db3 * db3;
-        let denom = dist_sq + 0.22;
-        let weight = 1.0 / (denom * denom);
-        weight_sum += weight;
-
-        let table = mri_area_table(phoneme);
-        for (acc, &area) in log_accum.iter_mut().zip(table.iter()) {
-            *acc += weight * area.max(MIN_AREA_CM2).ln();
-        }
-    }
-
-    if weight_sum <= 1e-9 {
-        return *mri_area_table(Phoneme::Schwa);
-    }
-
-    let inv_w = 1.0 / weight_sum;
-    let mut out = [2.0_f32; DEFAULT_TRACT_SEGMENTS];
-    for (dst, &log_v) in out.iter_mut().zip(log_accum.iter()) {
-        *dst = (log_v * inv_w).exp().clamp(MIN_VOWEL_AREA_CM2, 12.0);
-    }
-    out
-}
-
-/// Selects a canonical 44-segment MRI fricative area template matching spectral cues.
-const fn fricative_mri_template(
-    frication_hz: f32,
-    frication_place: f32,
-) -> &'static [f32; DEFAULT_TRACT_SEGMENTS] {
-    if frication_place >= 0.90 {
-        mri_area_table(Phoneme::F)
-    } else if frication_hz >= 4400.0 {
-        mri_area_table(Phoneme::S)
-    } else if frication_hz >= 2300.0 {
-        mri_area_table(Phoneme::Sh)
-    } else {
-        mri_area_table(Phoneme::H)
-    }
-}
-
-/// Evaluates single-frequency Goertzel power on a pre-windowed frame.
-#[inline]
-fn goertzel_probe_power(windowed: &[f64], coeff: f64) -> f64 {
-    let mut s1 = 0.0_f64;
-    let mut s2 = 0.0_f64;
-    for &x in windowed {
-        let s0 = x + coeff * s1 - s2;
-        s2 = s1;
-        s1 = s0;
-    }
-    (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0)
-}
-
-/// Computes zero-crossing rate in Hz on a DC-removed frame.
-fn compute_zcr_hz(frame: &[f32], mean: f64, sr_hz: f32) -> f32 {
-    let mut crossings = 0_usize;
-    let mut prev = f64::from(frame[0]) - mean;
-    for &s in &frame[1..] {
-        let cur = f64::from(s) - mean;
-        if (cur >= 0.0 && prev < 0.0) || (cur < 0.0 && prev >= 0.0) {
-            crossings += 1;
-        }
-        prev = cur;
-    }
-    (crossings as f32) * sr_hz / (2.0 * ((frame.len() - 1).max(1) as f32))
-}
-
-/// Computes full-band spectral centroid, spread `Q`, high-to-low energy ratio, dominant HF peak,
-/// low-frequency nasal murmur ratio, and zero-crossing frequency on a Hann-windowed frame.
-fn analyze_frame_spectrum(frame: &[f32], sr_hz: f32) -> SpectralSummary {
-    let neutral = SpectralSummary {
-        centroid_hz: 1500.0,
-        spread_q: 2.0,
-        hf_lf_ratio: 0.0,
-        hf_peak_hz: 3500.0,
-        nasal_low_ratio: 0.0,
-        zcr_hz: 0.0,
-    };
-    let n = frame.len();
-    if n < 16 || sr_hz <= 0.0 {
-        return neutral;
-    }
-
-    let mean = frame.iter().map(|&s| f64::from(s)).sum::<f64>() / (n as f64);
-    let zcr_hz = compute_zcr_hz(frame, mean, sr_hz);
-    let denom = ((n - 1).max(1)) as f64;
-    let tau_f64 = std::f64::consts::TAU;
-    let windowed: Vec<f64> = frame
-        .iter()
-        .enumerate()
-        .map(|(i, &s)| {
-            let hann = f64::midpoint(1.0, -(tau_f64 * (i as f64) / denom).cos());
-            (f64::from(s) - mean) * hann
-        })
-        .collect();
-
-    let sr_f64 = f64::from(sr_hz);
-    let mut powers = [0.0_f64; 14];
-    let mut total_power = 0.0_f64;
-    let mut lf_power = 0.0_f64;
-    let mut hf_power = 0.0_f64;
-    let mut nasal_low_power = 0.0_f64;
-    let mut oral_mid_power = 0.0_f64;
-    let mut hf_peak_hz = 4000.0_f32;
-    let mut hf_peak_p = 0.0_f64;
-
-    for (idx, &freq) in SPECTRAL_PROBES_HZ.iter().enumerate() {
-        let f64_hz = f64::from(freq);
-        if f64_hz >= 0.46 * sr_f64 {
-            continue;
-        }
-        let coeff = 2.0 * (tau_f64 * f64_hz / sr_f64).cos();
-        let p = goertzel_probe_power(&windowed, coeff);
-        powers[idx] = p;
-        total_power += p;
-        if freq <= 1450.0 {
-            lf_power += p;
-        }
-        if freq >= 2100.0 {
-            hf_power += p;
-        }
-        if freq <= 420.0 {
-            nasal_low_power += p;
-        } else if (600.0..=2100.0).contains(&freq) {
-            oral_mid_power += p;
-        }
-        if freq >= 1400.0 && p > hf_peak_p {
-            hf_peak_p = p;
-            hf_peak_hz = freq;
-        }
-    }
-
-    if total_power <= 1e-18 {
-        return SpectralSummary { zcr_hz, ..neutral };
-    }
-
-    let cent_num: f64 = powers
-        .iter()
-        .zip(SPECTRAL_PROBES_HZ.iter())
-        .map(|(&p, &freq)| p * f64::from(freq))
-        .sum();
-    let centroid = cent_num / total_power;
-    let var_num: f64 = powers
-        .iter()
-        .zip(SPECTRAL_PROBES_HZ.iter())
-        .map(|(&p, &freq)| {
-            let diff = f64::from(freq) - centroid;
-            p * diff * diff
-        })
-        .sum();
-    let spread = (var_num / total_power).sqrt().max(250.0);
-
-    SpectralSummary {
-        centroid_hz: (centroid as f32).clamp(250.0, 9200.0),
-        spread_q: (centroid / (2.0 * spread)).clamp(1.1, 5.5) as f32,
-        hf_lf_ratio: (hf_power / lf_power.max(1e-18)).min(50.0) as f32,
-        hf_peak_hz,
-        nasal_low_ratio: (nasal_low_power / oral_mid_power.max(1e-18)).min(20.0) as f32,
-        zcr_hz,
-    }
-}
-
-/// Maps spectral cues, voicing confidence, and normalized frame RMS into
-/// `(frication_gain, frication_hz, frication_q, frication_place)`.
-fn classify_frication(spec: SpectralSummary, voicing: f32, norm_rms: f32) -> (f32, f32, f32, f32) {
-    if voicing < 0.25 {
-        let base_level = (norm_rms.powf(0.55) * 0.95).clamp(0.08, 1.35);
-        if spec.centroid_hz >= 4600.0 || spec.hf_peak_hz >= 5200.0 {
-            (
-                base_level.clamp(0.15, 1.25),
-                spec.hf_peak_hz.clamp(4500.0, 8400.0),
-                spec.spread_q.clamp(2.2, 5.0),
-                0.84,
-            )
-        } else if spec.centroid_hz >= 2300.0 && spec.spread_q >= 1.6 {
-            (
-                (base_level * 0.90).clamp(0.12, 1.15),
-                spec.centroid_hz.clamp(2200.0, 4800.0),
-                spec.spread_q.clamp(1.8, 4.2),
-                0.78,
-            )
-        } else if spec.hf_lf_ratio >= 0.75 {
-            (
-                (base_level * 0.72).clamp(0.08, 0.95),
-                spec.centroid_hz.clamp(2500.0, 6800.0),
-                1.35,
-                0.93,
-            )
-        } else {
-            (
-                (base_level * 0.50).clamp(0.06, 0.75),
-                spec.centroid_hz.clamp(1100.0, 2800.0),
-                1.45,
-                0.52,
-            )
-        }
-    } else if spec.hf_lf_ratio > 0.85 && spec.centroid_hz > 2200.0 {
-        let gain = ((spec.hf_lf_ratio - 0.85) * 0.42 * norm_rms.sqrt()).clamp(0.0, 0.72);
-        let place = if spec.hf_peak_hz > 4500.0 {
-            0.84
-        } else if spec.hf_peak_hz > 2700.0 {
-            0.78
-        } else {
-            0.92
-        };
-        (
-            gain,
-            spec.hf_peak_hz.clamp(2200.0, 7600.0),
-            spec.spread_q.clamp(1.6, 4.0),
-            place,
-        )
-    } else {
-        (0.0, 3500.0, 2.0, 0.84)
-    }
-}
-
-/// Estimates subtle velopharyngeal nasal opening (`0.0..=0.45`) from low normalized `F1` and
-/// elevated `250–400 Hz` nasal-murmur energy relative to mid-oral energy.
-fn estimate_nasal_velum(norm_f1_hz: f32, nasal_low_ratio: f32) -> f32 {
-    if norm_f1_hz > 460.0 || nasal_low_ratio < 1.8 {
-        return 0.0;
-    }
-    let f1_cue = ((460.0 - norm_f1_hz) / 200.0).clamp(0.0, 1.0);
-    let energy_cue = ((nasal_low_ratio - 1.8) / 4.5).clamp(0.0, 1.0);
-    (0.42 * f1_cue * energy_cue).clamp(0.0, 0.45)
-}
-
-/// Applies a 3-tap median filter over an optional scalar track, preserving boundaries.
-fn median_filter_option_f32(track: &[Option<f32>]) -> Vec<Option<f32>> {
-    let n = track.len();
-    let mut out = track.to_vec();
-    for i in 0..n {
-        let Some(cur) = track[i] else {
-            continue;
-        };
-        let mut vals = [cur; 3];
-        let mut count = 1_usize;
-        if i > 0
-            && let Some(prev) = track[i - 1]
-        {
-            vals[count] = prev;
-            count += 1;
-        }
-        if i + 1 < n
-            && let Some(next) = track[i + 1]
-        {
-            vals[count] = next;
-            count += 1;
-        }
-        if count == 3 {
-            vals.sort_by(f32::total_cmp);
-            out[i] = Some(vals[1]);
-        }
-    }
-    out
-}
-
-/// Applies a 3-tap component-wise median filter to `[F1, F2, F3]` formant trajectories.
-fn median_filter_formants(track: &[Option<[f32; 3]>]) -> Vec<Option<[f32; 3]>> {
-    let n = track.len();
-    let mut out = track.to_vec();
-    for i in 0..n {
-        let Some(cur) = track[i] else {
-            continue;
-        };
-        let prev = if i > 0 { track[i - 1] } else { None };
-        let next = if i + 1 < n { track[i + 1] } else { None };
-        if let (Some(p), Some(nx)) = (prev, next) {
-            let mut filtered = [0.0_f32; 3];
-            for k in 0..3 {
-                let mut triple = [p[k], cur[k], nx[k]];
-                triple.sort_by(f32::total_cmp);
-                filtered[k] = triple[1];
-            }
-            out[i] = Some(filtered);
-        }
-    }
-    out
-}
-
-/// Smooths adjacent frames' 44-segment area trajectories in log-area space (`[0.22, 0.56, 0.22]`)
-/// across compatible voicing spans so vowels glide smoothly without smearing consonant onsets.
-fn smooth_score_areas_log(frames: &mut [MuscleFrame]) {
-    let n = frames.len();
-    if n < 3 {
-        return;
-    }
-    let orig: Vec<[f32; DEFAULT_TRACT_SEGMENTS]> = frames.iter().map(|f| f.target_areas).collect();
-    for i in 1..(n - 1) {
-        let same_prev = (frames[i].voicing - frames[i - 1].voicing).abs() < 0.35;
-        let same_next = (frames[i].voicing - frames[i + 1].voicing).abs() < 0.35;
-        let w_prev = if same_prev { 0.22_f32 } else { 0.0 };
-        let w_next = if same_next { 0.22_f32 } else { 0.0 };
-        let w_cur = 1.0 - w_prev - w_next;
-
-        for s in 0..DEFAULT_TRACT_SEGMENTS {
-            let log_v = w_prev * orig[i - 1][s].max(MIN_AREA_CM2).ln()
-                + w_cur * orig[i][s].max(MIN_AREA_CM2).ln()
-                + w_next * orig[i + 1][s].max(MIN_AREA_CM2).ln();
-            frames[i].target_areas[s] = log_v.exp().clamp(MIN_AREA_CM2, 14.0);
-        }
-    }
-}
-
-/// Interpolates two 44-segment cross-sectional area arrays in log-area space.
-fn lerp_log_areas(
-    a: &[f32; DEFAULT_TRACT_SEGMENTS],
-    b: &[f32; DEFAULT_TRACT_SEGMENTS],
-    t: f32,
-    out: &mut [f32; DEFAULT_TRACT_SEGMENTS],
-) {
-    let w = t.clamp(0.0, 1.0);
-    for i in 0..DEFAULT_TRACT_SEGMENTS {
-        let la = a[i].max(MIN_AREA_CM2).ln();
-        let lb = b[i].max(MIN_AREA_CM2).ln();
-        out[i] = (la + (lb - la) * w).exp().clamp(MIN_AREA_CM2, 14.0);
-    }
-}
-
-/// Resamples a 44-segment canonical cross-sectional area profile into `out` with full
-/// speaker-specific [`Anatomy`] shaping (`pharynx_ratio`, `larynx_height`, `epilarynx_twang`,
-/// and 4-mode `tract_eigenmodes`) in log-area space.
-fn resample_areas_with_anatomy(
-    src_areas: &[f32; DEFAULT_TRACT_SEGMENTS],
-    anatomy: &Anatomy,
-    larynx_offset: f32,
-    out: &mut [f32],
-) {
-    let len = out.len();
-    if len == 0 {
-        return;
-    }
-    if len == 1 {
-        out[0] = src_areas[0].max(MIN_AREA_CM2);
-        return;
-    }
-
-    let finite_or = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
-    let larynx_h = (finite_or(anatomy.larynx_height, 0.0) + larynx_offset).clamp(-1.0, 1.0);
-    let eff_pharynx = (anatomy.pharynx_ratio - 0.045 * larynx_h).clamp(0.30, 0.70);
-    let last_src = (DEFAULT_TRACT_SEGMENTS - 1) as f32;
-    let last_dst = (len - 1) as f32;
-    let inv_oral_dst = 1.0 / (1.0 - eff_pharynx);
-    let oral_src = 1.0 - NOMINAL_PHARYNX_RATIO;
-    let twang = finite_or(anatomy.epilarynx_twang, 0.20).clamp(0.0, 1.0);
-    let twang_drive = ((twang - 0.18) / 0.82).clamp(-0.22, 1.0);
-    let eig = std::array::from_fn::<f32, 4, _>(|k| {
-        finite_or(anatomy.tract_eigenmodes[k], 0.0).clamp(-0.5, 0.5)
-    });
-
-    for (i, slot) in out.iter_mut().enumerate() {
-        let u = (i as f32) / last_dst;
-        let s = if u <= eff_pharynx {
-            (u / eff_pharynx) * NOMINAL_PHARYNX_RATIO
-        } else {
-            NOMINAL_PHARYNX_RATIO + (u - eff_pharynx) * inv_oral_dst * oral_src
-        };
-        let pos = (s * last_src).clamp(0.0, last_src);
-        let idx0 = (pos as usize).min(DEFAULT_TRACT_SEGMENTS - 2);
-        let frac = pos - (idx0 as f32);
-
-        let log0 = src_areas[idx0].max(MIN_AREA_CM2).ln();
-        let log1 = src_areas[idx0 + 1].max(MIN_AREA_CM2).ln();
-        let mut log_a = log0 + (log1 - log0) * frac;
-        let open_mask = ((log_a.exp() - 0.05) / 0.25).clamp(0.0, 1.0);
-
-        if u < 0.17 {
-            let w_epi = if u <= 0.11 {
-                1.0_f32
-            } else {
-                f32::midpoint(1.0, (PI * (u - 0.11) / 0.06).cos())
-            };
-            if twang_drive >= 0.0 {
-                let target_horn = (0.48_f32 + 0.14 * (u / 0.17)).ln();
-                let blend = (twang_drive * w_epi * 0.92 * open_mask).clamp(0.0, 0.95);
-                log_a = log_a * (1.0 - blend) + target_horn * blend;
-            } else {
-                log_a += -0.65 * twang_drive * w_epi * open_mask;
-            }
-        } else if twang_drive > 0.0 && u < 0.32 {
-            let dist = ((u - 0.24) / 0.08).abs();
-            if dist < 1.0 {
-                log_a += 0.42 * twang_drive * f32::midpoint(1.0, (PI * dist).cos()) * open_mask;
-            }
-        }
-
-        if u < 0.46 {
-            let t = 1.0 - (u / 0.46);
-            log_a += -0.20 * larynx_h * t * t * open_mask;
-        }
-
-        let phi3 = if u > 0.72 {
-            f32::midpoint(1.0, -(PI * (u - 0.72) / 0.28).cos())
-        } else {
-            0.0
-        };
-        let eig_delta = 0.42
-            * (eig[0] * (PI * u).cos() - eig[1] * (TAU * u).cos() + eig[2] * (3.0 * PI * u).cos())
-            + 0.55 * eig[3] * phi3;
-        log_a += eig_delta * open_mask;
-
-        *slot = log_a.exp().clamp(MIN_AREA_CM2, 14.0);
-    }
-}
-
-/// Applies studio RMS-aware loudness leveling (`~0.16–0.20` active RMS) with smooth soft-knee
-/// `tanh` limiting (peak strictly `< 0.95`, zero NaN/Inf).
-fn normalize_studio_loudness(samples: &mut [f32]) {
-    let peak = samples.iter().fold(0.0_f32, |acc, &s| {
-        if s.is_finite() {
-            acc.max(s.abs())
-        } else {
-            acc
-        }
-    });
-    if peak <= 1e-6 {
-        for s in samples {
-            *s = 0.0;
-        }
-        return;
-    }
-
-    let gate = peak * 0.04;
-    let mut sq_sum = 0.0_f64;
-    let mut count = 0_u64;
-    for &s in samples.iter() {
-        if s.is_finite() && s.abs() >= gate {
-            sq_sum += f64::from(s) * f64::from(s);
-            count += 1;
-        }
-    }
-    if count == 0 {
-        return;
-    }
-
-    let active_rms = (sq_sum / (count as f64)).sqrt() as f32;
-    let rms_gain = (0.21 / active_rms.max(1e-5)).min(2.6 / peak);
-    for s in samples {
-        let scaled = if s.is_finite() { *s * rms_gain } else { 0.0 };
-        *s = scaled.tanh() * 0.90;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1343,7 +856,10 @@ mod tests {
             .map(|f| f.lung_pressure_pa)
             .fold(0.0_f32, f32::max);
 
-        assert!(voiced_count >= 15, "expected voiced frames, got {voiced_count}");
+        assert!(
+            voiced_count >= 15,
+            "expected voiced frames, got {voiced_count}"
+        );
         assert!(
             unvoiced_fric_count >= 4,
             "expected unvoiced fricative frames, got {unvoiced_fric_count}"
@@ -1353,12 +869,7 @@ mod tests {
             "expected realistic peak lung pressure (500..2200 Pa), got {max_pa}"
         );
         for frame in &score.frames {
-            assert!(
-                frame
-                    .target_areas
-                    .iter()
-                    .all(|&a| a.is_finite() && a > 0.0)
-            );
+            assert!(frame.target_areas.iter().all(|&a| a.is_finite() && a > 0.0));
         }
     }
 
@@ -1399,9 +910,7 @@ mod tests {
                     after.larynx_height <= before.larynx_height - 0.1
                         || (after.larynx_height + 1.0).abs() < 1e-4
                 );
-                assert!(
-                    after.gravel >= before.gravel + 0.1 || (after.gravel - 1.0).abs() < 1e-4
-                );
+                assert!(after.gravel >= before.gravel + 0.1 || (after.gravel - 1.0).abs() < 1e-4);
                 if before.lung_pressure_pa > 50.0 {
                     assert!(after.lung_pressure_pa > before.lung_pressure_pa * 1.15);
                 }
@@ -1410,7 +919,10 @@ mod tests {
                 assert!((after.f0_hz - before.f0_hz).abs() < 1e-5);
             }
         }
-        assert!(checked_inside >= 10, "expected frames inside directed region");
+        assert!(
+            checked_inside >= 10,
+            "expected frames inside directed region"
+        );
     }
 
     #[test]
@@ -1483,5 +995,26 @@ mod tests {
                 profile.name
             );
         }
+    }
+
+    #[test]
+    fn muscle_score_rejects_unbounded_time_and_sanitizes_nan_audio() {
+        let areas = vec!["2.0"; DEFAULT_TRACT_SEGMENTS].join(",");
+        let huge_time = format!(
+            "sample_rate=44100\nframe_hop_s=0.01\n1e15 120 1 800 0 0 0 3500 2 0.84 0 | {areas}\n"
+        );
+        assert!(MuscleScore::from_score_text(&huge_time).is_err());
+
+        let huge_hop = format!(
+            "sample_rate=44100\nframe_hop_s=1e15\n0.0 120 1 800 0 0 0 3500 2 0.84 0 | {areas}\n"
+        );
+        assert!(MuscleScore::from_score_text(&huge_hop).is_err());
+
+        let mut audio = vec![0.0_f32; 4_410];
+        audio[100] = f32::NAN;
+        let score = capture_muscle_score(&audio, 44_100);
+        let text = score.to_score_text();
+        assert!(!text.contains("NaN"));
+        assert!(MuscleScore::from_score_text(&text).is_ok());
     }
 }

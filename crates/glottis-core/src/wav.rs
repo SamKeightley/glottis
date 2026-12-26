@@ -45,7 +45,10 @@ pub fn decode_wav(bytes: &[u8]) -> io::Result<WavAudio> {
     let mut bits_per_sample: Option<u16> = None;
     let mut data_slice: Option<&[u8]> = None;
 
-    while offset + 8 <= bytes.len() {
+    while offset
+        .checked_add(8)
+        .is_some_and(|hdr_end| hdr_end <= bytes.len())
+    {
         let chunk_id = &bytes[offset..offset + 4];
         let chunk_size = u32::from_le_bytes([
             bytes[offset + 4],
@@ -55,10 +58,22 @@ pub fn decode_wav(bytes: &[u8]) -> io::Result<WavAudio> {
         ]) as usize;
         offset += 8;
 
-        if offset + chunk_size > bytes.len() {
+        let Some(chunk_end) = offset.checked_add(chunk_size) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WAV chunk size overflow",
+            ));
+        };
+        if chunk_end > bytes.len() {
+            if chunk_id == b"data" || chunk_id == b"fmt " {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated WAV chunk",
+                ));
+            }
             break;
         }
-        let chunk = &bytes[offset..offset + chunk_size];
+        let chunk = &bytes[offset..chunk_end];
 
         if chunk_id == b"fmt " && chunk.len() >= 16 {
             let fmt = u16::from_le_bytes([chunk[0], chunk[1]]);
@@ -80,23 +95,31 @@ pub fn decode_wav(bytes: &[u8]) -> io::Result<WavAudio> {
         }
 
         // Chunks are word-aligned (padded to even byte count).
-        offset += chunk_size + (chunk_size & 1);
+        let Some(next_offset) = chunk_end.checked_add(chunk_size & 1) else {
+            break;
+        };
+        offset = next_offset;
     }
 
-    let fmt = audio_format.ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "missing fmt chunk in WAV")
-    })?;
+    let fmt = audio_format
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing fmt chunk in WAV"))?;
     let channels = usize::from(num_channels.unwrap_or(0));
     let sr = sample_rate.unwrap_or(0);
     let bps = bits_per_sample.unwrap_or(0);
-    let data = data_slice.ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "missing data chunk in WAV")
-    })?;
+    let data = data_slice
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing data chunk in WAV"))?;
 
-    if channels == 0 || sr == 0 || bps == 0 {
+    if channels == 0 || !(1_000..=768_000).contains(&sr) || bps == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid WAV format parameters",
+        ));
+    }
+
+    if !matches!((fmt, bps), (1, 8 | 16 | 24 | 32) | (3, 32)) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("unsupported WAV format={fmt} bits={bps}"),
         ));
     }
 
@@ -118,9 +141,7 @@ pub fn decode_wav(bytes: &[u8]) -> io::Result<WavAudio> {
         for ch_bytes in frame.chunks_exact(bytes_per_sample) {
             let val = match (fmt, bps) {
                 (1, 8) => (f32::from(ch_bytes[0]) - 128.0) / 128.0,
-                (1, 16) => {
-                    f32::from(i16::from_le_bytes([ch_bytes[0], ch_bytes[1]])) / 32_768.0
-                }
+                (1, 16) => f32::from(i16::from_le_bytes([ch_bytes[0], ch_bytes[1]])) / 32_768.0,
                 (1, 24) => {
                     let sign = if ch_bytes[2] & 0x80 != 0 { 0xFF } else { 0x00 };
                     let raw = i32::from_le_bytes([ch_bytes[0], ch_bytes[1], ch_bytes[2], sign]);
@@ -132,18 +153,24 @@ pub fn decode_wav(bytes: &[u8]) -> io::Result<WavAudio> {
                     (raw as f32) / 2_147_483_648.0
                 }
                 (3, 32) => {
-                    f32::from_le_bytes([ch_bytes[0], ch_bytes[1], ch_bytes[2], ch_bytes[3]])
+                    let raw =
+                        f32::from_le_bytes([ch_bytes[0], ch_bytes[1], ch_bytes[2], ch_bytes[3]]);
+                    if raw.is_finite() {
+                        raw.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    }
                 }
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        format!("unsupported WAV format={fmt} bits={bps}"),
-                    ));
-                }
+                _ => unreachable!("WAV format validated above"),
             };
             sum += val;
         }
-        samples.push((sum * inv_channels).clamp(-1.0, 1.0));
+        let mixed = sum * inv_channels;
+        samples.push(if mixed.is_finite() {
+            mixed.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        });
     }
 
     Ok(WavAudio {
@@ -192,7 +219,7 @@ pub fn encode_wav_stereo_i16<W: Write>(
     let num_channels: u16 = 2;
     let bits_per_sample: u16 = 16;
     let block_align: u16 = num_channels * (bits_per_sample / 8);
-    let byte_rate: u32 = sample_rate * u32::from(block_align);
+    let byte_rate: u32 = sample_rate.saturating_mul(u32::from(block_align));
     let data_bytes: u32 = frames
         .len()
         .checked_mul(4)
@@ -245,9 +272,12 @@ pub fn encode_wav_i16<W: Write>(
     let num_channels: u16 = 1;
     let bits_per_sample: u16 = 16;
     let block_align: u16 = num_channels * (bits_per_sample / 8);
-    let byte_rate: u32 = sample_rate * u32::from(block_align);
-    let data_bytes: u32 = u32::try_from(samples.len() * 2)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "WAV payload exceeds 4 GiB"))?;
+    let byte_rate: u32 = sample_rate.saturating_mul(u32::from(block_align));
+    let data_bytes: u32 = samples
+        .len()
+        .checked_mul(2)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "WAV payload exceeds 4 GiB"))?;
     let riff_size: u32 = 36u32
         .checked_add(data_bytes)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "WAV size overflow"))?;
@@ -293,7 +323,8 @@ fn quantize_i24_le(sample: f32) -> [u8; 3] {
     } else {
         0.0
     };
-    let quantized = ((f64::from(clamped) * 8_388_607.0).round() as i32).clamp(-8_388_607, 8_388_607);
+    let quantized =
+        ((f64::from(clamped) * 8_388_607.0).round() as i32).clamp(-8_388_607, 8_388_607);
     let bytes = quantized.to_le_bytes();
     [bytes[0], bytes[1], bytes[2]]
 }
@@ -450,7 +481,7 @@ pub fn encode_wav_f32<W: Write>(
     let num_channels: u16 = 1;
     let bits_per_sample: u16 = 32;
     let block_align: u16 = num_channels * (bits_per_sample / 8);
-    let byte_rate: u32 = sample_rate * u32::from(block_align);
+    let byte_rate: u32 = sample_rate.saturating_mul(u32::from(block_align));
     let data_bytes: u32 = samples
         .len()
         .checked_mul(4)
@@ -552,8 +583,14 @@ mod tests {
         assert_eq!(&buf[8..12], b"WAVE");
         assert_eq!(u16::from_le_bytes([buf[20], buf[21]]), 1); // PCM
         assert_eq!(u16::from_le_bytes([buf[22], buf[23]]), 1); // Mono
-        assert_eq!(u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]), 96_000);
-        assert_eq!(u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]), 288_000);
+        assert_eq!(
+            u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]),
+            96_000
+        );
+        assert_eq!(
+            u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]),
+            288_000
+        );
         assert_eq!(u16::from_le_bytes([buf[32], buf[33]]), 3); // BlockAlign
         assert_eq!(u16::from_le_bytes([buf[34], buf[35]]), 24); // BitsPerSample
         assert_eq!(&buf[36..40], b"data");
@@ -581,7 +618,10 @@ mod tests {
         }
 
         // Verify disk write/read round-trip via `write_wav_i24`.
-        let tmp_path = std::env::temp_dir().join("glottis_test_mono_i24_96k.wav");
+        let tmp_path = std::env::temp_dir().join(format!(
+            "glottis_test_mono_i24_96k_{}.wav",
+            std::process::id()
+        ));
         write_wav_i24(&tmp_path, 96_000, &samples).expect("write mono i24 wav");
         let on_disk = read_wav(&tmp_path).expect("read mono i24 wav");
         let _ = fs::remove_file(&tmp_path);
@@ -607,8 +647,14 @@ mod tests {
         assert_eq!(&buf[8..12], b"WAVE");
         assert_eq!(u16::from_le_bytes([buf[20], buf[21]]), 1); // PCM
         assert_eq!(u16::from_le_bytes([buf[22], buf[23]]), 2); // Stereo
-        assert_eq!(u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]), 96_000);
-        assert_eq!(u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]), 576_000);
+        assert_eq!(
+            u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]),
+            96_000
+        );
+        assert_eq!(
+            u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]),
+            576_000
+        );
         assert_eq!(u16::from_le_bytes([buf[32], buf[33]]), 6); // BlockAlign
         assert_eq!(u16::from_le_bytes([buf[34], buf[35]]), 24); // BitsPerSample
         assert_eq!(&buf[36..40], b"data");
@@ -642,7 +688,10 @@ mod tests {
         }
 
         // Verify disk write/read round-trip via `write_wav_stereo_i24`.
-        let tmp_path = std::env::temp_dir().join("glottis_test_stereo_i24_96k.wav");
+        let tmp_path = std::env::temp_dir().join(format!(
+            "glottis_test_stereo_i24_96k_{}.wav",
+            std::process::id()
+        ));
         write_wav_stereo_i24(&tmp_path, 96_000, frames).expect("write stereo i24 wav");
         let on_disk = read_wav(&tmp_path).expect("read stereo i24 wav");
         let _ = fs::remove_file(&tmp_path);
@@ -652,5 +701,42 @@ mod tests {
             let expected_mono = f32::midpoint(left, right);
             assert!((expected_mono - mono).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn decode_wav_sanitizes_nan_and_rejects_malformed_headers() {
+        // Float32 WAV containing NaN, +Inf, and -Inf must decode cleanly to finite samples.
+        let mut buf = Vec::new();
+        encode_wav_f32(&mut buf, 44_100, &[0.25, 0.5, -0.5]).expect("encode f32");
+        buf[44..48].copy_from_slice(&f32::NAN.to_le_bytes());
+        buf[48..52].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        buf[52..56].copy_from_slice(&f32::NEG_INFINITY.to_le_bytes());
+        let decoded = decode_wav(&buf).expect("decode f32 with non-finite samples");
+        assert_eq!(decoded.samples, vec![0.0, 0.0, 0.0]);
+
+        // Extreme chunk_size = u32::MAX must fail cleanly without overflow/panic.
+        let mut overflow_wav = Vec::new();
+        overflow_wav.extend_from_slice(b"RIFF");
+        overflow_wav.extend_from_slice(&36u32.to_le_bytes());
+        overflow_wav.extend_from_slice(b"WAVEfmt ");
+        overflow_wav.extend_from_slice(&u32::MAX.to_le_bytes());
+        overflow_wav.extend_from_slice(&[0u8; 24]);
+        assert!(decode_wav(&overflow_wav).is_err());
+
+        // Extreme sample_rate = 1 Hz must be rejected.
+        let mut low_sr = Vec::new();
+        encode_wav_i16(&mut low_sr, 1, &[0.1, -0.1]).expect("encode low sr");
+        assert!(decode_wav(&low_sr).is_err());
+
+        // Unsupported format with empty data chunk must fail closed.
+        let mut bad_fmt = Vec::new();
+        encode_wav_i16(&mut bad_fmt, 44_100, &[]).expect("encode empty");
+        bad_fmt[20..22].copy_from_slice(&999u16.to_le_bytes());
+        assert!(decode_wav(&bad_fmt).is_err());
+
+        // Encoding with u32::MAX sample_rate must saturate byte_rate instead of panicking.
+        let mut max_sr_buf = Vec::new();
+        encode_wav_i16(&mut max_sr_buf, u32::MAX, &[0.0]).expect("saturate byte_rate");
+        assert_eq!(max_sr_buf.len(), 46);
     }
 }

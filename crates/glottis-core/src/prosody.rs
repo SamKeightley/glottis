@@ -1515,9 +1515,9 @@ fn is_glottalized_t(events: &[PhonemeEvent], idx: usize) -> bool {
     let prev_is_n = idx > 0
         && events[idx - 1].director.vocal_kind == VocalEventKind::Speech
         && events[idx - 1].phoneme == Phoneme::N;
-    let next_is_pause = events
-        .get(idx + 1)
-        .is_none_or(|n| matches!(n.phoneme, Phoneme::Silence | Phoneme::Breath) || n.clause_kind.is_some());
+    let next_is_pause = events.get(idx + 1).is_none_or(|n| {
+        matches!(n.phoneme, Phoneme::Silence | Phoneme::Breath) || n.clause_kind.is_some()
+    });
     prev_is_n && next_is_pause
 }
 
@@ -1590,16 +1590,18 @@ fn is_lenited_voiced_obstruent(events: &[PhonemeEvent], idx: usize) -> bool {
         return false;
     }
     let next_stress = next.stress.clamp(0.0, 1.0);
-    let weak_onset = !ev.director.word_initial
-        || ev.director.is_function_word
-        || next_stress < 0.35;
+    let weak_onset =
+        !ev.director.word_initial || ev.director.is_function_word || next_stress < 0.35;
     next_stress < 0.45 && weak_onset
 }
 
 fn is_syllabic_sonorant(events: &[PhonemeEvent], idx: usize) -> bool {
     let ev = events[idx];
     if ev.director.vocal_kind != VocalEventKind::Speech
-        || !matches!(ev.phoneme, Phoneme::N | Phoneme::L | Phoneme::R | Phoneme::M)
+        || !matches!(
+            ev.phoneme,
+            Phoneme::N | Phoneme::L | Phoneme::R | Phoneme::M
+        )
     {
         return false;
     }
@@ -1841,8 +1843,7 @@ fn mark_clause_nuclear(events: &[PhonemeEvent], mask: &mut [bool], start: usize,
     if let Some(rel) = nuclear_rel {
         let abs = start + rel;
         mask[abs] = true;
-        if rel + 1 < clause.len()
-            && is_diphthong_pair(clause[rel].phoneme, clause[rel + 1].phoneme)
+        if rel + 1 < clause.len() && is_diphthong_pair(clause[rel].phoneme, clause[rel + 1].phoneme)
         {
             mask[abs + 1] = true;
         }
@@ -2224,7 +2225,10 @@ fn compute_pcenter_scales(events: &[PhonemeEvent], plans: &[PlosivePlan]) -> Vec
 
         for k in c_start..v_idx {
             if events[k].duration_s.is_none()
-                && !matches!(plans[k], PlosivePlan::ElideTrapped | PlosivePlan::FuseIntoNext)
+                && !matches!(
+                    plans[k],
+                    PlosivePlan::ElideTrapped | PlosivePlan::FuseIntoNext
+                )
             {
                 let m = if events[k].phoneme.is_plosive() {
                     stop_closure_mult
@@ -2418,11 +2422,7 @@ fn finalize_clause(
                 && item.phoneme.is_vowel()
                 && item.director.focus_boost > 0.05
         })
-        .max_by(|(ia, a), (ib, b)| {
-            a.stress
-                .total_cmp(&b.stress)
-                .then_with(|| ia.cmp(ib))
-        })
+        .max_by(|(ia, a), (ib, b)| a.stress.total_cmp(&b.stress).then_with(|| ia.cmp(ib)))
         .map(|(i, _)| i);
 
     if nuclear_idx.is_none() {
@@ -2509,9 +2509,9 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             && ev.director.sing_f0_hz.is_none()
             && total_events >= 18
             && speech_since_pause_s >= 0.55
-            && out
-                .last()
-                .is_some_and(|s: &ScheduledPhoneme| !matches!(s.phoneme, Phoneme::Silence | Phoneme::Breath))
+            && out.last().is_some_and(|s: &ScheduledPhoneme| {
+                !matches!(s.phoneme, Phoneme::Silence | Phoneme::Breath)
+            })
             && (ev.director.discourse_melody == DiscourseMelody::ContrastTarget
                 || (ev.director.focus_boost >= 0.55 && ev.director.prominence >= 1.15))
         {
@@ -2796,13 +2796,25 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                 && preceding_syllable_vowel_stress(&utterance.events, idx) < 0.35;
             let coda_boundary_scale = match stop_coda_break {
                 PhraseBreakKind::Terminal => {
-                    if stop_coda_unstressed { 1.05 } else { 1.20 }
+                    if stop_coda_unstressed {
+                        1.05
+                    } else {
+                        1.20
+                    }
                 }
                 PhraseBreakKind::Continuation => {
-                    if stop_coda_unstressed { 1.03 } else { 1.14 }
+                    if stop_coda_unstressed {
+                        1.03
+                    } else {
+                        1.14
+                    }
                 }
                 PhraseBreakKind::Intermediate => {
-                    if stop_coda_unstressed { 1.01 } else { 1.08 }
+                    if stop_coda_unstressed {
+                        1.01
+                    } else {
+                        1.08
+                    }
                 }
                 PhraseBreakKind::None => 1.0,
             };
@@ -2810,8 +2822,11 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                 && matches!(plan, PlosivePlan::Normal)
                 && next_speech.is_some_and(|n| n.phoneme.is_vowel() && n.stress < 0.45);
             let onset_closure_mult = if is_medial_unstressed { 0.80 } else { 1.0 };
-            let raw_closure =
-                base_closure * closure_scale * onset_closure_mult * geminate_mult * coda_boundary_scale;
+            let raw_closure = base_closure
+                * closure_scale
+                * onset_closure_mult
+                * geminate_mult
+                * coda_boundary_scale;
             let pcentered_closure = if (pcenter_scales[idx] - 1.0).abs() > 1e-4 {
                 (raw_closure * pcenter_scales[idx]).max(0.030_f32.min(raw_closure))
             } else {
@@ -2855,8 +2870,8 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                     1.0
                 };
                 let style_scale = (0.92 + 0.08 * dyn_w).clamp(0.92, 1.06);
-                let asp = (place_asp * boundary_scale * stress_scale * style_scale)
-                    .clamp(0.028, 0.042);
+                let asp =
+                    (place_asp * boundary_scale * stress_scale * style_scale).clamp(0.028, 0.042);
                 (place_burst, asp)
             } else {
                 let burst = if is_medial_unstressed { 0.008 } else { 0.011 };
@@ -2935,8 +2950,9 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             .duration_s
             .unwrap_or_else(|| ev.phoneme.intrinsic_duration_s());
 
-        let is_native_diphthong =
-            ev.duration_s.is_none() && ev.phoneme.is_vowel() && ev.director.diphthong.is_diphthong();
+        let is_native_diphthong = ev.duration_s.is_none()
+            && ev.phoneme.is_vowel()
+            && ev.director.diphthong.is_diphthong();
         let is_diphthong_nucleus = !is_native_diphthong
             && ev.duration_s.is_none()
             && ev.phoneme.is_vowel()
@@ -3024,8 +3040,7 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                 && (prev_ev.is_some_and(is_stressed_vowel_event)
                     || (idx >= 2
                         && prev_ev.is_some_and(|p| {
-                            !p.director.word_initial
-                                && matches!(p.phoneme, Phoneme::L | Phoneme::R)
+                            !p.director.word_initial && matches!(p.phoneme, Phoneme::L | Phoneme::R)
                         })
                         && is_stressed_vowel_event(utterance.events[idx - 2])));
             // Unhurried human stressed-vs-unstressed contrast: +12..+22% dwell on primary-stressed
@@ -3071,11 +3086,7 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                 1.0
             };
             let diphthong_scale = if is_native_diphthong {
-                if effective_stress >= 0.45 {
-                    1.42
-                } else {
-                    1.22
-                }
+                if effective_stress >= 0.45 { 1.42 } else { 1.22 }
             } else if is_diphthong_nucleus {
                 0.80
             } else if is_diphthong_offglide {
@@ -3196,7 +3207,11 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                         }
                     }
                     PhraseBreakKind::Intermediate => {
-                        if unstressed_coda { 1.01 } else { 1.12 }
+                        if unstressed_coda {
+                            1.01
+                        } else {
+                            1.12
+                        }
                     }
                     PhraseBreakKind::None => {
                         let onset_break = upcoming_onset_phrase_break(&utterance.events, idx);
@@ -3216,7 +3231,10 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
                 };
                 let fric_air_tail = if ev.duration_s.is_none()
                     && !unstressed_coda
-                    && matches!(ev.phoneme, Phoneme::F | Phoneme::Th | Phoneme::S | Phoneme::Sh)
+                    && matches!(
+                        ev.phoneme,
+                        Phoneme::F | Phoneme::Th | Phoneme::S | Phoneme::Sh
+                    )
                     && matches!(
                         coda_break,
                         PhraseBreakKind::Terminal | PhraseBreakKind::Continuation
@@ -3274,26 +3292,24 @@ pub fn schedule_utterance(utterance: &Utterance, habits: &SpeakingHabits) -> Vec
             } else {
                 unscaled
             };
-            let rhythmic = if ev.director.is_function_word
-                && stress < 0.35
-                && ev.duration_s.is_none()
-            {
-                if ev.phoneme.is_vowel() {
-                    let fn_mult = if prom <= 0.35 {
-                        let red = ((0.35 - prom) / 0.17).clamp(0.0, 1.0);
-                        0.88 - 0.08 * red
+            let rhythmic =
+                if ev.director.is_function_word && stress < 0.35 && ev.duration_s.is_none() {
+                    if ev.phoneme.is_vowel() {
+                        let fn_mult = if prom <= 0.35 {
+                            let red = ((0.35 - prom) / 0.17).clamp(0.0, 1.0);
+                            0.88 - 0.08 * red
+                        } else {
+                            0.88
+                        };
+                        (footed * fn_mult).max(seg_floor.min(footed))
+                    } else if !ev.phoneme.is_plosive() && prom <= 0.35 {
+                        (footed * 0.90).max(seg_floor.min(footed))
                     } else {
-                        0.88
-                    };
-                    (footed * fn_mult).max(seg_floor.min(footed))
-                } else if !ev.phoneme.is_plosive() && prom <= 0.35 {
-                    (footed * 0.90).max(seg_floor.min(footed))
+                        footed
+                    }
                 } else {
                     footed
-                }
-            } else {
-                footed
-            };
+                };
             let elastic = if ev.duration_s.is_none() && (elastic_scales[idx] - 1.0).abs() > 1e-4 {
                 let scaled = rhythmic * elastic_scales[idx];
                 if elastic_scales[idx] < 1.0 {
@@ -3548,7 +3564,11 @@ pub fn subglottal_pressure_arc_scale(
     clause_progress: f32,
     prosodic_dynamics: f32,
 ) -> f32 {
-    let u_clamped = if u.is_finite() { u.clamp(0.0, 1.0) } else { 0.5 };
+    let u_clamped = if u.is_finite() {
+        u.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
     let prog = if clause_progress.is_finite() {
         clause_progress.clamp(0.0, 1.0)
     } else {
@@ -3740,11 +3760,17 @@ mod tests {
             .expect("missing /d/ closure");
         assert!((d_closure.end_s - d_closure.start_s - 0.048 * 0.75).abs() < 1e-5);
 
-        let ah = sched.iter().find(|s| s.phoneme == Phoneme::Ah).expect("missing /a/");
+        let ah = sched
+            .iter()
+            .find(|s| s.phoneme == Phoneme::Ah)
+            .expect("missing /a/");
         assert!((ah.nasal_anticipate - 0.38).abs() < 1e-5);
         assert!(ah.gravel_boost >= 0.25);
 
-        let oh = sched.iter().find(|s| s.phoneme == Phoneme::Oh).expect("missing /o/");
+        let oh = sched
+            .iter()
+            .find(|s| s.phoneme == Phoneme::Oh)
+            .expect("missing /o/");
         assert!(oh.gravel_boost >= 0.35);
 
         // Carryover nasalization: "no" -> /n/ /o/
@@ -3784,7 +3810,11 @@ mod tests {
         let sched = schedule_utterance(&utt, &profile.habits);
 
         let t_spans: Vec<_> = sched.iter().filter(|s| s.phoneme == Phoneme::T).collect();
-        assert_eq!(t_spans.len(), 2, "unreleased /t/ must emit Closure + 6 ms release only");
+        assert_eq!(
+            t_spans.len(),
+            2,
+            "unreleased /t/ must emit Closure + 6 ms release only"
+        );
         assert_eq!(t_spans[0].phase, ArticulationPhase::Closure);
         assert_eq!(t_spans[0].allophone, Allophone::Unreleased);
         assert!((t_spans[0].end_s - t_spans[0].start_s - 0.052 * 0.85).abs() < 1e-5);
@@ -3793,7 +3823,11 @@ mod tests {
         assert!((t_spans[1].end_s - t_spans[1].start_s - 0.006).abs() < 1e-5);
 
         let d_spans: Vec<_> = sched.iter().filter(|s| s.phoneme == Phoneme::D).collect();
-        assert_eq!(d_spans.len(), 2, "unreleased /d/ before /p/ must emit 2 spans");
+        assert_eq!(
+            d_spans.len(),
+            2,
+            "unreleased /d/ before /p/ must emit 2 spans"
+        );
         assert_eq!(d_spans[0].allophone, Allophone::Unreleased);
         assert!((d_spans[0].end_s - d_spans[0].start_s - 0.048 * 0.85).abs() < 1e-5);
         assert!((d_spans[1].end_s - d_spans[1].start_s - 0.006).abs() < 1e-5);
@@ -3838,11 +3872,16 @@ mod tests {
         assert_eq!(t_spans[1].allophone, Allophone::AffricateStop);
         assert!((t_spans[1].end_s - t_spans[1].start_s - 0.008).abs() < 1e-5);
         assert!(
-            !t_spans.iter().any(|s| s.phase == ArticulationPhase::Aspiration),
+            !t_spans
+                .iter()
+                .any(|s| s.phase == ArticulationPhase::Aspiration),
             "affricate /tʃ/ must not emit an aspiration phase"
         );
 
-        let sh = sched.iter().find(|s| s.phoneme == Phoneme::Sh).expect("missing /sh/");
+        let sh = sched
+            .iter()
+            .find(|s| s.phoneme == Phoneme::Sh)
+            .expect("missing /sh/");
         assert_eq!(sh.allophone, Allophone::AffricateFric);
         assert!((sh.end_s - sh.start_s - 0.058).abs() < 1e-5);
 
@@ -3853,7 +3892,10 @@ mod tests {
         assert!((d_spans[0].end_s - d_spans[0].start_s - 0.038).abs() < 1e-5);
         assert!((d_spans[1].end_s - d_spans[1].start_s - 0.008).abs() < 1e-5);
 
-        let zh = sched.iter().find(|s| s.phoneme == Phoneme::Zh).expect("missing /zh/");
+        let zh = sched
+            .iter()
+            .find(|s| s.phoneme == Phoneme::Zh)
+            .expect("missing /zh/");
         assert_eq!(zh.allophone, Allophone::AffricateFric);
         assert!((zh.end_s - zh.start_s - 0.058).abs() < 1e-5);
     }
@@ -3891,7 +3933,11 @@ mod tests {
         };
         let t_sched = schedule_utterance(&today, &profile.habits);
         let d_spans: Vec<_> = t_sched.iter().filter(|s| s.phoneme == Phoneme::D).collect();
-        assert_eq!(d_spans.len(), 3, "/d/ before stressed vowel must stay 3-phase");
+        assert_eq!(
+            d_spans.len(),
+            3,
+            "/d/ before stressed vowel must stay 3-phase"
+        );
         assert_eq!(d_spans[0].allophone, Allophone::Default);
     }
 
@@ -3915,9 +3961,21 @@ mod tests {
         let sched = schedule_utterance(&utt, &profile.habits);
         let ls: Vec<_> = sched.iter().filter(|s| s.phoneme == Phoneme::L).collect();
         assert_eq!(ls.len(), 3);
-        assert_eq!(ls[0].allophone, Allophone::Default, "prevocalic /l/ is light");
-        assert_eq!(ls[1].allophone, Allophone::DarkL, "pre-consonantal /l/ is dark");
-        assert_eq!(ls[2].allophone, Allophone::DarkL, "utterance-final /l/ is dark");
+        assert_eq!(
+            ls[0].allophone,
+            Allophone::Default,
+            "prevocalic /l/ is light"
+        );
+        assert_eq!(
+            ls[1].allophone,
+            Allophone::DarkL,
+            "pre-consonantal /l/ is dark"
+        );
+        assert_eq!(
+            ls[2].allophone,
+            Allophone::DarkL,
+            "utterance-final /l/ is dark"
+        );
     }
 
     #[test]
@@ -3939,8 +3997,14 @@ mod tests {
         };
         let sched = schedule_utterance(&utt, &profile.habits);
 
-        let ah = sched.iter().find(|s| s.phoneme == Phoneme::Ah).expect("missing /a/");
-        let eh = sched.iter().find(|s| s.phoneme == Phoneme::Eh).expect("missing /eh/");
+        let ah = sched
+            .iter()
+            .find(|s| s.phoneme == Phoneme::Ah)
+            .expect("missing /a/");
+        let eh = sched
+            .iter()
+            .find(|s| s.phoneme == Phoneme::Eh)
+            .expect("missing /eh/");
         assert!(!ah.is_nuclear_accent);
         assert!(eh.is_nuclear_accent);
         assert!((eh.stress - 0.80 * 1.15).abs() < 1e-5);
@@ -3962,7 +4026,10 @@ mod tests {
         let total = sched.last().map_or(1.0, |s| s.end_s);
         let f0_nuc = evaluate_f0_hz(mid_t, total, eh, false, &profile.habits);
         let f0_reg = evaluate_f0_hz(mid_t, total, &non_nuclear, false, &profile.habits);
-        assert!(f0_nuc > f0_reg + 1.0, "nuclear accent must lift F0 ({f0_nuc} vs {f0_reg})");
+        assert!(
+            f0_nuc > f0_reg + 1.0,
+            "nuclear accent must lift F0 ({f0_nuc} vs {f0_reg})"
+        );
     }
 
     #[test]
@@ -4177,6 +4244,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn elides_trapped_coronals_fuses_geminate_stops_and_glottalizes_coda_t() {
         let habits = SpeakerProfile::neutral_male().habits;
 
@@ -4247,8 +4315,16 @@ mod tests {
             .iter()
             .filter(|s| s.phoneme == Phoneme::K && s.phase == ArticulationPhase::Burst)
             .collect();
-        assert_eq!(k_closures.len(), 1, "geminate K+K must fuse into one closure");
-        assert_eq!(k_bursts.len(), 1, "geminate K+K must emit zero double burst");
+        assert_eq!(
+            k_closures.len(),
+            1,
+            "geminate K+K must fuse into one closure"
+        );
+        assert_eq!(
+            k_bursts.len(),
+            1,
+            "geminate K+K must emit zero double burst"
+        );
         assert!(
             (k_closures[0].end_s - k_closures[0].start_s - 0.052 * 1.35).abs() < 1e-5,
             "fused K+K closure must hold 1.35x duration"
@@ -4266,8 +4342,15 @@ mod tests {
             is_question: false,
         };
         let btn_sched = schedule_utterance(&button, &habits);
-        let t_glot: Vec<_> = btn_sched.iter().filter(|s| s.phoneme == Phoneme::T).collect();
-        assert_eq!(t_glot.len(), 2, "glottalized /t/ must emit 42 ms closure + 10 ms glottal phase");
+        let t_glot: Vec<_> = btn_sched
+            .iter()
+            .filter(|s| s.phoneme == Phoneme::T)
+            .collect();
+        assert_eq!(
+            t_glot.len(),
+            2,
+            "glottalized /t/ must emit 42 ms closure + 10 ms glottal phase"
+        );
         assert_eq!(t_glot[0].allophone, Allophone::Glottalized);
         assert_eq!(t_glot[0].phase, ArticulationPhase::Closure);
         assert!((t_glot[0].end_s - t_glot[0].start_s - 0.042).abs() < 1e-5);
@@ -4311,8 +4394,8 @@ mod tests {
             .into_iter()
             .find(|s| s.phoneme == Phoneme::Eh)
             .expect("bed /eh/");
-        let ratio = (voiced_eh.end_s - voiced_eh.start_s)
-            / (voiceless_eh.end_s - voiceless_eh.start_s);
+        let ratio =
+            (voiced_eh.end_s - voiced_eh.start_s) / (voiceless_eh.end_s - voiceless_eh.start_s);
         assert!(
             (ratio - (1.16 / 0.74)).abs() < 0.02,
             "expected ~1.57x voiced/voiceless pre-fortis ratio, got {ratio:.3}"
@@ -4425,8 +4508,14 @@ mod tests {
                 PhonemeEvent::new(Phoneme::N, 0.25),
             ];
             if let Some(kind) = boundary {
-                let dur = if kind == ClauseKind::IntermediatePhrase { 0.032 } else { 0.16 };
-                evs.push(PhonemeEvent::with_duration(Phoneme::Silence, 0.0, dur).with_clause_kind(kind));
+                let dur = if kind == ClauseKind::IntermediatePhrase {
+                    0.032
+                } else {
+                    0.16
+                };
+                evs.push(
+                    PhonemeEvent::with_duration(Phoneme::Silence, 0.0, dur).with_clause_kind(kind),
+                );
             }
             evs.push(PhonemeEvent::new(Phoneme::M, 0.25));
             evs.push(PhonemeEvent::new(Phoneme::Ah, 0.85));
@@ -4456,8 +4545,8 @@ mod tests {
 
     #[test]
     fn subglottal_pressure_arc_swells_stressed_nuclei_relaxes_unstressed_and_tapers_phrase_end() {
-        let make_vowel = |stress: f32, is_nuclear_accent: bool, clause_kind: ClauseKind| {
-            ScheduledPhoneme {
+        let make_vowel =
+            |stress: f32, is_nuclear_accent: bool, clause_kind: ClauseKind| ScheduledPhoneme {
                 phoneme: Phoneme::Ah,
                 phase: ArticulationPhase::Normal,
                 allophone: Allophone::Default,
@@ -4472,8 +4561,7 @@ mod tests {
                 clause_end_s: 1.0,
                 clause_kind,
                 director: EventDirectorMod::neutral(),
-            }
-        };
+            };
 
         let nuclear = make_vowel(0.90, true, ClauseKind::Statement);
         let unstressed = make_vowel(0.25, false, ClauseKind::Statement);
@@ -4532,8 +4620,14 @@ mod tests {
 
         let measure = |u: &Utterance| -> (f32, f32, f32) {
             let sc = schedule_utterance(u, &habits);
-            let onset = sc.iter().find(|s| s.phoneme == Phoneme::M).expect("onset M");
-            let vowel = sc.iter().find(|s| s.phoneme == Phoneme::Oo).expect("vowel Oo");
+            let onset = sc
+                .iter()
+                .find(|s| s.phoneme == Phoneme::M)
+                .expect("onset M");
+            let vowel = sc
+                .iter()
+                .find(|s| s.phoneme == Phoneme::Oo)
+                .expect("vowel Oo");
             let coda = sc.iter().find(|s| s.phoneme == Phoneme::N).expect("coda N");
             (
                 onset.end_s - onset.start_s,
@@ -4576,9 +4670,8 @@ mod tests {
     fn tempo_elasticity_increases_stressed_to_unstressed_duration_contrast() {
         use crate::text::text_to_utterance;
 
-        let utt = text_to_utterance(
-            "She walked in the quiet garden to be near the clear water today.",
-        );
+        let utt =
+            text_to_utterance("She walked in the quiet garden to be near the clear water today.");
         let mut rigid = SpeakerProfile::neutral_male().habits;
         rigid.tempo_elasticity = 0.0;
         let mut elastic = rigid;
@@ -4735,7 +4828,11 @@ mod tests {
         };
         let b_sched = schedule_utterance(&weak_b, &habits);
         let b_spans: Vec<_> = b_sched.iter().filter(|s| s.phoneme == Phoneme::B).collect();
-        assert_eq!(b_spans.len(), 2, "lenited /b/ emits brief closure + soft burst");
+        assert_eq!(
+            b_spans.len(),
+            2,
+            "lenited /b/ emits brief closure + soft burst"
+        );
         assert_eq!(b_spans[0].allophone, Allophone::Lenited);
         assert_eq!(b_spans[0].phase, ArticulationPhase::Closure);
         assert!((b_spans[0].end_s - b_spans[0].start_s - 0.048 * 0.76).abs() < 1e-5);
@@ -4816,8 +4913,8 @@ mod tests {
 
     #[test]
     fn prominence_coupled_subglottal_pressure_arc_widens_expressive_contrast() {
-        let make_vowel = |stress: f32, nuclear: bool, director: EventDirectorMod| {
-            ScheduledPhoneme {
+        let make_vowel =
+            |stress: f32, nuclear: bool, director: EventDirectorMod| ScheduledPhoneme {
                 phoneme: Phoneme::Ah,
                 phase: ArticulationPhase::Normal,
                 allophone: Allophone::Default,
@@ -4832,8 +4929,7 @@ mod tests {
                 clause_end_s: 1.0,
                 clause_kind: ClauseKind::Statement,
                 director,
-            }
-        };
+            };
 
         // Focused / prominent content word swells +18..+28%.
         let mut focus_dir = EventDirectorMod::neutral();
@@ -4987,7 +5083,10 @@ mod tests {
         };
 
         for &s in &compute_elastic_tempo_scales(&three_fn.events, 0.0) {
-            assert!((s - 1.0).abs() < 1e-6, "tempo_elasticity=0.0 must stay exact 1.0, got {s}");
+            assert!(
+                (s - 1.0).abs() < 1e-6,
+                "tempo_elasticity=0.0 must stay exact 1.0, got {s}"
+            );
         }
         let scales_two = compute_elastic_tempo_scales(&two_fn.events, 1.0);
         let scales_three = compute_elastic_tempo_scales(&three_fn.events, 1.0);
@@ -5035,7 +5134,8 @@ mod tests {
                 PhonemeEvent::new(Phoneme::N, 0.25),
             ]
         };
-        let plain_scales = compute_elastic_tempo_scales(&make_pair(EventDirectorMod::neutral()), 1.0);
+        let plain_scales =
+            compute_elastic_tempo_scales(&make_pair(EventDirectorMod::neutral()), 1.0);
         let nuclear_lean_ratio = plain_scales[4] / plain_scales[1];
         assert!(
             (1.055..=1.105).contains(&nuclear_lean_ratio),
@@ -5063,7 +5163,8 @@ mod tests {
     }
 
     #[test]
-    fn stressed_word_initial_voiceless_stops_follow_lisker_abramson_vot_and_unstressed_final_tails_stay_brisk() {
+    fn stressed_word_initial_voiceless_stops_follow_lisker_abramson_vot_and_unstressed_final_tails_stay_brisk()
+     {
         use crate::text::text_to_utterance;
 
         let habits = SpeakerProfile::neutral_male().habits;
@@ -5171,7 +5272,11 @@ mod tests {
                 &habits,
             );
             let spans: Vec<_> = sched.iter().filter(|s| s.phoneme == stop).collect();
-            assert_eq!(spans.len(), 3, "clause-final {stop:?} must schedule 3 phases");
+            assert_eq!(
+                spans.len(),
+                3,
+                "clause-final {stop:?} must schedule 3 phases"
+            );
             assert_eq!(spans[0].phase, ArticulationPhase::Closure);
             assert_eq!(spans[1].phase, ArticulationPhase::Burst);
             assert_eq!(spans[2].phase, ArticulationPhase::Aspiration);
@@ -5196,7 +5301,10 @@ mod tests {
             is_question: false,
         };
         let br_sched = schedule_utterance(&before_breath, &habits);
-        let br_t: Vec<_> = br_sched.iter().filter(|s| s.phoneme == Phoneme::T).collect();
+        let br_t: Vec<_> = br_sched
+            .iter()
+            .filter(|s| s.phoneme == Phoneme::T)
+            .collect();
         assert_eq!(br_t.len(), 3, "clause-final -st before Breath must release");
         let br_t_asp = br_t[2].end_s - br_t[2].start_s;
         assert!(
@@ -5207,8 +5315,15 @@ mod tests {
         // 3. Connected speech: "that spark" & "you never hold back." keep mid-phrase stops
         //    (`T` before `S`, `D` before `B`) smoothly unreleased while releasing clause-final `K`.
         let spark_sched = schedule_utterance(&text_to_utterance("that spark"), &habits);
-        let that_t: Vec<_> = spark_sched.iter().filter(|s| s.phoneme == Phoneme::T).collect();
-        assert_eq!(that_t.len(), 2, "mid-phrase /t/ in `that spark` stays unreleased");
+        let that_t: Vec<_> = spark_sched
+            .iter()
+            .filter(|s| s.phoneme == Phoneme::T)
+            .collect();
+        assert_eq!(
+            that_t.len(),
+            2,
+            "mid-phrase /t/ in `that spark` stays unreleased"
+        );
         assert!(that_t.iter().all(|s| s.allophone == Allophone::Unreleased));
 
         let hold_back_sched =
@@ -5225,7 +5340,11 @@ mod tests {
             .iter()
             .filter(|s| s.phoneme == Phoneme::K)
             .collect();
-        assert_eq!(back_k.len(), 3, "phrase-final /k/ in `hold back.` must emit release puff");
+        assert_eq!(
+            back_k.len(),
+            3,
+            "phrase-final /k/ in `hold back.` must emit release puff"
+        );
         assert_eq!(back_k[1].phase, ArticulationPhase::Burst);
         assert_eq!(back_k[2].phase, ArticulationPhase::Aspiration);
     }
@@ -5300,7 +5419,8 @@ mod tests {
         );
 
         // 3. Cognitive micro-pause (55-85 ms) at contrastive discourse turn inside longer sentence.
-        let turn_utt = text_to_utterance("She walked slowly across the meadow but winter arrived early.");
+        let turn_utt =
+            text_to_utterance("She walked slowly across the meadow but winter arrived early.");
         let turn_sched = schedule_utterance(&turn_utt, &habits);
         let has_cog_pause = turn_sched.iter().any(|s| {
             let d = s.end_s - s.start_s;
@@ -5316,7 +5436,11 @@ mod tests {
         for phrase in ["world wakes", "hold back"] {
             let sc = schedule_utterance(&text_to_utterance(phrase), &habits);
             let d_spans: Vec<_> = sc.iter().filter(|s| s.phoneme == Phoneme::D).collect();
-            assert_eq!(d_spans.len(), 2, "heavy-cluster /d/ in `{phrase}` must emit 2 unreleased spans");
+            assert_eq!(
+                d_spans.len(),
+                2,
+                "heavy-cluster /d/ in `{phrase}` must emit 2 unreleased spans"
+            );
             assert!(d_spans.iter().all(|s| s.allophone == Allophone::Unreleased));
             let total_d = d_spans.iter().map(|s| s.end_s - s.start_s).sum::<f32>();
             assert!(
