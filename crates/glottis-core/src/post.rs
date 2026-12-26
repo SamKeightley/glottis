@@ -7,6 +7,7 @@
 
 use std::f32::consts::{PI, TAU};
 
+use crate::vocoder::{fft_in_place, ifft_in_place};
 use crate::{BiometricState, LungModel};
 
 /// Required output sample rate for post-processed audio.
@@ -18,6 +19,9 @@ const MAX_POST_OUTPUT_SAMPLES: usize = POST_SAMPLE_RATE_HZ as usize * 3_600;
 const FRAME_HOP_MS: usize = 5;
 const FRAME_HOP: usize = POST_SAMPLE_RATE_HZ as usize * FRAME_HOP_MS / 1_000;
 const ANALYSIS_WINDOW: usize = POST_SAMPLE_RATE_HZ as usize * 30 / 1_000;
+/// Power-of-two FFT length (`4096 >= 2 * ANALYSIS_WINDOW = 2880`) guaranteeing exact,
+/// wrap-free linear autocorrelation via Wiener–Khinchin across all lags `0..=ANALYSIS_WINDOW`.
+const AUTOCORR_FFT_SIZE: usize = 4_096;
 const MIN_F0_HZ: f32 = 65.0;
 const MAX_F0_HZ: f32 = 700.0;
 
@@ -252,58 +256,53 @@ fn analyze_voicing(audio: &[f32], pitch_anchor_hz: Option<f32>) -> Vec<VoicingFr
     let max_f0 = (anchor * 3.2).clamp(180.0, MAX_F0_HZ);
     let min_lag = (POST_SAMPLE_RATE_HZ as f32 / max_f0).round() as usize;
     let max_lag = (POST_SAMPLE_RATE_HZ as f32 / min_f0).round() as usize;
-    let mut frames = Vec::with_capacity(frame_count);
+    let silent_frame = VoicingFrame {
+        f0_hz: 0.0,
+        aperiodicity: 1.0,
+        confidence: 0.0,
+    };
+    let mut frames = vec![silent_frame; frame_count];
+    let mut fft_re = vec![0.0_f64; AUTOCORR_FFT_SIZE];
+    let mut fft_im = vec![0.0_f64; AUTOCORR_FFT_SIZE];
+    let mut prefix_sq_a = vec![0.0_f64; ANALYSIS_WINDOW + 1];
+    let mut prefix_sq_b = vec![0.0_f64; ANALYSIS_WINDOW + 1];
+    let mut active_indices = Vec::with_capacity(frame_count);
 
     for frame_index in 0..frame_count {
         let center = frame_index * FRAME_HOP;
         let start = center.saturating_sub(window_radius);
         let end = (center + window_radius).min(audio.len());
         let window = &audio[start..end];
-        let energy = window.iter().map(|sample| sample * sample).sum::<f32>();
-        if window.len() < max_lag + 8 || energy / (window.len() as f32) < 1e-7 {
-            frames.push(VoicingFrame {
-                f0_hz: 0.0,
-                aperiodicity: 1.0,
-                confidence: 0.0,
-            });
+        if window.len() < max_lag + 8 {
             continue;
         }
-
-        let mut best_lag = 0;
-        let mut best_correlation = 0.0_f32;
-        for lag in min_lag..=max_lag.min(window.len() / 2) {
-            let mut cross = 0.0;
-            let mut left_energy = 0.0;
-            let mut right_energy = 0.0;
-            for offset in 0..window.len() - lag {
-                let left = window[offset];
-                let right = window[offset + lag];
-                cross += left * right;
-                left_energy += left * left;
-                right_energy += right * right;
-            }
-            let denominator = (left_energy * right_energy).sqrt();
-            let correlation = if denominator > 1e-12 {
-                cross / denominator
-            } else {
-                0.0
-            };
-            if correlation > best_correlation {
-                best_correlation = correlation;
-                best_lag = lag;
-            }
+        let energy: f64 = window.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+        if (energy / (window.len() as f64)) >= 1e-7 {
+            active_indices.push(frame_index);
         }
-        let confidence = ((best_correlation - 0.42) / 0.36).clamp(0.0, 1.0);
-        let f0_hz = if best_lag > 0 && confidence > 0.0 {
-            POST_SAMPLE_RATE_HZ as f32 / best_lag as f32
+    }
+
+    for pair in active_indices.chunks(2) {
+        let idx_a = pair[0];
+        let len_a =
+            load_window_and_prefix_sq(audio, idx_a, window_radius, &mut fft_re, &mut prefix_sq_a);
+        let opt_b = pair.get(1).copied();
+        let len_b = if let Some(idx_b) = opt_b {
+            load_window_and_prefix_sq(audio, idx_b, window_radius, &mut fft_im, &mut prefix_sq_b)
         } else {
-            0.0
+            fft_im.fill(0.0);
+            0
         };
-        frames.push(VoicingFrame {
-            f0_hz,
-            aperiodicity: (1.0 - best_correlation).clamp(0.0, 1.0),
-            confidence,
-        });
+
+        fft_in_place(&mut fft_re, &mut fft_im);
+        unpack_dual_real_power_spectra(&mut fft_re, &mut fft_im);
+        ifft_in_place(&mut fft_re, &mut fft_im);
+
+        frames[idx_a] = score_voicing_from_autocorr(&fft_re, &prefix_sq_a, len_a, min_lag, max_lag);
+        if let Some(idx_b) = opt_b {
+            frames[idx_b] =
+                score_voicing_from_autocorr(&fft_im, &prefix_sq_b, len_b, min_lag, max_lag);
+        }
     }
 
     // Close the 5 ms confidence gaps at voiced onsets and offsets with a 10 ms cosine ramp.
@@ -331,6 +330,90 @@ fn analyze_voicing(audio: &[f32], pitch_anchor_hz: Option<f32>) -> Vec<VoicingFr
         }
     }
     frames
+}
+
+fn load_window_and_prefix_sq(
+    audio: &[f32],
+    frame_idx: usize,
+    window_radius: usize,
+    fft_buf: &mut [f64],
+    prefix_sq: &mut [f64],
+) -> usize {
+    let center = frame_idx * FRAME_HOP;
+    let window =
+        &audio[center.saturating_sub(window_radius)..(center + window_radius).min(audio.len())];
+    prefix_sq[0] = 0.0;
+    for (idx, &sample) in window.iter().enumerate() {
+        let val = f64::from(sample);
+        fft_buf[idx] = val;
+        prefix_sq[idx + 1] = prefix_sq[idx] + val * val;
+    }
+    fft_buf[window.len()..].fill(0.0);
+    window.len()
+}
+
+/// Separates `|X[k]|^2` and `|Y[k]|^2` in-place from `Z = FFT(x + i*y)` via Hermitian symmetry,
+/// packing `W[k] = |X[k]|^2 + i*|Y[k]|^2` so one complex `IFFT(W)` yields `R_x` in `fft_re` and
+/// `R_y` in `fft_im`.
+fn unpack_dual_real_power_spectra(fft_re: &mut [f64], fft_im: &mut [f64]) {
+    let half = AUTOCORR_FFT_SIZE / 2;
+    fft_re[0] *= fft_re[0];
+    fft_im[0] *= fft_im[0];
+    fft_re[half] *= fft_re[half];
+    fft_im[half] *= fft_im[half];
+    for bin in 1..half {
+        let mirror = AUTOCORR_FFT_SIZE - bin;
+        let (re_bin, im_bin) = (fft_re[bin], fft_im[bin]);
+        let (re_mir, im_mir) = (fft_re[mirror], fft_im[mirror]);
+        let sum_re = re_bin + re_mir;
+        let diff_im = im_bin - im_mir;
+        let sum_im = im_bin + im_mir;
+        let diff_re = re_bin - re_mir;
+        let pow_x = 0.25 * (sum_re * sum_re + diff_im * diff_im);
+        let pow_y = 0.25 * (sum_im * sum_im + diff_re * diff_re);
+        fft_re[bin] = pow_x;
+        fft_im[bin] = pow_y;
+        fft_re[mirror] = pow_x;
+        fft_im[mirror] = pow_y;
+    }
+}
+
+fn score_voicing_from_autocorr(
+    autocorr: &[f64],
+    prefix_sq: &[f64],
+    win_len: usize,
+    min_lag: usize,
+    max_lag: usize,
+) -> VoicingFrame {
+    let total_energy = prefix_sq[win_len];
+    let mut best_lag = 0;
+    let mut best_correlation = 0.0_f32;
+    for lag in min_lag..=max_lag.min(win_len / 2) {
+        let cross = autocorr[lag];
+        let left_energy = prefix_sq[win_len - lag];
+        let right_energy = (total_energy - prefix_sq[lag]).max(0.0);
+        let denominator = (left_energy * right_energy).sqrt();
+        let correlation = if denominator > 1e-12 {
+            (cross / denominator) as f32
+        } else {
+            0.0
+        };
+        if correlation > best_correlation {
+            best_correlation = correlation;
+            best_lag = lag;
+        }
+    }
+    let confidence = ((best_correlation - 0.42) / 0.36).clamp(0.0, 1.0);
+    let f0_hz = if best_lag > 0 && confidence > 0.0 {
+        POST_SAMPLE_RATE_HZ as f32 / best_lag as f32
+    } else {
+        0.0
+    };
+    VoicingFrame {
+        f0_hz,
+        aperiodicity: (1.0 - best_correlation).clamp(0.0, 1.0),
+        confidence,
+    }
 }
 
 fn apply_respirator(input: &[f32], preset: Respirator, biometric: BiometricState) -> Vec<f32> {
@@ -613,6 +696,195 @@ mod tests {
         assert_eq!(
             process(&[0.5; 64], 1_000_000, &PostConfig::default()).len(),
             0
+        );
+    }
+
+    fn synthetic_ten_second_speech_fixture() -> Vec<f32> {
+        let len = POST_SAMPLE_RATE_HZ as usize * 10;
+        let mut out = Vec::with_capacity(len);
+        for index in 0..len {
+            let t = index as f32 / POST_SAMPLE_RATE_HZ as f32;
+            let f0 = 125.0 + 35.0 * (TAU * 0.7 * t).sin();
+            let phase = TAU * f0 * t;
+            let harmonic =
+                0.42 * phase.sin() + 0.18 * (2.0 * phase).sin() + 0.09 * (3.0 * phase).sin();
+            let mut n = (index as u32).wrapping_add(0x9e37_79b9);
+            n ^= n >> 16;
+            n = n.wrapping_mul(0x7feb_352d);
+            n ^= n >> 15;
+            let noise = (n as f32 / u32::MAX as f32 * 2.0 - 1.0) * 0.14;
+            let cycle = t % 1.0;
+            let sample = if cycle < 0.12 {
+                0.0
+            } else if cycle < 0.26 {
+                noise
+            } else {
+                harmonic + 0.15 * noise
+            };
+            out.push(sample);
+        }
+        out
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn fft_wiener_khinchin_voicing_matches_reference_scalar_oracle() {
+        // Reference O(W * lags) scalar normalized autocorrelation oracle.
+        fn reference_scalar_voicing(
+            audio: &[f32],
+            pitch_anchor_hz: Option<f32>,
+        ) -> Vec<(usize, f32)> {
+            let frame_count = audio.len().div_ceil(FRAME_HOP);
+            let window_radius = ANALYSIS_WINDOW / 2;
+            let anchor = pitch_anchor_hz
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .unwrap_or(140.0);
+            let min_f0 = (anchor / 3.2).clamp(MIN_F0_HZ, 220.0);
+            let max_f0 = (anchor * 3.2).clamp(180.0, MAX_F0_HZ);
+            let min_lag = (POST_SAMPLE_RATE_HZ as f32 / max_f0).round() as usize;
+            let max_lag = (POST_SAMPLE_RATE_HZ as f32 / min_f0).round() as usize;
+            let mut out = Vec::with_capacity(frame_count);
+            for frame_index in 0..frame_count {
+                let center = frame_index * FRAME_HOP;
+                let start = center.saturating_sub(window_radius);
+                let end = (center + window_radius).min(audio.len());
+                let window = &audio[start..end];
+                let energy: f64 = window.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+                if window.len() < max_lag + 8 || energy / (window.len() as f64) < 1e-7 {
+                    out.push((0, 0.0));
+                    continue;
+                }
+                let mut best_lag = 0;
+                let mut best_corr = 0.0_f32;
+                for lag in min_lag..=max_lag.min(window.len() / 2) {
+                    let mut cross = 0.0_f64;
+                    let mut left_e = 0.0_f64;
+                    let mut right_e = 0.0_f64;
+                    for offset in 0..window.len() - lag {
+                        let l = f64::from(window[offset]);
+                        let r = f64::from(window[offset + lag]);
+                        cross += l * r;
+                        left_e += l * l;
+                        right_e += r * r;
+                    }
+                    let denom = (left_e * right_e).sqrt();
+                    let corr = if denom > 1e-12 {
+                        (cross / denom) as f32
+                    } else {
+                        0.0
+                    };
+                    if corr > best_corr {
+                        best_corr = corr;
+                        best_lag = lag;
+                    }
+                }
+                out.push((best_lag, best_corr));
+            }
+            out
+        }
+
+        // Cover low male F0 (68 Hz, lag ~706 near max_lag) through high soprano F0 (420 Hz),
+        // silence, unvoiced fricative noise, and transitions.
+        let signal = &synthetic_ten_second_speech_fixture()[..POST_SAMPLE_RATE_HZ as usize * 2];
+        let mut low_male: Vec<f32> = (0..POST_SAMPLE_RATE_HZ as usize / 2)
+            .map(|i| {
+                let t = i as f32 / POST_SAMPLE_RATE_HZ as f32;
+                0.5 * (TAU * 68.0 * t).sin() + 0.25 * (TAU * 136.0 * t).sin()
+            })
+            .collect();
+        low_male.extend_from_slice(signal);
+
+        for anchor in [Some(75.0), Some(130.0), Some(260.0)] {
+            let fast = analyze_voicing(&low_male, anchor);
+            let expected_frames = {
+                // Reconstruct full ramped frames from scalar raw lags/correlations.
+                let raw = reference_scalar_voicing(&low_male, anchor);
+                let mut frames: Vec<VoicingFrame> = raw
+                    .into_iter()
+                    .map(|(best_lag, best_corr)| {
+                        let confidence = ((best_corr - 0.42) / 0.36).clamp(0.0, 1.0);
+                        let f0_hz = if best_lag > 0 && confidence > 0.0 {
+                            POST_SAMPLE_RATE_HZ as f32 / best_lag as f32
+                        } else {
+                            0.0
+                        };
+                        VoicingFrame {
+                            f0_hz,
+                            aperiodicity: (1.0 - best_corr).clamp(0.0, 1.0),
+                            confidence,
+                        }
+                    })
+                    .collect();
+                let ramp_frames = (10 / FRAME_HOP_MS).max(1);
+                let original = frames.clone();
+                for (index, orig) in original.iter().enumerate() {
+                    if orig.confidence == 0.0 {
+                        continue;
+                    }
+                    for distance in 1..=ramp_frames {
+                        let weight = f32::midpoint(
+                            1.0,
+                            (PI * distance as f32 / (ramp_frames + 1) as f32).cos(),
+                        );
+                        let candidate = orig.confidence * weight * 0.5;
+                        for neighbor in [index.checked_sub(distance), index.checked_add(distance)] {
+                            if let Some(neighbor) = neighbor.filter(|value| *value < frames.len())
+                                && frames[neighbor].confidence < candidate
+                            {
+                                frames[neighbor].confidence = candidate;
+                                if frames[neighbor].f0_hz == 0.0 {
+                                    frames[neighbor].f0_hz = orig.f0_hz;
+                                    frames[neighbor].aperiodicity = orig.aperiodicity;
+                                }
+                            }
+                        }
+                    }
+                }
+                frames
+            };
+
+            assert_eq!(fast.len(), expected_frames.len());
+            for (idx, (got, exp)) in fast.iter().zip(&expected_frames).enumerate() {
+                assert!(
+                    (got.f0_hz - exp.f0_hz).abs() < 1e-4,
+                    "frame {idx} anchor={anchor:?}: f0 mismatch got={} exp={}",
+                    got.f0_hz,
+                    exp.f0_hz
+                );
+                assert!(
+                    (got.aperiodicity - exp.aperiodicity).abs() < 1e-5,
+                    "frame {idx} anchor={anchor:?}: aperiodicity mismatch got={} exp={}",
+                    got.aperiodicity,
+                    exp.aperiodicity
+                );
+                assert!(
+                    (got.confidence - exp.confidence).abs() < 1e-5,
+                    "frame {idx} anchor={anchor:?}: confidence mismatch got={} exp={}",
+                    got.confidence,
+                    exp.confidence
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hnm_split_throughput_budget() {
+        let signal = &synthetic_ten_second_speech_fixture()[..POST_SAMPLE_RATE_HZ as usize * 2];
+        let t0 = std::time::Instant::now();
+        let split = hnm_split(signal, POST_SAMPLE_RATE_HZ, Some(130.0));
+        let elapsed_s = t0.elapsed().as_secs_f64();
+        let rtf = 2.0 / elapsed_s.max(1e-9);
+        eprintln!(
+            "[post::hnm_split 2s @ 48kHz] elapsed = {:.2} ms ({:.1}x real-time)",
+            elapsed_s * 1_000.0,
+            rtf
+        );
+        assert_eq!(split.voiced.len(), signal.len());
+        assert_eq!(split.residual.len(), signal.len());
+        let min_rtf = if cfg!(debug_assertions) { 0.5 } else { 15.0 };
+        assert!(
+            rtf >= min_rtf,
+            "post::hnm_split fell below real-time throughput floor: {rtf:.2}x < {min_rtf:.2}x"
         );
     }
 }

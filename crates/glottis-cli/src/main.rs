@@ -150,6 +150,7 @@ struct CliArgs {
     size_scale: Option<f32>,
     pitch_shift_st: Option<f32>,
     clone_path: Option<String>,
+    source_lang: SourceLanguage,
     optimize_steps: usize,
     gpu_fit: bool,
     gpu_fit_pop: Option<usize>,
@@ -247,6 +248,9 @@ fn print_usage() {
     eprintln!("VOICE SOURCE (pick one):");
     eprintln!(
         "  --clone <voice.wav>         Analyze a reference WAV and clone its vocal anatomy & habits"
+    );
+    eprintln!(
+        "  --source-lang <en|uk|auto>  Reference language for cloned vowel measurement (default: auto)"
     );
     eprintln!(
         "  --optimize-steps <N>        Iterative synthesis-by-analysis refinement steps (default: 0)"
@@ -651,6 +655,17 @@ fn parse_direct_region(spec: &str) -> Result<DirectRegionSpec, String> {
     })
 }
 
+fn parse_source_language(raw: &str) -> Result<SourceLanguage, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "en" | "english" => Ok(SourceLanguage::English),
+        "uk" | "ua" | "ukrainian" => Ok(SourceLanguage::Ukrainian),
+        "auto" | "agnostic" | "language-agnostic" => Ok(SourceLanguage::LanguageAgnostic),
+        _ => Err(format!(
+            "error: unknown --source-lang `{raw}` (expected: en, uk, auto)"
+        )),
+    }
+}
+
 fn parse_args() -> Result<CliArgs, String> {
     parse_args_from(env::args().skip(1))
 }
@@ -683,6 +698,7 @@ where
         size_scale: None,
         pitch_shift_st: None,
         clone_path: None,
+        source_lang: SourceLanguage::LanguageAgnostic,
         optimize_steps: 0,
         gpu_fit: false,
         gpu_fit_pop: None,
@@ -781,6 +797,10 @@ where
                 return Ok(cli);
             }
             "--clone" => cli.clone_path = Some(next_val("--clone")?),
+            "--source-lang" => {
+                let raw = next_val("--source-lang")?;
+                cli.source_lang = parse_source_language(&raw)?;
+            }
             "--optimize-steps" => {
                 let raw = next_val("--optimize-steps")?;
                 cli.optimize_steps = raw
@@ -1994,7 +2014,7 @@ fn run_build_speaker(
 
     let wavetable_bank =
         build_wavetable_bank(&report.effort_wavetables, report.glottal_wavetable.as_ref());
-    let vowels = measure_speaker_vowels(&clone_samples, clone_sr, SourceLanguage::LanguageAgnostic);
+    let vowels = measure_speaker_vowels(&clone_samples, clone_sr, cli.source_lang);
     let consonants = measure_speaker_consonants(&clone_samples, clone_sr);
     let pause_median_s = measure_speaker_pause_s(&clone_samples, clone_sr);
     apply_measured_identity(&mut report.profile, &vowels, &consonants);
@@ -2624,11 +2644,7 @@ fn resolve_cloned_profile(
         );
     }
     let bank = build_wavetable_bank(&report.effort_wavetables, report.glottal_wavetable.as_ref());
-    let vowels = measure_speaker_vowels(
-        &wav.samples,
-        wav.sample_rate,
-        SourceLanguage::LanguageAgnostic,
-    );
+    let vowels = measure_speaker_vowels(&wav.samples, wav.sample_rate, cli.source_lang);
     if !pipe_mode && vowels.is_present() {
         println!("  speaker vowels: {} stored in the profile", vowels.len());
     }
@@ -5597,6 +5613,30 @@ mod tests {
         assert!(parse_args_from(["--synergy-dominance", "2.0"]).is_err());
         assert!(parse_args_from(["--synergy-grit", "-0.1"]).is_err());
         assert!(parse_args_from(["--synergy-grit", "1.2"]).is_err());
+    }
+
+    #[test]
+    fn parse_source_lang_aliases_default_and_rejection() {
+        let default_cli = parse_args_from(["--profile", "male"]).expect("default args");
+        assert_eq!(default_cli.source_lang, SourceLanguage::LanguageAgnostic);
+
+        for (alias, expected) in [
+            ("en", SourceLanguage::English),
+            ("English", SourceLanguage::English),
+            ("uk", SourceLanguage::Ukrainian),
+            ("UA", SourceLanguage::Ukrainian),
+            ("ukrainian", SourceLanguage::Ukrainian),
+            ("auto", SourceLanguage::LanguageAgnostic),
+            ("agnostic", SourceLanguage::LanguageAgnostic),
+            ("Language-Agnostic", SourceLanguage::LanguageAgnostic),
+        ] {
+            let parsed =
+                parse_args_from(["--clone", "ref.wav", "--source-lang", alias]).expect(alias);
+            assert_eq!(parsed.source_lang, expected, "alias `{alias}`");
+        }
+
+        assert!(parse_args_from(["--source-lang", "klingon"]).is_err());
+        assert!(parse_args_from(["--source-lang"]).is_err());
     }
 
     #[test]

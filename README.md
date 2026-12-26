@@ -106,9 +106,11 @@ cargo run --release -p glottis-cli -- \
 cargo run -p glottis-cli -- \
   --accent ukrainian-zone --text "Stay close." --out zone.wav
 
-# Clone a voice from a reference WAV, refine it iteratively, save the profile, and speak new text
+# Clone a voice from a reference WAV (optionally passing `--source-lang en|uk|auto` for vowel bucketing),
+# refine it iteratively, save the profile, and speak new text
 cargo run -p glottis-cli -- \
   --clone reference_voice.wav \
+  --source-lang auto \
   --optimize-steps 16 \
   --save-profile cloned.glottis \
   --text "Hello world, how does this cloned voice sound?" \
