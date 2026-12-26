@@ -3129,15 +3129,71 @@ pub(crate) fn schedule_utterance_with_accent(
             } else {
                 1.0
             };
-            // True English pre-fortis clipping: shorten vowels before same-word voiceless coda
-            // obstruents (`0.74×`) and lengthen before voiced coda obstruents (`1.16×`).
-            let coda_scale = if ev.duration_s.is_none() && ev.phoneme.is_vowel() {
-                if let Some(n) = next_ev.filter(|n| {
+            // True English pre-fortis clipping & pre-lenis lengthening (Klatt 1976 Rules 6–7):
+            // - Vowels & full diphthongs shorten (`0.74×`) before tautosyllabic voiceless coda
+            //   obstruents and lengthen (`1.16×`) before voiced coda obstruents.
+            // - Vowels before `sonorant + coda obstruent` clusters (`"sent"` vs `"send"`) scale
+            //   anticipatorily (`0.86×` vs `1.10×`), and the coda sonorant itself scales (`0.80×`
+            //   vs `1.16×`).
+            let is_coda_sonorant_ph = |ph: Phoneme| {
+                matches!(
+                    ph,
+                    Phoneme::M | Phoneme::N | Phoneme::Ng | Phoneme::L | Phoneme::R
+                )
+            };
+            let same_word_speech = |cand: Option<PhonemeEvent>| {
+                cand.filter(|n| {
                     n.director.vocal_kind == VocalEventKind::Speech && !n.director.word_initial
-                }) {
+                })
+            };
+            let coda_scale = if ev.duration_s.is_none() && ev.phoneme.is_vowel() {
+                let post_vowel_ev = if is_diphthong_nucleus {
+                    same_word_speech(utterance.events.get(idx + 2).copied())
+                } else {
+                    same_word_speech(next_ev)
+                };
+                if let Some(n) = post_vowel_ev {
                     if n.phoneme.is_voiceless() && n.phoneme != Phoneme::H {
                         0.74
                     } else if is_voiced_obstruent(n.phoneme) {
+                        1.16
+                    } else if is_coda_sonorant_ph(n.phoneme) {
+                        let after_son_idx = if is_diphthong_nucleus {
+                            idx + 3
+                        } else {
+                            idx + 2
+                        };
+                        if let Some(obs) =
+                            same_word_speech(utterance.events.get(after_son_idx).copied())
+                        {
+                            if obs.phoneme.is_voiceless() && obs.phoneme != Phoneme::H {
+                                0.86
+                            } else if is_voiced_obstruent(obs.phoneme) {
+                                1.10
+                            } else {
+                                1.0
+                            }
+                        } else {
+                            1.0
+                        }
+                    } else {
+                        1.0
+                    }
+                } else {
+                    1.0
+                }
+            } else if ev.duration_s.is_none()
+                && !ev.director.word_initial
+                && allophone != Allophone::Syllabic
+                && is_coda_sonorant_ph(ev.phoneme)
+                && prev_ev.is_some_and(|p| {
+                    p.director.vocal_kind == VocalEventKind::Speech && p.phoneme.is_vowel()
+                })
+            {
+                if let Some(obs) = same_word_speech(next_ev) {
+                    if obs.phoneme.is_voiceless() && obs.phoneme != Phoneme::H {
+                        0.80
+                    } else if is_voiced_obstruent(obs.phoneme) {
                         1.16
                     } else {
                         1.0
@@ -3148,18 +3204,31 @@ pub(crate) fn schedule_utterance_with_accent(
             } else {
                 1.0
             };
-            // Polysyllabic shortening on stressed vowels weighted by `habits.prosodic_dynamics`.
-            let poly_scale =
-                if ev.duration_s.is_none() && ev.phoneme.is_vowel() && effective_stress >= 0.45 {
+            // Klatt (1976) polysyllabic word compression weighted by `habits.prosodic_dynamics`:
+            // progressive compression through 4+ syllable words on stressed nuclei (`1.0 -> 0.90 ->
+            // 0.81 -> 0.75 -> 0.72`) plus brisk compression on non-final unstressed medial vowels
+            // inside 3+ syllable words.
+            let poly_scale = if ev.duration_s.is_none() && ev.phoneme.is_vowel() {
+                if effective_stress >= 0.45 {
                     let base_poly = match word_syllables[idx] {
                         0 | 1 => 1.0,
                         2 => 0.90,
-                        _ => 0.81,
+                        3 => 0.81,
+                        4 => 0.75,
+                        _ => 0.72,
                     };
                     weighted_rhythm_scale(base_poly, habits.prosodic_dynamics)
+                } else if word_syllables[idx] >= 3
+                    && upcoming_vowel_phrase_break(&utterance.events, idx) == PhraseBreakKind::None
+                {
+                    let base_unstr_poly = if word_syllables[idx] == 3 { 0.90 } else { 0.85 };
+                    weighted_rhythm_scale(base_unstr_poly, habits.prosodic_dynamics)
                 } else {
                     1.0
-                };
+                }
+            } else {
+                1.0
+            };
             // Consonant-cluster compression (`0.84×`) on adjacent non-affricate consonants
             // (excluding syllabic nuclei and lenited intervocalic obstruents).
             let cluster_scale = if ev.duration_s.is_none()
@@ -5553,5 +5622,103 @@ mod tests {
                 "heavy-cluster /d/ in `{phrase}` should transition smoothly in ~32 ms, got {total_d:.4} s"
             );
         }
+    }
+
+    #[test]
+    fn klatt_diphthong_and_sonorant_coda_voicing_plus_four_syllable_compression() {
+        let habits = SpeakerProfile::neutral_male().habits;
+        let mut word_init = EventDirectorMod::neutral();
+        word_init.word_initial = true;
+
+        // 1. Full diphthong pre-fortis clipping: "bite" (B Ah Ee T) < "bide" (B Ah Ee D).
+        let mk_diph = |coda: Phoneme| Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::B, 0.25).with_director(word_init),
+                PhonemeEvent::new(Phoneme::Ah, 0.85),
+                PhonemeEvent::new(Phoneme::Ee, 0.30),
+                PhonemeEvent::new(coda, 0.25),
+            ],
+            is_question: false,
+        };
+        let voiceless_diph = schedule_utterance(&mk_diph(Phoneme::T), &habits);
+        let voiced_diph = schedule_utterance(&mk_diph(Phoneme::D), &habits);
+        let diph_dur = |sc: &[ScheduledPhoneme]| -> f32 {
+            sc.iter()
+                .filter(|s| s.phoneme.is_vowel())
+                .map(|s| s.end_s - s.start_s)
+                .sum()
+        };
+        let ratio_diph = diph_dur(&voiced_diph) / diph_dur(&voiceless_diph);
+        assert!(
+            ratio_diph > 1.45,
+            "bide diphthong must lengthen ~1.57x over bite: ratio={ratio_diph:.3}"
+        );
+
+        // 2. Sonorant+obstruent coda cluster ("sent" < "send"): both vowel and /n/ lengthen before /d/.
+        let mk_son_coda = |coda: Phoneme| Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::S, 0.25).with_director(word_init),
+                PhonemeEvent::new(Phoneme::Eh, 0.85),
+                PhonemeEvent::new(Phoneme::N, 0.30),
+                PhonemeEvent::new(coda, 0.25),
+            ],
+            is_question: false,
+        };
+        let voiceless_son = schedule_utterance(&mk_son_coda(Phoneme::T), &habits);
+        let voiced_son = schedule_utterance(&mk_son_coda(Phoneme::D), &habits);
+        let rime_dur = |sc: &[ScheduledPhoneme]| -> f32 {
+            sc.iter()
+                .filter(|s| matches!(s.phoneme, Phoneme::Eh | Phoneme::N))
+                .map(|s| s.end_s - s.start_s)
+                .sum()
+        };
+        assert!(
+            rime_dur(&voiced_son) > rime_dur(&voiceless_son) * 1.25,
+            "`send` vowel+nasal rime ({:.4}) must exceed `sent` ({:.4}) by >1.25x",
+            rime_dur(&voiced_son),
+            rime_dur(&voiceless_son)
+        );
+
+        // 3. 4-syllable word compresses stressed nucleus further than 3-syllable word (0.75 vs 0.81).
+        let three_syl = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::M, 0.25).with_director(word_init),
+                PhonemeEvent::new(Phoneme::Ae, 0.85),
+                PhonemeEvent::new(Phoneme::N, 0.25),
+                PhonemeEvent::new(Phoneme::Schwa, 0.25),
+                PhonemeEvent::new(Phoneme::L, 0.25),
+                PhonemeEvent::new(Phoneme::Ee, 0.30),
+                PhonemeEvent::new(Phoneme::M, 0.25).with_director(word_init),
+                PhonemeEvent::new(Phoneme::Ah, 0.85),
+            ],
+            is_question: false,
+        };
+        let four_syl = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::M, 0.25).with_director(word_init),
+                PhonemeEvent::new(Phoneme::Ae, 0.85),
+                PhonemeEvent::new(Phoneme::N, 0.25),
+                PhonemeEvent::new(Phoneme::Schwa, 0.25),
+                PhonemeEvent::new(Phoneme::D, 0.25),
+                PhonemeEvent::new(Phoneme::Schwa, 0.25),
+                PhonemeEvent::new(Phoneme::L, 0.25),
+                PhonemeEvent::new(Phoneme::Ee, 0.30),
+                PhonemeEvent::new(Phoneme::M, 0.25).with_director(word_init),
+                PhonemeEvent::new(Phoneme::Ah, 0.85),
+            ],
+            is_question: false,
+        };
+        let ae_3 = schedule_utterance(&three_syl, &habits)
+            .into_iter()
+            .find(|s| s.phoneme == Phoneme::Ae)
+            .expect("Ae3");
+        let ae_4 = schedule_utterance(&four_syl, &habits)
+            .into_iter()
+            .find(|s| s.phoneme == Phoneme::Ae)
+            .expect("Ae4");
+        assert!(
+            (ae_4.end_s - ae_4.start_s) < (ae_3.end_s - ae_3.start_s) * 0.95,
+            "4-syllable stressed vowel must compress further (~0.75x vs 0.81x)"
+        );
     }
 }
