@@ -1,0 +1,15 @@
+# Build artifacts
+target/
+
+# Large untracked speech corpora, binary voice banks, & rendered audio (~4.64 GB)
+corpora/
+banks/
+samples/
+profiles/
+
+# Standalone binary audio & bank artifacts
+*.wav
+*.raw
+*.gtrack
+*.gbank
+*.gwav

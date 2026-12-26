@@ -153,6 +153,11 @@ impl DirectorState {
     /// and firm subglottal effort).
     #[must_use]
     pub const fn tuvan_kargyraa(drone_f0_hz: f32) -> Self {
+        let f0 = if drone_f0_hz.is_finite() {
+            drone_f0_hz.clamp(45.0, 1200.0)
+        } else {
+            65.0
+        };
         Self {
             larynx_height_offset: -0.75,
             epilarynx_twang_offset: 0.25,
@@ -165,7 +170,7 @@ impl DirectorState {
             mic_distance_m: NEUTRAL_MIC_DISTANCE_M,
             head_angle_deg: 0.0,
             exertion: 0.0,
-            sing_f0_hz: Some(drone_f0_hz.clamp(45.0, 1200.0)),
+            sing_f0_hz: Some(f0),
             register_tension: 0.45,
             nasality: 0.0,
         }
@@ -176,6 +181,11 @@ impl DirectorState {
     /// and high articulatory precision for resonant upper-harmonic focus).
     #[must_use]
     pub const fn tuvan_sygit(drone_f0_hz: f32) -> Self {
+        let f0 = if drone_f0_hz.is_finite() {
+            drone_f0_hz.clamp(45.0, 1200.0)
+        } else {
+            130.0
+        };
         Self {
             larynx_height_offset: 0.15,
             epilarynx_twang_offset: 0.85,
@@ -188,7 +198,7 @@ impl DirectorState {
             mic_distance_m: NEUTRAL_MIC_DISTANCE_M,
             head_angle_deg: 0.0,
             exertion: 0.0,
-            sing_f0_hz: Some(drone_f0_hz.clamp(45.0, 1200.0)),
+            sing_f0_hz: Some(f0),
             register_tension: 0.50,
             nasality: 0.0,
         }
@@ -197,21 +207,34 @@ impl DirectorState {
     /// Clamps every parameter to its documented physical bounds.
     #[must_use]
     pub fn clamped(self) -> Self {
+        let cf = |v: f32, lo: f32, hi: f32, fallback: f32| {
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                fallback
+            }
+        };
         Self {
-            larynx_height_offset: self.larynx_height_offset.clamp(-1.0, 1.0),
-            epilarynx_twang_offset: self.epilarynx_twang_offset.clamp(-0.5, 1.0),
-            false_fold_engagement: self.false_fold_engagement.clamp(0.0, 1.0),
-            effort: self.effort.clamp(0.0, 1.0),
-            smile: self.smile.clamp(-1.0, 1.0),
-            tremor: self.tremor.clamp(0.0, 1.0),
-            vibrato_depth: self.vibrato_depth.clamp(0.0, 1.5),
-            precision: self.precision.clamp(0.4, 1.6),
-            mic_distance_m: self.mic_distance_m.clamp(0.05, 20.0),
-            head_angle_deg: self.head_angle_deg.clamp(-180.0, 180.0),
-            exertion: self.exertion.clamp(0.0, 1.0),
-            sing_f0_hz: self.sing_f0_hz.map(|hz| hz.clamp(45.0, 1200.0)),
-            register_tension: self.register_tension.clamp(-1.0, 1.0),
-            nasality: self.nasality.clamp(-0.5, 0.5),
+            larynx_height_offset: cf(self.larynx_height_offset, -1.0, 1.0, 0.0),
+            epilarynx_twang_offset: cf(self.epilarynx_twang_offset, -0.5, 1.0, 0.0),
+            false_fold_engagement: cf(self.false_fold_engagement, 0.0, 1.0, 0.0),
+            effort: cf(self.effort, 0.0, 1.0, 0.5),
+            smile: cf(self.smile, -1.0, 1.0, 0.0),
+            tremor: cf(self.tremor, 0.0, 1.0, 0.0),
+            vibrato_depth: cf(self.vibrato_depth, 0.0, 1.5, 0.0),
+            precision: cf(self.precision, 0.4, 1.6, 1.0),
+            mic_distance_m: cf(self.mic_distance_m, 0.05, 20.0, NEUTRAL_MIC_DISTANCE_M),
+            head_angle_deg: cf(self.head_angle_deg, -180.0, 180.0, 0.0),
+            exertion: cf(self.exertion, 0.0, 1.0, 0.0),
+            sing_f0_hz: self.sing_f0_hz.and_then(|hz| {
+                if hz.is_finite() {
+                    Some(hz.clamp(45.0, 1200.0))
+                } else {
+                    None
+                }
+            }),
+            register_tension: cf(self.register_tension, -1.0, 1.0, 0.0),
+            nasality: cf(self.nasality, -0.5, 0.5, 0.0),
         }
     }
 
@@ -322,7 +345,8 @@ impl DirectorState {
         };
 
         if prox > 0.0 {
-            out.anatomy.chest_resonance = (base.anatomy.chest_resonance + 0.25 * prox).clamp(0.0, 1.0);
+            out.anatomy.chest_resonance =
+                (base.anatomy.chest_resonance + 0.25 * prox).clamp(0.0, 1.0);
             out.anatomy.timbre_eq_db[0] += 3.5 * prox;
             out.anatomy.timbre_eq_db[1] += 2.0 * prox;
             out.anatomy.room_mix = (base.anatomy.room_mix * (1.0 - 0.5 * prox)).clamp(0.0, 0.4);
@@ -346,11 +370,9 @@ impl DirectorState {
         // 4. Epilarynx twang projection (plus singer's formant ring & far-field Lombard boost).
         let sing_twang = if s.sing_f0_hz.is_some() { 0.22 } else { 0.0 };
         let lombard_twang = 0.28 * far;
-        out.anatomy.epilarynx_twang = (base.anatomy.epilarynx_twang
-            + s.epilarynx_twang_offset
-            + sing_twang
-            + lombard_twang)
-            .clamp(0.0, 1.0);
+        out.anatomy.epilarynx_twang =
+            (base.anatomy.epilarynx_twang + s.epilarynx_twang_offset + sing_twang + lombard_twang)
+                .clamp(0.0, 1.0);
 
         // 5. False-fold engagement drives gravel, subharmonic diplophonia, and fold asymmetry.
         if s.false_fold_engagement > 0.0 {
@@ -450,8 +472,20 @@ impl NeuromuscularSynergy {
     /// Sanitizes non-finite inputs to `0.0` and clamps every axis to its valid physical range.
     #[must_use]
     pub fn clamped(self) -> Self {
-        let clamp_signed = |v: f32| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
-        let clamp_unit = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        let clamp_signed = |v: f32| {
+            if v.is_finite() {
+                v.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        let clamp_unit = |v: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
         Self {
             arousal: clamp_signed(self.arousal),
             warmth: clamp_signed(self.warmth),
@@ -609,9 +643,7 @@ impl DirectorTrack {
             existing.1 = clamped;
             return;
         }
-        let insert_idx = self
-            .keyframes
-            .partition_point(|(kt, _)| *kt < t);
+        let insert_idx = self.keyframes.partition_point(|(kt, _)| *kt < t);
         self.keyframes.insert(insert_idx, (t, clamped));
     }
 
@@ -895,7 +927,9 @@ mod tests {
         assert!(urgent_state.mic_distance_m > NEUTRAL_MIC_DISTANCE_M);
 
         let urgent_prof = urgent.apply_synergy_to_profile(&base);
-        assert!(urgent_prof.anatomy.vowel_space_expansion > base.anatomy.vowel_space_expansion + 0.12);
+        assert!(
+            urgent_prof.anatomy.vowel_space_expansion > base.anatomy.vowel_space_expansion + 0.12
+        );
         assert!(urgent_prof.habits.prosodic_dynamics > base.habits.prosodic_dynamics + 0.25);
         assert!(urgent_prof.habits.gravel > base.habits.gravel + 0.20);
 
@@ -914,7 +948,9 @@ mod tests {
         assert!(weary_state.register_tension < -0.45);
 
         let weary_prof = weary.apply_synergy_to_profile(&base);
-        assert!(weary_prof.anatomy.vowel_space_expansion < base.anatomy.vowel_space_expansion - 0.10);
+        assert!(
+            weary_prof.anatomy.vowel_space_expansion < base.anatomy.vowel_space_expansion - 0.10
+        );
         assert!(weary_prof.habits.prosodic_dynamics < base.habits.prosodic_dynamics - 0.20);
 
         // High arousal + low dominance induces physiological 4-8 Hz voice tremor.
@@ -966,7 +1002,35 @@ mod tests {
 
         let sygit_prof = sygit.apply_to_profile(&base);
         assert!(sygit_prof.anatomy.epilarynx_twang > 0.95);
-        assert!(sygit_prof.habits.articulator_stiffness_hz > base.habits.articulator_stiffness_hz * 1.40);
+        assert!(
+            sygit_prof.habits.articulator_stiffness_hz
+                > base.habits.articulator_stiffness_hz * 1.40
+        );
         assert!((sygit_prof.habits.base_f0_hz - 130.0).abs() < 1e-4);
+
+        let nan_clamped = DirectorState {
+            effort: f32::NAN,
+            smile: f32::INFINITY,
+            precision: f32::NEG_INFINITY,
+            sing_f0_hz: Some(f32::NAN),
+            ..DirectorState::neutral()
+        }
+        .clamped();
+        assert!((nan_clamped.effort - 0.5).abs() < 1e-6);
+        assert!(nan_clamped.smile.abs() < 1e-6);
+        assert!((nan_clamped.precision - 1.0).abs() < 1e-6);
+        assert!(nan_clamped.sing_f0_hz.is_none());
+        assert!(
+            DirectorState::tuvan_kargyraa(f32::NAN)
+                .sing_f0_hz
+                .expect("karg fallback")
+                .is_finite()
+        );
+        assert!(
+            DirectorState::tuvan_sygit(f32::INFINITY)
+                .sing_f0_hz
+                .expect("sygit fallback")
+                .is_finite()
+        );
     }
 }

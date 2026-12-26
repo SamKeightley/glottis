@@ -50,7 +50,11 @@ fn high_pass(sample_rate: f64) -> Biquad {
     let cosine = omega.cos();
     let alpha = omega.sin() / (2.0 * 0.500_327_037_323_877_3);
     Biquad::new(
-        [(1.0 + cosine) * 0.5, -(1.0 + cosine), (1.0 + cosine) * 0.5],
+        [
+            f64::midpoint(1.0, cosine),
+            -(1.0 + cosine),
+            f64::midpoint(1.0, cosine),
+        ],
         [1.0 + alpha, -2.0 * cosine, 1.0 - alpha],
     )
 }
@@ -150,7 +154,12 @@ fn gated_loudness(channels: &[&[f32]], sample_rate: f64) -> Option<f64> {
 
 fn interpolate4(samples: &[f32], index: usize, fraction: f64) -> f64 {
     let at = |offset: isize| -> f64 {
-        let pos = (index as isize + offset).clamp(0, samples.len() as isize - 1) as usize;
+        let max_idx = samples.len().saturating_sub(1).cast_signed();
+        let pos = index
+            .cast_signed()
+            .saturating_add(offset)
+            .clamp(0, max_idx)
+            .cast_unsigned();
         if samples[pos].is_finite() {
             f64::from(samples[pos])
         } else {
@@ -167,7 +176,7 @@ fn interpolate4(samples: &[f32], index: usize, fraction: f64) -> f64 {
         * (p2 - p0 + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + t * (3.0 * (p1 - p2) + p3 - p0)))
 }
 
-fn mono_true_peak(samples: &[f32]) -> f64 {
+pub(crate) fn mono_true_peak(samples: &[f32]) -> f64 {
     if samples.is_empty() {
         return 0.0;
     }
@@ -202,9 +211,9 @@ fn limit_true_peak_mono(samples: &mut [f32]) {
             if (0..4).any(|phase| {
                 interpolate4(samples, index, f64::from(phase) * 0.25).abs() > TRUE_PEAK_CEILING
             }) {
-                for affected in index.saturating_sub(1)..=(index + 2).min(samples.len() - 1) {
-                    limited[affected] = true;
-                }
+                let lo = index.saturating_sub(1);
+                let hi = (index + 2).min(samples.len() - 1);
+                limited[lo..=hi].fill(true);
             }
         }
         for (sample, should_limit) in samples.iter_mut().zip(limited) {
@@ -219,29 +228,62 @@ fn limit_true_peak_stereo(samples: &mut [[f32; 2]]) {
     if samples.is_empty() {
         return;
     }
-    let left: Vec<f32> = samples.iter().map(|frame| frame[0]).collect();
-    let right: Vec<f32> = samples.iter().map(|frame| frame[1]).collect();
-    let mut limited = vec![false; samples.len()];
-    let mut gain = 1.0_f64;
-    for channel in [&left, &right] {
-        for index in 0..channel.len() {
-            let peak = (0..4)
-                .map(|phase| interpolate4(channel, index, f64::from(phase) * 0.25).abs())
-                .fold(0.0_f64, f64::max);
-            if peak > TRUE_PEAK_CEILING {
-                gain = gain.min(TRUE_PEAK_CEILING / peak);
-                for affected in index.saturating_sub(1)..=(index + 2).min(samples.len() - 1) {
-                    limited[affected] = true;
+    for _ in 0..8 {
+        let left: Vec<f32> = samples.iter().map(|frame| frame[0]).collect();
+        let right: Vec<f32> = samples.iter().map(|frame| frame[1]).collect();
+        let mut limited = vec![false; samples.len()];
+        let mut gain = 1.0_f64;
+        for channel in [&left, &right] {
+            for index in 0..channel.len() {
+                let peak = (0..4)
+                    .map(|phase| interpolate4(channel, index, f64::from(phase) * 0.25).abs())
+                    .fold(0.0_f64, f64::max);
+                if peak > TRUE_PEAK_CEILING {
+                    gain = gain.min(TRUE_PEAK_CEILING / peak);
+                    let lo = index.saturating_sub(1);
+                    let hi = (index + 2).min(samples.len() - 1);
+                    limited[lo..=hi].fill(true);
                 }
             }
         }
-    }
-    if gain < 1.0 {
+        if gain >= 1.0 {
+            return;
+        }
         for (frame, should_limit) in samples.iter_mut().zip(limited) {
             if should_limit {
-                frame[0] = (f64::from(frame[0]) * gain) as f32;
-                frame[1] = (f64::from(frame[1]) * gain) as f32;
+                frame[0] = if frame[0].is_finite() {
+                    (f64::from(frame[0]) * gain) as f32
+                } else {
+                    0.0
+                };
+                frame[1] = if frame[1].is_finite() {
+                    (f64::from(frame[1]) * gain) as f32
+                } else {
+                    0.0
+                };
             }
+        }
+    }
+}
+
+fn sanitize_and_clamp_mono(samples: &mut [f32]) {
+    for sample in samples.iter_mut() {
+        *sample = if sample.is_finite() {
+            sample.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+}
+
+fn sanitize_and_clamp_stereo(samples: &mut [[f32; 2]]) {
+    for frame in samples.iter_mut() {
+        for sample in frame {
+            *sample = if sample.is_finite() {
+                sample.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
         }
     }
 }
@@ -250,9 +292,10 @@ pub(crate) fn normalize_mono(samples: &mut [f32], sample_rate_hz: f32) {
     let sample_rate = f64::from(sample_rate_hz.max(8_000.0));
     for _ in 0..4 {
         let Some(loudness) = gated_loudness(&[samples], sample_rate) else {
+            sanitize_and_clamp_mono(samples);
             return;
         };
-        let gain = 10.0_f64.powf((TARGET_LUFS - loudness) / 20.0);
+        let gain = 10.0_f64.powf((TARGET_LUFS - loudness) / 20.0).min(1_000.0);
         for sample in samples.iter_mut() {
             *sample = if sample.is_finite() {
                 (f64::from(*sample) * gain) as f32
@@ -265,6 +308,7 @@ pub(crate) fn normalize_mono(samples: &mut [f32], sample_rate_hz: f32) {
             break;
         }
     }
+    sanitize_and_clamp_mono(samples);
 }
 
 pub(crate) fn normalize_stereo(samples: &mut [[f32; 2]], sample_rate_hz: f32) {
@@ -276,9 +320,10 @@ pub(crate) fn normalize_stereo(samples: &mut [[f32; 2]], sample_rate_hz: f32) {
         let left: Vec<f32> = samples.iter().map(|frame| frame[0]).collect();
         let right: Vec<f32> = samples.iter().map(|frame| frame[1]).collect();
         let Some(loudness) = gated_loudness(&[&left, &right], sample_rate) else {
+            sanitize_and_clamp_stereo(samples);
             return;
         };
-        let gain = 10.0_f64.powf((TARGET_LUFS - loudness) / 20.0);
+        let gain = 10.0_f64.powf((TARGET_LUFS - loudness) / 20.0).min(1_000.0);
         for frame in samples.iter_mut() {
             for sample in frame {
                 *sample = if sample.is_finite() {
@@ -293,6 +338,7 @@ pub(crate) fn normalize_stereo(samples: &mut [[f32; 2]], sample_rate_hz: f32) {
             break;
         }
     }
+    sanitize_and_clamp_stereo(samples);
 }
 
 #[cfg(test)]
@@ -346,6 +392,39 @@ mod tests {
             audio
                 .iter()
                 .all(|frame| (frame[1] - frame[0] * 0.5).abs() < 1e-6)
+        );
+    }
+
+    #[test]
+    fn below_gate_buffers_are_still_sanitized_and_clamped() {
+        let mut mono = vec![f32::NAN, f32::INFINITY, 2.5, -2.5];
+        normalize_mono(&mut mono, 48_000.0);
+        assert!(
+            mono.iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
+
+        let mut stereo = vec![[f32::NAN, 2.5], [f32::NEG_INFINITY, -2.5]];
+        normalize_stereo(&mut stereo, 48_000.0);
+        assert!(
+            stereo
+                .iter()
+                .flatten()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
+    }
+
+    #[test]
+    fn stereo_true_peak_limiter_converges_on_step_overshoot() {
+        let mut stereo: Vec<[f32; 2]> = [10.0, 0.88, 0.88, 0.86, 0.86, 0.86]
+            .into_iter()
+            .map(|v| [v, v])
+            .collect();
+        limit_true_peak_stereo(&mut stereo);
+        assert!(
+            linked_true_peak(&stereo) <= TRUE_PEAK_CEILING + 1e-4,
+            "stereo true peak overshot ceiling: {}",
+            linked_true_peak(&stereo)
         );
     }
 }

@@ -10,7 +10,7 @@ env:
 
 jobs:
   check:
-    name: Clippy, Test, GPU & WASM Checks
+    name: Format, Clippy, Test, GPU & WASM Checks
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -20,20 +20,24 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
 
-      - name: Run Clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (workspace)
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Clippy (glottis-gpu wgpu-backend)
+        run: cargo clippy -p glottis-gpu --features wgpu-backend --all-targets -- -D warnings
+
+      - name: Run Clippy (glottis-cli gpu)
+        run: cargo clippy -p glottis-cli --features gpu --all-targets -- -D warnings
 
       - name: Run workspace tests
         run: cargo test --workspace
 
-      - name: Check GPU backend feature (glottis-gpu)
-        run: cargo check -p glottis-gpu --features wgpu-backend
-
-      - name: Check GPU feature (glottis-cli)
-        run: cargo check -p glottis-cli --features gpu
-
-      - name: Check WebAssembly target (glottis-wasm)
+      - name: Check WebAssembly target (default & wasm-bindings)
         run: |
-          rustup target add wasm32-unknown-unknown
           cargo check -p glottis-wasm --target wasm32-unknown-unknown
+          cargo check -p glottis-wasm --target wasm32-unknown-unknown --features wasm-bindings

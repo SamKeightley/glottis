@@ -30,9 +30,9 @@ use crate::tract::{
 };
 
 /// Minimum cross-sectional area floor (cm²) for safe log-area interpolation.
-const MIN_AREA_CM2: f32 = 1e-4;
+pub(crate) const MIN_AREA_CM2: f32 = 1e-4;
 /// Canonical neutral male median `F3` (Hz) used as the anatomical vocal-tract length pivot.
-const CANONICAL_F3_HZ: f32 = 2520.0;
+pub(crate) const CANONICAL_F3_HZ: f32 = 2520.0;
 /// Capacity of the running voiced-`F0` / `F3` history ring buffers in [`StreamingConverter`].
 const HISTORY_RING_CAPACITY: usize = 64;
 
@@ -74,13 +74,13 @@ struct ControlFrame {
 
 /// Summary of full-band spectral features for a single analysis frame.
 #[derive(Debug, Clone, Copy)]
-struct SpectralSummary {
-    centroid_hz: f32,
-    spread_q: f32,
-    hf_lf_ratio: f32,
-    hf_peak_hz: f32,
-    nasal_low_ratio: f32,
-    zcr_hz: f32,
+pub(crate) struct SpectralSummary {
+    pub(crate) centroid_hz: f32,
+    pub(crate) spread_q: f32,
+    pub(crate) hf_lf_ratio: f32,
+    pub(crate) hf_peak_hz: f32,
+    pub(crate) nasal_low_ratio: f32,
+    pub(crate) zcr_hz: f32,
 }
 
 /// Converts a mono source voice recording into the physical anatomy and vocal habits of
@@ -189,7 +189,8 @@ pub fn convert_voice(
         let raw_f0 = (f_a.target_f0_hz.max(40.0).ln() * (1.0 - frac)
             + f_b.target_f0_hz.max(40.0).ln() * frac)
             .exp();
-        let raw_pressure = (f_a.lung_pressure_pa + (f_b.lung_pressure_pa - f_a.lung_pressure_pa) * frac)
+        let raw_pressure = (f_a.lung_pressure_pa
+            + (f_b.lung_pressure_pa - f_a.lung_pressure_pa) * frac)
             * effort_scale;
         let raw_voicing = (f_a.voicing + (f_b.voicing - f_a.voicing) * frac).clamp(0.0, 1.0);
         let raw_velum = (f_a.velum_open + (f_b.velum_open - f_a.velum_open) * frac).clamp(0.0, 0.5);
@@ -404,8 +405,7 @@ impl StreamingConverter {
     /// Updates the target [`SpeakerProfile`], smoothly morphing anatomy and habits during
     /// subsequent [`Self::process_chunk`] calls without resetting waveguide state.
     pub fn set_target_profile(&mut self, profile: SpeakerProfile) {
-        self.timbre_eq =
-            TimbreEq::from_gains_db(profile.anatomy.timbre_eq_db, self.sample_rate_f);
+        self.timbre_eq = TimbreEq::from_gains_db(profile.anatomy.timbre_eq_db, self.sample_rate_f);
         self.target_profile = profile;
     }
 
@@ -437,7 +437,8 @@ impl StreamingConverter {
             }
             self.samples_since_analysis += 1;
 
-            if self.history_filled >= history_len && self.samples_since_analysis >= self.analysis_hop
+            if self.history_filled >= history_len
+                && self.samples_since_analysis >= self.analysis_hop
             {
                 self.samples_since_analysis = 0;
                 self.analyze_history();
@@ -462,8 +463,10 @@ impl StreamingConverter {
                 self.dt,
             );
 
-            self.tract.set_wall_material(self.profile.anatomy.wall_material);
-            self.tract.set_glottal_area_cm2((glottal.volume_velocity_cm3_s / 1800.0).clamp(0.0, 0.45));
+            self.tract
+                .set_wall_material(self.profile.anatomy.wall_material);
+            self.tract
+                .set_glottal_area_cm2((glottal.volume_velocity_cm3_s / 1800.0).clamp(0.0, 0.45));
             let rad = self.tract.step_audio_coupled(
                 glottal.excitation,
                 glottal.volume_velocity_cm3_s,
@@ -569,8 +572,7 @@ impl StreamingConverter {
 
         let (raw_f0, raw_voicing) = if is_clear_sibilant {
             (None, 0.0)
-        } else if let Some((f0, aperiodicity)) =
-            estimate_pitch_yin(&lpc_audio, lpc_sr, 55.0, 440.0)
+        } else if let Some((f0, aperiodicity)) = estimate_pitch_yin(&lpc_audio, lpc_sr, 55.0, 440.0)
         {
             push_ring(&mut self.f0_history, &mut self.f0_history_pos, f0);
             (Some(f0), (1.0 - aperiodicity * 1.45).clamp(0.20, 1.0))
@@ -583,8 +585,7 @@ impl StreamingConverter {
         let source_median_f0 = median(&mut self.scratch).unwrap_or(target_base_f0);
 
         self.target_f0_hz = if let Some(src_f0) = raw_f0 {
-            let rel_st =
-                (12.0 * (src_f0 / source_median_f0.max(40.0)).log2()).clamp(-12.0, 12.0);
+            let rel_st = (12.0 * (src_f0 / source_median_f0.max(40.0)).log2()).clamp(-12.0, 12.0);
             let transposed = (target_base_f0 * 2.0_f32.powf(rel_st / 12.0)).clamp(48.0, 560.0);
             self.target_f0_hz * 0.25 + transposed * 0.75
         } else {
@@ -698,11 +699,7 @@ fn analyze_source_frames(
         let end = (start + win_len).min(source_samples.len());
         frame_rms.push(compute_rms(&source_samples[start..end]));
     }
-    let max_rms = frame_rms
-        .iter()
-        .copied()
-        .fold(0.0_f32, f32::max)
-        .max(1e-6);
+    let max_rms = frame_rms.iter().copied().fold(0.0_f32, f32::max).max(1e-6);
     let mut sorted_rms = frame_rms.clone();
     sorted_rms.sort_by(f32::total_cmp);
     let noise_floor = sorted_rms[sorted_rms.len() / 10];
@@ -736,7 +733,7 @@ fn analyze_source_frames(
         };
         spectra.push(spec);
 
-        if rms < vad_gate {
+        if !rms.is_finite() || rms < vad_gate {
             continue;
         }
 
@@ -793,8 +790,7 @@ fn analyze_source_frames(
         let spec = spectra[idx];
 
         let target_f0 = if let Some(src_f0) = smooth_f0_track[idx] {
-            let rel_st =
-                (12.0 * (src_f0 / source_median_f0.max(40.0)).log2()).clamp(-14.0, 14.0);
+            let rel_st = (12.0 * (src_f0 / source_median_f0.max(40.0)).log2()).clamp(-14.0, 14.0);
             let transposed = (target_base_f0 * 2.0_f32.powf(rel_st / 12.0)).clamp(45.0, 580.0);
             prev_f0 * 0.20 + transposed * 0.80
         } else {
@@ -804,7 +800,7 @@ fn analyze_source_frames(
 
         let voicing = raw_voicing[idx];
         let (lung_pressure_pa, fric_gain, fric_hz, fric_q, fric_place, velum_open, areas) =
-            if rms < vad_gate {
+            if !rms.is_finite() || rms < vad_gate {
                 let mut relaxed = [2.0_f32; MRI_SEGMENTS];
                 lerp_log_areas(&prev_areas, &schwa_mri, 0.18, &mut relaxed);
                 (0.0, 0.0, 3500.0, 2.0, 0.84, 0.0, relaxed)
@@ -873,7 +869,7 @@ fn hz_to_bark(hz: f32) -> f32 {
 /// Maps normalized adult-male-scale `[F1, F2, F3]` (Hz) to a 44-segment MRI vocal-tract area
 /// profile via smooth Bark-space inverse-distance weighting over the 12 calibrated MRI vowels in
 /// log-area space.
-fn invert_formants_to_mri_areas(formants_hz: [f32; 3]) -> [f32; MRI_SEGMENTS] {
+pub(crate) fn invert_formants_to_mri_areas(formants_hz: [f32; 3]) -> [f32; MRI_SEGMENTS] {
     let b1 = hz_to_bark(formants_hz[0].clamp(200.0, 1200.0));
     let b2 = hz_to_bark(formants_hz[1].clamp(600.0, 3100.0));
     let b3 = hz_to_bark(formants_hz[2].clamp(1400.0, 4200.0));
@@ -909,7 +905,10 @@ fn invert_formants_to_mri_areas(formants_hz: [f32; 3]) -> [f32; MRI_SEGMENTS] {
 }
 
 /// Selects a canonical 44-segment MRI consonant area template matching detected frication cues.
-const fn fricative_mri_template(frication_hz: f32, frication_place: f32) -> &'static [f32; MRI_SEGMENTS] {
+pub(crate) const fn fricative_mri_template(
+    frication_hz: f32,
+    frication_place: f32,
+) -> &'static [f32; MRI_SEGMENTS] {
     if frication_place >= 0.90 {
         mri_area_table(Phoneme::F)
     } else if frication_hz >= 4400.0 {
@@ -950,7 +949,7 @@ fn compute_zcr_hz(frame: &[f32], mean: f64, sr_hz: f32) -> f32 {
 
 /// Computes full-band spectral centroid, spread `Q`, high-to-low energy ratio, dominant HF peak,
 /// low-frequency nasal ratio, and zero-crossing frequency on a windowed audio frame.
-fn analyze_frame_spectrum(frame: &[f32], sr_hz: f32) -> SpectralSummary {
+pub(crate) fn analyze_frame_spectrum(frame: &[f32], sr_hz: f32) -> SpectralSummary {
     let neutral = SpectralSummary {
         centroid_hz: 1500.0,
         spread_q: 2.0,
@@ -1045,7 +1044,11 @@ fn analyze_frame_spectrum(frame: &[f32], sr_hz: f32) -> SpectralSummary {
 
 /// Maps spectral features, voicing confidence, and normalized frame RMS into
 /// `(frication_gain, frication_hz, frication_q, frication_place)`.
-fn classify_frication(spec: SpectralSummary, voicing: f32, norm_rms: f32) -> (f32, f32, f32, f32) {
+pub(crate) fn classify_frication(
+    spec: SpectralSummary,
+    voicing: f32,
+    norm_rms: f32,
+) -> (f32, f32, f32, f32) {
     if voicing < 0.25 {
         let base_level = (norm_rms.powf(0.55) * 0.95).clamp(0.08, 1.35);
         if spec.centroid_hz >= 4600.0 || spec.hf_peak_hz >= 5200.0 {
@@ -1104,7 +1107,7 @@ fn classify_frication(spec: SpectralSummary, voicing: f32, norm_rms: f32) -> (f3
 
 /// Estimates subtle velopharyngeal nasalization (`0.0..=0.42`) from low normalized `F1` and
 /// elevated `250–400 Hz` murmur-to-midband energy ratio.
-fn estimate_nasal_velum(norm_f1_hz: f32, nasal_low_ratio: f32) -> f32 {
+pub(crate) fn estimate_nasal_velum(norm_f1_hz: f32, nasal_low_ratio: f32) -> f32 {
     if norm_f1_hz > 460.0 || nasal_low_ratio < 1.8 {
         return 0.0;
     }
@@ -1114,7 +1117,7 @@ fn estimate_nasal_velum(norm_f1_hz: f32, nasal_low_ratio: f32) -> f32 {
 }
 
 /// Applies a 3-tap median filter over an optional scalar trajectory, ignoring missing neighbors.
-fn median_filter_option_f32(track: &[Option<f32>]) -> Vec<Option<f32>> {
+pub(crate) fn median_filter_option_f32(track: &[Option<f32>]) -> Vec<Option<f32>> {
     let n = track.len();
     let mut out = track.to_vec();
     for i in 0..n {
@@ -1144,7 +1147,7 @@ fn median_filter_option_f32(track: &[Option<f32>]) -> Vec<Option<f32>> {
 }
 
 /// Applies a 3-tap component-wise median filter to `[F1, F2, F3]` formant trajectories.
-fn median_filter_formants(track: &[Option<[f32; 3]>]) -> Vec<Option<[f32; 3]>> {
+pub(crate) fn median_filter_formants(track: &[Option<[f32; 3]>]) -> Vec<Option<[f32; 3]>> {
     let n = track.len();
     let mut out = track.to_vec();
     for i in 0..n {
@@ -1168,30 +1171,41 @@ fn median_filter_formants(track: &[Option<[f32; 3]>]) -> Vec<Option<[f32; 3]>> {
 
 /// Smooths adjacent frames' 44-segment area trajectories in log-area space (`[0.22, 0.56, 0.22]`)
 /// when neighboring frames share compatible voicing state.
-fn smooth_frame_areas_log(frames: &mut [ControlFrame]) {
+pub(crate) fn smooth_areas_log<T>(
+    frames: &mut [T],
+    voicing: impl Fn(&T) -> f32,
+    areas: impl Fn(&T) -> &[f32; MRI_SEGMENTS],
+    areas_mut: impl Fn(&mut T) -> &mut [f32; MRI_SEGMENTS],
+) {
     let n = frames.len();
     if n < 3 {
         return;
     }
-    let orig: Vec<[f32; MRI_SEGMENTS]> = frames.iter().map(|f| f.areas).collect();
+    let orig: Vec<[f32; MRI_SEGMENTS]> = frames.iter().map(&areas).copied().collect();
     for i in 1..(n - 1) {
-        let same_prev = (frames[i].voicing - frames[i - 1].voicing).abs() < 0.35;
-        let same_next = (frames[i].voicing - frames[i + 1].voicing).abs() < 0.35;
+        let cur_v = voicing(&frames[i]);
+        let same_prev = (cur_v - voicing(&frames[i - 1])).abs() < 0.35;
+        let same_next = (cur_v - voicing(&frames[i + 1])).abs() < 0.35;
         let w_prev = if same_prev { 0.22_f32 } else { 0.0 };
         let w_next = if same_next { 0.22_f32 } else { 0.0 };
         let w_cur = 1.0 - w_prev - w_next;
 
+        let dst = areas_mut(&mut frames[i]);
         for s in 0..MRI_SEGMENTS {
             let log_v = w_prev * orig[i - 1][s].max(MIN_AREA_CM2).ln()
                 + w_cur * orig[i][s].max(MIN_AREA_CM2).ln()
                 + w_next * orig[i + 1][s].max(MIN_AREA_CM2).ln();
-            frames[i].areas[s] = log_v.exp().clamp(MIN_AREA_CM2, 14.0);
+            dst[s] = log_v.exp().clamp(MIN_AREA_CM2, 14.0);
         }
     }
 }
 
+fn smooth_frame_areas_log(frames: &mut [ControlFrame]) {
+    smooth_areas_log(frames, |f| f.voicing, |f| &f.areas, |f| &mut f.areas);
+}
+
 /// Interpolates two 44-segment cross-sectional area arrays in log-area space.
-fn lerp_log_areas(
+pub(crate) fn lerp_log_areas(
     a: &[f32; MRI_SEGMENTS],
     b: &[f32; MRI_SEGMENTS],
     t: f32,
@@ -1208,7 +1222,7 @@ fn lerp_log_areas(
 /// Resamples a 44-segment canonical cross-sectional area profile into `out` with full
 /// speaker-specific [`Anatomy`] shaping (`pharynx_ratio`, `larynx_height`, `epilarynx_twang`,
 /// and 4-mode `tract_eigenmodes`) in log-area space.
-fn resample_areas_with_anatomy(
+pub(crate) fn resample_areas_with_anatomy(
     src_areas: &[f32; MRI_SEGMENTS],
     anatomy: &Anatomy,
     larynx_offset: f32,
@@ -1312,14 +1326,13 @@ fn resample_areas_with_anatomy(
 
 /// Applies studio RMS-aware loudness leveling (~`0.18` active RMS) with smooth soft-knee `tanh`
 /// limiting (peak strictly `< 0.95`, zero NaN/Inf).
-fn normalize_studio_loudness(samples: &mut [f32]) {
-    let peak = samples.iter().fold(0.0_f32, |acc, &s| {
-        if s.is_finite() {
-            acc.max(s.abs())
-        } else {
-            acc
-        }
-    });
+pub(crate) fn normalize_studio_loudness(samples: &mut [f32]) {
+    let peak = samples.iter().fold(
+        0.0_f32,
+        |acc, &s| {
+            if s.is_finite() { acc.max(s.abs()) } else { acc }
+        },
+    );
     if peak <= 1e-6 {
         for s in samples {
             *s = 0.0;
@@ -1377,12 +1390,23 @@ mod tests {
         assert_eq!(male_out.len(), source.len());
         assert_eq!(female_out.len(), source.len());
 
-        assert!(male_out.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
-        assert!(female_out.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+        assert!(
+            male_out
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
+        assert!(
+            female_out
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
 
         let male_rms = compute_rms(&male_out);
         let female_rms = compute_rms(&female_out);
-        assert!(male_rms > 0.01, "expected audible male output, got RMS {male_rms}");
+        assert!(
+            male_rms > 0.01,
+            "expected audible male output, got RMS {male_rms}"
+        );
         assert!(
             female_rms > 0.01,
             "expected audible female output, got RMS {female_rms}"
@@ -1446,7 +1470,11 @@ mod tests {
             is_question: false,
         };
         let src = Synthesizer::new(SpeakerProfile::neutral_male(), config).synthesize(&utt);
-        let frames = analyze_source_frames(&src, config.sample_rate as f32, &SpeakerProfile::neutral_female());
+        let frames = analyze_source_frames(
+            &src,
+            config.sample_rate as f32,
+            &SpeakerProfile::neutral_female(),
+        );
         let fric_frames = frames
             .iter()
             .filter(|f| f.voicing < 0.25 && f.frication_gain > 0.08 && f.frication_hz > 3000.0)
@@ -1471,7 +1499,11 @@ mod tests {
             config,
         );
         assert_eq!(converted.len(), src.len());
-        assert!(converted.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+        assert!(
+            converted
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
     }
 
     #[test]
@@ -1496,7 +1528,9 @@ mod tests {
         }
 
         assert!(
-            output.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+            output
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
             "streaming converter produced non-finite or out-of-range samples"
         );
         let rms = compute_rms(&output);

@@ -3151,8 +3151,21 @@
             if (outR) outR.fill(0.0);
             return;
           }
-          if (targets.binauralEnabled && typeof wasmEngine.render_chunk_binaural_interleaved === "function") {
-            const interleaved = wasmEngine.render_chunk_binaural_interleaved(nSamples);
+          if (
+            targets.binauralEnabled &&
+            (typeof wasmEngine.render_chunk_binaural_into === "function" ||
+              typeof wasmEngine.render_chunk_binaural_interleaved === "function")
+          ) {
+            let interleaved;
+            if (typeof wasmEngine.render_chunk_binaural_into === "function") {
+              if (!processAudioBlock.binauralBuf || processAudioBlock.binauralBuf.length !== nSamples * 2) {
+                processAudioBlock.binauralBuf = new Float32Array(nSamples * 2);
+              }
+              wasmEngine.render_chunk_binaural_into(processAudioBlock.binauralBuf);
+              interleaved = processAudioBlock.binauralBuf;
+            } else {
+              interleaved = wasmEngine.render_chunk_binaural_interleaved(nSamples);
+            }
             for (let i = 0; i < nSamples; i++) {
               const l = interleaved[i * 2] || 0.0;
               const r = interleaved[i * 2 + 1] || l;
@@ -4156,6 +4169,7 @@
       let wasmProfileCustom = false;
       let useArkitBlendshapes = false;
       let synergyTouched = false;
+      let voiceDnaTouched = false;
       const liveMorphState = { active: false, elapsed: 0.0, duration: 1.2, start: null, end: null, targetKey: null };
 
       function updateBinauralBadge() {
@@ -4236,28 +4250,28 @@
           if (typeof wasmEngine.set_mic_profile === "function") {
             wasmEngine.set_mic_profile(targets.micProfile);
           }
-          if (typeof wasmEngine.set_voice_dna_anatomy === "function") {
+          if (voiceDnaTouched && typeof wasmEngine.set_voice_dna_anatomy === "function") {
             wasmEngine.set_voice_dna_anatomy(
               targets.tracheaLength,
-              0.30,
-              720.0,
-              1.0,
+              Number.NaN,
+              Number.NaN,
+              Number.NaN,
               targets.vowelSpace,
-              0.0,
-              1.5,
+              Number.NaN,
+              Number.NaN,
               targets.mucosalRipple,
               targets.glottalSkew
             );
           }
-          if (typeof wasmEngine.set_voice_dna_habits === "function") {
+          if (voiceDnaTouched && typeof wasmEngine.set_voice_dna_habits === "function") {
             wasmEngine.set_voice_dna_habits(
               targets.onsetSoftness,
-              0.78,
-              0.55,
-              0.50,
-              0.35,
-              1.0,
-              0.0,
+              Number.NaN,
+              Number.NaN,
+              Number.NaN,
+              Number.NaN,
+              Number.NaN,
+              Number.NaN,
               targets.tempoElasticity
             );
           }
@@ -4302,16 +4316,24 @@
               targets.arkitTongue || 0.0,
               targets.arkitSneer || 0.0
             );
-          } else if (typeof wasmEngine.set_facial_rig === "function") {
-            wasmEngine.set_facial_rig(
-              targets.jawOpen,
-              0.0,
-              targets.lipPucker,
-              0.0,
-              Math.max(0.0, targets.smile),
-              0.0,
-              0.0
-            );
+          } else {
+            const rigNeutral =
+              Math.abs(targets.jawOpen || 0.0) < 1e-4 &&
+              Math.abs(targets.lipPucker || 0.0) < 1e-4 &&
+              Math.max(0.0, targets.smile || 0.0) < 1e-4;
+            if (rigNeutral && typeof wasmEngine.clear_facial_rig === "function") {
+              wasmEngine.clear_facial_rig();
+            } else if (!rigNeutral && typeof wasmEngine.set_facial_rig === "function") {
+              wasmEngine.set_facial_rig(
+                targets.jawOpen,
+                0.0,
+                targets.lipPucker,
+                0.0,
+                Math.max(0.0, targets.smile),
+                0.0,
+                0.0
+              );
+            }
           }
           if (typeof wasmEngine.set_mpe_state === "function") {
             wasmEngine.set_mpe_state(
@@ -4659,6 +4681,7 @@
             targets.baseAge = 30;
             targets.presetKey = null;
             wasmProfileCustom = !wasmCloned;
+            voiceDnaTouched = false;
             syncSlidersFromTargets();
             document.querySelectorAll(".preset-btn").forEach((b) => b.classList.remove("active"));
 
@@ -5185,6 +5208,16 @@
           if (key.startsWith("syn")) {
             synergyTouched = true;
           }
+          if (
+            key === "mucosalRipple" ||
+            key === "glottalSkew" ||
+            key === "vowelSpace" ||
+            key === "tracheaLength" ||
+            key === "tempoElasticity" ||
+            key === "onsetSoftness"
+          ) {
+            voiceDnaTouched = true;
+          }
           if (key === "exertion") {
             const lvl = Math.max(0.0, Math.min(1.0, v));
             const lvlSq = lvl * lvl;
@@ -5242,6 +5275,7 @@
           const pEnd = PRESETS[targetKey];
           if (!pEnd) return;
           const dur = Math.max(0.1, Math.min(5.0, targets.streamMorphDur || 1.2));
+          voiceDnaTouched = false;
           if (wasmEngine && typeof wasmEngine.start_streaming_morph === "function") {
             try { wasmEngine.start_streaming_morph(targetKey, dur); } catch (_) {}
           }
@@ -5305,16 +5339,17 @@
           targets.graftLabel = null;
           targets.algebraLabel = `${tractKey},${foldsKey},${habitsKey},${spaceKey}`;
           wasmProfileCustom = false;
+          voiceDnaTouched = false;
 
           if (algebraStatus) {
             algebraStatus.textContent = `${tractKey} × ${foldsKey} × ${habitsKey} × ${spaceKey} (${sizeScale.toFixed(2)}×, ${pitchSt >= 0 ? "+" : ""}${pitchSt.toFixed(1)} st)`;
           }
-          syncSlidersFromTargets();
           if (wasmEngine && typeof wasmEngine.compose_voice_algebra === "function") {
             try {
               wasmEngine.compose_voice_algebra(tractKey, foldsKey, habitsKey, spaceKey, sizeScale, pitchSt);
             } catch (_) {}
           }
+          syncSlidersFromTargets();
           cloneBadge.className = "clone-badge";
           document.querySelectorAll(".preset-btn").forEach((b) => b.classList.remove("active"));
         });
@@ -5400,7 +5435,9 @@
         targets.tracheaLength = base.tracheaLength != null ? base.tracheaLength : 12.5;
         targets.tempoElasticity = base.tempoElasticity != null ? base.tempoElasticity : 0.55;
         targets.onsetSoftness = base.onsetSoftness != null ? base.onsetSoftness : 0.35;
+        voiceDnaTouched = true;
         syncSlidersFromTargets();
+        voiceDnaTouched = false;
       });
 
       if (copyCliBtn) {
@@ -5506,6 +5543,7 @@
         targets.graftLabel = null;
         targets.algebraLabel = null;
         wasmProfileCustom = false;
+        voiceDnaTouched = false;
         if (wasmEngine && typeof wasmEngine.set_preset === "function") {
           try { wasmEngine.set_preset(presetKey); } catch (_) {}
         }
@@ -5560,6 +5598,7 @@
         targets.graftLabel = `${tractKey},${glottisKey},${habitsKey}`;
         targets.algebraLabel = null;
         wasmProfileCustom = false;
+        voiceDnaTouched = false;
 
         if (wasmEngine && typeof wasmEngine.graft_presets === "function") {
           try { wasmEngine.graft_presets(tractKey, glottisKey, habitsKey); } catch (_) {}
