@@ -12,16 +12,16 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use glottis_core::director::NeuromuscularSynergy;
-use glottis_core::lf_glottis::GlottalManifold;
-use glottis_core::performance::{MuscleScore, capture_muscle_score, reperform_muscle_score};
-use glottis_core::post::{PostConfig, Respirator, parse_biometrics, process as post_process};
-use glottis_core::profile::VoiceAlgebraSpec;
-use glottis_core::wav::{
+use phonate_core::director::NeuromuscularSynergy;
+use phonate_core::lf_glottis::GlottalManifold;
+use phonate_core::performance::{MuscleScore, capture_muscle_score, reperform_muscle_score};
+use phonate_core::post::{PostConfig, Respirator, parse_biometrics, process as post_process};
+use phonate_core::profile::VoiceAlgebraSpec;
+use phonate_core::wav::{
     read_wav, write_wav_f32, write_wav_i16, write_wav_i24, write_wav_stereo_i16,
     write_wav_stereo_i24,
 };
-use glottis_core::{
+use phonate_core::{
     ANALYSIS_SR_HZ, AccentPreset, ArticulatorySetting, BankSpeakerMeta, BinauralConfig,
     BiometricState, CharacterGender, DiphoneBank, DirectorState, DirectorTrack, EmotionPreset,
     FULLBAND_ANALYSIS_SR_HZ, GasMedium, GlottalVoiceQuality, GlottalWavetable,
@@ -234,16 +234,16 @@ struct CliArgs {
 type UtterancePcmRef<'a> = (
     u16,
     &'a [LabSegment],
-    &'a [glottis_core::AcousticFrame],
+    &'a [phonate_core::AcousticFrame],
     &'a [i16],
 );
 
 #[allow(clippy::too_many_lines)]
 fn print_usage() {
-    eprintln!("glottis-cli â€” physical vocal-tract speech synthesizer, cloner & converter");
+    eprintln!("phonate — physical vocal-tract speech synthesizer, cloner & converter");
     eprintln!();
     eprintln!("USAGE:");
-    eprintln!("  glottis-cli [VOICE SOURCE] [PHYSICS & DIRECTOR] [MODE] [OPTIONS]");
+    eprintln!("  phonate [VOICE SOURCE] [PHYSICS & DIRECTOR] [MODE] [OPTIONS]");
     eprintln!();
     eprintln!("VOICE SOURCE (pick one):");
     eprintln!(
@@ -261,7 +261,9 @@ fn print_usage() {
     eprintln!(
         "  --gpu-fit-pop <8..4096>     GPU evolutionary fitter population size (default: 64 with --gpu-fit)"
     );
-    eprintln!("  --load-profile <file>       Load a saved .glottis speaker profile");
+    eprintln!(
+        "  --load-profile <file>       Load a saved .phonate (or legacy .glottis) speaker profile"
+    );
     eprintln!(
         "  --graft <t>,<g>,<h>         Voice Algebra: combine <tract>,<glottis>,<habits> presets or characters"
     );
@@ -391,21 +393,21 @@ fn print_usage() {
         "                              [f0:110->155->95], [larynx:-0.4->+0.3], [twang:0.1->0.7], [rate:0.85]"
     );
     eprintln!(
-        "  --export-track <file.gtrack> Export the compiled 2 ms high-resolution acoustic parameter track"
+        "  --export-track <file.ptrack> Export the compiled 0.5 ms high-resolution acoustic parameter track"
     );
     eprintln!(
-        "  --render-track <file.gtrack> Render audio directly from an edited 2 ms .gtrack parameter score"
+        "  --render-track <file.ptrack> Render audio directly from an edited .ptrack (or .gtrack) score"
     );
-    eprintln!("  --build-bank <dir> <out.gbank>");
+    eprintln!("  --build-bank <dir> <out.pbank>");
     eprintln!(
-        "                              Build a non-AI Multisyn v2 .gbank bank from wav/+lab/ (.lab/.TextGrid), txt/, or flat dir"
+        "                              Build a non-AI Multisyn v2 .pbank bank from wav/+lab/ (.lab/.TextGrid), txt/, or flat dir"
     );
-    eprintln!("  --build-speaker <dir> <out.glottis> <out.gbank>");
+    eprintln!("  --build-speaker <dir> <out.phonate> <out.pbank>");
     eprintln!(
-        "                              Build a self-contained character .glottis profile + linked 2-pass .gbank unit bank"
+        "                              Build a self-contained character .phonate profile + linked 2-pass .pbank unit bank"
     );
     eprintln!(
-        "  --align-from <boot.gbank>   Bootstrap pure-Rust Viterbi forced alignment from wav/ + txt/ (English & Ukrainian)"
+        "  --align-from <boot.pbank>   Bootstrap pure-Rust Viterbi forced alignment from wav/ + txt/ (English & Ukrainian)"
     );
     eprintln!(
         "  --align-passes <1..=4>      Forced-alignment passes for --build-bank/--build-speaker (default: 2 self-aligned)"
@@ -774,7 +776,7 @@ where
         post_respirator: Respirator::None,
         post_lufs: -23.0,
         post_stdout: false,
-        out_path: String::from("glottis_demo.wav"),
+        out_path: String::from("phonate_demo.wav"),
         out_path_explicit: false,
         show_help: false,
     };
@@ -1339,6 +1341,16 @@ fn try_parse_diphone_flag(
 }
 
 fn find_default_bank_file(filename: &str) -> Option<String> {
+    if let Some(stem) = filename.strip_suffix(".gbank") {
+        let pbank_name = format!("{stem}.pbank");
+        if let Some(found) = find_default_bank_file_exact(&pbank_name) {
+            return Some(found);
+        }
+    }
+    find_default_bank_file_exact(filename)
+}
+
+fn find_default_bank_file_exact(filename: &str) -> Option<String> {
     let candidates = [
         Path::new("banks").join(filename),
         Path::new("..").join("banks").join(filename),
@@ -1371,11 +1383,11 @@ fn is_safe_linked_bank_ref(bank_ref: &str) -> bool {
         return false;
     }
     let path = Path::new(bank_ref);
-    let is_gbank = path
+    let is_valid_bank = path
         .extension()
         .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("gbank"));
-    if !is_gbank {
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pbank") || ext.eq_ignore_ascii_case("gbank"));
+    if !is_valid_bank {
         return false;
     }
     for comp in path.components() {
@@ -1598,7 +1610,7 @@ struct BankBuildOverrides<'a> {
 struct AnalyzedUtt {
     utt_id: u16,
     labs: Vec<LabSegment>,
-    frames: Vec<glottis_core::AcousticFrame>,
+    frames: Vec<phonate_core::AcousticFrame>,
     pcm: Vec<i16>,
     forced_text: Option<String>,
     align_conf: f32,
@@ -1698,7 +1710,7 @@ fn build_bank_from_corpus(
                         continue;
                     };
                     if labs.len() >= 2 {
-                        let pcm = glottis_core::psola::resample_pcm_to_i16(
+                        let pcm = phonate_core::psola::resample_pcm_to_i16(
                             &wav.samples,
                             wav.sample_rate,
                             analysis_sr,
@@ -1757,7 +1769,7 @@ fn build_bank_from_corpus(
     };
     let mut final_min_conf = p1_min_conf;
     if cli.align_passes >= 2 && forced_count >= 10 {
-        let mut pass1_refs: Vec<(u16, &[LabSegment], &[glottis_core::AcousticFrame])> = analyzed
+        let mut pass1_refs: Vec<(u16, &[LabSegment], &[phonate_core::AcousticFrame])> = analyzed
             .iter()
             .filter(|u| u.forced_text.is_none() || u.align_conf >= p1_min_conf)
             .map(|u| (u.utt_id, u.labs.as_slice(), u.frames.as_slice()))
@@ -1794,7 +1806,7 @@ fn build_bank_from_corpus(
                 });
             }
         });
-        let mut pass2_refs: Vec<(u16, &[LabSegment], &[glottis_core::AcousticFrame])> = analyzed
+        let mut pass2_refs: Vec<(u16, &[LabSegment], &[phonate_core::AcousticFrame])> = analyzed
             .iter()
             .filter(|u| u.forced_text.is_none() || u.align_conf >= p2_min_conf)
             .map(|u| (u.utt_id, u.labs.as_slice(), u.frames.as_slice()))
@@ -1860,8 +1872,13 @@ fn build_bank_from_corpus(
     let encoded = bank.save_to_bytes();
     fs::write(out_bank, &encoded)
         .map_err(|err| format!("error writing `.gbank` file `{out_bank}`: {err}"))?;
-    let gwav_path = glottis_core::psola::companion_gwav_path(out_bank);
-    let pool = glottis_core::psola::WaveformPool::new(analysis_sr, bank_pcm);
+    let gwav_path =
+        if out_bank.as_bytes().ends_with(b".gbank") || out_bank.as_bytes().ends_with(b".GBANK") {
+            phonate_core::psola::companion_gwav_path(out_bank)
+        } else {
+            phonate_core::psola::companion_pwav_path(out_bank)
+        };
+    let pool = phonate_core::psola::WaveformPool::new(analysis_sr, bank_pcm);
     if pool.matches_bank(&bank) {
         pool.save_to_file(&gwav_path)?;
         println!(
@@ -2007,7 +2024,7 @@ fn run_build_speaker(
         #[cfg(not(feature = "gpu"))]
         {
             return Err(format!(
-                "--gpu-fit (pop={gpu_fit_pop}) requires building glottis-cli with `--features gpu`"
+                "--gpu-fit (pop={gpu_fit_pop}) requires building phonate-cli with `--features gpu`"
             ));
         }
     }
@@ -2100,16 +2117,16 @@ fn run_build_speaker(
 fn identity_profile_from_meta(meta: &BankSpeakerMeta) -> SpeakerProfile {
     SpeakerProfile {
         name: format!("copy:{}", meta.name),
-        anatomy: glottis_core::Anatomy {
+        anatomy: phonate_core::Anatomy {
             tract_length_cm: meta.tract_length_cm,
             pharynx_ratio: if meta.is_female { 0.45 } else { 0.50 },
             lip_protrusion_bias: 0.0,
             larynx_height: 0.0,
             epilarynx_twang: if meta.is_female { 0.20 } else { 0.24 },
             chest_resonance: if meta.is_female { 0.24 } else { 0.28 },
-            ..glottis_core::Anatomy::default()
+            ..phonate_core::Anatomy::default()
         },
-        habits: glottis_core::SpeakingHabits {
+        habits: phonate_core::SpeakingHabits {
             base_f0_hz: meta.base_f0_hz,
             glottal_rd: if meta.is_female { 0.98 } else { 0.72 },
             breathiness: if meta.is_female { 0.085 } else { 0.05 },
@@ -2117,7 +2134,7 @@ fn identity_profile_from_meta(meta: &BankSpeakerMeta) -> SpeakerProfile {
             shimmer_amount: 0.012,
             gravel: 0.0,
             subharmonic: 0.0,
-            ..glottis_core::SpeakingHabits::default()
+            ..phonate_core::SpeakingHabits::default()
         },
     }
 }
@@ -2234,7 +2251,7 @@ fn parse_named_preset(name: &str, allow_morph: bool) -> Result<SpeakerProfile, S
 
 fn run_list_profiles() {
     let rule = "-".repeat(102);
-    println!("=== glottis Speaker Profiles ===");
+    println!("=== Phonate Speaker Profiles ===");
     println!();
     println!("Core Presets (6 + `morph` 50/50 male/female blend):");
     println!(
@@ -2597,7 +2614,7 @@ fn resolve_cloned_profile(
         #[cfg(not(feature = "gpu"))]
         {
             return Err(format!(
-                "--gpu-fit (pop={gpu_fit_pop}) requires building glottis-cli with `--features gpu`"
+                "--gpu-fit (pop={gpu_fit_pop}) requires building phonate-cli with `--features gpu`"
             ));
         }
     }
@@ -2735,7 +2752,7 @@ fn resolve_profile(cli: &CliArgs) -> Result<(SpeakerProfile, ClonedGlottalSource
             #[cfg(not(feature = "gpu"))]
             {
                 return Err(String::from(
-                    "--gpu-fit requires building glottis-cli with `--features gpu`",
+                    "--gpu-fit requires building phonate-cli with `--features gpu`",
                 ));
             }
             #[cfg(feature = "gpu")]
@@ -2981,12 +2998,12 @@ fn run_multimodal_3d(
 ) -> Result<Option<Vec<f32>>, String> {
     use std::f32::consts::TAU;
 
-    use glottis_core::area_tables::resample_mri_area_with_anatomy;
-    use glottis_core::glottis::GlottalControl;
-    use glottis_core::lf_glottis::LfGlottis;
-    use glottis_core::rng::Rng;
-    use glottis_core::tract::DEFAULT_TRACT_SEGMENTS;
-    use glottis_gpu::{Multimodal3dSolver, MultimodalConfig};
+    use phonate_core::area_tables::resample_mri_area_with_anatomy;
+    use phonate_core::glottis::GlottalControl;
+    use phonate_core::lf_glottis::LfGlottis;
+    use phonate_core::rng::Rng;
+    use phonate_core::tract::DEFAULT_TRACT_SEGMENTS;
+    use phonate_gpu::{Multimodal3dSolver, MultimodalConfig};
 
     let sample_rate = config.sample_rate.max(8_000);
     let sr_f = sample_rate as f32;
@@ -3119,7 +3136,7 @@ fn run_multimodal_3d(
     _render_probe_wav: bool,
 ) -> Result<Option<Vec<f32>>, String> {
     Err(String::from(
-        "--multimodal-3d requires building glottis-cli with `--features gpu`",
+        "--multimodal-3d requires building phonate-cli with `--features gpu`",
     ))
 }
 
@@ -3146,7 +3163,7 @@ fn build_director_and_spatial(cli: &CliArgs) -> (Option<DirectorTrack>, SpatialC
 
 fn run_intelligibility() {
     let report = run_intelligibility_benchmark();
-    println!("=== glottis Intelligibility & Acoustic Conformance Benchmark ===");
+    println!("=== Phonate Intelligibility & Acoustic Conformance Benchmark ===");
     println!();
     println!("Peterson-Barney 12-Vowel Formant & Bark Accuracy:");
     println!(
@@ -3209,19 +3226,19 @@ fn run_intelligibility() {
 
 #[cfg(feature = "gpu")]
 fn run_gpu_fit(
-    report: &glottis_core::CloneReport,
+    report: &phonate_core::CloneReport,
     reference_samples: &[f32],
     sample_rate_hz: f32,
     population_size: usize,
     pipe_mode: bool,
 ) -> SpeakerProfile {
-    let config = glottis_gpu::fitter::BatchFitConfig {
+    let config = phonate_gpu::fitter::BatchFitConfig {
         population_size: population_size.clamp(8, 4_096),
-        ..glottis_gpu::fitter::BatchFitConfig::default()
+        ..phonate_gpu::fitter::BatchFitConfig::default()
     };
     let started = Instant::now();
     let fitted =
-        glottis_gpu::fitter::fit_voice_dna_gpu(report, reference_samples, sample_rate_hz, config);
+        phonate_gpu::fitter::fit_voice_dna_gpu(report, reference_samples, sample_rate_hz, config);
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     if !pipe_mode {
         println!(
@@ -3339,7 +3356,7 @@ fn build_benchmark_utterance() -> Utterance {
 
 fn run_benchmark(profile: &SpeakerProfile, config: SynthConfig) {
     println!(
-        "=== glottis-cli benchmark (profile=`{}`, sample_rate={} Hz) ===",
+        "=== phonate-cli benchmark (profile=`{}`, sample_rate={} Hz) ===",
         profile.name, config.sample_rate
     );
 
@@ -3400,10 +3417,10 @@ fn run_benchmark(profile: &SpeakerProfile, config: SynthConfig) {
 
 #[cfg(feature = "gpu")]
 fn run_gpu_benchmarks(profile: &SpeakerProfile) {
-    use glottis_core::articulator::{ArticulatorTarget, build_tract_areas};
-    use glottis_core::tract::{DEFAULT_NASAL_SEGMENTS, DEFAULT_TRACT_SEGMENTS};
-    use glottis_gpu::backend::{GpuFdtd2dEngine, GpuWaveguideEngine};
-    use glottis_gpu::{
+    use phonate_core::articulator::{ArticulatorTarget, build_tract_areas};
+    use phonate_core::tract::{DEFAULT_NASAL_SEGMENTS, DEFAULT_TRACT_SEGMENTS};
+    use phonate_gpu::backend::{GpuFdtd2dEngine, GpuWaveguideEngine};
+    use phonate_gpu::{
         GpuFdtd2dConfig, GpuTractConfig, SagittalMaskOptions, build_anatomical_sagittal_mask,
     };
 
@@ -3513,13 +3530,13 @@ fn run_fdtd_2d(
     profile: &SpeakerProfile,
     config: SynthConfig,
 ) -> Result<Vec<f32>, String> {
-    let fdtd_cfg = glottis_gpu::FdtdTrackRenderConfig {
+    let fdtd_cfg = phonate_gpu::FdtdTrackRenderConfig {
         sample_rate: config.sample_rate.max(8_000),
         seed: config.seed,
-        ..glottis_gpu::FdtdTrackRenderConfig::default()
+        ..phonate_gpu::FdtdTrackRenderConfig::default()
     };
     let started = Instant::now();
-    let samples = glottis_gpu::render_track_fdtd_2d(track, profile, fdtd_cfg);
+    let samples = phonate_gpu::render_track_fdtd_2d(track, profile, fdtd_cfg);
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     println!(
         "GPU 2D FDTD track synthesis complete ({}x{} grid, dx={:.4} m, hybrid_mix={:.2}, {} frames, {:.2}s in {elapsed_ms:.2} ms)",
@@ -3540,7 +3557,7 @@ fn run_fdtd_2d(
     _config: SynthConfig,
 ) -> Result<Vec<f32>, String> {
     Err(String::from(
-        "--fdtd-2d requires rebuilding glottis-cli with `--features gpu`",
+        "--fdtd-2d requires rebuilding phonate-cli with `--features gpu`",
     ))
 }
 
@@ -3680,7 +3697,7 @@ fn main() -> ExitCode {
     if let RunMode::AuditBank(ref bank_path) = cli.mode {
         match DiphoneBank::load_from_file(bank_path) {
             Ok(bank) => {
-                let purity = glottis_core::phone_check::bank_label_purity(&bank);
+                let purity = phonate_core::phone_check::bank_label_purity(&bank);
                 println!(
                     "=== Phone-label purity: `{bank_path}` ({}, {} units) ===",
                     bank.meta.name,
@@ -4032,10 +4049,12 @@ fn main() -> ExitCode {
                 };
             if let Some((ref bank_path, ref bank)) = active_bank {
                 let sched_preview =
-                    glottis_core::prosody::schedule_utterance(&utterance, &profile.habits);
+                    phonate_core::prosody::schedule_utterance(&utterance, &profile.habits);
                 let targets_preview = utterance_to_diphone_targets(&utterance, &sched_preview);
                 let (sel_preview, stats) = bank.select_units_viterbi_with_stats(&targets_preview);
-                if std::env::var("GLOTTIS_SEL_DUMP").is_ok() {
+                if std::env::var("PHONATE_SEL_DUMP").is_ok()
+                    || std::env::var("GLOTTIS_SEL_DUMP").is_ok()
+                {
                     for s in &sel_preview {
                         let u = &bank.units[s.unit_index];
                         eprintln!(
@@ -4093,8 +4112,9 @@ fn main() -> ExitCode {
                     {
                         None
                     } else {
-                        let gwav_path = glottis_core::psola::companion_gwav_path(bank_path);
-                        match glottis_core::psola::WaveformPool::load_from_file(&gwav_path) {
+                        let gwav_path =
+                            phonate_core::psola::resolve_companion_waveform_path(bank_path);
+                        match phonate_core::psola::WaveformPool::load_from_file(&gwav_path) {
                             Ok(pool) if pool.matches_bank(bank) => Some(pool),
                             Ok(_) => {
                                 eprintln!(
@@ -4112,7 +4132,9 @@ fn main() -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                     if let Some(ref pool) = gwav_pool {
-                        if std::env::var("GLOTTIS_GWAV_CHECK").is_ok() {
+                        if std::env::var("PHONATE_PWAV_CHECK").is_ok()
+                            || std::env::var("GLOTTIS_GWAV_CHECK").is_ok()
+                        {
                             let hop = pool.hop_samples;
                             let (mut sx, mut sy, mut sxx, mut syy, mut sxy, mut n) =
                                 (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
@@ -4290,7 +4312,7 @@ fn run_compare_against_ref(
 fn run_audit_align(cli: &CliArgs, corpus_dir: &str) -> Result<(), String> {
     struct AlignCase {
         stem: String,
-        frames: Vec<glottis_core::AcousticFrame>,
+        frames: Vec<phonate_core::AcousticFrame>,
         truth: Vec<LabSegment>,
         text: String,
         pred: Vec<LabSegment>,
@@ -4356,12 +4378,12 @@ fn run_audit_align(cli: &CliArgs, corpus_dir: &str) -> Result<(), String> {
             let truth: Vec<&LabSegment> = case
                 .truth
                 .iter()
-                .filter(|s| s.symbol != glottis_core::DiphoneSymbol::Pau)
+                .filter(|s| s.symbol != phonate_core::DiphoneSymbol::Pau)
                 .collect();
             let pred: Vec<&LabSegment> = case
                 .pred
                 .iter()
-                .filter(|s| s.symbol != glottis_core::DiphoneSymbol::Pau)
+                .filter(|s| s.symbol != phonate_core::DiphoneSymbol::Pau)
                 .collect();
             if truth.is_empty() || pred.is_empty() {
                 continue;
@@ -4443,14 +4465,15 @@ fn run_audit_align(cli: &CliArgs, corpus_dir: &str) -> Result<(), String> {
             println!("Worst utterance:\n{}", worst_dump.1);
         }
     };
-    let dump = std::env::var("GLOTTIS_ALIGN_DUMP").is_ok();
+    let dump =
+        std::env::var("PHONATE_ALIGN_DUMP").is_ok() || std::env::var("GLOTTIS_ALIGN_DUMP").is_ok();
     score(
         &cases,
         "Pass 1 (bootstrap bank)",
         dump && cli.align_passes < 2,
     );
     for pass in 2..=cli.align_passes.max(1) {
-        let refs: Vec<(u16, &[LabSegment], &[glottis_core::AcousticFrame])> = cases
+        let refs: Vec<(u16, &[LabSegment], &[phonate_core::AcousticFrame])> = cases
             .iter()
             .enumerate()
             .map(|(i, c)| (i as u16, c.pred.as_slice(), c.frames.as_slice()))
@@ -4479,7 +4502,7 @@ fn run_audit_file(wav_path: &str, reference: Option<&str>) -> Result<(), String>
         }
         None => None,
     };
-    let audit = glottis_core::audit::audit_voice_quality(
+    let audit = phonate_core::audit::audit_voice_quality(
         &wav.samples,
         wav.sample_rate as f32,
         wav_path,
@@ -4501,7 +4524,7 @@ struct PhoneAccum {
 }
 
 impl PhoneAccum {
-    fn add(&mut self, r: &glottis_core::phone_check::PhoneRecognition) {
+    fn add(&mut self, r: &phonate_core::phone_check::PhoneRecognition) {
         if r.phones == 0 {
             return;
         }
@@ -4539,7 +4562,7 @@ struct AuditAccum {
 }
 
 impl AuditAccum {
-    fn add(&mut self, a: &glottis_core::audit::VoiceQualityAudit) {
+    fn add(&mut self, a: &phonate_core::audit::VoiceQualityAudit) {
         self.n += 1;
         if let Some(ref m) = a.reference {
             self.mcd += m.mcd_db;
@@ -4586,8 +4609,8 @@ fn run_audit_corpus(
             String::from("error: --audit-corpus needs a unit bank (linked profile or --bank)")
         })?;
     let mut bank = DiphoneBank::load_from_file(&bank_path)?;
-    let gwav_path = glottis_core::psola::companion_gwav_path(&bank_path);
-    let pool = glottis_core::psola::WaveformPool::load_from_file(&gwav_path)
+    let gwav_path = phonate_core::psola::resolve_companion_waveform_path(&bank_path);
+    let pool = phonate_core::psola::WaveformPool::load_from_file(&gwav_path)
         .ok()
         .filter(|p| p.matches_bank(&bank));
     let sample_rate = cli.sample_rate.max(16_000);
@@ -4598,7 +4621,7 @@ fn run_audit_corpus(
     let pairs = collect_corpus_pairs(corpus_dir, true)?;
 
     // Candidate lines: non-empty transcript, 2-9 s long.
-    let mut candidates: Vec<(usize, String, glottis_core::wav::WavAudio)> = Vec::new();
+    let mut candidates: Vec<(usize, String, phonate_core::wav::WavAudio)> = Vec::new();
     let mut eligible: Vec<usize> = Vec::new();
     for (idx, pair) in pairs.iter().enumerate() {
         if let Some(ref tp) = pair.txt_path
@@ -4669,14 +4692,14 @@ fn run_audit_corpus(
 
     // Phone recognizability (Goodness of Pronunciation): speaker-dependent Gaussian phone
     // models trained on the half of the bank that does NOT contain the audited line.
-    let purity = glottis_core::phone_check::bank_label_purity(&bank);
+    let purity = phonate_core::phone_check::bank_label_purity(&bank);
     println!("  bank phone-label purity: {}", purity.summary());
-    let even_clf = glottis_core::phone_check::PhoneClassifier::from_bank(&bank, |u| u % 2 == 0);
-    let odd_clf = glottis_core::phone_check::PhoneClassifier::from_bank(&bank, |u| u % 2 == 1);
+    let even_clf = phonate_core::phone_check::PhoneClassifier::from_bank(&bank, |u| u % 2 == 0);
+    let odd_clf = phonate_core::phone_check::PhoneClassifier::from_bank(&bank, |u| u % 2 == 1);
     let mut phone_acc: [PhoneAccum; 4] = Default::default();
     let mut psola_confusions: Vec<(
-        glottis_core::DiphoneSymbol,
-        glottis_core::DiphoneSymbol,
+        phonate_core::DiphoneSymbol,
+        phonate_core::DiphoneSymbol,
         usize,
     )> = Vec::new();
 
@@ -4706,7 +4729,7 @@ fn run_audit_corpus(
             },
         );
         let a_copy =
-            glottis_core::audit::audit_voice_quality(&copy, sample_rate as f32, "copy", reference);
+            phonate_core::audit::audit_voice_quality(&copy, sample_rate as f32, "copy", reference);
         acc_copy.add(&a_copy);
 
         let world = synth.synthesize_with_diphone_bank(
@@ -4718,7 +4741,7 @@ fn run_audit_corpus(
             accent,
             0.0,
         );
-        let a_world = glottis_core::audit::audit_voice_quality(
+        let a_world = phonate_core::audit::audit_voice_quality(
             &world,
             sample_rate as f32,
             "world",
@@ -4730,7 +4753,7 @@ fn run_audit_corpus(
             .as_ref()
             .map(|p| synth.synthesize_with_diphone_bank_psola(&utterance, &bank, p));
         let a_psola = psola.as_ref().map(|s| {
-            glottis_core::audit::audit_voice_quality(s, sample_rate as f32, "psola", reference)
+            phonate_core::audit::audit_voice_quality(s, sample_rate as f32, "psola", reference)
         });
         if let Some(ref a) = a_psola {
             acc_psola.add(a);
@@ -5647,6 +5670,7 @@ mod tests {
         assert!(!is_safe_linked_bank_ref("banks/../secret.gbank"));
         assert!(!is_safe_linked_bank_ref("/etc/passwd"));
         assert!(!is_safe_linked_bank_ref("README.md"));
+        assert!(is_safe_linked_bank_ref("banks/skif_en.pbank"));
         assert!(is_safe_linked_bank_ref("banks/skif_en.gbank"));
         assert!(
             resolve_linked_unit_bank(Some("profiles/a.glottis"), r"\\attacker\share\evil.gbank")

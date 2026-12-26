@@ -237,10 +237,13 @@ impl Default for TrackFrame {
     }
 }
 
+/// Legacy compatibility type alias for [`PhonateTrack`].
+pub type GlottisTrack = PhonateTrack;
+
 /// High-resolution (`0.5 ms` hop) editable acoustic parameter trajectory compiled from an
-/// utterance or loaded from a `.gtrack` file.
+/// utterance or loaded from a `.ptrack` (or legacy `.gtrack`) file.
 #[derive(Debug, Clone)]
-pub struct GlottisTrack {
+pub struct PhonateTrack {
     /// Time step between consecutive frames in seconds (default `0.0005` s = 0.5 ms).
     pub hop_s: f32,
     /// Total duration in seconds.
@@ -1299,7 +1302,7 @@ fn compute_affective_effort_offsets(
     }
 }
 
-impl GlottisTrack {
+impl PhonateTrack {
     /// Compiles a dense `0.5 ms` [`GlottisTrack`] from a scheduled utterance, exact `C²` QTA pitch
     /// contour, speaker profile, and optional continuous [`DirectorTrack`] using strict
     /// `O(N_frames + N_events)` 6-tier Saltzman–Munhall Task Dynamics and Löfqvist–`McGowan`
@@ -2389,7 +2392,7 @@ impl GlottisTrack {
         let mut out = String::with_capacity(self.frames.len() * 140 + 256);
         let _ = writeln!(
             out,
-            "# glottis-track v1 hop_ms={:.3} duration_s={:.4} frames={}",
+            "# phonate-track v1 hop_ms={:.3} duration_s={:.4} frames={}",
             self.hop_s * 1000.0,
             self.duration_s,
             self.frames.len()
@@ -2637,8 +2640,12 @@ mod tests {
         assert!((track.hop_s - DEFAULT_TRACK_HOP_S).abs() < 1e-6);
 
         let text = track.to_text();
-        assert!(text.contains("# glottis-track v1 hop_ms=0.500"));
-        let parsed = GlottisTrack::from_text(&text).expect("parse gtrack text");
+        assert!(text.contains("# phonate-track v1 hop_ms=0.500"));
+        let parsed = PhonateTrack::from_text(&text).expect("parse ptrack text");
+        let legacy_header_text = text.replacen("# phonate-track v1", "# glottis-track v1", 1);
+        let parsed_legacy_hdr =
+            GlottisTrack::from_text(&legacy_header_text).expect("parse legacy glottis-track text");
+        assert_eq!(parsed_legacy_hdr.frames.len(), track.frames.len());
         assert!((parsed.hop_s - DEFAULT_TRACK_HOP_S).abs() < 1e-6);
         assert_eq!(parsed.frames.len(), track.frames.len());
         for (a, b) in track.frames.iter().zip(&parsed.frames) {

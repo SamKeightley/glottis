@@ -171,7 +171,7 @@ impl MuscleScore {
     #[must_use]
     pub fn to_score_text(&self) -> String {
         let mut out = String::with_capacity(256 + self.frames.len() * 320);
-        let _ = writeln!(out, "# Glottis MuscleScore v1");
+        let _ = writeln!(out, "# Phonate MuscleScore v1");
         let _ = writeln!(out, "sample_rate={}", self.sample_rate);
         let _ = writeln!(out, "frame_hop_s={:.6}", self.frame_hop_s);
         let _ = writeln!(out, "source_f0_mean_hz={:.3}", self.source_f0_mean_hz);

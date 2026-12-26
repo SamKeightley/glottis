@@ -14,7 +14,9 @@ use crate::profile::SpeakerProfile;
 use crate::vowel_table::{SPEAKER_VOWELS, SpeakerVowel, SpeakerVowelTable};
 
 /// Marks the binary unit bank stored after the text profile.
-const UNITS_MARKER: &[u8] = b"\nunits_gbank_v1=";
+const UNITS_MARKER: &[u8] = b"\nunits_pbank_v1=";
+/// Legacy embedded unit-bank marker accepted when loading pre-rename `.glottis` profiles.
+const LEGACY_UNITS_MARKER: &[u8] = b"\nunits_gbank_v1=";
 
 /// Cloned source stored beside the scalar speaker profile.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -246,10 +248,13 @@ impl VoiceProfile {
 }
 
 fn split_units(bytes: &[u8]) -> Result<(&[u8], Option<DiphoneBank>), String> {
-    let Some(marker_at) = find_marker(bytes, UNITS_MARKER) else {
+    let Some((marker_at, marker)) = find_marker(bytes, UNITS_MARKER)
+        .map(|pos| (pos, UNITS_MARKER))
+        .or_else(|| find_marker(bytes, LEGACY_UNITS_MARKER).map(|pos| (pos, LEGACY_UNITS_MARKER)))
+    else {
         return Ok((bytes, None));
     };
-    let after_marker = marker_at + UNITS_MARKER.len();
+    let after_marker = marker_at + marker.len();
     let Some(line_end) = bytes[after_marker..].iter().position(|byte| *byte == b'\n') else {
         return Err(String::from("units_gbank_v1 is missing its byte length"));
     };
@@ -806,5 +811,16 @@ mod tests {
 
         let overflow_units = format!("{base}\nunits_gbank_v1={}\n", usize::MAX);
         assert!(VoiceProfile::from_profile_bytes(overflow_units.as_bytes()).is_err());
+
+        let bank = DiphoneBank::from_units(crate::BankSpeakerMeta::default(), Vec::new());
+        let bank_bytes = bank.save_to_bytes();
+        let mut legacy_embedded = base.into_bytes();
+        legacy_embedded.extend_from_slice(LEGACY_UNITS_MARKER);
+        legacy_embedded.extend_from_slice(bank_bytes.len().to_string().as_bytes());
+        legacy_embedded.push(b'\n');
+        legacy_embedded.extend_from_slice(&bank_bytes);
+        let loaded = VoiceProfile::from_profile_bytes(&legacy_embedded)
+            .expect("legacy units_gbank_v1 embedded bank loads");
+        assert!(loaded.units.is_some());
     }
 }

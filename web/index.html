@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>glottis — Interactive Physical Vocal-Tract Studio</title>
+  <title>Phonate — Interactive Physical Vocal-Tract Studio</title>
   <style>
     :root {
       --bg: #0b0f17;
@@ -1074,9 +1074,9 @@
   <div class="app">
     <header>
       <div class="brand">
-        <div class="brand-badge">gl</div>
+        <div class="brand-badge">Ph</div>
         <div>
-          <h1>glottis — Physical Vocal-Tract Studio</h1>
+          <h1>Phonate — Physical Vocal-Tract Studio</h1>
           <p>Real-time 1D branched Kelly–Lochbaum waveguide + glottal pulse + spring-mass articulators</p>
         </div>
       </div>
@@ -1132,7 +1132,7 @@
           <span class="tts-status" id="ttsStatus">Supports [pause] &amp; [whisper]…[/whisper]</span>
         </div>
         <div class="tts-row">
-          <input class="tts-input" id="ttsInput" type="text" value="Hello world [pause] [whisper] this is glottis [/whisper]" placeholder="Type English text, e.g. Hello world [pause] [whisper] hi [/whisper]" aria-label="Text to speak" />
+          <input class="tts-input" id="ttsInput" type="text" value="Hello world [pause] [whisper] this is Phonate [/whisper]" placeholder="Type English text, e.g. Hello world [pause] [whisper] hi [/whisper]" aria-label="Text to speak" />
           <button class="btn-speak" id="ttsSpeakBtn" type="button">&#9654; Speak</button>
         </div>
       </section>
@@ -1669,10 +1669,10 @@
 
         <div class="cli-preview-box" id="cliCmdBox">
           <div class="card-header">
-            <span class="card-title" style="font-size:0.72rem;">glottis-cli Command</span>
+            <span class="card-title" style="font-size:0.72rem;">phonate CLI Command</span>
             <button class="btn-copy-cli" id="copyCliBtn" type="button">Copy</button>
           </div>
-          <code class="cli-preview-code" id="cliCmdCode">glottis-cli --profile male</code>
+          <code class="cli-preview-code" id="cliCmdCode">phonate --profile male</code>
         </div>
 
         <div class="metrics">
@@ -1697,7 +1697,7 @@
     </main>
 
     <footer>
-      Zero-dependency offline WebAudio studio for <strong>glottis</strong> &mdash; 1D branched Kelly–Lochbaum acoustics, 3-port velopharyngeal nasal coupling, and pitch-synchronous aspiration.
+      Zero-dependency offline WebAudio studio for <strong>Phonate</strong> &mdash; 1D branched Kelly–Lochbaum acoustics, 3-port velopharyngeal nasal coupling, and pitch-synchronous aspiration.
     </footer>
   </div>
 
@@ -1705,7 +1705,7 @@
     (() => {
       "use strict";
 
-      // --- Critically damped 2nd-order spring (mirrors glottis-core/src/articulator.rs) ---
+      // --- Critically damped 2nd-order spring (mirrors phonate-core/src/articulator.rs) ---
       class ArticulatorSpring {
         constructor(initial) {
           this.pos = initial;
@@ -1720,7 +1720,7 @@
         }
       }
 
-      // --- Speaker anatomy presets (mirrors glottis-core/src/profile.rs) ---
+      // --- Speaker anatomy presets (mirrors phonate-core/src/profile.rs) ---
       const PRESETS = {
         male: {
           name: "Neutral Male",
@@ -2320,7 +2320,7 @@
         }
       };
 
-      // --- Studio microphone voicing profiles (mirrors glottis-core/src/spatial.rs::MicProfileFilter) ---
+      // --- Studio microphone voicing profiles (mirrors phonate-core/src/spatial.rs::MicProfileFilter) ---
       const MIC_PROFILES = {
         "flat-reference": {
           label: "Flat Reference",
@@ -2374,7 +2374,7 @@
         }
       };
 
-      // --- Atmospheric gas mediums (mirrors glottis-core/src/profile.rs::GasMedium) ---
+      // --- Atmospheric gas mediums (mirrors phonate-core/src/profile.rs::GasMedium) ---
       const GASES = {
         air:               { name: "Earth Air",       soundSpeedCmS: 35000.0,  density: 0.00114,  glowRgb: [56, 189, 248] },
         helium:            { name: "Helium",          soundSpeedCmS: 97000.0,  density: 0.000178, glowRgb: [129, 140, 248] },
@@ -2387,7 +2387,7 @@
         "hydrogen-helium": { name: "H₂–He Giant",     soundSpeedCmS: 118000.0, density: 0.00009,  glowRgb: [250, 204, 21] }
       };
 
-      // --- Acoustic wall metamaterials (mirrors glottis-core/src/profile.rs::WallMaterial) ---
+      // --- Acoustic wall metamaterials (mirrors phonate-core/src/profile.rs::WallMaterial) ---
       const WALL_MATERIALS = {
         mucosa: { name: "Living Mucosa", dampScale: 1.00, resHz: 185.0,  resQ: 1.5, resDb: 0.0,  color: null },
         cello:  { name: "Spruce Cello",  dampScale: 0.65, resHz: 260.0,  resQ: 3.4, resDb: 6.5,  color: "#f59e0b" },
@@ -2397,7 +2397,7 @@
         chitin: { name: "Insect Chitin", dampScale: 0.78, resHz: 640.0,  resQ: 4.2, resDb: 6.0,  color: "#a3e635" }
       };
 
-      // --- Biomechanical Articulatory Setting accents (mirrors glottis-core/src/biometrics.rs) ---
+      // --- Biomechanical Articulatory Setting accents (mirrors phonate-core/src/biometrics.rs) ---
       const ACCENTS = {
         neutral:  { name: "Neutral",                tongueBacking:  0.00, lipRounding:  0.00, nasalBias:  0.00, jawBias:  0.00, larynxBias:  0.00 },
         american: { name: "General American",       tongueBacking:  0.12, lipRounding:  0.05, nasalBias:  0.06, jawBias:  0.22, larynxBias: -0.05 },
@@ -2838,7 +2838,7 @@
         return buf[idx0] * (1.0 - frac) + buf[idx1] * frac;
       }
 
-      // Windkessel cardiac pulse + 6-9 Hz adrenaline modulation (mirrors glottis-core/src/biometrics.rs)
+      // Windkessel cardiac pulse + 6-9 Hz adrenaline modulation (mirrors phonate-core/src/biometrics.rs)
       function evalCardiacBiometrics(timeS, bpm, adrenaline) {
         const hz = Math.max(50.0, Math.min(190.0, bpm)) / 60.0;
         const phase = (timeS * hz) % 1.0;
@@ -3001,7 +3001,7 @@
             d = d * (1.0 - ws) + lipOpen * ws;
           }
 
-          // ARKit Facial Rig & BlendShape overlays (mirrors glottis-core::apply_arkit_to_areas)
+          // ARKit Facial Rig & BlendShape overlays (mirrors phonate-core::apply_arkit_to_areas)
           const mouthClose = rig ? Math.max(0.0, Math.min(1.0, rig.mouthClose || 0.0)) : 0.0;
           const mouthFunnel = rig ? Math.max(0.0, Math.min(1.0, rig.mouthFunnel || 0.0)) : 0.0;
           const tongueOut = rig ? Math.max(0.0, Math.min(1.0, rig.tongueOut || 0.0)) : 0.0;
@@ -3144,7 +3144,7 @@
         const nSamples = outL.length;
         const dtBlock = nSamples / sr;
 
-        // If an external glottis-wasm WasmEngine is attached, delegate live streaming directly to Rust/WASM.
+        // If an external phonate-wasm WasmEngine is attached, delegate live streaming directly to Rust/WASM.
         if (wasmEngine && !micState.active && !ttsState.active) {
           if (!isAudioRunning) {
             outL.fill(0.0);
@@ -4098,7 +4098,7 @@
       let binauralPinnaFilter = null;
       let binauralPanner = null;
       let wasmTtsSource = null;
-      let wasmEngine = window.glottisWasmEngine || null;
+      let wasmEngine = window.phonateWasmEngine || window.glottisWasmEngine || null;
       let isAudioRunning = false;
 
       const audioToggleBtn = document.getElementById("audioToggleBtn");
@@ -4351,9 +4351,10 @@
         } catch (_) {}
       }
 
-      window.glottisStudio = {
+      window.phonateStudio = {
         attachWasmEngine(engine) {
           wasmEngine = engine || null;
+          window.phonateWasmEngine = wasmEngine;
           window.glottisWasmEngine = wasmEngine;
           if (wasmEngine && !wasmProfileCustom && targets.presetKey && typeof wasmEngine.set_preset === "function") {
             try { wasmEngine.set_preset(targets.presetKey); } catch (_) {}
@@ -4364,6 +4365,7 @@
         },
         detachWasmEngine() {
           wasmEngine = null;
+          window.phonateWasmEngine = null;
           window.glottisWasmEngine = null;
           updateBinauralBadge();
           updateWebAudioBinauralNodes(targets.azimuth, targets.elevation);
@@ -4373,6 +4375,7 @@
           return Object.assign({}, targets, { wasmAttached: Boolean(wasmEngine) });
         }
       };
+      window.glottisStudio = window.phonateStudio;
 
       function ensureAudioEngine() {
         if (!audioCtx) {
@@ -4698,7 +4701,7 @@
       });
 
       // --- Quick Text-to-Speech (Compact English G2P + Sequencer) ---
-      // Mirrors glottis-core/src/text.rs & prosody.rs
+      // Mirrors phonate-core/src/text.rs & prosody.rs
       const PHONEMES = {
         sil: { tp: 0.45, td: 1.9, tip: 0.84, tipd: 2.5, lip: 1.8, vel: 0.0, v: 0.0, g: 0.0, dur: 0.12, vowel: false },
         br:  { tp: 0.45, td: 2.5, tip: 0.84, tipd: 2.6, lip: 2.4, vel: 0.2, v: 0.0, g: 0.45, dur: 0.14, vowel: false, breathBoost: 0.35 },
@@ -4749,7 +4752,7 @@
         the: ["dh", "ax"], a: ["ax"], an: ["ae", "n"], and: ["ae", "n", "d"], are: ["ah", "r"],
         be: ["b", "ee"], by: ["b", "ah", "ee"], can: ["k", "ae", "n"], clone: ["k", "l", "oh", "n"],
         cloned: ["k", "l", "oh", "n", "d"], do: ["d", "oo"], for: ["f", "aw", "r"], from: ["f", "r", "uh", "m"],
-        glottis: ["g", "l", "ah", "t", "ih", "s"], good: ["g", "uu", "d"], have: ["h", "ae", "v"],
+        glottis: ["g", "l", "ah", "t", "ih", "s"], phonate: ["f", "ow", "n", "ey", "t"], good: ["g", "uu", "d"], have: ["h", "ae", "v"],
         he: ["h", "ee"], hello: ["h", "eh", "l", "oh"], her: ["h", "er"], here: ["h", "ih", "r"],
         hi: ["h", "ah", "ee"], his: ["h", "ih", "z"], how: ["h", "ah", "oo"], i: ["ah", "ee"],
         in: ["ih", "n"], is: ["ih", "z"], it: ["ih", "t"], like: ["l", "ah", "ee", "k"],
@@ -4948,7 +4951,7 @@
         const text = (ttsInput.value || "").trim();
         if (!text) return;
 
-        // If glottis-wasm WasmEngine is attached, synthesize full physical mono or 3D binaural stereo via WASM.
+        // If phonate-wasm WasmEngine is attached, synthesize full physical mono or 3D binaural stereo via WASM.
         if (wasmEngine && typeof wasmEngine.synthesize_text === "function") {
           if (micState.active) stopLiveMic(false);
           const ctxAudio = ensureAudioEngine();
@@ -5094,7 +5097,7 @@
 
       function updateCliCommandPreview() {
         if (!cliCmdCode) return;
-        const parts = ["glottis-cli"];
+        const parts = ["phonate"];
         if (targets.algebraLabel) {
           parts.push(`--algebra ${targets.algebraLabel}`);
           if (Math.abs(targets.algSize - 1.0) > 0.005) parts.push(`--size-scale ${targets.algSize.toFixed(2)}`);

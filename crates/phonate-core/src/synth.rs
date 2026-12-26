@@ -55,7 +55,7 @@ pub enum TractModel {
     #[default]
     Formant,
     /// 1D branched Kelly–Lochbaum transmission-line waveguide with Sondhi–Schroeter yielding
-    /// metamaterial walls and 42-segment subglottal trachea (exact parity with `glottis-gpu`).
+    /// metamaterial walls and 42-segment subglottal trachea (exact parity with `phonate-gpu`).
     Waveguide,
     /// Story–Titze sensitivity-locked physical 44-segment Kelly–Lochbaum waveguide continuously
     /// locking cross-sectional areas onto exact `F1/F2/F3` formant targets with bidirectional

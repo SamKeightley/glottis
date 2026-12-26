@@ -227,34 +227,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "glottis-cli"
-version = "0.1.0"
-dependencies = [
- "glottis-core",
- "glottis-gpu",
-]
-
-[[package]]
-name = "glottis-core"
-version = "0.1.0"
-
-[[package]]
-name = "glottis-gpu"
-version = "0.1.0"
-dependencies = [
- "glottis-core",
- "wgpu",
-]
-
-[[package]]
-name = "glottis-wasm"
-version = "0.1.0"
-dependencies = [
- "glottis-core",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "glow"
 version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -572,6 +544,34 @@ name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
+
+[[package]]
+name = "phonate-cli"
+version = "0.1.0"
+dependencies = [
+ "phonate-core",
+ "phonate-gpu",
+]
+
+[[package]]
+name = "phonate-core"
+version = "0.1.0"
+
+[[package]]
+name = "phonate-gpu"
+version = "0.1.0"
+dependencies = [
+ "phonate-core",
+ "wgpu",
+]
+
+[[package]]
+name = "phonate-wasm"
+version = "0.1.0"
+dependencies = [
+ "phonate-core",
+ "wasm-bindgen",
+]
 
 [[package]]
 name = "pin-project-lite"
