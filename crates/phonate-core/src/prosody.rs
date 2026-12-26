@@ -2910,7 +2910,7 @@ pub(crate) fn schedule_utterance_with_accent(
                 .and_then(|code| AccentPreset::all().get(code as usize).copied())
                 .map_or(accent, AccentPreset::setting)
                 .clamped();
-            let burst_dur = base_burst * event_accent.vot_scale / local_rate;
+            let burst_dur = (base_burst * vot_scale.sqrt() * event_accent.vot_scale) / local_rate;
             let aspiration_dur =
                 (base_aspiration * vot_scale * event_accent.vot_scale) / local_rate;
 
