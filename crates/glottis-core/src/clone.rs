@@ -3133,7 +3133,7 @@ fn compute_relative_perturbation(values: &[f32], max_jump_ratio: f32) -> Option<
             count += 1;
         }
     }
-    (count > 0).then(|| sum / (count as f32))
+    (count > 0).then_some(sum / (count as f32))
 }
 
 /// Measures fricative noise peaks from reference audio for storage in a speaker profile.
