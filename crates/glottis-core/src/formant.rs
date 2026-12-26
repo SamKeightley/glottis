@@ -30,6 +30,7 @@ use std::f32::consts::{PI, TAU};
 
 use crate::aero::{PlosiveChamberState, PlosivePhase};
 use crate::biometrics::{ArticulatorySetting, BiometricState};
+use crate::consonant_table::SpeakerConsonantTable;
 use crate::lungs::NonSpeechFrame;
 use crate::profile::{Anatomy, WallMaterial};
 use crate::prosody::{
@@ -38,6 +39,7 @@ use crate::prosody::{
 };
 use crate::rng::Rng;
 use crate::tract::TractRadiation;
+use crate::vowel_table::SpeakerVowelTable;
 
 /// Reference adult male vocal-tract length in centimeters (Fant 1960 / Klatt 1980).
 const REF_TRACT_LENGTH_CM: f32 = 17.5;
@@ -647,7 +649,8 @@ impl AllpassStage {
 
     #[inline]
     fn step(&mut self, input: f32, sample_rate_hz: f32) -> f32 {
-        let delay_samp = ((self.delay_s * sample_rate_hz).round() as usize).clamp(1, AP_BUF_LEN - 2);
+        let delay_samp =
+            ((self.delay_s * sample_rate_hz).round() as usize).clamp(1, AP_BUF_LEN - 2);
         let read_idx = self.write_idx.wrapping_sub(delay_samp) & AP_BUF_MASK;
         let delayed = self.buf[read_idx];
         let v = (input + self.gain * delayed).clamp(-4.0, 4.0);
@@ -879,7 +882,9 @@ impl FormantFrame {
     #[must_use]
     pub const fn neutral_schwa() -> Self {
         Self {
-            f: [500.0, 1500.0, 2500.0, 3500.0, 4500.0, 5500.0, 6500.0, 7550.0],
+            f: [
+                500.0, 1500.0, 2500.0, 3500.0, 4500.0, 5500.0, 6500.0, 7550.0,
+            ],
             b: [75.0, 110.0, 145.0, 195.0, 310.0, 430.0, 440.0, 540.0],
             fnz: 270.0,
             bnz: 100.0,
@@ -1027,10 +1032,7 @@ fn diphthong_glide_reach(dur_s: f32, stress: f32, prominence: f32) -> f32 {
 /// giving slightly tighter low-`F1` damping without reed-like ringing.
 #[inline]
 #[must_use]
-const fn diphthong_offglide_bandwidths(
-    diphthong: DiphthongKind,
-    fallback_b: [f32; 4],
-) -> [f32; 4] {
+const fn diphthong_offglide_bandwidths(diphthong: DiphthongKind, fallback_b: [f32; 4]) -> [f32; 4] {
     match diphthong {
         DiphthongKind::None => fallback_b,
         DiphthongKind::Ai | DiphthongKind::Ei | DiphthongKind::Oi => [76.0, 106.0, 146.0, 220.0],
@@ -1092,7 +1094,9 @@ const fn dominance_rank(phoneme: Phoneme, phase: ArticulationPhase, allophone: A
         Phoneme::P | Phoneme::B | Phoneme::T | Phoneme::D | Phoneme::K | Phoneme::G => {
             match phase {
                 ArticulationPhase::Aspiration => 3,
-                ArticulationPhase::Closure | ArticulationPhase::Burst | ArticulationPhase::Normal => 7,
+                ArticulationPhase::Closure
+                | ArticulationPhase::Burst
+                | ArticulationPhase::Normal => 7,
             }
         }
         _ => 2,
@@ -1141,7 +1145,10 @@ fn target_for_event(
     {
         match phoneme {
             Phoneme::L => ([460.0, 910.0, 2580.0, 3420.0], [84.0, 120.0, 168.0, 220.0]),
-            Phoneme::N => ([280.0, 1450.0, 2450.0, 3400.0], [100.0, 155.0, 200.0, 250.0]),
+            Phoneme::N => (
+                [280.0, 1450.0, 2450.0, 3400.0],
+                [100.0, 155.0, 200.0, 250.0],
+            ),
             _ => ([485.0, 1340.0, 1660.0, 3250.0], [78.0, 110.0, 132.0, 215.0]),
         }
     } else if phoneme.is_vowel()
@@ -1155,7 +1162,12 @@ fn target_for_event(
         (next_vowel_f, [130.0, 150.0, 190.0, 260.0])
     } else if allophone == Allophone::Flapped {
         (
-            [260.0, (0.50 * 1800.0 + 0.50 * next_vowel_f[1]), 2650.0, 3500.0],
+            [
+                260.0,
+                (0.50 * 1800.0 + 0.50 * next_vowel_f[1]),
+                2650.0,
+                3500.0,
+            ],
             [95.0, 120.0, 160.0, 240.0],
         )
     } else {
@@ -1686,8 +1698,8 @@ fn apply_fant_cavity_scaling(f: &mut [f32; 10], f1_ref: f32, f2_ref: f32, pharyn
 /// `tongue_fronting_bias == 0.0`, and applies only to vowel/sonorant frames so consonant loci
 /// and American English rhotic `/r/` (`F3 < 1800 Hz`) stay physically preserved.
 fn apply_vowel_space_dna(f: &mut [f32; 10], phoneme: Phoneme, anatomy: &Anatomy) {
-    let is_sonorant = phoneme.is_vowel()
-        || matches!(phoneme, Phoneme::L | Phoneme::R | Phoneme::W | Phoneme::Y);
+    let is_sonorant =
+        phoneme.is_vowel() || matches!(phoneme, Phoneme::L | Phoneme::R | Phoneme::W | Phoneme::Y);
     if !is_sonorant {
         return;
     }
@@ -1699,10 +1711,9 @@ fn apply_vowel_space_dna(f: &mut [f32; 10], phoneme: Phoneme, anatomy: &Anatomy)
     let orig_f3 = f[2];
     f[0] = (500.0 + (f[0] - 500.0) * v_exp).clamp(180.0, 1_050.0);
     f[1] = (1_500.0 + (f[1] - 1_500.0) * v_exp + front_bias * 135.0).clamp(550.0, 2_850.0);
-    let mut new_f3 = (2_500.0
-        + (f[2] - 2_500.0) * (1.0 + 0.45 * (v_exp - 1.0))
-        + front_bias * 85.0)
-        .clamp(1_380.0, 3_450.0);
+    let mut new_f3 =
+        (2_500.0 + (f[2] - 2_500.0) * (1.0 + 0.45 * (v_exp - 1.0)) + front_bias * 85.0)
+            .clamp(1_380.0, 3_450.0);
     if matches!(phoneme, Phoneme::R | Phoneme::Er) && orig_f3 < 1_800.0 {
         new_f3 = new_f3.min(1_760.0);
     }
@@ -1861,7 +1872,11 @@ impl FormantTrack {
             // progressively through the longer 42 ms voiceless VOT aspiration!
             if ev.phase == ArticulationPhase::Aspiration {
                 let locus = consonant_locus(ev.phoneme, next_vowel[i]);
-                let sweep = if ev.phoneme.is_voiceless() { 0.35 } else { 0.14 };
+                let sweep = if ev.phoneme.is_voiceless() {
+                    0.35
+                } else {
+                    0.14
+                };
                 for k in 0..4 {
                     core.f[k] = lerp(locus[k], next_vowel[i][k], sweep);
                 }
@@ -1951,8 +1966,8 @@ impl FormantTrack {
             // keeping vowel-to-vowel, glide, and liquid transitions smooth raised-cosine.
             let prev_is_vowel = i > 0 && scheduled[i - 1].phoneme.is_vowel();
             let next_is_vowel = i + 1 < n && scheduled[i + 1].phoneme.is_vowel();
-            let prev_is_sil = i == 0
-                || matches!(scheduled[i - 1].phoneme, Phoneme::Silence | Phoneme::Breath);
+            let prev_is_sil =
+                i == 0 || matches!(scheduled[i - 1].phoneme, Phoneme::Silence | Phoneme::Breath);
             let next_is_sil = i + 1 >= n
                 || matches!(scheduled[i + 1].phoneme, Phoneme::Silence | Phoneme::Breath);
             let prev_is_stop_release = i > 0
@@ -2211,8 +2226,18 @@ impl FormantTrack {
             )
         } else {
             (
-                [plan.core.f[0], plan.core.f[1], plan.core.f[2], plan.core.f[3]],
-                [plan.core.b[0], plan.core.b[1], plan.core.b[2], plan.core.b[3]],
+                [
+                    plan.core.f[0],
+                    plan.core.f[1],
+                    plan.core.f[2],
+                    plan.core.f[3],
+                ],
+                [
+                    plan.core.b[0],
+                    plan.core.b[1],
+                    plan.core.b[2],
+                    plan.core.b[3],
+                ],
             )
         };
         frame.f[..4].copy_from_slice(&traj_f);
@@ -2939,7 +2964,8 @@ impl FormantTract {
 
         // Scale bandwidths by frequency scale, tissue damping, epilarynx twang, wall material,
         // `sibilant_sharpness` (on R7..R10), and Xue & Hao (2003) lifespan mucosal elasticity.
-        let damp_ratio = (sanitize(anatomy.wall_damping, 0.004, 0.05, 0.012) / 0.012).clamp(0.65, 1.9);
+        let damp_ratio =
+            (sanitize(anatomy.wall_damping, 0.004, 0.05, 0.012) / 0.012).clamp(0.65, 1.9);
         let wall_bw_scale = wall_body_spec(anatomy.wall_material).bw_scale;
         let bw_base_scale =
             base_scale.sqrt().clamp(0.55, 1.8) * damp_ratio * wall_bw_scale * age_bw_scale;
@@ -3103,7 +3129,8 @@ impl FormantTract {
         );
         let fs_sqrt = freq_scale.sqrt().clamp(0.7, 1.5);
         let twang = sanitize(anatomy.epilarynx_twang, 0.0, 1.0, 0.0);
-        let gas_scale_sg = (eff_anatomy.gas_sound_speed_cm_s / REF_SOUND_SPEED_CM_S).clamp(0.24, 3.20);
+        let gas_scale_sg =
+            (eff_anatomy.gas_sound_speed_cm_s / REF_SOUND_SPEED_CM_S).clamp(0.24, 3.20);
 
         // Advance deterministic living-mucosa biomechanical micro-motion oscillators (`3.7 Hz`, `5.3 Hz`).
         self.mucosa_phase_a += 3.7 / sr;
@@ -3324,12 +3351,20 @@ impl FormantTract {
         let notch_active_bw = (168.0 * nasal_damp.sqrt()).clamp(85.0, 400.0);
         let mask_ref_bw = (340.0 * nasal_damp).clamp(150.0, 720.0);
         let mask_active_bw = (220.0 * nasal_damp).clamp(105.0, 520.0);
-        self.anti_sinus
-            .configure(sinus_notch_hz, lerp(notch_ref_bw, notch_active_bw, sinus_amt), sr);
-        self.r_sinus_comp.configure(sinus_notch_hz, notch_ref_bw, sr);
-        self.anti_sinus_comp.configure(sinus_mask_hz, mask_ref_bw, sr);
-        self.r_sinus
-            .configure(sinus_mask_hz, lerp(mask_ref_bw, mask_active_bw, sinus_amt), sr);
+        self.anti_sinus.configure(
+            sinus_notch_hz,
+            lerp(notch_ref_bw, notch_active_bw, sinus_amt),
+            sr,
+        );
+        self.r_sinus_comp
+            .configure(sinus_notch_hz, notch_ref_bw, sr);
+        self.anti_sinus_comp
+            .configure(sinus_mask_hz, mask_ref_bw, sr);
+        self.r_sinus.configure(
+            sinus_mask_hz,
+            lerp(mask_ref_bw, mask_active_bw, sinus_amt),
+            sr,
+        );
         casc = self.r_sinus_comp.step(self.anti_sinus.step(casc));
         casc = self.r_sinus.step(self.anti_sinus_comp.step(casc));
 
@@ -3361,7 +3396,8 @@ impl FormantTract {
         let subling_f = (base_subling_f * freq_scale).clamp(700.0, sr * 0.42);
         let subling_bw_p = (subling_f / 4.1).clamp(160.0, 750.0);
         let subling_depth_db = -4.8 * self.smooth_subling.clamp(0.0, 1.0);
-        let subling_bw_z = (subling_bw_p * 10.0_f32.powf(subling_depth_db / 20.0)).clamp(80.0, 750.0);
+        let subling_bw_z =
+            (subling_bw_p * 10.0_f32.powf(subling_depth_db / 20.0)).clamp(80.0, 750.0);
         self.anti_subling.configure(subling_f, subling_bw_z, sr);
         self.r_subling.configure(subling_f, subling_bw_p, sr);
         casc = self.r_subling.step(self.anti_subling.step(casc));
@@ -3388,7 +3424,8 @@ impl FormantTract {
             / sanitize(eff_anatomy.tract_length_cm, 8.0, 45.0, REF_TRACT_LENGTH_CM))
         .powf(0.25)
         .clamp(0.75, 1.35);
-        let vall_f = ((gas_c / (4.0 * vall_depth * 1.95)) * vall_len_scale).clamp(1_400.0, sr * 0.41);
+        let vall_f =
+            ((gas_c / (4.0 * vall_depth * 1.95)) * vall_len_scale).clamp(1_400.0, sr * 0.41);
         let vall_pole_f = (vall_f * 1.03).clamp(1_440.0, sr * 0.42);
         self.anti_vall.configure(vall_f, 300.0, sr);
         self.r_vall.configure(vall_pole_f, 360.0, sr);
@@ -3501,17 +3538,15 @@ impl FormantTract {
         //    `incisor_gap_mm` dental-jet sculpting, front-cavity & sublingual anti-resonance zeros,
         //    and 2nd-order Butterworth lip-diffraction LPF eliminating harsh `8–16 kHz` hiss.
         let tract_len_cm = sanitize(eff_anatomy.tract_length_cm, 8.0, 45.0, REF_TRACT_LENGTH_CM);
-        let plosive_phase = if frame.phoneme.is_plosive()
-            && frame.af < 0.02
-            && frame.av < 0.35
-            && eff_velum < 0.25
-        {
-            PlosivePhase::Closure
-        } else if frame.phoneme.is_plosive() && frame.af >= 0.02 {
-            PlosivePhase::Burst
-        } else {
-            PlosivePhase::Open
-        };
+        let plosive_phase =
+            if frame.phoneme.is_plosive() && frame.af < 0.02 && frame.av < 0.35 && eff_velum < 0.25
+            {
+                PlosivePhase::Closure
+            } else if frame.phoneme.is_plosive() && frame.af >= 0.02 {
+                PlosivePhase::Burst
+            } else {
+                PlosivePhase::Open
+            };
         let base_front_cav_cm = match frame.phoneme {
             Phoneme::P | Phoneme::B => 0.95_f32,
             Phoneme::T | Phoneme::D => 1.45_f32,
@@ -3556,8 +3591,8 @@ impl FormantTract {
 
             // Subtle dentalization, speaker dentition `sibilant_sharpness` (±11% centroid,
             // ∓22% BW), and Shadle `incisor_gap_mm` dental obstacle-jet spacing (neutral 1.5 mm).
-            let dent_shift = (1.0 + 0.06 * sanitize(accent.dentalization, -1.0, 1.0, 0.0))
-                .clamp(0.90, 1.10);
+            let dent_shift =
+                (1.0 + 0.06 * sanitize(accent.dentalization, -1.0, 1.0, 0.0)).clamp(0.90, 1.10);
             let sib_sharp = sanitize(eff_anatomy.sibilant_sharpness, -1.0, 1.0, 0.0);
             let incisor_gap = sanitize(eff_anatomy.incisor_gap_mm, 0.5, 4.0, 1.5);
             let gap_sharp = if incisor_gap <= 1.5 {
@@ -3597,8 +3632,8 @@ impl FormantTract {
             for idx in 0..5 {
                 let gain = frame.parallel_gains[idx];
                 let pf = (frame.parallel_f[idx] * par_scale).clamp(400.0, sr * 0.44);
-                let pb = (frame.parallel_b[idx] * par_scale.sqrt() * sib_bw_scale)
-                    .clamp(65.0, 2200.0);
+                let pb =
+                    (frame.parallel_b[idx] * par_scale.sqrt() * sib_bw_scale).clamp(65.0, 2200.0);
                 self.r_par[idx].configure(pf, pb, sr);
                 let band_out = self.r_par[idx].step(fric_src);
                 if gain > 1e-5 {
@@ -3612,7 +3647,8 @@ impl FormantTract {
             let ab_hp = white - ab_low;
             let ab_lp1 = self.ab_lpf1.step(ab_hp, 5_800.0, sr);
             let ab_lp2 = self.ab_lpf2.step(ab_lp1, 5_800.0, sr);
-            let ab_out = f64::from(ab_lp2 * fric_drive * flow_mod * gap_gain_scale * ab_gain * 0.42);
+            let ab_out =
+                f64::from(ab_lp2 * fric_drive * flow_mod * gap_gain_scale * ab_gain * 0.42);
             sum -= ab_out;
 
             // Physical front-cavity anti-resonance zero below the fricative pole (`/s, ʃ, f/`).
@@ -3626,7 +3662,10 @@ impl FormantTract {
             // Dynamic sublingual cavity antiresonance on postalveolar/alveolar frication & bursts
             // (`/ʃ, ʒ, t, d/`), carving a smooth `1.6–2.4 kHz` (`Q = 4.1`) trough below the pole.
             if self.smooth_subling > 0.01
-                && matches!(frame.phoneme, Phoneme::Sh | Phoneme::Zh | Phoneme::T | Phoneme::D)
+                && matches!(
+                    frame.phoneme,
+                    Phoneme::Sh | Phoneme::Zh | Phoneme::T | Phoneme::D
+                )
             {
                 self.anti_subling_par.configure(subling_f, subling_bw_z, sr);
                 self.r_subling_par.configure(subling_f, subling_bw_p, sr);
@@ -3644,7 +3683,8 @@ impl FormantTract {
                 Phoneme::F | Phoneme::V | Phoneme::Th | Phoneme::Dh => 6_200.0,
                 _ => 6_350.0,
             };
-            let sib_diffract = ((1.0 + 0.08 * sib_sharp) * (1.0 + 0.06 * gap_eff)).clamp(0.85, 1.14);
+            let sib_diffract =
+                ((1.0 + 0.08 * sib_sharp) * (1.0 + 0.06 * gap_eff)).clamp(0.85, 1.14);
             let par_cutoff_hz = (base_diffract_hz * sib_diffract * freq_scale.powf(0.28))
                 .clamp(4_600.0, 8_400.0)
                 .min(sr * 0.42);
@@ -3656,7 +3696,9 @@ impl FormantTract {
                 let _ = r.step(0.0);
             }
             let _ = self.r_subling_par.step(self.anti_subling_par.step(0.0));
-            let _ = self.ab_lpf2.step(self.ab_lpf1.step(0.0, 5_800.0, sr), 5_800.0, sr);
+            let _ = self
+                .ab_lpf2
+                .step(self.ab_lpf1.step(0.0, 5_800.0, sr), 5_800.0, sr);
             (self.par_lpf.step(0.0) as f32) * PARALLEL_OUT_GAIN
         };
 
@@ -3664,13 +3706,16 @@ impl FormantTract {
         //    (strictly transparent for `LivingMucosa`).
         let wall_spec = wall_body_spec(anatomy.wall_material);
         let wall_sig = if wall_spec.mix > 1e-4 {
-            self.wall_res1.configure(wall_spec.f1_hz, wall_spec.bw1_hz, sr);
-            self.wall_res2.configure(wall_spec.f2_hz, wall_spec.bw2_hz, sr);
+            self.wall_res1
+                .configure(wall_spec.f1_hz, wall_spec.bw1_hz, sr);
+            self.wall_res2
+                .configure(wall_spec.f2_hz, wall_spec.bw2_hz, sr);
             let drive = f64::from(casc_audio + par_audio * 0.35);
             let w1 = self.wall_res1.step(drive);
             let w2 = self.wall_res2.step(drive);
             let w3 = if wall_spec.mix3 > 1e-4 && wall_spec.f3_hz < sr * 0.43 {
-                self.wall_res3.configure(wall_spec.f3_hz, wall_spec.bw3_hz, sr);
+                self.wall_res3
+                    .configure(wall_spec.f3_hz, wall_spec.bw3_hz, sr);
                 self.wall_res3.step(drive) * f64::from(wall_spec.mix3)
             } else {
                 0.0
@@ -3716,7 +3761,7 @@ impl FormantTract {
                 let vowel_openness = ((f[0] / (520.0 * freq_scale.max(0.4))).clamp(0.45, 1.45)
                     * 0.45
                     + (f[1] / (1_500.0 * freq_scale.max(0.4))).clamp(0.55, 1.50) * 0.55)
-                .clamp(0.55, 1.40);
+                    .clamp(0.55, 1.40);
                 let lip_rad_scale = (1.0 - 0.14 * lip_bias).clamp(0.82, 1.18);
                 let air_white = rng.next_bipolar() * sr_noise_scale;
                 let air_low = self.hf_air_hpf.step(air_white, 3_400.0, sr);
@@ -3813,17 +3858,15 @@ impl FormantTract {
             self.nostril_lpf.step(0.0, 3_400.0, sr)
         };
         let throat_in = casc_audio * (0.10 + 0.50 * vbar) + v_in * (0.055 * vbar) + wall_sig * 0.35;
-        let throat = self.throat_lpf.step(throat_in, lerp(300.0, 255.0, vbar), sr);
-        let chest = self
-            .chest_lpf
-            .step(v_in * (0.044 * chest_amt), 200.0, sr);
+        let throat = self
+            .throat_lpf
+            .step(throat_in, lerp(300.0, 255.0, vbar), sr);
+        let chest = self.chest_lpf.step(v_in * (0.044 * chest_amt), 200.0, sr);
 
         // Apply 8-tap diffused vocal-booth reflections and 68 Hz lip-radiation HPF cleanly to lip path.
-        let lip = self.dc_block.step(
-            self.booth.step(raw_lip, anatomy.room_mix, sr),
-            68.0,
-            sr,
-        );
+        let lip = self
+            .dc_block
+            .step(self.booth.step(raw_lip, anatomy.room_mix, sr), 68.0, sr);
         let mono = (lip + nostril + throat + chest).clamp(-4.0, 4.0);
 
         // Physical pharyngeal acoustic round-trip delay (`~0.42 ms` adult male, `~0.36 ms` female)
@@ -3922,6 +3965,76 @@ impl FormantTract {
             sample_rate_hz,
             rng,
         )
+    }
+}
+
+impl SpeakerVowelTable {
+    /// Shifts resolved formants so a steady vowel lands on the stored speaker target.
+    ///
+    /// Coarticulation is preserved: the difference between the live frame and the
+    /// canonical vowel is kept, and only the speaker offset is added.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_to_resolved(
+        &self,
+        phoneme: Phoneme,
+        anatomy: &Anatomy,
+        bio: &BiometricState,
+        accent: &ArticulatorySetting,
+        sample_rate_hz: f32,
+        formants_hz: &mut [f32],
+        bandwidths_hz: &mut [f32],
+    ) {
+        let Some(target) = self.get(phoneme) else {
+            return;
+        };
+        if !phoneme.is_vowel() || formants_hz.len() < 4 || bandwidths_hz.len() < 4 {
+            return;
+        }
+        let canonical = FormantFrame::canonical_for_phoneme(phoneme, false);
+        let (resolved, resolved_bw, _) =
+            FormantTract::resolve_formants(&canonical, anatomy, bio, accent, sample_rate_hz);
+        for index in 0..4 {
+            if target.f_hz[index] < 80.0 {
+                continue;
+            }
+            let canon = resolved[index].max(80.0);
+            let delta = (target.f_hz[index] - canon).clamp(-0.24 * canon, 0.24 * canon);
+            formants_hz[index] = (formants_hz[index] + delta).clamp(80.0, 8_500.0);
+            if target.b_hz[index] > 20.0 {
+                let bw_delta = (target.b_hz[index] - resolved_bw[index]).clamp(-80.0, 80.0);
+                bandwidths_hz[index] = (bandwidths_hz[index] + bw_delta).clamp(30.0, 700.0);
+            }
+        }
+        for index in 1..4 {
+            if formants_hz[index] < formants_hz[index - 1] + 120.0 {
+                formants_hz[index] = formants_hz[index - 1] + 120.0;
+            }
+        }
+    }
+}
+
+impl SpeakerConsonantTable {
+    /// Moves a fricative frame's noise peaks toward the stored speaker spectrum.
+    pub fn apply_to_frame(&self, frame: &mut FormantFrame) {
+        let Some(target) = self.get(frame.phoneme) else {
+            return;
+        };
+        let anchor = match frame.phoneme {
+            Phoneme::S | Phoneme::Z => frame.parallel_f[4],
+            Phoneme::Sh | Phoneme::Zh => frame.parallel_f[2],
+            Phoneme::F | Phoneme::V | Phoneme::Th | Phoneme::Dh => frame.parallel_f[3],
+            _ => return,
+        };
+        if anchor < 200.0 || target.peak_hz < 800.0 {
+            return;
+        }
+        let scale = (target.peak_hz / anchor).clamp(0.72, 1.55);
+        for freq in &mut frame.parallel_f {
+            *freq = (*freq * scale).clamp(400.0, 12_000.0);
+        }
+        if frame.fric_zero_hz > 1.0 {
+            frame.fric_zero_hz = (frame.fric_zero_hz * scale).clamp(400.0, 11_000.0);
+        }
     }
 }
 
@@ -4121,7 +4234,10 @@ mod tests {
             }
         }
         assert!(saw_er, "should schedule /Er/ in 'world'");
-        assert!(saw_silent_closure, "should schedule voiceless stop closures");
+        assert!(
+            saw_silent_closure,
+            "should schedule voiceless stop closures"
+        );
     }
 
     #[test]
@@ -4277,7 +4393,11 @@ mod tests {
                 }
                 rms_by_sr[idx] = (sq / (count as f64)).sqrt() as f32;
             }
-            let min_r = rms_by_sr.iter().copied().fold(f32::INFINITY, f32::min).max(1e-7);
+            let min_r = rms_by_sr
+                .iter()
+                .copied()
+                .fold(f32::INFINITY, f32::min)
+                .max(1e-7);
             let max_r = rms_by_sr.iter().copied().fold(0.0_f32, f32::max);
             let spread_db = 20.0 * (max_r / min_r).log10();
             assert!(
@@ -4289,7 +4409,8 @@ mod tests {
     }
 
     #[test]
-    fn fant_non_uniform_pharynx_ratio_shifts_front_vs_back_differentially_and_is_identity_at_0_50() {
+    fn fant_non_uniform_pharynx_ratio_shifts_front_vs_back_differentially_and_is_identity_at_0_50()
+    {
         let mut ref_male = SpeakerProfile::neutral_male().anatomy;
         ref_male.pharynx_ratio = 0.50;
         ref_male.lip_protrusion_bias = 0.0;
@@ -4306,18 +4427,24 @@ mod tests {
         let oo = FormantFrame::canonical_for_phoneme(Phoneme::Oo, false);
         let ah = FormantFrame::canonical_for_phoneme(Phoneme::Ah, false);
 
-        let (ee_ref, _, _) = FormantTract::resolve_formants(&ee, &ref_male, &bio, &accent, 44_100.0);
-        let (oo_ref, _, _) = FormantTract::resolve_formants(&oo, &ref_male, &bio, &accent, 44_100.0);
-        let (ah_ref, _, _) = FormantTract::resolve_formants(&ah, &ref_male, &bio, &accent, 44_100.0);
+        let (ee_ref, _, _) =
+            FormantTract::resolve_formants(&ee, &ref_male, &bio, &accent, 44_100.0);
+        let (oo_ref, _, _) =
+            FormantTract::resolve_formants(&oo, &ref_male, &bio, &accent, 44_100.0);
+        let (ah_ref, _, _) =
+            FormantTract::resolve_formants(&ah, &ref_male, &bio, &accent, 44_100.0);
 
         // Exact identity at pharynx_ratio = 0.50 on neutral anatomy.
         assert!((ee_ref[0] - ee.f[0]).abs() < 1e-3 && (ee_ref[1] - ee.f[1]).abs() < 1e-3);
         assert!((oo_ref[0] - oo.f[0]).abs() < 1e-3 && (oo_ref[1] - oo.f[1]).abs() < 1e-3);
         assert!((ah_ref[0] - ah.f[0]).abs() < 1e-3 && (ah_ref[1] - ah.f[1]).abs() < 1e-3);
 
-        let (ee_sp, _, _) = FormantTract::resolve_formants(&ee, &short_phar, &bio, &accent, 44_100.0);
-        let (oo_sp, _, _) = FormantTract::resolve_formants(&oo, &short_phar, &bio, &accent, 44_100.0);
-        let (ah_sp, _, _) = FormantTract::resolve_formants(&ah, &short_phar, &bio, &accent, 44_100.0);
+        let (ee_sp, _, _) =
+            FormantTract::resolve_formants(&ee, &short_phar, &bio, &accent, 44_100.0);
+        let (oo_sp, _, _) =
+            FormantTract::resolve_formants(&oo, &short_phar, &bio, &accent, 44_100.0);
+        let (ah_sp, _, _) =
+            FormantTract::resolve_formants(&ah, &short_phar, &bio, &accent, 44_100.0);
 
         let ee_f2_ratio = ee_sp[1] / ee_ref[1];
         let oo_f2_ratio = oo_sp[1] / oo_ref[1];
@@ -4335,6 +4462,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn side_branches_voice_bar_and_glottalized_allophone_behave_cleanly() {
         let male = SpeakerProfile::neutral_male().anatomy;
         let bio = BiometricState::healthy();
@@ -4350,18 +4478,20 @@ mod tests {
         asym.piriform_asymmetry_cm = 0.65;
         asym.vallecula_depth_cm = 0.85;
 
-        let measure_resp = |anat: &Anatomy, frame: &FormantFrame, b_state: &BiometricState| -> Vec<f64> {
-            let mut tr = FormantTract::new();
-            let mut rng = Rng::new(7);
-            let mut buf = vec![0.0_f64; n];
-            for (i, slot) in buf.iter_mut().enumerate() {
-                let imp = if i == 0 { 1.0 } else { 0.0 };
-                let r = tr.step(frame, imp, 0.0, anat, b_state, &accent, sr as f32, &mut rng);
-                let win = 0.5 - 0.5 * (std::f64::consts::TAU * (i as f64) / ((n - 1) as f64)).cos();
-                *slot = f64::from(r.lip) * win;
-            }
-            buf
-        };
+        let measure_resp =
+            |anat: &Anatomy, frame: &FormantFrame, b_state: &BiometricState| -> Vec<f64> {
+                let mut tr = FormantTract::new();
+                let mut rng = Rng::new(7);
+                let mut buf = vec![0.0_f64; n];
+                for (i, slot) in buf.iter_mut().enumerate() {
+                    let imp = if i == 0 { 1.0 } else { 0.0 };
+                    let r = tr.step(frame, imp, 0.0, anat, b_state, &accent, sr as f32, &mut rng);
+                    let win =
+                        0.5 - 0.5 * (std::f64::consts::TAU * (i as f64) / ((n - 1) as f64)).cos();
+                    *slot = f64::from(r.lip) * win;
+                }
+                buf
+            };
 
         let schwa = FormantFrame::canonical_for_phoneme(Phoneme::Schwa, false);
         let resp_sym = measure_resp(&sym, &schwa, &bio);
@@ -4420,7 +4550,16 @@ mod tests {
         let mut throat_sq = 0.0_f64;
         for i in 0..882 {
             let exc = (TAU * 120.0 * (i as f32) / 44_100.0).sin() * 0.7;
-            let rad = tr_vb.step(&f_early, exc, 120.0, &male, &bio, &accent, 44_100.0, &mut rng_vb);
+            let rad = tr_vb.step(
+                &f_early,
+                exc,
+                120.0,
+                &male,
+                &bio,
+                &accent,
+                44_100.0,
+                &mut rng_vb,
+            );
             if i >= 220 {
                 throat_sq += f64::from(rad.throat) * f64::from(rad.throat);
             }
@@ -4492,15 +4631,7 @@ mod tests {
                     breathiness: 0.06,
                 };
                 let r = tr.step_hires(
-                    &frame,
-                    exc,
-                    180.0,
-                    coupling,
-                    &male,
-                    b_state,
-                    &accent,
-                    sr as f32,
-                    &mut rng,
+                    &frame, exc, 180.0, coupling, &male, b_state, &accent, sr as f32, &mut rng,
                 );
                 if i >= warmup {
                     buf.push(f64::from(r.mono));
@@ -4511,7 +4642,8 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(i, &x)| {
-                    x * (0.5 - 0.5 * (std::f64::consts::TAU * (i as f64) / ((len - 1) as f64)).cos())
+                    x * (0.5
+                        - 0.5 * (std::f64::consts::TAU * (i as f64) / ((len - 1) as f64)).cos())
                 })
                 .collect();
             let band_energy = |lo: usize, hi: usize, step: usize| -> f64 {
@@ -4557,7 +4689,16 @@ mod tests {
         let mut rng_sil = Rng::new(9);
         let mut sil_peak = 0.0_f32;
         for _ in 0..512 {
-            let r = tr_sil.step(&sil_frame, 0.0, 0.0, &male, &bio, &accent, sr as f32, &mut rng_sil);
+            let r = tr_sil.step(
+                &sil_frame,
+                0.0,
+                0.0,
+                &male,
+                &bio,
+                &accent,
+                sr as f32,
+                &mut rng_sil,
+            );
             sil_peak = sil_peak.max(r.mono.abs());
         }
         assert!(
@@ -4581,13 +4722,17 @@ mod tests {
         let warmup = 2_400_usize; // 50 ms
         let n = 16_384_usize;
         for _ in 0..warmup {
-            let _ = tr_s.step(&s_frame, 0.0, 0.0, &male, &bio, &accent, sr as f32, &mut rng_s);
+            let _ = tr_s.step(
+                &s_frame, 0.0, 0.0, &male, &bio, &accent, sr as f32, &mut rng_s,
+            );
         }
         let mut raw_sq = 0.0_f64;
         let mut sig = vec![0.0_f64; n];
         let denom = (n - 1) as f64;
         for (i, slot) in sig.iter_mut().enumerate() {
-            let r = tr_s.step(&s_frame, 0.0, 0.0, &male, &bio, &accent, sr as f32, &mut rng_s);
+            let r = tr_s.step(
+                &s_frame, 0.0, 0.0, &male, &bio, &accent, sr as f32, &mut rng_s,
+            );
             let v = f64::from(r.lip);
             raw_sq += v * v;
             let win = 0.5 - 0.5 * (std::f64::consts::TAU * (i as f64) / denom).cos();
@@ -4627,7 +4772,16 @@ mod tests {
         let mut steady_sq = 0.0_f64;
         let mut s_env_at_3ms = 0.0_f32;
         for i in 0..total_n {
-            let r = tr_onset.step(&s_frame, 0.0, 0.0, &male, &bio, &accent, sr as f32, &mut rng_on);
+            let r = tr_onset.step(
+                &s_frame,
+                0.0,
+                0.0,
+                &male,
+                &bio,
+                &accent,
+                sr as f32,
+                &mut rng_on,
+            );
             let e = f64::from(r.lip) * f64::from(r.lip);
             if i < early_n {
                 early_sq += e;
@@ -4650,7 +4804,9 @@ mod tests {
         let mut burst_tract = FormantTract::new();
         let mut rng_b = Rng::new(71);
         for _ in 0..early_n {
-            let _ = burst_tract.step(&t_burst, 0.0, 0.0, &male, &bio, &accent, sr as f32, &mut rng_b);
+            let _ = burst_tract.step(
+                &t_burst, 0.0, 0.0, &male, &bio, &accent, sr as f32, &mut rng_b,
+            );
         }
         assert!(
             burst_tract.smooth_fric_drive > s_env_at_3ms * 1.5,
@@ -4740,8 +4896,12 @@ mod tests {
         let mut e_chink_f1 = 0.0_f64;
         for i in 0..1024 {
             let exc = (TAU * 730.0 * (i as f32) / 44_100.0).sin() * 0.5;
-            let rt = tr_tight.step_hires(&ah, exc, 0.0, coupling, &tight, &bio, &accent, 44_100.0, &mut rng_t);
-            let rc = tr_chink.step_hires(&ah, exc, 0.0, coupling, &chinky, &bio, &accent, 44_100.0, &mut rng_c);
+            let rt = tr_tight.step_hires(
+                &ah, exc, 0.0, coupling, &tight, &bio, &accent, 44_100.0, &mut rng_t,
+            );
+            let rc = tr_chink.step_hires(
+                &ah, exc, 0.0, coupling, &chinky, &bio, &accent, 44_100.0, &mut rng_c,
+            );
             if i >= 256 {
                 e_tight_f1 += f64::from(rt.lip) * f64::from(rt.lip);
                 e_chink_f1 += f64::from(rc.lip) * f64::from(rc.lip);
@@ -4873,16 +5033,19 @@ mod tests {
         let t_frame = FormantFrame::canonical_for_phoneme(Phoneme::T, false);
         let (ee_base, _, _) = FormantTract::resolve_formants(&ee, &base, &bio, &accent, 44_100.0);
         let (ah_base, _, _) = FormantTract::resolve_formants(&ah, &base, &bio, &accent, 44_100.0);
-        let (t_base, _, _) = FormantTract::resolve_formants(&t_frame, &base, &bio, &accent, 44_100.0);
+        let (t_base, _, _) =
+            FormantTract::resolve_formants(&t_frame, &base, &bio, &accent, 44_100.0);
         assert!((ee_base[0] - ee.f[0]).abs() < 1e-3 && (ee_base[1] - ee.f[1]).abs() < 1e-3);
 
         let mut expanded = base;
         expanded.vowel_space_expansion = 1.22;
         let mut compact = base;
         compact.vowel_space_expansion = 0.78;
-        let (ee_exp, _, _) = FormantTract::resolve_formants(&ee, &expanded, &bio, &accent, 44_100.0);
+        let (ee_exp, _, _) =
+            FormantTract::resolve_formants(&ee, &expanded, &bio, &accent, 44_100.0);
         let (ee_cmp, _, _) = FormantTract::resolve_formants(&ee, &compact, &bio, &accent, 44_100.0);
-        let (ah_exp, _, _) = FormantTract::resolve_formants(&ah, &expanded, &bio, &accent, 44_100.0);
+        let (ah_exp, _, _) =
+            FormantTract::resolve_formants(&ah, &expanded, &bio, &accent, 44_100.0);
         let (ah_cmp, _, _) = FormantTract::resolve_formants(&ah, &compact, &bio, &accent, 44_100.0);
         assert!(
             ee_exp[1] > ee_base[1] + 120.0 && ee_cmp[1] < ee_base[1] - 120.0,
@@ -4946,18 +5109,9 @@ mod tests {
             for (i, slot) in buf.iter_mut().enumerate() {
                 let imp = if i == 0 { 1.0 } else { 0.0 };
                 let r = tr.step_hires(
-                    frame,
-                    imp,
-                    0.0,
-                    coupling,
-                    anat,
-                    &bio,
-                    &accent,
-                    sr as f32,
-                    &mut rng,
+                    frame, imp, 0.0, coupling, anat, &bio, &accent, sr as f32, &mut rng,
                 );
-                let win =
-                    0.5 - 0.5 * (std::f64::consts::TAU * (i as f64) / ((n - 1) as f64)).cos();
+                let win = 0.5 - 0.5 * (std::f64::consts::TAU * (i as f64) / ((n - 1) as f64)).cos();
                 *slot = f64::from(r.lip) * win;
             }
             buf
@@ -5008,13 +5162,31 @@ mod tests {
             let mut rng = Rng::new(777);
             let sr_s = 48_000.0_f64;
             for _ in 0..1_920 {
-                let _ = tr.step(&s_frame, 0.0, 0.0, &anat, &bio, &accent, sr_s as f32, &mut rng);
+                let _ = tr.step(
+                    &s_frame,
+                    0.0,
+                    0.0,
+                    &anat,
+                    &bio,
+                    &accent,
+                    sr_s as f32,
+                    &mut rng,
+                );
             }
             let len = 8_192_usize;
             let mut buf = vec![0.0_f64; len];
             let mut sq = 0.0_f64;
             for (i, slot) in buf.iter_mut().enumerate() {
-                let r = tr.step(&s_frame, 0.0, 0.0, &anat, &bio, &accent, sr_s as f32, &mut rng);
+                let r = tr.step(
+                    &s_frame,
+                    0.0,
+                    0.0,
+                    &anat,
+                    &bio,
+                    &accent,
+                    sr_s as f32,
+                    &mut rng,
+                );
                 let v = f64::from(r.lip);
                 sq += v * v;
                 let win =
@@ -5043,26 +5215,25 @@ mod tests {
 
     #[test]
     fn sussman_hyperbolic_cv_and_vc_transitions_are_asymmetric_at_stop_boundaries() {
-        let make_ev = |phoneme: Phoneme,
-                       phase: ArticulationPhase,
-                       start_s: f32,
-                       end_s: f32,
-                       stress: f32| ScheduledPhoneme {
-            phoneme,
-            phase,
-            allophone: Allophone::Default,
-            start_s,
-            end_s,
-            stress,
-            is_nuclear_accent: false,
-            whisper: false,
-            nasal_anticipate: 0.0,
-            gravel_boost: 0.0,
-            clause_start_s: 0.0,
-            clause_end_s: 0.5,
-            clause_kind: crate::prosody::ClauseKind::Statement,
-            director: crate::prosody::EventDirectorMod::neutral(),
-        };
+        let make_ev =
+            |phoneme: Phoneme, phase: ArticulationPhase, start_s: f32, end_s: f32, stress: f32| {
+                ScheduledPhoneme {
+                    phoneme,
+                    phase,
+                    allophone: Allophone::Default,
+                    start_s,
+                    end_s,
+                    stress,
+                    is_nuclear_accent: false,
+                    whisper: false,
+                    nasal_anticipate: 0.0,
+                    gravel_boost: 0.0,
+                    clause_start_s: 0.0,
+                    clause_end_s: 0.5,
+                    clause_kind: crate::prosody::ClauseKind::Statement,
+                    director: crate::prosody::EventDirectorMod::neutral(),
+                }
+            };
 
         let sched = [
             make_ev(Phoneme::B, ArticulationPhase::Closure, 0.000, 0.060, 0.0),
@@ -5076,11 +5247,15 @@ mod tests {
         let ah_ev = &sched[3];
 
         let f_start = track.evaluate(3, ah_ev.start_s, ah_ev, None).f[1];
-        let f_mid = track.evaluate(3, f32::midpoint(ah_ev.start_s, ah_ev.end_s), ah_ev, None).f[1];
+        let f_mid = track
+            .evaluate(3, f32::midpoint(ah_ev.start_s, ah_ev.end_s), ah_ev, None)
+            .f[1];
         let f_end = track.evaluate(3, ah_ev.end_s, ah_ev, None).f[1];
         // At 25% of the 46 ms CV stop-release transition (`11.5 ms`), hyperbolic k=0.38 must sweep
         // much farther out of the bilabial locus than symmetric linear (0.25) or cosine (0.146).
-        let f2_cv_quarter = track.evaluate(3, ah_ev.start_s + 0.046 * 0.25, ah_ev, None).f[1];
+        let f2_cv_quarter = track
+            .evaluate(3, ah_ev.start_s + 0.046 * 0.25, ah_ev, None)
+            .f[1];
         let cv_release_frac = (f2_cv_quarter - f_start) / (f_mid - f_start).max(1.0);
         assert!(
             cv_release_frac > 0.38,
@@ -5228,9 +5403,30 @@ mod tests {
         // Exit boundary into following /d/ ("I'd") must anchor to high-front /ɪ/ offglide, not /ɑ/.
         let neutral_dir = crate::prosody::EventDirectorMod::neutral();
         let id_sched = [
-            make_test_event(Phoneme::Ah, ArticulationPhase::Normal, Allophone::Default, (0.000, 0.180), 0.90, full_dir),
-            make_test_event(Phoneme::D, ArticulationPhase::Closure, Allophone::Default, (0.180, 0.220), 0.0, neutral_dir),
-            make_test_event(Phoneme::D, ArticulationPhase::Burst, Allophone::Default, (0.220, 0.230), 0.0, neutral_dir),
+            make_test_event(
+                Phoneme::Ah,
+                ArticulationPhase::Normal,
+                Allophone::Default,
+                (0.000, 0.180),
+                0.90,
+                full_dir,
+            ),
+            make_test_event(
+                Phoneme::D,
+                ArticulationPhase::Closure,
+                Allophone::Default,
+                (0.180, 0.220),
+                0.0,
+                neutral_dir,
+            ),
+            make_test_event(
+                Phoneme::D,
+                ArticulationPhase::Burst,
+                Allophone::Default,
+                (0.220, 0.230),
+                0.0,
+                neutral_dir,
+            ),
         ];
         let id_track = FormantTrack::from_scheduled(&id_sched);
         let ai_exit = id_track.evaluate(0, 0.180, &id_sched[0], None);
@@ -5249,10 +5445,38 @@ mod tests {
         let neutral = crate::prosody::EventDirectorMod::neutral();
         let build_cv = |stop: Phoneme, vowel: Phoneme| {
             [
-                make_test_event(stop, ArticulationPhase::Closure, Allophone::Default, (0.000, 0.050), 0.0, neutral),
-                make_test_event(stop, ArticulationPhase::Burst, Allophone::Default, (0.050, 0.062), 0.0, neutral),
-                make_test_event(stop, ArticulationPhase::Aspiration, Allophone::Default, (0.062, 0.100), 0.0, neutral),
-                make_test_event(vowel, ArticulationPhase::Normal, Allophone::Default, (0.100, 0.240), 0.85, neutral),
+                make_test_event(
+                    stop,
+                    ArticulationPhase::Closure,
+                    Allophone::Default,
+                    (0.000, 0.050),
+                    0.0,
+                    neutral,
+                ),
+                make_test_event(
+                    stop,
+                    ArticulationPhase::Burst,
+                    Allophone::Default,
+                    (0.050, 0.062),
+                    0.0,
+                    neutral,
+                ),
+                make_test_event(
+                    stop,
+                    ArticulationPhase::Aspiration,
+                    Allophone::Default,
+                    (0.062, 0.100),
+                    0.0,
+                    neutral,
+                ),
+                make_test_event(
+                    vowel,
+                    ArticulationPhase::Normal,
+                    Allophone::Default,
+                    (0.100, 0.240),
+                    0.85,
+                    neutral,
+                ),
             ]
         };
 
@@ -5387,12 +5611,40 @@ mod tests {
 
         // 1. Allophone::Lenited voiced stop (/d/) Closure & Burst vs canonical /d/.
         let canon_stop = [
-            make_test_event(Phoneme::D, ArticulationPhase::Closure, Allophone::Default, (0.000, 0.050), 0.0, neutral),
-            make_test_event(Phoneme::D, ArticulationPhase::Burst, Allophone::Default, (0.050, 0.060), 0.0, neutral),
+            make_test_event(
+                Phoneme::D,
+                ArticulationPhase::Closure,
+                Allophone::Default,
+                (0.000, 0.050),
+                0.0,
+                neutral,
+            ),
+            make_test_event(
+                Phoneme::D,
+                ArticulationPhase::Burst,
+                Allophone::Default,
+                (0.050, 0.060),
+                0.0,
+                neutral,
+            ),
         ];
         let lenited_stop = [
-            make_test_event(Phoneme::D, ArticulationPhase::Closure, Allophone::Lenited, (0.000, 0.050), 0.0, neutral),
-            make_test_event(Phoneme::D, ArticulationPhase::Burst, Allophone::Lenited, (0.050, 0.060), 0.0, neutral),
+            make_test_event(
+                Phoneme::D,
+                ArticulationPhase::Closure,
+                Allophone::Lenited,
+                (0.000, 0.050),
+                0.0,
+                neutral,
+            ),
+            make_test_event(
+                Phoneme::D,
+                ArticulationPhase::Burst,
+                Allophone::Lenited,
+                (0.050, 0.060),
+                0.0,
+                neutral,
+            ),
         ];
         let canon_track = FormantTrack::from_scheduled(&canon_stop);
         let lenited_track = FormantTrack::from_scheduled(&lenited_stop);
@@ -5428,8 +5680,22 @@ mod tests {
 
         // 2. Allophone::Lenited voiced fricatives (/v/ -> 62%, soft interdental /ð/ -> 50%).
         for (ph, expected_ratio) in [(Phoneme::V, 0.62_f32), (Phoneme::Dh, 0.50_f32)] {
-            let canon_ev = make_test_event(ph, ArticulationPhase::Normal, Allophone::Default, (0.0, 0.080), 0.0, neutral);
-            let lenited_ev = make_test_event(ph, ArticulationPhase::Normal, Allophone::Lenited, (0.0, 0.080), 0.0, neutral);
+            let canon_ev = make_test_event(
+                ph,
+                ArticulationPhase::Normal,
+                Allophone::Default,
+                (0.0, 0.080),
+                0.0,
+                neutral,
+            );
+            let lenited_ev = make_test_event(
+                ph,
+                ArticulationPhase::Normal,
+                Allophone::Lenited,
+                (0.0, 0.080),
+                0.0,
+                neutral,
+            );
             let canon_fric =
                 FormantTrack::from_scheduled(&[canon_ev]).evaluate(0, 0.040, &canon_ev, None);
             let lenited_fric =
@@ -5444,17 +5710,49 @@ mod tests {
         }
 
         // 3. Allophone::Syllabic sonorants (/l̩, n̩, r̩/).
-        let lateral_ev = make_test_event(Phoneme::L, ArticulationPhase::Normal, Allophone::Syllabic, (0.0, 0.100), 0.40, neutral);
-        let nasal_ev = make_test_event(Phoneme::N, ArticulationPhase::Normal, Allophone::Syllabic, (0.0, 0.100), 0.40, neutral);
-        let plain_nasal_ev = make_test_event(Phoneme::N, ArticulationPhase::Normal, Allophone::Default, (0.0, 0.100), 0.40, neutral);
-        let rhotic_ev = make_test_event(Phoneme::R, ArticulationPhase::Normal, Allophone::Syllabic, (0.0, 0.100), 0.40, neutral);
+        let lateral_ev = make_test_event(
+            Phoneme::L,
+            ArticulationPhase::Normal,
+            Allophone::Syllabic,
+            (0.0, 0.100),
+            0.40,
+            neutral,
+        );
+        let nasal_ev = make_test_event(
+            Phoneme::N,
+            ArticulationPhase::Normal,
+            Allophone::Syllabic,
+            (0.0, 0.100),
+            0.40,
+            neutral,
+        );
+        let plain_nasal_ev = make_test_event(
+            Phoneme::N,
+            ArticulationPhase::Normal,
+            Allophone::Default,
+            (0.0, 0.100),
+            0.40,
+            neutral,
+        );
+        let rhotic_ev = make_test_event(
+            Phoneme::R,
+            ArticulationPhase::Normal,
+            Allophone::Syllabic,
+            (0.0, 0.100),
+            0.40,
+            neutral,
+        );
 
         let lat_frame =
             FormantTrack::from_scheduled(&[lateral_ev]).evaluate(0, 0.050, &lateral_ev, None);
         let syl_nasal_frame =
             FormantTrack::from_scheduled(&[nasal_ev]).evaluate(0, 0.050, &nasal_ev, None);
-        let ord_nasal_frame = FormantTrack::from_scheduled(&[plain_nasal_ev])
-            .evaluate(0, 0.050, &plain_nasal_ev, None);
+        let ord_nasal_frame = FormantTrack::from_scheduled(&[plain_nasal_ev]).evaluate(
+            0,
+            0.050,
+            &plain_nasal_ev,
+            None,
+        );
         let rhotic_frame =
             FormantTrack::from_scheduled(&[rhotic_ev]).evaluate(0, 0.050, &rhotic_ev, None);
 
@@ -5514,10 +5812,38 @@ mod tests {
         let mut aside_dir = crate::prosody::EventDirectorMod::neutral();
         aside_dir.discourse_melody = DiscourseMelody::Parenthetical;
 
-        let neutral_ev = make_test_event(Phoneme::Ee, ArticulationPhase::Normal, Allophone::Default, (0.0, 0.120), 0.50, crate::prosody::EventDirectorMod::neutral());
-        let focal_ev = make_test_event(Phoneme::Ee, ArticulationPhase::Normal, Allophone::Default, (0.0, 0.120), 0.50, focal_dir);
-        let reduced_ev = make_test_event(Phoneme::Ee, ArticulationPhase::Normal, Allophone::Default, (0.0, 0.120), 0.50, reduced_dir);
-        let aside_ev = make_test_event(Phoneme::Ee, ArticulationPhase::Normal, Allophone::Default, (0.0, 0.120), 0.50, aside_dir);
+        let neutral_ev = make_test_event(
+            Phoneme::Ee,
+            ArticulationPhase::Normal,
+            Allophone::Default,
+            (0.0, 0.120),
+            0.50,
+            crate::prosody::EventDirectorMod::neutral(),
+        );
+        let focal_ev = make_test_event(
+            Phoneme::Ee,
+            ArticulationPhase::Normal,
+            Allophone::Default,
+            (0.0, 0.120),
+            0.50,
+            focal_dir,
+        );
+        let reduced_ev = make_test_event(
+            Phoneme::Ee,
+            ArticulationPhase::Normal,
+            Allophone::Default,
+            (0.0, 0.120),
+            0.50,
+            reduced_dir,
+        );
+        let aside_ev = make_test_event(
+            Phoneme::Ee,
+            ArticulationPhase::Normal,
+            Allophone::Default,
+            (0.0, 0.120),
+            0.50,
+            aside_dir,
+        );
 
         let neutral_frame =
             FormantTrack::from_scheduled(&[neutral_ev]).evaluate(0, 0.060, &neutral_ev, None);
@@ -5545,8 +5871,22 @@ mod tests {
             aside_frame.av / neutral_frame.av
         );
 
-        let stressed_focal_ev = make_test_event(Phoneme::Ah, ArticulationPhase::Normal, Allophone::Default, (0.0, 0.140), 0.95, focal_dir);
-        let unstressed_func_ev = make_test_event(Phoneme::Ah, ArticulationPhase::Normal, Allophone::Default, (0.0, 0.070), 0.15, reduced_dir);
+        let stressed_focal_ev = make_test_event(
+            Phoneme::Ah,
+            ArticulationPhase::Normal,
+            Allophone::Default,
+            (0.0, 0.140),
+            0.95,
+            focal_dir,
+        );
+        let unstressed_func_ev = make_test_event(
+            Phoneme::Ah,
+            ArticulationPhase::Normal,
+            Allophone::Default,
+            (0.0, 0.070),
+            0.15,
+            reduced_dir,
+        );
         let loud_av = FormantTrack::from_scheduled(&[stressed_focal_ev])
             .evaluate(0, 0.070, &stressed_focal_ev, None)
             .av;
@@ -5560,8 +5900,22 @@ mod tests {
         );
 
         // 3. Consonant frication scales softly (sqrt clamped to 0.82..=1.18) preserving CVR.
-        let sibilant_neutral = make_test_event(Phoneme::S, ArticulationPhase::Normal, Allophone::Default, (0.0, 0.080), 0.50, crate::prosody::EventDirectorMod::neutral());
-        let sibilant_reduced = make_test_event(Phoneme::S, ArticulationPhase::Normal, Allophone::Default, (0.0, 0.080), 0.50, reduced_dir);
+        let sibilant_neutral = make_test_event(
+            Phoneme::S,
+            ArticulationPhase::Normal,
+            Allophone::Default,
+            (0.0, 0.080),
+            0.50,
+            crate::prosody::EventDirectorMod::neutral(),
+        );
+        let sibilant_reduced = make_test_event(
+            Phoneme::S,
+            ArticulationPhase::Normal,
+            Allophone::Default,
+            (0.0, 0.080),
+            0.50,
+            reduced_dir,
+        );
         let neutral_af = FormantTrack::from_scheduled(&[sibilant_neutral])
             .evaluate(0, 0.030, &sibilant_neutral, None)
             .af;
@@ -5576,6 +5930,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn living_mucosa_running_speech_damping_preserves_impulse_formants() {
         let mut relaxed = SpeakerProfile::neutral_male().anatomy;
         relaxed.epilarynx_twang = 0.0;
@@ -5617,8 +5972,28 @@ mod tests {
         let coupling = IntraCycleCoupling::default();
         for i in 0..256 {
             let exc = (TAU * 300.0 * (i as f32) / sr).sin() * 0.5;
-            let _ = tr_oo_rel.step_hires(&oo, exc, 0.0, coupling, &relaxed, &bio, &accent, sr, &mut rng_oo_a);
-            let _ = tr_oo_twang.step_hires(&oo, exc, 0.0, coupling, &projected, &bio, &accent, sr, &mut rng_oo_b);
+            let _ = tr_oo_rel.step_hires(
+                &oo,
+                exc,
+                0.0,
+                coupling,
+                &relaxed,
+                &bio,
+                &accent,
+                sr,
+                &mut rng_oo_a,
+            );
+            let _ = tr_oo_twang.step_hires(
+                &oo,
+                exc,
+                0.0,
+                coupling,
+                &projected,
+                &bio,
+                &accent,
+                sr,
+                &mut rng_oo_b,
+            );
         }
         for (k, delta) in [14.0_f32, 10.0, 42.0, 62.0].into_iter().enumerate() {
             let got_bw = tr_oo_rel.r_casc[k].cached_bw;
@@ -5652,9 +6027,15 @@ mod tests {
 
         for i in 0..1024 {
             let exc = (TAU * 730.0 * (i as f32) / sr).sin() * 0.5;
-            let r_rel = tr_relaxed.step_hires(&ah, exc, 0.0, coupling, &relaxed, &bio, &accent, sr, &mut rng_a);
-            let _ = tr_twang.step_hires(&ah, exc, 0.0, coupling, &projected, &bio, &accent, sr, &mut rng_b);
-            let r_lo = tr_low_av.step_hires(&low_av_ah, exc, 0.0, coupling, &relaxed, &bio, &accent, sr, &mut rng_c);
+            let r_rel = tr_relaxed.step_hires(
+                &ah, exc, 0.0, coupling, &relaxed, &bio, &accent, sr, &mut rng_a,
+            );
+            let _ = tr_twang.step_hires(
+                &ah, exc, 0.0, coupling, &projected, &bio, &accent, sr, &mut rng_b,
+            );
+            let r_lo = tr_low_av.step_hires(
+                &low_av_ah, exc, 0.0, coupling, &relaxed, &bio, &accent, sr, &mut rng_c,
+            );
             assert!(r_rel.mono.is_finite() && r_lo.mono.is_finite());
             if i >= 256 {
                 let v_rel = f64::from(r_rel.lip / ah.av);
@@ -5667,7 +6048,10 @@ mod tests {
         let open_f1_norm = ((ah.f[0] - 440.0) / 300.0).clamp(0.0, 1.25);
         let exp_b1_delta = 14.0 + 38.0 * open_f1_norm;
         let exp_b2_delta = 10.0 + 14.0 * open_f1_norm.min(1.0);
-        for (k, delta) in [exp_b1_delta, exp_b2_delta, 42.0_f32, 62.0].into_iter().enumerate() {
+        for (k, delta) in [exp_b1_delta, exp_b2_delta, 42.0_f32, 62.0]
+            .into_iter()
+            .enumerate()
+        {
             let got_bw = tr_relaxed.r_casc[k].cached_bw;
             let twang_bw = tr_twang.r_casc[k].cached_bw;
             assert!(
@@ -5703,9 +6087,30 @@ mod tests {
 
         let neutral = crate::prosody::EventDirectorMod::neutral();
         let stop_sched = [
-            make_test_event(Phoneme::T, ArticulationPhase::Closure, Allophone::Default, (0.000, 0.050), 0.0, neutral),
-            make_test_event(Phoneme::T, ArticulationPhase::Burst, Allophone::Default, (0.050, 0.062), 0.0, neutral),
-            make_test_event(Phoneme::Ah, ArticulationPhase::Normal, Allophone::Default, (0.062, 0.200), 0.85, neutral),
+            make_test_event(
+                Phoneme::T,
+                ArticulationPhase::Closure,
+                Allophone::Default,
+                (0.000, 0.050),
+                0.0,
+                neutral,
+            ),
+            make_test_event(
+                Phoneme::T,
+                ArticulationPhase::Burst,
+                Allophone::Default,
+                (0.050, 0.062),
+                0.0,
+                neutral,
+            ),
+            make_test_event(
+                Phoneme::Ah,
+                ArticulationPhase::Normal,
+                Allophone::Default,
+                (0.062, 0.200),
+                0.85,
+                neutral,
+            ),
         ];
         let stop_track = FormantTrack::from_scheduled(&stop_sched);
         let peak_click = stop_track.evaluate(1, 0.0511, &stop_sched[1], None);
@@ -5731,8 +6136,7 @@ mod tests {
         //    rounded back /u/, and lower still on rhotic /r/, while resolve_formants_10 stays dry.
         let probe_upper = |phoneme: Phoneme| -> ([f32; 3], [f32; 3]) {
             let frame = FormantFrame::canonical_for_phoneme(phoneme, false);
-            let (dry_f, _, _) =
-                FormantTract::resolve_formants_10(&frame, &male, &bio, &accent, sr);
+            let (dry_f, _, _) = FormantTract::resolve_formants_10(&frame, &male, &bio, &accent, sr);
             let mut tract = FormantTract::new();
             let mut rng = Rng::new(73);
             for _ in 0..16 {
@@ -5908,10 +6312,16 @@ mod tests {
                 .sum();
             total / (freqs.len() as f64)
         };
-        let band_5_10k = mean_pow(&air_buf, &[5_500.0, 6_500.0, 7_500.0, 8_500.0, 9_500.0], sr_96k);
+        let band_5_10k = mean_pow(
+            &air_buf,
+            &[5_500.0, 6_500.0, 7_500.0, 8_500.0, 9_500.0],
+            sr_96k,
+        );
         let band_ultra = mean_pow(
             &air_buf,
-            &[13_000.0, 16_000.0, 20_000.0, 25_000.0, 30_000.0, 36_000.0, 42_000.0],
+            &[
+                13_000.0, 16_000.0, 20_000.0, 25_000.0, 30_000.0, 36_000.0, 42_000.0,
+            ],
             sr_96k,
         );
         let ultra_db = 10.0 * (band_ultra / band_5_10k.max(1e-24)).log10();
@@ -5958,13 +6368,18 @@ mod tests {
                     win_buf.push(f64::from(rad.mono) * win);
                 }
             }
-            let p5_10 = mean_pow(&win_buf, &[5_500.0, 6_500.0, 7_500.0, 8_500.0, 9_500.0], sr_48k);
+            let p5_10 = mean_pow(
+                &win_buf,
+                &[5_500.0, 6_500.0, 7_500.0, 8_500.0, 9_500.0],
+                sr_48k,
+            );
             (out, p5_10)
         };
         let (dry_voiced, dry_5_10) = render_voiced(0.0, 0.0);
         let (airy_voiced, airy_5_10) = render_voiced(200.0, 0.50);
         let lift_5_10_db = 10.0 * (airy_5_10 / dry_5_10.max(1e-24)).log10();
-        let forensics = crate::benchmark::analyze_audio_forensics(&airy_voiced, sr_48k as f32, "air");
+        let forensics =
+            crate::benchmark::analyze_audio_forensics(&airy_voiced, sr_48k as f32, "air");
         assert!(
             dry_voiced.len() == airy_voiced.len() && lift_5_10_db > 20.0,
             "active voiced airflow must elevate 5–10 kHz oral air cleanly: lift={lift_5_10_db:+.1} dB"
@@ -6085,7 +6500,8 @@ mod tests {
                 let r = tr.step(&frame, 0.0, 0.0, &male, &bio, &accent, sr as f32, &mut rng);
                 let v = f64::from(r.lip);
                 sq += v * v;
-                let win = 0.5 - 0.5 * (std::f64::consts::TAU * (i as f64) / ((len - 1) as f64)).cos();
+                let win =
+                    0.5 - 0.5 * (std::f64::consts::TAU * (i as f64) / ((len - 1) as f64)).cos();
                 *slot = v * win;
             }
             let mut wsum = 0.0_f64;
@@ -6269,8 +6685,18 @@ mod tests {
 
         // 3. Reset clears pharyngeal delay and 3D lip-scatter ring buffers cleanly to exact zero.
         tr_f1.reset();
-        assert!(tr_f1.supra_delay_buf.iter().all(|s| s.to_bits() == 0.0_f32.to_bits()));
-        assert!(tr_f1.scatter_buf.iter().all(|s| s.to_bits() == 0.0_f32.to_bits()));
+        assert!(
+            tr_f1
+                .supra_delay_buf
+                .iter()
+                .all(|s| s.to_bits() == 0.0_f32.to_bits())
+        );
+        assert!(
+            tr_f1
+                .scatter_buf
+                .iter()
+                .all(|s| s.to_bits() == 0.0_f32.to_bits())
+        );
         let sil = FormantFrame::canonical_for_phoneme(Phoneme::Silence, false);
         let rad_sil = tr_f1.step_hires(
             &sil,
@@ -6335,10 +6761,13 @@ mod tests {
         r_no_subling.phoneme = Phoneme::W;
         let ir_r = measure_ir(&male, &r_frame);
         let ir_r_plain = measure_ir(&male, &r_no_subling);
-        let r_trough_db =
-            20.0 * (goertzel_mag(&ir_r, 1_900.0, sr) / goertzel_mag(&ir_r_plain, 1_900.0, sr).max(1e-12)).log10();
-        let r_dc_diff_db =
-            20.0 * (goertzel_mag(&ir_r, 500.0, sr) / goertzel_mag(&ir_r_plain, 500.0, sr).max(1e-12)).log10();
+        let r_trough_db = 20.0
+            * (goertzel_mag(&ir_r, 1_900.0, sr)
+                / goertzel_mag(&ir_r_plain, 1_900.0, sr).max(1e-12))
+            .log10();
+        let r_dc_diff_db = 20.0
+            * (goertzel_mag(&ir_r, 500.0, sr) / goertzel_mag(&ir_r_plain, 500.0, sr).max(1e-12))
+                .log10();
         assert!(
             (-5.8..-2.8).contains(&r_trough_db) && r_dc_diff_db.abs() < 0.8,
             "/r/ sublingual antiresonance should carve ~-4.8 dB trough at 1.9 kHz without shifting 500 Hz: trough={r_trough_db:+.2} dB, low={r_dc_diff_db:+.2} dB"
@@ -6351,8 +6780,10 @@ mod tests {
         sh_no_subling.phoneme = Phoneme::W;
         let ir_sh = measure_ir(&male, &sh_voiced);
         let ir_sh_plain = measure_ir(&male, &sh_no_subling);
-        let sh_trough_db =
-            20.0 * (goertzel_mag(&ir_sh, 2_050.0, sr) / goertzel_mag(&ir_sh_plain, 2_050.0, sr).max(1e-12)).log10();
+        let sh_trough_db = 20.0
+            * (goertzel_mag(&ir_sh, 2_050.0, sr)
+                / goertzel_mag(&ir_sh_plain, 2_050.0, sr).max(1e-12))
+            .log10();
         assert!(
             (-5.4..-2.6).contains(&sh_trough_db),
             "/sh/ sublingual antiresonance should carve ~-4.3 dB trough at 2.05 kHz, got {sh_trough_db:+.2} dB"
@@ -6394,9 +6825,11 @@ mod tests {
         let ir_rel = measure_ir(&relaxed, &schwa);
         let ir_sing = measure_ir(&singer, &schwa);
         let epi_boost_db = 20.0
-            * ((goertzel_mag(&ir_sing, 2_950.0, sr) / goertzel_mag(&ir_sing, 500.0, sr).max(1e-12))
-                / (goertzel_mag(&ir_rel, 2_950.0, sr) / goertzel_mag(&ir_rel, 500.0, sr).max(1e-12))
-                    .max(1e-12))
+            * ((goertzel_mag(&ir_sing, 2_950.0, sr)
+                / goertzel_mag(&ir_sing, 500.0, sr).max(1e-12))
+                / (goertzel_mag(&ir_rel, 2_950.0, sr)
+                    / goertzel_mag(&ir_rel, 500.0, sr).max(1e-12))
+                .max(1e-12))
             .log10();
         assert!(
             epi_boost_db > 4.0,
@@ -6414,9 +6847,30 @@ mod tests {
         let neutral = crate::prosody::EventDirectorMod::neutral();
 
         let sched = [
-            make_test_event(Phoneme::T, ArticulationPhase::Closure, Allophone::Default, (0.000, 0.055), 0.0, neutral),
-            make_test_event(Phoneme::T, ArticulationPhase::Burst, Allophone::Default, (0.055, 0.068), 0.0, neutral),
-            make_test_event(Phoneme::Ah, ArticulationPhase::Normal, Allophone::Default, (0.068, 0.200), 0.85, neutral),
+            make_test_event(
+                Phoneme::T,
+                ArticulationPhase::Closure,
+                Allophone::Default,
+                (0.000, 0.055),
+                0.0,
+                neutral,
+            ),
+            make_test_event(
+                Phoneme::T,
+                ArticulationPhase::Burst,
+                Allophone::Default,
+                (0.055, 0.068),
+                0.0,
+                neutral,
+            ),
+            make_test_event(
+                Phoneme::Ah,
+                ArticulationPhase::Normal,
+                Allophone::Default,
+                (0.068, 0.200),
+                0.85,
+                neutral,
+            ),
         ];
         let f_track = FormantTrack::from_scheduled(&sched);
 
@@ -6491,54 +6945,55 @@ mod tests {
         let f0 = 140.0_f32;
         let ah = FormantFrame::canonical_for_phoneme(Phoneme::Ah, false);
 
-        let measure_harmonic_selectivity = |lock_hz: Option<f32>, strength: f32, probe_hz: f64| -> f64 {
-            let mut tr = FormantTract::new();
-            tr.set_overtone_lock(lock_hz, strength);
-            assert_eq!(
-                tr.overtone_lock_hz().map(f32::to_bits),
-                lock_hz.map(f32::to_bits)
-            );
-            let expected_s = if lock_hz.is_some() { strength } else { 0.0 };
-            assert!((tr.overtone_lock_strength() - expected_s).abs() < 1e-6);
-            let mut rng = Rng::new(2026);
-            let warmup = 4_800_usize;
-            let n = 16_384_usize;
-            let mut phase = 0.0_f32;
-            let mut buf = Vec::with_capacity(n);
-            let denom = (n - 1) as f64;
-            for i in 0..(warmup + n) {
-                // Bright periodic glottal flow-derivative train across harmonics H1..H24.
-                let mut exc = 0.0_f32;
-                for h in 1..=24_u32 {
-                    let amp = 1.0 / (1.0 + 0.08 * (h as f32));
-                    exc += (TAU * (h as f32) * phase).sin() * amp;
-                }
-                exc *= 0.15;
-                phase = (phase + f0 / (sr as f32)).fract();
-                let rad = tr.step_hires(
-                    &ah,
-                    exc,
-                    180.0,
-                    IntraCycleCoupling::default(),
-                    &male,
-                    &bio,
-                    &accent,
-                    sr as f32,
-                    &mut rng,
+        let measure_harmonic_selectivity =
+            |lock_hz: Option<f32>, strength: f32, probe_hz: f64| -> f64 {
+                let mut tr = FormantTract::new();
+                tr.set_overtone_lock(lock_hz, strength);
+                assert_eq!(
+                    tr.overtone_lock_hz().map(f32::to_bits),
+                    lock_hz.map(f32::to_bits)
                 );
-                assert!(rad.mono.is_finite() && rad.mono.abs() < 4.0);
-                if i >= warmup {
-                    let idx = i - warmup;
-                    let win = 0.5 - 0.5 * (std::f64::consts::TAU * (idx as f64) / denom).cos();
-                    buf.push(f64::from(rad.lip) * win);
+                let expected_s = if lock_hz.is_some() { strength } else { 0.0 };
+                assert!((tr.overtone_lock_strength() - expected_s).abs() < 1e-6);
+                let mut rng = Rng::new(2026);
+                let warmup = 4_800_usize;
+                let n = 16_384_usize;
+                let mut phase = 0.0_f32;
+                let mut buf = Vec::with_capacity(n);
+                let denom = (n - 1) as f64;
+                for i in 0..(warmup + n) {
+                    // Bright periodic glottal flow-derivative train across harmonics H1..H24.
+                    let mut exc = 0.0_f32;
+                    for h in 1..=24_u32 {
+                        let amp = 1.0 / (1.0 + 0.08 * (h as f32));
+                        exc += (TAU * (h as f32) * phase).sin() * amp;
+                    }
+                    exc *= 0.15;
+                    phase = (phase + f0 / (sr as f32)).fract();
+                    let rad = tr.step_hires(
+                        &ah,
+                        exc,
+                        180.0,
+                        IntraCycleCoupling::default(),
+                        &male,
+                        &bio,
+                        &accent,
+                        sr as f32,
+                        &mut rng,
+                    );
+                    assert!(rad.mono.is_finite() && rad.mono.abs() < 4.0);
+                    if i >= warmup {
+                        let idx = i - warmup;
+                        let win = 0.5 - 0.5 * (std::f64::consts::TAU * (idx as f64) / denom).cos();
+                        buf.push(f64::from(rad.lip) * win);
+                    }
                 }
-            }
-            let mag_center = goertzel_mag(&buf, probe_hz, sr);
-            let mag_lo = goertzel_mag(&buf, probe_hz - f64::from(f0), sr);
-            let mag_hi = goertzel_mag(&buf, probe_hz + f64::from(f0), sr);
-            let neighbor_avg = f64::midpoint(mag_lo, mag_hi).max(1e-12);
-            20.0 * (mag_center / neighbor_avg).log10()
-        };
+                let mag_center = goertzel_mag(&buf, probe_hz, sr);
+                let mag_lo = goertzel_mag(&buf, probe_hz - f64::from(f0), sr);
+                let mag_hi = goertzel_mag(&buf, probe_hz + f64::from(f0), sr);
+                let neighbor_avg = f64::midpoint(mag_lo, mag_hi).max(1e-12);
+                20.0 * (mag_center / neighbor_avg).log10()
+            };
 
         // 1. F2 lock at H12 = 1680 Hz and F3 lock at H20 = 2800 Hz both exceed +12 dB selectivity.
         let sel_f2 = measure_harmonic_selectivity(Some(1_680.0), 1.0, 1_680.0);
@@ -6586,5 +7041,81 @@ mod tests {
                 assert!(rad.mono.is_finite() && rad.mono.abs() < 4.0);
             }
         }
+    }
+
+    #[test]
+    fn stored_vowel_moves_resolved_formants_toward_the_speaker() {
+        use crate::vowel_table::SpeakerVowel;
+
+        let profile = SpeakerProfile::neutral_male();
+        let bio = BiometricState::healthy();
+        let accent = ArticulatorySetting::neutral();
+        let frame = FormantFrame::canonical_for_phoneme(Phoneme::Ah, false);
+        let (mut plain, mut plain_bw, _) =
+            FormantTract::resolve_formants(&frame, &profile.anatomy, &bio, &accent, 48_000.0);
+        let mut table = SpeakerVowelTable::empty();
+        table.set(
+            Phoneme::Ah,
+            SpeakerVowel {
+                f_hz: [plain[0] + 40.0, plain[1] - 70.0, plain[2], plain[3]],
+                b_hz: [0.0; 4],
+                frames: 12,
+            },
+        );
+        table.apply_to_resolved(
+            Phoneme::Ah,
+            &profile.anatomy,
+            &bio,
+            &accent,
+            48_000.0,
+            &mut plain,
+            &mut plain_bw,
+        );
+        let (again, _, _) =
+            FormantTract::resolve_formants(&frame, &profile.anatomy, &bio, &accent, 48_000.0);
+        assert!((plain[0] - (again[0] + 40.0)).abs() < 1.5);
+        assert!((plain[1] - (again[1] - 70.0)).abs() < 1.5);
+    }
+
+    #[test]
+    fn stored_sibilant_peak_moves_the_noise_resonators() {
+        use crate::consonant_table::SpeakerConsonant;
+
+        let mut frame = FormantFrame::canonical_for_phoneme(Phoneme::S, false);
+        let before = frame.parallel_f[4];
+        let mut table = SpeakerConsonantTable::empty();
+        table.set(
+            Phoneme::S,
+            SpeakerConsonant {
+                peak_hz: before * 1.12,
+                centroid_hz: before,
+                frames: 9,
+            },
+        );
+        table.apply_to_frame(&mut frame);
+        assert!(frame.parallel_f[4] > before + 200.0);
+    }
+
+    #[test]
+    fn a_high_band_sibilant_can_move_past_the_old_scale_cap() {
+        use crate::consonant_table::SpeakerConsonant;
+
+        let mut frame = FormantFrame::canonical_for_phoneme(Phoneme::S, false);
+        let before = frame.parallel_f[4];
+        let mut table = SpeakerConsonantTable::empty();
+        table.set(
+            Phoneme::S,
+            SpeakerConsonant {
+                peak_hz: 9_000.0,
+                centroid_hz: 8_600.0,
+                frames: 12,
+            },
+        );
+        table.apply_to_frame(&mut frame);
+        assert!(
+            frame.parallel_f[4] > before * 1.30,
+            "high /s/ stayed capped at {}",
+            frame.parallel_f[4]
+        );
     }
 }

@@ -87,11 +87,43 @@ mod tests {
 
     #[test]
     fn pink_noise_stays_finite() {
-        let mut rng = Rng::new(7);
-        let mut pink = PinkNoise::new();
+        let mut rng_a = Rng::new(7);
+        let mut rng_b = Rng::new(7);
+        let mut pink_a = PinkNoise::new();
+        let mut pink_b = PinkNoise::new();
+        let mut samples = Vec::with_capacity(4096);
         for _ in 0..4096 {
-            let s = pink.next_sample(&mut rng);
-            assert!(s.is_finite());
+            let sa = pink_a.next_sample(&mut rng_a);
+            let sb = pink_b.next_sample(&mut rng_b);
+            assert!(sa.is_finite() && (-3.0..=3.0).contains(&sa));
+            assert_eq!(
+                sa.to_bits(),
+                sb.to_bits(),
+                "pink noise must be bit-deterministic"
+            );
+            samples.push(sa);
         }
+        let n = samples.len() as f64;
+        let mean = samples.iter().map(|&x| f64::from(x)).sum::<f64>() / n;
+        let power = samples
+            .iter()
+            .map(|&x| (f64::from(x) - mean).powi(2))
+            .sum::<f64>();
+        let rms = (power / n).sqrt();
+        assert!(mean.abs() < 0.15, "pink noise DC bias too high: {mean}");
+        assert!(
+            (0.05..=1.5).contains(&rms),
+            "unexpected pink noise RMS: {rms}"
+        );
+        // True 1/f pink noise has strong positive lag-1 autocorrelation (unlike white noise ~0).
+        let cov1: f64 = samples
+            .windows(2)
+            .map(|w| (f64::from(w[0]) - mean) * (f64::from(w[1]) - mean))
+            .sum();
+        let lag1_corr = cov1 / power.max(1e-12);
+        assert!(
+            lag1_corr > 0.55,
+            "expected strong low-frequency correlation for pink noise, got r1={lag1_corr:.3}"
+        );
     }
 }

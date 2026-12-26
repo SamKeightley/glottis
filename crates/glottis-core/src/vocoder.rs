@@ -83,7 +83,8 @@ const AP_BAND_EDGES_HZ: [(f64, f64); AP_BANDS] = [
 ];
 
 /// Reference 8-band LTAS timbre EQ center frequencies in Hz.
-const TIMBRE_EQ_CENTERS_HZ: [f64; 8] = [125.0, 250.0, 500.0, 1000.0, 2000.0, 3200.0, 4800.0, 6800.0];
+const TIMBRE_EQ_CENTERS_HZ: [f64; 8] =
+    [125.0, 250.0, 500.0, 1000.0, 2000.0, 3200.0, 4800.0, 6800.0];
 
 /// Precomputed radix-2 FFT twiddle lookup table for size `2 * HALF`.
 struct FftTables<const HALF: usize> {
@@ -717,8 +718,11 @@ fn resample_windowed_sinc_f64(input: &[f64], in_sr: u32, out_sr: u32) -> Vec<f64
         return resample_half_32k_to_16k(input);
     }
 
-    let ratio = f64::from(out_sr) / f64::from(in_sr);
-    let out_len = ((input.len() as f64) * ratio).round().max(1.0) as usize;
+    let safe_in_sr = in_sr.max(4_000);
+    let safe_out_sr = out_sr.clamp(4_000, 384_000);
+    let ratio = f64::from(safe_out_sr) / f64::from(safe_in_sr);
+    let max_out_len = input.len().saturating_mul(64).max(1);
+    let out_len = (((input.len() as f64) * ratio).round().max(1.0) as usize).min(max_out_len);
     let cutoff = 0.94 * ratio.min(1.0);
     let half_taps = if ratio < 1.0 {
         (16.0 / ratio).ceil().clamp(16.0, 64.0) as usize
@@ -857,7 +861,9 @@ fn yin_estimate_frame(
     const SHIFT_BACK: usize = 192;
 
     let tau_min = (ANALYSIS_SR_F64 / f0_max_hz).floor().max(16.0) as usize;
-    let tau_max = (ANALYSIS_SR_F64 / f0_min_hz).ceil().clamp((tau_min + 2) as f64, 420.0) as usize;
+    let tau_max = (ANALYSIS_SR_F64 / f0_min_hz)
+        .ceil()
+        .clamp((tau_min + 2) as f64, 420.0) as usize;
 
     diff_buf.clear();
     diff_buf.resize(tau_max + 1, 0.0);
@@ -1190,7 +1196,11 @@ fn analyze_single_frame_world(
         w_energy += w * w;
         *slot = sample_zero_padded(x, center, n, half_win) * w;
     }
-    let inv_w_energy = if w_energy > 1e-18 { 1.0 / w_energy } else { 1.0 };
+    let inv_w_energy = if w_energy > 1e-18 {
+        1.0 / w_energy
+    } else {
+        1.0
+    };
 
     fft_in_place(&mut scratch.fft_re, &mut scratch.fft_im);
 
@@ -1323,9 +1333,9 @@ pub fn analyze_wav_world_for_sr(
     }
 
     // YIN pitch tracking always runs on the 16 kHz low-passed stream (exact 2:1 alignment with 32 kHz).
-    let x_16k_owned = core.is_fullband.then(|| {
-        resample_windowed_sinc_f64(&x_core, FULLBAND_ANALYSIS_SR_HZ, ANALYSIS_SR_HZ)
-    });
+    let x_16k_owned = core
+        .is_fullband
+        .then(|| resample_windowed_sinc_f64(&x_core, FULLBAND_ANALYSIS_SR_HZ, ANALYSIS_SR_HZ));
     let x_16k: &[f64] = x_16k_owned.as_deref().unwrap_or(&x_core);
 
     let num_frames = ((x_core.len() + core.hop_samples / 2) / core.hop_samples).max(1);
@@ -1494,9 +1504,15 @@ fn fant_base_scale(
 ) -> f64 {
     let src_len = f64::from(source.tract_length_cm.clamp(8.0, 40.0));
     let tgt_len = f64::from(target.anatomy.tract_length_cm.clamp(8.0, 40.0));
-    let gas_c = f64::from(target.anatomy.gas_sound_speed_cm_s.clamp(8_000.0, 150_000.0));
+    let gas_c = f64::from(
+        target
+            .anatomy
+            .gas_sound_speed_cm_s
+            .clamp(8_000.0, 150_000.0),
+    );
     let acc = accent.clamped();
-    let larynx_eff = f64::from((target.anatomy.larynx_height + 0.75 * acc.larynx_bias).clamp(-1.5, 1.5));
+    let larynx_eff =
+        f64::from((target.anatomy.larynx_height + 0.75 * acc.larynx_bias).clamp(-1.5, 1.5));
     ((src_len / tgt_len) * (gas_c / 35_000.0) * (1.0 + 0.085 * larynx_eff)).clamp(0.25, 3.5)
 }
 
@@ -1534,8 +1550,7 @@ fn warp_fant_vtln_hz_nyquist(
     let e = target.anatomy.tract_eigenmodes;
 
     // Low F1 cavity (< 1.0 kHz): pharynx ratio, jaw clench/aperture, lip protrusion.
-    let d_low = (-0.25 * delta_pharynx
-        - 0.14 * f64::from(bio_c.jaw_clench)
+    let d_low = (-0.25 * delta_pharynx - 0.14 * f64::from(bio_c.jaw_clench)
         + 0.10 * f64::from(acc.jaw_bias)
         - 0.055 * lip_eff
         - 0.05 * f64::from(e[1]))
@@ -1800,27 +1815,54 @@ impl VocoderSculptLut {
         let ref_twang = if source.is_female { 0.20 } else { 0.24 };
         let ref_chest = if source.is_female { 0.24 } else { 0.28 };
         let ref_breath = if source.is_female { 0.085 } else { 0.05 };
-        let raw_breath_delta = f64::from((target.habits.breathiness - ref_breath).clamp(-0.15, 0.6));
+        let raw_breath_delta =
+            f64::from((target.habits.breathiness - ref_breath).clamp(-0.15, 0.6));
         let breath_delta = if raw_breath_delta.abs() < 0.015 {
             0.0
         } else {
             raw_breath_delta
         };
 
-        let is_identity_copy =
-            target.name.starts_with("copy:") || target.name == "copy-ref";
+        let is_identity_copy = target.name.starts_with("copy:") || target.name == "copy-ref";
+        let is_own_speaker_bank = !target.name.is_empty()
+            && !source.name.is_empty()
+            && (source.name == target.name
+                || target.name.strip_prefix("clone:") == Some(source.name.as_str()));
+        let skip_bank_recolor = is_identity_copy || is_own_speaker_bank;
         let params = SculptParams {
             base_scale: fant_base_scale(source, target, acc),
-            eff_delta_rd,
-            delta_twang: f64::from((target.anatomy.epilarynx_twang - ref_twang).clamp(-0.5, 1.0)),
-            delta_chest: f64::from((target.anatomy.chest_resonance - ref_chest).clamp(-0.5, 0.8)),
+            eff_delta_rd: if is_own_speaker_bank {
+                0.0
+            } else {
+                eff_delta_rd
+            },
+            delta_twang: if is_own_speaker_bank {
+                0.0
+            } else {
+                f64::from((target.anatomy.epilarynx_twang - ref_twang).clamp(-0.5, 1.0))
+            },
+            delta_chest: if is_own_speaker_bank {
+                0.0
+            } else {
+                f64::from((target.anatomy.chest_resonance - ref_chest).clamp(-0.5, 0.8))
+            },
             cong: f64::from(bio_c.sinus_congestion),
             nasal_bias: f64::from(target.anatomy.nasal_coupling_bias + acc.nasal_bias),
-            has_eq: target.anatomy.timbre_eq_db.iter().any(|&db| db.abs() > 1e-4),
+            has_eq: !is_own_speaker_bank
+                && target
+                    .anatomy
+                    .timbre_eq_db
+                    .iter()
+                    .any(|&db| db.abs() > 1e-4),
             lock_hz: options.overtone_lock_hz.map(f64::from),
             lock_strength: f64::from(options.overtone_lock_strength.clamp(0.0, 1.0)),
-            is_identity_copy,
+            is_identity_copy: skip_bank_recolor,
             hp_knee_hz: f64::from(source.base_f0_hz * 0.82).clamp(68.0, 145.0),
+        };
+        let eff_breath_delta = if is_own_speaker_bank {
+            0.0
+        } else {
+            breath_delta
         };
 
         let mut warped_src_hz = vec![0.0_f32; core.spec_bins];
@@ -1831,15 +1873,21 @@ impl VocoderSculptLut {
 
         for k in 0..core.spec_bins {
             let f_out = (k as f64) * core.bin_hz;
-            warped_src_hz[k] =
-                warp_fant_vtln_hz_nyquist(f_out as f32, core.nyquist_hz, source, target, bio_c, acc);
+            warped_src_hz[k] = warp_fant_vtln_hz_nyquist(
+                f_out as f32,
+                core.nyquist_hz,
+                source,
+                target,
+                bio_c,
+                acc,
+            );
             sculpt_log_delta[k] = params.eval_bin(f_out, core, &target.anatomy.timbre_eq_db);
             tilt_curve[k] = (f_out.max(400.0) / 400.0).log2() / 2.9;
 
             // Fullband 32 kHz studio de-harshing shelf on unvoiced sibilants/fricatives ONLY:
             // tames bright 24 kHz enhancer overshoot above 6.2 kHz while leaving voiced studio
-            // air (`0–16 kHz`) and identity copy-synthesis strictly untouched.
-            if core.is_fullband && !is_identity_copy {
+            // air (`0–16 kHz`), own-speaker 48 kHz studio banks, and copy-synthesis untouched.
+            if core.is_fullband && !skip_bank_recolor {
                 let mut uv_delta = 0.0_f64;
                 if f_out > 6200.0 {
                     let oct = (f_out / 6200.0).log2();
@@ -1858,7 +1906,7 @@ impl VocoderSculptLut {
             sculpt_log_delta,
             unvoiced_hf_tame,
             tilt_curve,
-            breath_delta,
+            breath_delta: eff_breath_delta,
             is_identity_copy,
         }
     }
@@ -2280,7 +2328,8 @@ fn apply_unvoiced_hf_extension(
     let bw_hz = f_center / q;
     let bp_rms_comp = (sr_f / (PI * bw_hz)).sqrt();
 
-    let sharpness_gain = (1.0 + 0.35 * f64::from(sibilant_sharpness.clamp(-1.0, 1.0))).clamp(0.5, 1.5);
+    let sharpness_gain =
+        (1.0 + 0.35 * f64::from(sibilant_sharpness.clamp(-1.0, 1.0))).clamp(0.5, 1.5);
     let mut frame_hf_rms = vec![0.0_f64; frames.len()];
     let mut log_h = vec![0.0_f64; lut.core.spec_bins];
 
@@ -2609,9 +2658,9 @@ fn render_voiced_stream(
                 && f0_eff < cfg.base_f0_ref_hz * 0.85
                 && frame.log_energy < -3.0
             {
-                let pitch_drop =
-                    ((cfg.base_f0_ref_hz * 0.85 - f0_eff) / (cfg.base_f0_ref_hz * 0.25))
-                        .clamp(0.0, 1.0);
+                let pitch_drop = ((cfg.base_f0_ref_hz * 0.85 - f0_eff)
+                    / (cfg.base_f0_ref_hz * 0.25))
+                    .clamp(0.0, 1.0);
                 pitch_drop * cfg.fry_tendency
             } else {
                 0.0
@@ -2734,7 +2783,8 @@ pub fn synthesize_world_frames(
         0.0
     };
     let primary_chord_norm = 1.0
-        / (1.0 + syrinx_gain_primary * syrinx_gain_primary
+        / (1.0
+            + syrinx_gain_primary * syrinx_gain_primary
             + syrinx_gain_secondary * syrinx_gain_secondary)
             .sqrt();
 
@@ -2846,6 +2896,7 @@ mod tests {
     /// 1) 0.25 s voiced vowel `/ɑ/` (`F0 = 140 Hz`, F1=730, F2=1090, F3=2440, F4=3500 Hz)
     /// 2) 0.16 s unvoiced crisp sibilant `/s/` (bandpass 4.5-7.2 kHz noise)
     /// 3) 0.25 s voiced vowel `/i/` (`F0 = 165 -> 135 Hz` glide, F1=290, F2=2280, F3=3050, F4=3800 Hz)
+    #[allow(clippy::too_many_lines)]
     fn make_rich_test_utterance_16k() -> Vec<f32> {
         let sr = ANALYSIS_SR_F64;
         let n_v1 = (0.25 * sr) as usize;
@@ -2887,8 +2938,18 @@ mod tests {
             re
         };
 
-        let ir_aa = make_vowel_ir(&[(730.0, 90.0), (1090.0, 110.0), (2440.0, 140.0), (3500.0, 180.0)]);
-        let ir_iy = make_vowel_ir(&[(290.0, 75.0), (2280.0, 115.0), (3050.0, 150.0), (3800.0, 190.0)]);
+        let ir_aa = make_vowel_ir(&[
+            (730.0, 90.0),
+            (1090.0, 110.0),
+            (2440.0, 140.0),
+            (3500.0, 180.0),
+        ]);
+        let ir_iy = make_vowel_ir(&[
+            (290.0, 75.0),
+            (2280.0, 115.0),
+            (3050.0, 150.0),
+            (3800.0, 190.0),
+        ]);
 
         // Segment 1: Vowel /ɑ/ at F0 = 140 Hz.
         let mut t = 160.0_f64;
@@ -2949,7 +3010,9 @@ mod tests {
             t2 += t0;
         }
 
-        out.into_iter().map(|v| v.clamp(-0.98, 0.98) as f32).collect()
+        out.into_iter()
+            .map(|v| v.clamp(-0.98, 0.98) as f32)
+            .collect()
     }
 
     /// Computes average log-magnitude spectral envelope across a slice of frames (in dB).
@@ -2961,9 +3024,8 @@ mod tests {
                 let bark = mcep_to_bark_log_spectrum(&f.mcep);
                 for (k, slot) in sum.iter_mut().enumerate() {
                     let hz = (k as f32) * (BIN_HZ as f32);
-                    let db =
-                        sample_bark_log_table_for_sr(&bark, hz, ANALYSIS_SR_HZ)
-                            * (20.0 / 10.0_f64.ln());
+                    let db = sample_bark_log_table_for_sr(&bark, hz, ANALYSIS_SR_HZ)
+                        * (20.0 / 10.0_f64.ln());
                     *slot += db;
                 }
                 count += 1;
@@ -2990,9 +3052,8 @@ mod tests {
                 let bark = &bark_buf[..bins];
                 for (k, slot) in sum.iter_mut().enumerate() {
                     let hz = (k as f32) * (BIN_HZ as f32);
-                    *slot +=
-                        sample_bark_log_table_for_sr(bark, hz, FULLBAND_ANALYSIS_SR_HZ)
-                            * neper_to_db;
+                    *slot += sample_bark_log_table_for_sr(bark, hz, FULLBAND_ANALYSIS_SR_HZ)
+                        * neper_to_db;
                 }
                 count += 1;
             }
@@ -3066,6 +3127,7 @@ mod tests {
     /// 1) 0.25 s voiced `/ɑ/` (`F0 = 145 Hz`) with formants + `8-14 kHz` vocal air
     /// 2) 0.16 s unvoiced fullband sibilant `/s/` (`6.5 kHz` + `10.5 kHz` turbulence)
     /// 3) 0.25 s voiced `/i/` (`F0 = 170 -> 140 Hz` glide) with formants + `8-14 kHz` vocal air
+    #[allow(clippy::too_many_lines)]
     fn make_rich_test_utterance_32k() -> Vec<f32> {
         let sr = FULLBAND_SR_F64;
         let n_v1 = (0.25 * sr) as usize;
@@ -3176,7 +3238,9 @@ mod tests {
             out[n_v1 + n_sib + i] += y * 0.025 * env;
         }
 
-        out.into_iter().map(|v| v.clamp(-0.98, 0.98) as f32).collect()
+        out.into_iter()
+            .map(|v| v.clamp(-0.98, 0.98) as f32)
+            .collect()
     }
 
     #[test]
@@ -3394,16 +3458,34 @@ mod tests {
             .sqrt();
 
         let (sib_start, sib_end) = ((0.28 * 16_000.0) as usize, (0.38 * 16_000.0) as usize);
-        let sib_ratio_db =
-            20.0 * (slice_rms(&synth_16k[sib_start..sib_end]) / slice_rms(&orig[sib_start..sib_end]).max(1e-9)).log10();
+        let sib_ratio_db = 20.0
+            * (slice_rms(&synth_16k[sib_start..sib_end])
+                / slice_rms(&orig[sib_start..sib_end]).max(1e-9))
+            .log10();
 
-        assert!(f0_rel_err < 0.03, "F0 error {:.2}% >= 3%", f0_rel_err * 100.0);
-        assert!(ltas_rmse_db < 2.5, "LTAS RMSE {ltas_rmse_db:.3} dB >= 2.5 dB");
-        assert!(sib_ratio_db.abs() < 3.5, "sibilant drift {sib_ratio_db:.2} dB");
+        assert!(
+            f0_rel_err < 0.03,
+            "F0 error {:.2}% >= 3%",
+            f0_rel_err * 100.0
+        );
+        assert!(
+            ltas_rmse_db < 2.5,
+            "LTAS RMSE {ltas_rmse_db:.3} dB >= 2.5 dB"
+        );
+        assert!(
+            sib_ratio_db.abs() < 3.5,
+            "sibilant drift {sib_ratio_db:.2} dB"
+        );
 
         let peak_amp = synth_16k.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
-        let max_step = synth_16k.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0_f32, f32::max);
-        assert!(peak_amp > 0.1 && max_step < 1.35 * peak_amp, "pop detected: {max_step:.4}/{peak_amp:.4}");
+        let max_step = synth_16k
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            peak_amp > 0.1 && max_step < 1.35 * peak_amp,
+            "pop detected: {max_step:.4}/{peak_amp:.4}"
+        );
 
         let synth_48k = synthesize_world_frames(
             &frames,
@@ -3418,8 +3500,14 @@ mod tests {
         );
         assert_eq!(synth_48k.len(), synth_16k.len() * 3);
         assert!(synth_48k.iter().all(|s| s.is_finite() && s.abs() <= 0.99));
-        let max_step_48k = synth_48k.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0_f32, f32::max);
-        assert!(max_step_48k < 0.75 * peak_amp, "48 kHz pop detected: {max_step_48k:.4}");
+        let max_step_48k = synth_48k
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_step_48k < 0.75 * peak_amp,
+            "48 kHz pop detected: {max_step_48k:.4}"
+        );
     }
 
     #[test]
@@ -3650,12 +3738,25 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn fullband_32k_copy_synthesis_preserves_hf_air_and_f0() {
         let orig = make_rich_test_utterance_32k();
-        let frames = analyze_wav_world_for_sr(&orig, FULLBAND_ANALYSIS_SR_HZ, 65.0, 380.0, FULLBAND_ANALYSIS_SR_HZ);
+        let frames = analyze_wav_world_for_sr(
+            &orig,
+            FULLBAND_ANALYSIS_SR_HZ,
+            65.0,
+            380.0,
+            FULLBAND_ANALYSIS_SR_HZ,
+        );
         assert!(frames.len() >= 100);
 
-        let meta = compute_speaker_meta_for_sr(&frames, "fullband-ref", false, 17.4, FULLBAND_ANALYSIS_SR_HZ);
+        let meta = compute_speaker_meta_for_sr(
+            &frames,
+            "fullband-ref",
+            false,
+            17.4,
+            FULLBAND_ANALYSIS_SR_HZ,
+        );
         assert_eq!(meta.sample_rate, FULLBAND_ANALYSIS_SR_HZ);
         assert!(
             (meta.base_f0_hz - 145.0).abs() < 12.0,
@@ -3668,9 +3769,14 @@ mod tests {
             .filter(|f| f.voiced && f.log_energy > -6.0)
             .map(|f| f.ap[4])
             .collect();
-        assert!(voiced_ap4.len() >= 20, "expected >= 20 voiced frames with measured band-4 ap");
         assert!(
-            voiced_ap4.iter().all(|&a| a.is_finite() && (0.15..=0.96).contains(&a)),
+            voiced_ap4.len() >= 20,
+            "expected >= 20 voiced frames with measured band-4 ap"
+        );
+        assert!(
+            voiced_ap4
+                .iter()
+                .all(|&a| a.is_finite() && (0.15..=0.96).contains(&a)),
             "band 4 D4C aperiodicity out of calibrated range"
         );
 
@@ -3681,20 +3787,33 @@ mod tests {
             &profile,
             BiometricState::healthy(),
             ArticulatorySetting::neutral(),
-            VocoderSynthOptions { sample_rate: 48_000, ..VocoderSynthOptions::default() },
+            VocoderSynthOptions {
+                sample_rate: 48_000,
+                ..VocoderSynthOptions::default()
+            },
         );
         assert_eq!(synth_48k.len(), frames.len() * 240);
         assert!(synth_48k.iter().all(|s| s.is_finite() && s.abs() <= 0.99));
 
         let peak_amp = synth_48k.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
-        let max_step_48k = synth_48k.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0_f32, f32::max);
+        let max_step_48k = synth_48k
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f32, f32::max);
         assert!(
             peak_amp > 0.1 && max_step_48k < 0.75 * peak_amp,
             "48 kHz fullband pop detected: step={max_step_48k:.4}, peak={peak_amp:.4}"
         );
 
-        let re_frames = analyze_wav_world_for_sr(&synth_48k, 48_000, 65.0, 380.0, FULLBAND_ANALYSIS_SR_HZ);
-        let re_meta = compute_speaker_meta_for_sr(&re_frames, "re-analyzed-32k", false, 17.4, FULLBAND_ANALYSIS_SR_HZ);
+        let re_frames =
+            analyze_wav_world_for_sr(&synth_48k, 48_000, 65.0, 380.0, FULLBAND_ANALYSIS_SR_HZ);
+        let re_meta = compute_speaker_meta_for_sr(
+            &re_frames,
+            "re-analyzed-32k",
+            false,
+            17.4,
+            FULLBAND_ANALYSIS_SR_HZ,
+        );
 
         let f0_rel_err = ((re_meta.base_f0_hz - meta.base_f0_hz) / meta.base_f0_hz).abs();
         assert!(
@@ -3707,8 +3826,15 @@ mod tests {
 
         let orig_ltas = mean_voiced_spectrum_db_32k(&frames);
         let synth_ltas = mean_voiced_spectrum_db_32k(&re_frames);
-        let fullband_rmse_db = ((3..=448).map(|k| (synth_ltas[k] - orig_ltas[k]).powi(2)).sum::<f64>() / 446.0).sqrt();
-        assert!(fullband_rmse_db < 2.0, "fullband 0-14 kHz LTAS RMSE {fullband_rmse_db:.3} dB >= 2.0 dB");
+        let fullband_rmse_db = ((3..=448)
+            .map(|k| (synth_ltas[k] - orig_ltas[k]).powi(2))
+            .sum::<f64>()
+            / 446.0)
+            .sqrt();
+        assert!(
+            fullband_rmse_db < 2.0,
+            "fullband 0-14 kHz LTAS RMSE {fullband_rmse_db:.3} dB >= 2.0 dB"
+        );
 
         let orig_hf_mean = (256..=448).map(|k| orig_ltas[k]).sum::<f64>() / 193.0;
         let synth_hf_mean = (256..=448).map(|k| synth_ltas[k]).sum::<f64>() / 193.0;
@@ -3806,7 +3932,11 @@ mod tests {
             VocoderSynthOptions::default(),
         );
         assert_eq!(sculpted_48k.len(), frames.len() * 240);
-        assert!(sculpted_48k.iter().all(|s| s.is_finite() && s.abs() <= 0.99));
+        assert!(
+            sculpted_48k
+                .iter()
+                .all(|s| s.is_finite() && s.abs() <= 0.99)
+        );
         assert!(slice_rms(&sculpted_48k) > 0.05);
     }
 }
