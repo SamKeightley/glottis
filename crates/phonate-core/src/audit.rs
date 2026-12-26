@@ -833,7 +833,7 @@ impl VoiceQualityAudit {
     #[must_use]
     pub fn format_report(&self) -> String {
         let mut out = String::new();
-        let _ = writeln!(out, "=== glottis Voice Quality Audit: {} ===", self.label);
+        let _ = writeln!(out, "=== Phonate Voice Quality Audit: {} ===", self.label);
         let _ = writeln!(
             out,
             "Verdict: {}  (score {:.0}/100)   duration {:.2}s, active speech {:.2}s",

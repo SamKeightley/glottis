@@ -1,10 +1,10 @@
-# glottis
+# Phonate
 
 A native, safe Rust (`#![forbid(unsafe_code)]`) physical vocal-tract speech synthesizer and anatomical voice-cloning engine, with a zero-dependency CPU core, a `wgpu` compute backend, and a zero-dependency interactive browser studio.
 
 ## Philosophy
 
-Instead of relying on large black-box neural networks, `glottis` models the **physics of human speech**:
+Instead of relying on large black-box neural networks, `Phonate` models the **physics of human speech**:
 
 1. **Linguistic & Prosody Engine (CPU):** Phonemes, syntactic phrasing, discourse-aware stress, breath scheduling, and speaking habits.
 2. **Articulator Dynamics (CPU):** Critically damped spring-mass models for the jaw, tongue, lips, and velum—producing natural coarticulation (slurred vs. crisp speech) automatically.
@@ -18,16 +18,19 @@ Instead of relying on large black-box neural networks, `glottis` models the **ph
 
 | Path | Purpose | External Dependencies |
 | :--- | :--- | :--- |
-| `crates/glottis-core` | Pure-Rust physical speech engine, 2× oversampled waveguide, speaker anatomy profiles, streaming synth/converter, prosody, and 16-bit/32-bit float WAV I/O | **None (0)** |
-| `crates/glottis-gpu` | `wgpu` compute shaders (WGSL) for 1D branched waveguide, 2D FDTD simulation, and GPU-batched anatomical voice fitting | `wgpu` (optional) |
-| `crates/glottis-wasm` | WebAssembly (`wasm32-unknown-unknown`) safe Rust wrapper exposing `WasmEngine` | `glottis-core` (optional `wasm-bindgen`) |
-| `crates/glottis-cli` | Command-line synthesizer, voice cloner/converter, real-time PCM pipe streamer, and benchmark runner | `glottis-core` (optional `glottis-gpu`) |
+| `crates/phonate-core` | Pure-Rust physical speech engine, 2× oversampled waveguide, speaker anatomy profiles, Multisyn/PSOLA unit selection, streaming synth/converter, prosody, and 16/24/32-bit WAV I/O | **None (0)** |
+| `crates/phonate-gpu` | `wgpu` compute shaders (WGSL) for 1D branched waveguide, 2D FDTD simulation, and GPU-batched anatomical voice fitting | `wgpu` (optional) |
+| `crates/phonate-wasm` | WebAssembly (`wasm32-unknown-unknown`) safe Rust wrapper exposing `WasmEngine` | `phonate-core` (optional `wasm-bindgen`) |
+| `crates/phonate-cli` | Command-line `phonate` synthesizer, voice cloner/converter, real-time PCM pipe streamer, and benchmark runner | `phonate-core` (optional `phonate-gpu`) |
 | `web/index.html` | Offline interactive 2D sagittal vocal-tract studio (live mic, WAV cloning, TTS, WebAudio Kelly–Lochbaum) | **None (0)** |
 
 ## Documentation
 
-- [Technical Specification](docs/SPEC.md)
-- [Implementation Plan & Roadmap](docs/PLAN.md)
+- [Architecture Overview](docs/architecture.md)
+- [Assurance Ledger](docs/assurance-ledger.md)
+- [Architecture Decision Records](docs/decisions/0001-rename-to-phonate-with-legacy-format-compat.md)
+- [Historical Technical Specification](docs/SPEC.md)
+- [Historical Implementation Plan & Roadmap](docs/PLAN.md)
 
 ## Quick Start
 
@@ -36,89 +39,89 @@ Instead of relying on large black-box neural networks, `glottis` models the **ph
 cargo test --workspace
 
 # Synthesize arbitrary text with director tags using a built-in speaker preset
-cargo run -p glottis-cli -- \
+cargo run -p phonate-cli -- \
   --profile narrator \
   --text "[breath] Hello world! [pause:200ms] [whisper] This is physical speech synthesis [/whisper] in [stress] Rust." \
   --out hello.wav
 
 # Export high-dynamic-range 32-bit IEEE float WAV
-cargo run -p glottis-cli -- \
+cargo run -p phonate-cli -- \
   --profile female \
   --text "Crystal clear thirty-two bit floating point audio." \
   --wav-f32 \
   --out hello_f32.wav
 
 # Stream-synthesize with live mid-utterance speaker anatomy morphing (male -> female)
-cargo run -p glottis-cli -- \
+cargo run -p phonate-cli -- \
   --profile male \
   --stream-morph female \
   --out morphed_stream.wav
 
 # Real-time streaming voice conversion via raw little-endian f32 mono PCM pipe (44.1 kHz)
 # (works with ffmpeg, sox, or any live microphone capture piped into stdin)
-cargo run --release -p glottis-cli -- \
+cargo run --release -p phonate-cli -- \
   --profile female \
   --pipe-convert < mic_in.f32 > voice_out.f32
 
 # Run synthesis throughput & real-time factor (RTF) benchmark
-cargo run --release -p glottis-cli -- --benchmark
+cargo run --release -p phonate-cli -- --benchmark
 
-# Strictly 0% AI Natural Speech: build compact Multisyn v2 .gbank voice banks from studio corpora:
+# Strictly 0% AI Natural Speech: build compact Multisyn v2 .pbank voice banks from studio corpora:
 # - Fullband 24-48 kHz corpora (e.g. LibriTTS-R with wav/ + lab/*.TextGrid) auto-select native 32->48 kHz
 #   fullband (0-16 kHz) analysis and full-corpus variable-length contiguous unit selection (`max_variants=0`)
-cargo run --release -p glottis-cli -- \
-  --build-bank /path/to/libritts_r/7976 banks/studio_female_fullband.gbank \
+cargo run --release -p phonate-cli -- \
+  --build-bank /path/to/libritts_r/7976 banks/studio_female_fullband.pbank \
   --bank-name libritts-r-7976 --bank-female --bank-tract-cm 14.8
-cargo run --release -p glottis-cli -- \
-  --build-bank /path/to/libritts_r/251 banks/studio_male_fullband.gbank \
+cargo run --release -p phonate-cli -- \
+  --build-bank /path/to/libritts_r/251 banks/studio_male_fullband.pbank \
   --bank-name libritts-r-251 --bank-tract-cm 17.4
 
 # Or align ANY unaligned studio corpus (wav/ + txt/) with zero external tools via the built-in
-# pure-Rust Viterbi forced aligner (`--align-from <boot.gbank>`):
-cargo run --release -p glottis-cli -- \
-  --build-bank /path/to/my_studio_voice banks/my_voice.gbank \
-  --bank-name my-voice --align-from banks/studio_female_fullband.gbank
+# pure-Rust Viterbi forced aligner (`--align-from <boot.pbank>`):
+cargo run --release -p phonate-cli -- \
+  --build-bank /path/to/my_studio_voice banks/my_voice.pbank \
+  --bank-name my-voice --align-from banks/studio_female_fullband.pbank
 
 # Public-domain 16 kHz CMU Arctic corpora (wav/ + lab/*.lab) are also supported natively:
-cargo run --release -p glottis-cli -- \
-  --build-bank /path/to/cmu_arctic/slt banks/us_female_slt.gbank \
+cargo run --release -p phonate-cli -- \
+  --build-bank /path/to/cmu_arctic/slt banks/us_female_slt.pbank \
   --bank-name cmu-us-slt --bank-female --bank-tract-cm 14.8
-cargo run --release -p glottis-cli -- \
-  --build-bank /path/to/cmu_arctic/rms banks/us_male_rms.gbank \
+cargo run --release -p phonate-cli -- \
+  --build-bank /path/to/cmu_arctic/rms banks/us_male_rms.pbank \
   --bank-name cmu-us-rms --bank-tract-cm 17.4
 
-# Auto-discovery prefers fullband studio banks (`banks/studio_{female,male}_fullband.gbank`) over
-# 16 kHz CMU Arctic banks (override with `--engine diphone`, `--engine parametric`, or `--bank <path.gbank>`)
-cargo run --release -p glottis-cli -- \
+# Auto-discovery prefers fullband studio banks (`banks/studio_{female,male}_fullband.pbank`) over
+# 16 kHz CMU Arctic banks (override with `--engine diphone`, `--engine parametric`, or `--bank <path.pbank>`)
+cargo run --release -p phonate-cli -- \
   --profile elena --sample-rate 48000 \
   --text "Good morning. Listen closely to the quiet wind moving through the blue valley." \
   --out elena_natural.wav
 
 # Transparent pure-DSP WORLD vocoder copy-synthesis (or physical VTLN conversion with --profile/--gas)
-cargo run --release -p glottis-cli -- \
+cargo run --release -p phonate-cli -- \
   --copy-synth reference_voice.wav --sample-rate 48000 --out copy_synth.wav
 
 # Extract a reference performance's timing, pitch, energy, pauses, and estimated delivery
-cargo run --release -p glottis-cli -- \
+cargo run --release -p phonate-cli -- \
   --extract-prosody original_ukrainian.wav --out-json prosody.json
 
 # Apply the Ukrainian Zone articulatory setting to English synthesis
-cargo run -p glottis-cli -- \
+cargo run -p phonate-cli -- \
   --accent ukrainian-zone --text "Stay close." --out zone.wav
 
 # Clone a voice from a reference WAV (optionally passing `--source-lang en|uk|auto` for vowel bucketing),
 # refine it iteratively, save the profile, and speak new text
-cargo run -p glottis-cli -- \
+cargo run -p phonate-cli -- \
   --clone reference_voice.wav \
   --source-lang auto \
   --optimize-steps 16 \
-  --save-profile cloned.glottis \
+  --save-profile cloned.phonate \
   --text "Hello world, how does this cloned voice sound?" \
   --out cloned.wav
 
 # Speech-to-speech: preserve your own acting/timing while speaking through another anatomy
-cargo run -p glottis-cli -- \
-  --load-profile cloned.glottis \
+cargo run -p phonate-cli -- \
+  --load-profile cloned.phonate \
   --convert my_recording.wav \
   --out converted.wav
 ```
@@ -140,14 +143,14 @@ Enable the `wgpu` compute backend in `glottis-cli` to run GPU-batched anatomical
 
 ```bash
 # GPU-batched anatomical voice fitting from a reference WAV
-cargo run -p glottis-cli --features gpu -- \
+cargo run -p phonate-cli --features gpu -- \
   --clone reference_voice.wav \
   --gpu-fit \
   --text "Fitted on the GPU with parallel waveguide evaluation." \
   --out gpu_cloned.wav
 
 # Render a vowel impulse/phonation through the 2D FDTD vocal-tract solver (with piriform fossa + PML)
-cargo run -p glottis-cli --features gpu -- \
+cargo run -p phonate-cli --features gpu -- \
   --fdtd-2d \
   --out fdtd_2d.wav
 ```
