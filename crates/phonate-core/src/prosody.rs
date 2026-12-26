@@ -2483,6 +2483,7 @@ pub(crate) fn schedule_utterance_with_accent(
     let mut cursor = 0.0_f32;
     let mut out = Vec::with_capacity(total_events + total_events / 2);
 
+    let has_word_boundaries = utterance.events.iter().any(|e| e.director.word_initial);
     let word_syllables = compute_word_syllable_counts(&utterance.events);
     let foot_scales = compute_foot_scales(&utterance.events, habits.prosodic_dynamics);
     let elastic_scales = compute_elastic_tempo_scales(&utterance.events, habits.tempo_elasticity);
@@ -3146,6 +3147,18 @@ pub(crate) fn schedule_utterance_with_accent(
                     n.director.vocal_kind == VocalEventKind::Speech && !n.director.word_initial
                 })
             };
+            let is_tautosyllabic_coda_obs = |obs_idx: usize| -> bool {
+                has_word_boundaries
+                    && !same_word_speech(utterance.events.get(obs_idx + 1).copied()).is_some_and(
+                        |after| {
+                            after.phoneme.is_vowel()
+                                || matches!(
+                                    after.phoneme,
+                                    Phoneme::L | Phoneme::R | Phoneme::W | Phoneme::Y
+                                )
+                        },
+                    )
+            };
             let coda_scale = if ev.duration_s.is_none() && ev.phoneme.is_vowel() {
                 let post_vowel_ev = if is_diphthong_nucleus {
                     same_word_speech(utterance.events.get(idx + 2).copied())
@@ -3163,8 +3176,9 @@ pub(crate) fn schedule_utterance_with_accent(
                         } else {
                             idx + 2
                         };
-                        if let Some(obs) =
-                            same_word_speech(utterance.events.get(after_son_idx).copied())
+                        if is_tautosyllabic_coda_obs(after_son_idx)
+                            && let Some(obs) =
+                                same_word_speech(utterance.events.get(after_son_idx).copied())
                         {
                             if obs.phoneme.is_voiceless() && obs.phoneme != Phoneme::H {
                                 0.86
@@ -3189,6 +3203,7 @@ pub(crate) fn schedule_utterance_with_accent(
                 && prev_ev.is_some_and(|p| {
                     p.director.vocal_kind == VocalEventKind::Speech && p.phoneme.is_vowel()
                 })
+                && is_tautosyllabic_coda_obs(idx + 1)
             {
                 if let Some(obs) = same_word_speech(next_ev) {
                     if obs.phoneme.is_voiceless() && obs.phoneme != Phoneme::H {
