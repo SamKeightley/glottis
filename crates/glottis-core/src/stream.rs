@@ -1815,4 +1815,124 @@ mod tests {
             );
         }
     }
+
+    fn streaming_heap_snapshot(synth: &StreamingSynthesizer) -> [(usize, usize); 16] {
+        let tract_fps = synth.tract.heap_fingerprints();
+        let mut all = [(0usize, 0usize); 16];
+        all[0] = (
+            synth.profile.name.as_ptr() as usize,
+            synth.profile.name.capacity(),
+        );
+        all[1] = (
+            synth.target_profile.name.as_ptr() as usize,
+            synth.target_profile.name.capacity(),
+        );
+        all[2] = (
+            synth.target_areas.as_ptr() as usize,
+            synth.target_areas.capacity(),
+        );
+        all[3..16].copy_from_slice(&tract_fps);
+        all
+    }
+
+    #[test]
+    fn webaudio_128_quantum_preserves_heap_pointers_and_realtime_budget() {
+        use crate::synth::GlottisKind;
+
+        const QUANTUM: usize = 128;
+        const QUANTA: usize = 300; // 38,400 samples = 0.80 s @ 48 kHz
+        const SR_HZ: u32 = 48_000;
+        let phonemes = [
+            Phoneme::Ah,
+            Phoneme::Ee,
+            Phoneme::S,
+            Phoneme::M,
+            Phoneme::Oh,
+            Phoneme::Er,
+        ];
+
+        for (tract_model, glottis) in [
+            (TractModel::Formant, GlottisKind::Lf),
+            (TractModel::Waveguide, GlottisKind::TwoMass),
+        ] {
+            let cfg = SynthConfig {
+                sample_rate: SR_HZ,
+                tract_model,
+                glottis,
+                ..SynthConfig::default()
+            };
+            let mut synth = StreamingSynthesizer::new(SpeakerProfile::neutral_male(), cfg);
+            synth.set_target(Phoneme::Ah, 125.0, false);
+            synth.start_profile_morph(SpeakerProfile::neutral_female(), 0.35);
+
+            // Snapshot every internal heap pointer & capacity BEFORE entering the audio callback loop.
+            let baseline_heap = streaming_heap_snapshot(&synth);
+            let mut mono_quantum = [0.0_f32; QUANTUM];
+            let mut stereo_quantum = [[0.0_f32; 2]; QUANTUM];
+
+            let t0 = std::time::Instant::now();
+            for q in 0..QUANTA {
+                // Exercise zero-alloc live controller mutations mid-stream across morph start -> end.
+                if q % 25 == 0 {
+                    synth.set_target_phoneme(phonemes[(q / 25) % phonemes.len()]);
+                }
+                if q == 40 {
+                    synth.set_mpe_state(MpeVoiceState {
+                        note_hz: Some(165.0),
+                        pitch_bend_semitones: 1.5,
+                        pressure: 0.72,
+                        slide_cc74: 0.68,
+                        vibrato_mod: 0.35,
+                        gate: true,
+                    });
+                }
+                if q == 90 {
+                    synth.set_arkit_frame(ArkitFaceFrame {
+                        jaw_open: 0.65,
+                        mouth_smile_left: 0.5,
+                        mouth_smile_right: 0.5,
+                        cheek_puff: 0.3,
+                        ..ArkitFaceFrame::default()
+                    });
+                    synth.set_target_biometrics(BiometricState::exertion_preset(0.6));
+                }
+                if q % 2 == 0 {
+                    synth.render_chunk(&mut mono_quantum);
+                    assert!(
+                        mono_quantum
+                            .iter()
+                            .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+                    );
+                } else {
+                    synth.render_chunk_binaural(&mut stereo_quantum);
+                    assert!(
+                        stereo_quantum
+                            .iter()
+                            .flatten()
+                            .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+                    );
+                }
+                assert_eq!(
+                    streaming_heap_snapshot(&synth),
+                    baseline_heap,
+                    "heap buffer reallocation detected at quantum {q} ({tract_model:?}/{glottis:?})"
+                );
+            }
+            let elapsed_s = t0.elapsed().as_secs_f64();
+            let audio_s = (QUANTUM * QUANTA) as f64 / f64::from(SR_HZ);
+            let rtf = audio_s / elapsed_s.max(1e-9);
+            eprintln!(
+                "[webaudio 128-sample quantum {tract_model:?}+{glottis:?}] {:.1} us/quantum ({:.1}x real-time)",
+                (elapsed_s * 1e6) / (QUANTA as f64),
+                rtf
+            );
+            // Hard WebAudio real-time budget: < 50% of the 2.67 ms 128-sample quantum in release
+            // (>= 2.0x real-time across shared CI runners), relaxed for unoptimized `-O0` debug builds.
+            let min_rtf = if cfg!(debug_assertions) { 0.2 } else { 2.0 };
+            assert!(
+                rtf >= min_rtf,
+                "streaming audio loop fell below real-time budget ({tract_model:?}+{glottis:?}): {rtf:.2}x < {min_rtf:.2}x"
+            );
+        }
+    }
 }
