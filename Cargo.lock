@@ -546,34 +546,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
-name = "phonate-cli"
-version = "0.1.0"
-dependencies = [
- "phonate-core",
- "phonate-gpu",
-]
-
-[[package]]
-name = "phonate-core"
-version = "0.1.0"
-
-[[package]]
-name = "phonate-gpu"
-version = "0.1.0"
-dependencies = [
- "phonate-core",
- "wgpu",
-]
-
-[[package]]
-name = "phonate-wasm"
-version = "0.1.0"
-dependencies = [
- "phonate-core",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1173,3 +1145,31 @@ name = "xml-rs"
 version = "0.8.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
+
+[[package]]
+name = "xovox-cli"
+version = "0.1.0"
+dependencies = [
+ "xovox-core",
+ "xovox-gpu",
+]
+
+[[package]]
+name = "xovox-core"
+version = "0.1.0"
+
+[[package]]
+name = "xovox-gpu"
+version = "0.1.0"
+dependencies = [
+ "wgpu",
+ "xovox-core",
+]
+
+[[package]]
+name = "xovox-wasm"
+version = "0.1.0"
+dependencies = [
+ "wasm-bindgen",
+ "xovox-core",
+]

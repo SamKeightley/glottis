@@ -1,17 +1,17 @@
-# `crates/phonate-core` — Local Agent Guide
+# `crates/xovox-core` — Local Agent Guide
 
-> Zero-dependency pure-Rust DSP & physical speech core (~96k LOC, 42 `.rs` files). Inherit root [`AGENTS.md`](../../AGENTS.md).
+> Zero-dependency pure-Rust DSP & physical speech core (~97k LOC, 42 `.rs` files). Inherit root [`AGENTS.md`](../../AGENTS.md).
 
 ## Local Commands
-- Package tests: `cargo test -p phonate-core`
-- Single test: `cargo test -p phonate-core <module>::tests::<name> -- --nocapture`
-- Lint: `cargo clippy -p phonate-core --all-targets -- -D warnings`
+- Package tests: `cargo test -p xovox-core`
+- Single test: `cargo test -p xovox-core <module>::tests::<name> -- --nocapture`
+- Lint: `cargo clippy -p xovox-core --all-targets -- -D warnings`
 
 ## Non-Negotiable Invariants
-- **Clean-room core:** `[dependencies]` in `Cargo.toml` stays empty (`std` only); `#![forbid(unsafe_code)]`; strictly 0% AI/ML; deterministic xorshift64* PRNG (`src/rng.rs`, default seed `0x676C_6F74_7469_7301` kept invariant per ADR 0001).
+- **Clean-room core:** `[dependencies]` in `Cargo.toml` stays empty (`std` only); `#![forbid(unsafe_code)]`; zero neural/ML dependencies inside `xovox-core`; deterministic xorshift64* PRNG (`src/rng.rs`, default seed `0x676C_6F74_7469_7301` kept invariant per ADR 0002).
 - **Real-time & numerical safety:** `StreamingSynthesizer::render_chunk` (`src/stream.rs`) must stay allocation-free; all audio outputs must be finite and clamped to `[-1.0, 1.0]`; default oversampling is `2×` (`SynthConfig::default().oversample == 2`).
 - **CPU/GPU parity boundary:** Never add `dipole_injection`, yielding walls, subglottal trachea, or lip-reflection LPF to `VocalTract::step()` (`src/tract.rs`)—those belong strictly in `step_audio_coupled()` to preserve `< 1e-4` RMS parity with `waveguide_1d.wgsl`.
-- **Pool, identity & dual-format invariants:** `WaveformPool::pcm.len()` (`src/psola.rs`) must equal `bank.frame_pool.len() * hop_samples` (`160` at 32 kHz, `80` at 16 kHz) or CLI silently falls back to WORLD; `VoiceProfile` (`src/voice_profile.rs`) must never fall back to a foreign unit bank; writers emit `PHONBANK`/`PHONWAVE`/`units_pbank_v1`/`# phonate-track v1` while readers accept legacy `GLOTBANK`/`GLOTWAVE`/`units_gbank_v1`/`# glottis-track v1`.
+- **Pool, identity & tri-format invariants:** `WaveformPool::pcm.len()` (`src/psola.rs`) must equal `bank.frame_pool.len() * hop_samples` (`160` at 32 kHz, `80` at 16 kHz) or CLI silently falls back to WORLD; `VoiceProfile` (`src/voice_profile.rs`) must never fall back to a foreign unit bank; writers emit `XOVXBANK`/`XOVXWAVE`/`units_xbank_v1`/`# xovox-track v1` while readers accept legacy `PHONBANK`/`PHONWAVE`/`units_pbank_v1`/`# phonate-track v1` and `GLOTBANK`/`GLOTWAVE`/`units_gbank_v1`/`# glottis-track v1`.
 
 ## Acoustic Landmines
 - Keep vowel areas `>= 0.36 cm²` (`src/area_tables.rs`; Reynolds turbulence triggers `< 0.35 cm²`), gate `nasal_fwd[0]` by `velum_gain`, and slew waveguide areas at audio rate (`src/tract.rs`).

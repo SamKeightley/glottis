@@ -237,13 +237,15 @@ impl Default for TrackFrame {
     }
 }
 
-/// Legacy compatibility type alias for [`PhonateTrack`].
-pub type GlottisTrack = PhonateTrack;
+/// Legacy compatibility type alias for [`XovoxTrack`].
+pub type GlottisTrack = XovoxTrack;
+/// Legacy compatibility type alias for [`XovoxTrack`].
+pub type PhonateTrack = XovoxTrack;
 
 /// High-resolution (`0.5 ms` hop) editable acoustic parameter trajectory compiled from an
-/// utterance or loaded from a `.ptrack` (or legacy `.gtrack`) file.
+/// utterance or loaded from a `.xtrack` (or legacy `.ptrack`/`.gtrack`) file.
 #[derive(Debug, Clone)]
-pub struct PhonateTrack {
+pub struct XovoxTrack {
     /// Time step between consecutive frames in seconds (default `0.0005` s = 0.5 ms).
     pub hop_s: f32,
     /// Total duration in seconds.
@@ -1343,7 +1345,7 @@ fn compute_affective_effort_offsets(
     }
 }
 
-impl PhonateTrack {
+impl XovoxTrack {
     /// Compiles a dense `0.5 ms` [`GlottisTrack`] from a scheduled utterance, exact `C²` QTA pitch
     /// contour, speaker profile, and optional continuous [`DirectorTrack`] using strict
     /// `O(N_frames + N_events)` 6-tier Saltzman–Munhall Task Dynamics and Löfqvist–`McGowan`
@@ -2458,7 +2460,7 @@ impl PhonateTrack {
         let mut out = String::with_capacity(self.frames.len() * 140 + 256);
         let _ = writeln!(
             out,
-            "# phonate-track v1 hop_ms={:.3} duration_s={:.4} frames={}",
+            "# xovox-track v1 hop_ms={:.3} duration_s={:.4} frames={}",
             self.hop_s * 1000.0,
             self.duration_s,
             self.frames.len()
@@ -2706,9 +2708,17 @@ mod tests {
         assert!((track.hop_s - DEFAULT_TRACK_HOP_S).abs() < 1e-6);
 
         let text = track.to_text();
-        assert!(text.contains("# phonate-track v1 hop_ms=0.500"));
-        let parsed = PhonateTrack::from_text(&text).expect("parse ptrack text");
-        let legacy_header_text = text.replacen("# phonate-track v1", "# glottis-track v1", 1);
+        assert!(text.contains("# xovox-track v1 hop_ms=0.500"));
+        let parsed = XovoxTrack::from_text(&text).expect("parse xtrack text");
+        let ptrack_hdr = text.replacen("# xovox-track v1", "# phonate-track v1", 1);
+        assert_eq!(
+            XovoxTrack::from_text(&ptrack_hdr)
+                .expect("parse legacy phonate-track text")
+                .frames
+                .len(),
+            track.frames.len()
+        );
+        let legacy_header_text = text.replacen("# xovox-track v1", "# glottis-track v1", 1);
         let parsed_legacy_hdr =
             GlottisTrack::from_text(&legacy_header_text).expect("parse legacy glottis-track text");
         assert_eq!(parsed_legacy_hdr.frames.len(), track.frames.len());

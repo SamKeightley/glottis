@@ -28,16 +28,16 @@ jobs:
       - name: Run Clippy (workspace)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run Clippy (phonate-gpu wgpu-backend)
-        run: cargo clippy -p phonate-gpu --features wgpu-backend --all-targets -- -D warnings
+      - name: Run Clippy (xovox-gpu wgpu-backend)
+        run: cargo clippy -p xovox-gpu --features wgpu-backend --all-targets -- -D warnings
 
-      - name: Run Clippy (phonate-cli gpu)
-        run: cargo clippy -p phonate-cli --features gpu --all-targets -- -D warnings
+      - name: Run Clippy (xovox-cli gpu)
+        run: cargo clippy -p xovox-cli --features gpu --all-targets -- -D warnings
 
       - name: Run workspace tests
         run: cargo test --workspace
 
       - name: Check WebAssembly target (default & wasm-bindings)
         run: |
-          cargo check -p phonate-wasm --target wasm32-unknown-unknown
-          cargo check -p phonate-wasm --target wasm32-unknown-unknown --features wasm-bindings
+          cargo check -p xovox-wasm --target wasm32-unknown-unknown
+          cargo check -p xovox-wasm --target wasm32-unknown-unknown --features wasm-bindings

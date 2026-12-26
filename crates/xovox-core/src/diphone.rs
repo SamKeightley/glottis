@@ -44,20 +44,29 @@ pub use diphone_lab::{
 /// fast Viterbi spectral join scoring.
 pub const JOIN_FEAT_DIM: usize = 12;
 
-/// Binary magic header bytes identifying a `.pbank` Phonate unit bank file.
-pub const PBANK_MAGIC: &[u8; 8] = b"PHONBANK";
+/// Binary magic header bytes identifying a `.xbank` XOVOX unit bank file.
+pub const XBANK_MAGIC: &[u8; 8] = b"XOVXBANK";
+
+/// Legacy binary magic header bytes accepted when reading `.pbank` files.
+pub const LEGACY_PBANK_MAGIC: &[u8; 8] = b"PHONBANK";
 
 /// Legacy binary magic header bytes accepted when reading pre-rename `.gbank` files.
 pub const LEGACY_GBANK_MAGIC: &[u8; 8] = b"GLOTBANK";
 
-/// Compatibility alias for [`PBANK_MAGIC`].
-pub const GBANK_MAGIC: &[u8; 8] = PBANK_MAGIC;
+/// Compatibility alias for [`XBANK_MAGIC`].
+pub const PBANK_MAGIC: &[u8; 8] = XBANK_MAGIC;
 
-/// Current binary format version for `.pbank` / `.gbank` v2 contiguous frame-pool unit banks.
-pub const PBANK_VERSION: u16 = 2;
+/// Compatibility alias for [`XBANK_MAGIC`].
+pub const GBANK_MAGIC: &[u8; 8] = XBANK_MAGIC;
 
-/// Compatibility alias for [`PBANK_VERSION`].
-pub const GBANK_VERSION: u16 = PBANK_VERSION;
+/// Current binary format version for `.xbank` / `.pbank` / `.gbank` v2 contiguous frame-pool unit banks.
+pub const XBANK_VERSION: u16 = 2;
+
+/// Compatibility alias for [`XBANK_VERSION`].
+pub const PBANK_VERSION: u16 = XBANK_VERSION;
+
+/// Compatibility alias for [`XBANK_VERSION`].
+pub const GBANK_VERSION: u16 = XBANK_VERSION;
 
 /// Exact encoded byte size of one quantized [`AcousticFrame`] inside a `.gbank` v2 file
 /// (`40 * i16` `mcep` + `5 * u8` `ap` + `u16` `f0_hz` + `i16` `log_energy` = `89` bytes).
@@ -1090,9 +1099,9 @@ impl DiphoneBank {
     pub fn load_from_bytes(bytes: &[u8]) -> Result<Self, String> {
         let mut rd = ByteReader::new(bytes);
         let magic = rd.read_bytes(8)?;
-        if magic != PBANK_MAGIC && magic != LEGACY_GBANK_MAGIC {
+        if magic != XBANK_MAGIC && magic != LEGACY_PBANK_MAGIC && magic != LEGACY_GBANK_MAGIC {
             return Err(String::from(
-                "invalid .pbank/.gbank magic header (expected PHONBANK or GLOTBANK)",
+                "invalid .xbank/.pbank/.gbank magic header (expected XOVXBANK, PHONBANK, or GLOTBANK)",
             ));
         }
         let version = rd.read_u16()?;
@@ -6711,14 +6720,20 @@ Object class = \"TextGrid\"
     }
 
     #[test]
-    fn pbank_writer_and_legacy_gbank_reader_both_roundtrip() {
+    fn xbank_writer_and_legacy_pbank_gbank_readers_all_roundtrip() {
         let bank = DiphoneBank::from_units(BankSpeakerMeta::default(), Vec::new());
-        let pbank_bytes = bank.save_to_bytes();
-        assert_eq!(&pbank_bytes[..8], PBANK_MAGIC);
-        let decoded_new = DiphoneBank::load_from_bytes(&pbank_bytes).expect("decode PHONBANK");
+        let xbank_bytes = bank.save_to_bytes();
+        assert_eq!(&xbank_bytes[..8], XBANK_MAGIC);
+        let decoded_new = DiphoneBank::load_from_bytes(&xbank_bytes).expect("decode XOVXBANK");
         assert_eq!(decoded_new.units.len(), 0);
 
-        let mut legacy_bytes = pbank_bytes;
+        let mut phonate_bank_bytes = xbank_bytes.clone();
+        phonate_bank_bytes[..8].copy_from_slice(LEGACY_PBANK_MAGIC);
+        let decoded_phonate =
+            DiphoneBank::load_from_bytes(&phonate_bank_bytes).expect("decode legacy PHONBANK");
+        assert_eq!(decoded_phonate.meta.name, decoded_new.meta.name);
+
+        let mut legacy_bytes = xbank_bytes;
         legacy_bytes[..8].copy_from_slice(LEGACY_GBANK_MAGIC);
         let decoded_legacy =
             DiphoneBank::load_from_bytes(&legacy_bytes).expect("decode legacy GLOTBANK");

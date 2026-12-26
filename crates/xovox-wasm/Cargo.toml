@@ -1,6 +1,6 @@
 [package]
-name = "phonate-wasm"
-description = "WebAssembly and WebAudio host bindings for the Phonate physical vocal-tract speech synthesizer"
+name = "xovox-wasm"
+description = "WebAssembly and WebAudio host bindings for the XOVOX physical vocal-tract speech synthesizer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,7 +14,7 @@ crate-type = ["cdylib", "rlib"]
 workspace = true
 
 [dependencies]
-phonate-core = { path = "../phonate-core" }
+xovox-core = { path = "../xovox-core" }
 wasm-bindgen = { version = "0.2", optional = true }
 
 [features]

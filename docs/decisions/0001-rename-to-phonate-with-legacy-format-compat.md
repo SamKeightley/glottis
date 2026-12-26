@@ -1,6 +1,6 @@
 # 0001: Rename Project to Phonate with Legacy Format Read Compatibility
 
-- **Status:** Accepted
+- **Status:** Superseded by [0002](./0002-rename-to-xovox-with-xvx-format-compat.md)
 - **Date:** 2026-12-26
 
 ## Context

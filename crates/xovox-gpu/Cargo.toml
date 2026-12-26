@@ -1,6 +1,6 @@
 [package]
-name = "phonate-gpu"
-description = "wgpu compute-shader backend for Phonate vocal-tract physics"
+name = "xovox-gpu"
+description = "wgpu compute-shader backend for XOVOX vocal-tract physics"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,7 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-phonate-core = { path = "../phonate-core" }
+xovox-core = { path = "../xovox-core" }
 wgpu = { version = "24", optional = true }
 
 [features]

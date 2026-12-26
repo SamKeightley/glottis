@@ -23,20 +23,29 @@ use crate::profile::SpeakerProfile;
 use crate::qta::QtaContour;
 use crate::rng::{PinkNoise, Rng};
 
-/// Binary magic header bytes identifying a `.pwav` Phonate companion waveform pool file.
-pub const PWAV_MAGIC: &[u8; 8] = b"PHONWAVE";
+/// Binary magic header bytes identifying a `.xwav` XOVOX companion waveform pool file.
+pub const XWAV_MAGIC: &[u8; 8] = b"XOVXWAVE";
+
+/// Legacy binary magic header bytes accepted when reading `.pwav` files.
+pub const LEGACY_PWAV_MAGIC: &[u8; 8] = b"PHONWAVE";
 
 /// Legacy binary magic header bytes accepted when reading pre-rename `.gwav` files.
 pub const LEGACY_GWAV_MAGIC: &[u8; 8] = b"GLOTWAVE";
 
-/// Compatibility alias for [`PWAV_MAGIC`].
-pub const GWAV_MAGIC: &[u8; 8] = PWAV_MAGIC;
+/// Compatibility alias for [`XWAV_MAGIC`].
+pub const PWAV_MAGIC: &[u8; 8] = XWAV_MAGIC;
 
-/// Current binary format version for `.pwav` / `.gwav` companion waveform pool files.
-pub const PWAV_VERSION: u16 = 1;
+/// Compatibility alias for [`XWAV_MAGIC`].
+pub const GWAV_MAGIC: &[u8; 8] = XWAV_MAGIC;
 
-/// Compatibility alias for [`PWAV_VERSION`].
-pub const GWAV_VERSION: u16 = PWAV_VERSION;
+/// Current binary format version for `.xwav` / `.pwav` / `.gwav` companion waveform pool files.
+pub const XWAV_VERSION: u16 = 1;
+
+/// Compatibility alias for [`XWAV_VERSION`].
+pub const PWAV_VERSION: u16 = XWAV_VERSION;
+
+/// Compatibility alias for [`XWAV_VERSION`].
+pub const GWAV_VERSION: u16 = XWAV_VERSION;
 
 /// Exact byte length of a `.gwav` v1 binary header (`8 + 2 + 4 + 4 + 8 = 26` bytes).
 const GWAV_HEADER_BYTES: usize = 26;
@@ -110,9 +119,12 @@ impl WaveformPool {
                 bytes.len()
             ));
         }
-        if &bytes[..8] != PWAV_MAGIC && &bytes[..8] != LEGACY_GWAV_MAGIC {
+        if &bytes[..8] != XWAV_MAGIC
+            && &bytes[..8] != LEGACY_PWAV_MAGIC
+            && &bytes[..8] != LEGACY_GWAV_MAGIC
+        {
             return Err(String::from(
-                "invalid .pwav/.gwav magic header (expected PHONWAVE or GLOTWAVE)",
+                "invalid .xwav/.pwav/.gwav magic header (expected XOVXWAVE, PHONWAVE, or GLOTWAVE)",
             ));
         }
         let version = u16::from_le_bytes([bytes[8], bytes[9]]);
@@ -217,41 +229,58 @@ impl WaveformPool {
     }
 }
 
-/// Derives the companion `.pwav` path for a `.pbank` (or `.gbank`) file path by replacing a
-/// trailing `.pbank`/`.gbank` extension (case-insensitively) with `.pwav`, or appending `.pwav`.
-#[must_use]
-pub fn companion_pwav_path(bank_path: &str) -> String {
+fn strip_bank_ext(bank_path: &str) -> Option<&str> {
     let bytes = bank_path.as_bytes();
     if bytes.len() >= 6
-        && (bytes[bytes.len() - 6..].eq_ignore_ascii_case(b".pbank")
+        && (bytes[bytes.len() - 6..].eq_ignore_ascii_case(b".xbank")
+            || bytes[bytes.len() - 6..].eq_ignore_ascii_case(b".pbank")
             || bytes[bytes.len() - 6..].eq_ignore_ascii_case(b".gbank"))
     {
-        let stem = &bank_path[..bank_path.len() - 6];
+        Some(&bank_path[..bank_path.len() - 6])
+    } else {
+        None
+    }
+}
+
+/// Derives the companion `.xwav` path for a `.xbank` (or `.pbank`/`.gbank`) file path by replacing
+/// a trailing bank extension (case-insensitively) with `.xwav`, or appending `.xwav`.
+#[must_use]
+pub fn companion_xwav_path(bank_path: &str) -> String {
+    if let Some(stem) = strip_bank_ext(bank_path) {
+        format!("{stem}.xwav")
+    } else {
+        format!("{bank_path}.xwav")
+    }
+}
+
+/// Derives the legacy companion `.pwav` path for a bank file path.
+#[must_use]
+pub fn companion_pwav_path(bank_path: &str) -> String {
+    if let Some(stem) = strip_bank_ext(bank_path) {
         format!("{stem}.pwav")
     } else {
         format!("{bank_path}.pwav")
     }
 }
 
-/// Derives the legacy companion `.gwav` path for a `.gbank` (or `.pbank`) file path.
+/// Derives the legacy companion `.gwav` path for a bank file path.
 #[must_use]
 pub fn companion_gwav_path(bank_path: &str) -> String {
-    let bytes = bank_path.as_bytes();
-    if bytes.len() >= 6
-        && (bytes[bytes.len() - 6..].eq_ignore_ascii_case(b".gbank")
-            || bytes[bytes.len() - 6..].eq_ignore_ascii_case(b".pbank"))
-    {
-        let stem = &bank_path[..bank_path.len() - 6];
+    if let Some(stem) = strip_bank_ext(bank_path) {
         format!("{stem}.gwav")
     } else {
         format!("{bank_path}.gwav")
     }
 }
 
-/// Resolves an existing companion waveform pool path on disk, preferring `.pwav` and
-/// transparently falling back to legacy `.gwav` when present.
+/// Resolves an existing companion waveform pool path on disk, preferring `.xwav` and
+/// transparently falling back to legacy `.pwav` or `.gwav` when present.
 #[must_use]
 pub fn resolve_companion_waveform_path(bank_path: &str) -> String {
+    let xwav = companion_xwav_path(bank_path);
+    if std::path::Path::new(&xwav).is_file() {
+        return xwav;
+    }
     let pwav = companion_pwav_path(bank_path);
     if std::path::Path::new(&pwav).is_file() {
         return pwav;
@@ -260,7 +289,7 @@ pub fn resolve_companion_waveform_path(bank_path: &str) -> String {
     if std::path::Path::new(&gwav).is_file() {
         return gwav;
     }
-    pwav
+    xwav
 }
 
 /// Anti-aliased 4-term Blackman–Harris windowed-sinc resampler converting floating-point audio
@@ -3168,27 +3197,32 @@ mod tests {
         assert!(pool.matches_bank(&bank));
 
         let bytes = pool.save_to_bytes();
-        assert_eq!(&bytes[..8], PWAV_MAGIC);
-        let decoded = WaveformPool::load_from_bytes(&bytes).expect("valid .pwav should decode");
+        assert_eq!(&bytes[..8], XWAV_MAGIC);
+        let decoded = WaveformPool::load_from_bytes(&bytes).expect("valid .xwav should decode");
         assert_eq!(decoded, pool);
-        let mut legacy_gwav = bytes.clone();
-        legacy_gwav[..8].copy_from_slice(LEGACY_GWAV_MAGIC);
-        let decoded_legacy =
-            WaveformPool::load_from_bytes(&legacy_gwav).expect("legacy GLOTWAVE should decode");
-        assert_eq!(decoded_legacy, pool);
+        let mut phonate_wave_bytes = bytes.clone();
+        phonate_wave_bytes[..8].copy_from_slice(LEGACY_PWAV_MAGIC);
+        let decoded_phonate = WaveformPool::load_from_bytes(&phonate_wave_bytes)
+            .expect("legacy PHONWAVE should decode");
+        assert_eq!(decoded_phonate, pool);
+        let mut glottis_wave_bytes = bytes.clone();
+        glottis_wave_bytes[..8].copy_from_slice(LEGACY_GWAV_MAGIC);
+        let decoded_glottis = WaveformPool::load_from_bytes(&glottis_wave_bytes)
+            .expect("legacy GLOTWAVE should decode");
+        assert_eq!(decoded_glottis, pool);
         assert_eq!(
-            companion_pwav_path("voices/skif_en.pbank"),
-            "voices/skif_en.pwav"
+            companion_xwav_path("voices/skif_en.xbank"),
+            "voices/skif_en.xwav"
         );
         assert_eq!(
-            companion_pwav_path("voices/skif_en.gbank"),
-            "voices/skif_en.pwav"
+            companion_xwav_path("voices/skif_en.gbank"),
+            "voices/skif_en.xwav"
         );
         assert!(decoded.matches_bank(&bank));
         assert_eq!(decoded.slice_for_frames(4, 6), &pcm[(4 * hop)..(10 * hop)]);
 
         let mut bad_magic = bytes.clone();
-        bad_magic[0] = b'X';
+        bad_magic[0] = b'?';
         assert!(WaveformPool::load_from_bytes(&bad_magic).is_err());
         assert!(WaveformPool::load_from_bytes(&bytes[..bytes.len() - 4]).is_err());
 

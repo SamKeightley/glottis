@@ -1,0 +1,23 @@
+[package]
+name = "xovox-cli"
+description = "Command-line physical speech synthesizer and diagnostic WAV runner for XOVOX"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "xovox"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+xovox-core = { path = "../xovox-core" }
+xovox-gpu = { path = "../xovox-gpu", optional = true }
+
+[features]
+default = []
+gpu = ["dep:xovox-gpu", "xovox-gpu/wgpu-backend"]

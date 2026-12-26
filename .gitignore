@@ -2,9 +2,15 @@
 **/*.rs.bk
 *.wav
 *.raw
+*.xvx
+*.xtrack
+*.xbank
+*.xwav
+*.phonate
 *.ptrack
 *.pbank
 *.pwav
+*.glottis
 *.gtrack
 *.gbank
 *.gwav

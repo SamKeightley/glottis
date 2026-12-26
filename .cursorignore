@@ -10,6 +10,15 @@ profiles/
 # Standalone binary audio & bank artifacts
 *.wav
 *.raw
+*.xvx
+*.xtrack
+*.xbank
+*.xwav
+*.phonate
+*.ptrack
+*.pbank
+*.pwav
+*.glottis
 *.gtrack
 *.gbank
 *.gwav
