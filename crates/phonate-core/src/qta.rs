@@ -279,17 +279,47 @@ fn apply_c2_soft_bound(pos: f64, vel: f64, acc: f64, center: f64, limit: f64) ->
     (mapped_pos, mapped_vel, mapped_acc)
 }
 
+/// Analytical `C²`-continuous 3rd-order gamma impulse modeling Hombert (1979) / Hanson (2009)
+/// consonantal `F0` micro-prosody (`CF0`): `Δst(τ) = peak_st · u³ · exp(3 · (1 - u))` for
+/// `u = (t - start_s) / tau_peak_s > 0`, where `f(0) = f'(0) = f''(0) = 0`.
+#[derive(Debug, Clone, Copy)]
+struct Cf0Impulse {
+    start_s: f64,
+    peak_st: f64,
+    tau_peak_s: f64,
+}
+
+impl Cf0Impulse {
+    #[inline]
+    fn eval_f64(self, time_s: f64) -> (f64, f64, f64) {
+        let tau = time_s - self.start_s;
+        if tau <= 0.0 || tau >= 18.0 * self.tau_peak_s {
+            return (0.0, 0.0, 0.0);
+        }
+        let inv_tp = 1.0 / self.tau_peak_s;
+        let u = tau * inv_tp;
+        let u2 = u * u;
+        let env = self.peak_st * (3.0 * (1.0 - u)).exp();
+        let pos = env * (u2 * u);
+        let vel = 3.0 * inv_tp * env * (u2 * (1.0 - u));
+        let acc = 3.0 * inv_tp * inv_tp * env * (u * (2.0 - 6.0 * u + 3.0 * u2));
+        (pos, vel, acc)
+    }
+}
+
 /// Precomputed exact `C²`-continuous 3rd-order QTA pitch contour over a sequence of
 /// syllable [`PitchTarget`] intervals, optionally layered with analytical
-/// [`FujisakiPhraseCommand`] phrase arches.
+/// [`FujisakiPhraseCommand`] phrase arches and Hombert/Hanson `CF0` laryngeal impulses.
 #[derive(Debug, Clone)]
 pub struct QtaContour {
     targets: Vec<PitchTarget>,
     segments: Vec<QtaSegment>,
     phrase_commands: Vec<FujisakiPhraseCommand>,
+    cf0_impulses: Vec<Cf0Impulse>,
     initial_st: f64,
     soft_limit_st: Option<f64>,
     soft_center_st: f64,
+    has_embedded_cf0: bool,
 }
 
 impl QtaContour {
@@ -347,10 +377,29 @@ impl QtaContour {
             targets: clean_targets,
             segments,
             phrase_commands: clean_phrases,
+            cf0_impulses: Vec::new(),
             initial_st: init,
             soft_limit_st: None,
             soft_center_st: 0.0,
+            has_embedded_cf0: false,
         }
+    }
+
+    /// Attaches sorted `C²`-continuous Hombert (1979) / Hanson (2009) consonantal `CF0`
+    /// micro-prosody impulses and marks this contour as carrying embedded `CF0`.
+    #[must_use]
+    fn with_cf0_impulses(mut self, mut impulses: Vec<Cf0Impulse>) -> Self {
+        impulses.sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
+        self.cf0_impulses = impulses;
+        self.has_embedded_cf0 = true;
+        self
+    }
+
+    /// Returns `true` when Hombert (1979) / Hanson (2009) consonantal `CF0` micro-prosody is
+    /// already embedded analytically inside this contour (avoiding downstream double-application).
+    #[must_use]
+    pub const fn has_embedded_cf0(&self) -> bool {
+        self.has_embedded_cf0
     }
 
     /// Attaches a `C²`-preserving hyperbolic soft-bound around `center_st` with linear region
@@ -444,6 +493,20 @@ impl QtaContour {
             pos += p;
             vel += v;
             acc += a;
+        }
+        if !self.cf0_impulses.is_empty() {
+            let start_idx = self
+                .cf0_impulses
+                .partition_point(|imp| imp.start_s + 18.0 * imp.tau_peak_s < time_s);
+            for imp in &self.cf0_impulses[start_idx..] {
+                if imp.start_s >= time_s {
+                    break;
+                }
+                let (p, v, a) = imp.eval_f64(time_s);
+                pos += p;
+                vel += v;
+                acc += a;
+            }
         }
         (pos, vel, acc)
     }
@@ -580,6 +643,7 @@ struct SyllableSpan {
     sing_f0_hz: Option<f32>,
     intrinsic_f0_st: f32,
     voiced_obstruent_onset: bool,
+    voiceless_obstruent_onset: bool,
     discourse_melody: DiscourseMelody,
     prominence: f32,
 }
@@ -601,6 +665,16 @@ const fn is_voiced_obstruent(phoneme: Phoneme) -> bool {
     matches!(
         phoneme,
         Phoneme::B | Phoneme::D | Phoneme::G | Phoneme::V | Phoneme::Dh | Phoneme::Z | Phoneme::Zh
+    )
+}
+
+/// Returns `true` for voiceless stops and fricatives (`P, T, K, F, Th, S, Sh`) whose
+/// cricothyroid vocal-fold stiffening induces Hombert (1979) / Hanson (2009) post-voiceless
+/// `F0` onset elevation (`+1.15..+1.35 st` decaying exponentially over `~45 ms`).
+const fn is_voiceless_obstruent(phoneme: Phoneme) -> bool {
+    matches!(
+        phoneme,
+        Phoneme::P | Phoneme::T | Phoneme::K | Phoneme::F | Phoneme::Th | Phoneme::S | Phoneme::Sh
     )
 }
 
@@ -684,6 +758,7 @@ fn syllabify_clause(clause: &[ScheduledPhoneme]) -> Vec<SyllableSpan> {
             sing_f0_hz: first.director.sing_f0_hz,
             intrinsic_f0_st: 0.0,
             voiced_obstruent_onset: false,
+            voiceless_obstruent_onset: false,
             discourse_melody: first.director.discourse_melody,
             prominence,
         }];
@@ -739,6 +814,9 @@ fn syllabify_clause(clause: &[ScheduledPhoneme]) -> Vec<SyllableSpan> {
         let primary_nuc = &clause[nuc_start];
         let voiced_obstruent_onset =
             nuc_start > 0 && is_voiced_obstruent(clause[nuc_start - 1].phoneme);
+        let voiceless_obstruent_onset = nuc_start > 0
+            && is_voiceless_obstruent(clause[nuc_start - 1].phoneme)
+            && clause[nuc_start - 1].allophone != crate::prosody::Allophone::Glottalized;
         let prominence = seg_slice
             .iter()
             .map(|s| sanitize_f32(s.director.prominence, 0.0, 1.5, 0.75))
@@ -756,6 +834,7 @@ fn syllabify_clause(clause: &[ScheduledPhoneme]) -> Vec<SyllableSpan> {
             sing_f0_hz: primary_nuc.director.sing_f0_hz,
             intrinsic_f0_st: intrinsic_vowel_f0_st(primary_nuc.phoneme),
             voiced_obstruent_onset,
+            voiceless_obstruent_onset,
             discourse_melody: primary_nuc.director.discourse_melody,
             prominence,
         });
@@ -960,50 +1039,23 @@ fn spoken_syllable_target(
     }
 }
 
-fn push_syllable_span_with_onset_dip(
+#[inline]
+fn push_syllable_span_with_onset_cf0(
     syl: &SyllableSpan,
     end_s: f32,
     slope: f32,
     intercept: f32,
     lambda: f32,
+    _cf0_scale: f32,
     out: &mut Vec<PitchTarget>,
 ) {
-    if syl.voiced_obstruent_onset {
-        let dip_end_s = (syl.vowel_start_s + 0.035).min(end_s - 0.035);
-        if dip_end_s > syl.start_s + 0.015 && end_s - dip_end_s > 0.015 {
-            let y_at_dip_end = intercept - slope * (end_s - dip_end_s);
-            out.push(PitchTarget {
-                start_s: syl.start_s,
-                end_s: dip_end_s,
-                slope_st_per_s: slope,
-                intercept_st: (y_at_dip_end - 0.45).clamp(-36.0, 36.0),
-                lambda_hz: lambda.max(28.0),
-            });
-            out.push(PitchTarget {
-                start_s: dip_end_s,
-                end_s,
-                slope_st_per_s: slope,
-                intercept_st: intercept,
-                lambda_hz: lambda,
-            });
-        } else {
-            out.push(PitchTarget {
-                start_s: syl.start_s,
-                end_s,
-                slope_st_per_s: slope,
-                intercept_st: (intercept - 0.45).clamp(-36.0, 36.0),
-                lambda_hz: lambda,
-            });
-        }
-    } else {
-        out.push(PitchTarget {
-            start_s: syl.start_s,
-            end_s,
-            slope_st_per_s: slope,
-            intercept_st: intercept,
-            lambda_hz: lambda,
-        });
-    }
+    out.push(PitchTarget {
+        start_s: syl.start_s,
+        end_s,
+        slope_st_per_s: slope,
+        intercept_st: intercept,
+        lambda_hz: lambda,
+    });
 }
 
 /// Computes `(range_scale, if0_scale)` from speaker habits, returning `(0.0, 0.0)` when
@@ -1472,7 +1524,15 @@ fn assign_clause_targets(
                 let peak_st =
                     (raw_intercept + 2.2 * exc_w + if0_st + syl.f0_shift_st).clamp(-36.0, 36.0);
                 let crest_st = (peak_st - 2.6 * exc_w).clamp(-36.0, 36.0);
-                push_syllable_span_with_onset_dip(syl, split_s, 12.0 * exc_w, peak_st, 30.0, out);
+                push_syllable_span_with_onset_cf0(
+                    syl,
+                    split_s,
+                    12.0 * exc_w,
+                    peak_st,
+                    30.0,
+                    if0_scale,
+                    out,
+                );
                 out.push(PitchTarget {
                     start_s: split_s,
                     end_s: syl.end_s,
@@ -1498,12 +1558,13 @@ fn assign_clause_targets(
                     + syl.f0_shift_st)
                     .clamp(-36.0, 36.0);
                 let plunge_lam = if role.is_post_focus { 30.0 } else { 28.0 };
-                push_syllable_span_with_onset_dip(
+                push_syllable_span_with_onset_cf0(
                     syl,
                     syl.end_s,
                     -22.0 * dyn_scale,
                     plunge_st,
                     plunge_lam,
+                    if0_scale,
                     out,
                 );
                 continue;
@@ -1525,12 +1586,13 @@ fn assign_clause_targets(
                         + if0_st
                         + syl.f0_shift_st)
                         .clamp(-36.0, 36.0);
-                    push_syllable_span_with_onset_dip(
+                    push_syllable_span_with_onset_cf0(
                         syl,
                         syl.end_s,
                         -18.0 * dyn_scale,
                         pfc_fall,
                         28.0,
+                        if0_scale,
                         out,
                     );
                     continue;
@@ -1555,12 +1617,13 @@ fn assign_clause_targets(
                 let fall_st =
                     (fall_base * dyn_scale - clause_phrase_mean_st + if0_st + syl.f0_shift_st)
                         .clamp(-36.0, 36.0);
-                push_syllable_span_with_onset_dip(
+                push_syllable_span_with_onset_cf0(
                     syl,
                     split_s,
                     10.0 * dyn_scale,
                     peak_st,
                     28.0,
+                    if0_scale,
                     out,
                 );
                 out.push(PitchTarget {
@@ -1617,7 +1680,9 @@ fn assign_clause_targets(
                 let peak_st =
                     (raw_intercept + peak_lift + if0_st + syl.f0_shift_st).clamp(-36.0, 36.0);
                 let crest_st = (peak_st - crest_drop).clamp(-36.0, 36.0);
-                push_syllable_span_with_onset_dip(syl, split_s, slope_1, peak_st, lam_1, out);
+                push_syllable_span_with_onset_cf0(
+                    syl, split_s, slope_1, peak_st, lam_1, if0_scale, out,
+                );
                 out.push(PitchTarget {
                     start_s: split_s,
                     end_s: syl.end_s,
@@ -1693,7 +1758,7 @@ fn assign_clause_targets(
         }
 
         let intercept = (raw_intercept + if0_st + syl.f0_shift_st).clamp(-36.0, 36.0);
-        push_syllable_span_with_onset_dip(syl, syl.end_s, slope, intercept, lambda, out);
+        push_syllable_span_with_onset_cf0(syl, syl.end_s, slope, intercept, lambda, if0_scale, out);
     }
 
     if clause_has_list_final
@@ -1843,6 +1908,38 @@ fn resolve_pause_targets(raw_targets: &mut [PitchTarget]) -> f32 {
     first_speech_st
 }
 
+/// Appends Hombert (1979) / Hanson (2009) `C²`-continuous consonantal `CF0` impulses for
+/// voiceless and voiced obstruent onsets in `syllables`.
+fn push_clause_cf0_impulses(
+    syllables: &[SyllableSpan],
+    habits: &SpeakingHabits,
+    cf0_impulses: &mut Vec<Cf0Impulse>,
+) {
+    let (_, if0_scale) = clause_prosody_scales(habits);
+    if if0_scale <= 1e-4 {
+        return;
+    }
+    let cf0_scale = f64::from(if0_scale.clamp(0.5, 1.4));
+    for syl in syllables {
+        if syl.sing_f0_hz.is_some() {
+            continue;
+        }
+        if syl.voiceless_obstruent_onset {
+            cf0_impulses.push(Cf0Impulse {
+                start_s: (f64::from(syl.vowel_start_s) - 0.022).max(0.0),
+                peak_st: 1.15 * cf0_scale,
+                tau_peak_s: 0.025,
+            });
+        } else if syl.voiced_obstruent_onset {
+            cf0_impulses.push(Cf0Impulse {
+                start_s: (f64::from(syl.vowel_start_s) - 0.022).max(0.0),
+                peak_st: -0.50 * cf0_scale,
+                tau_peak_s: 0.030,
+            });
+        }
+    }
+}
+
 /// Builds a complete `C²`-continuous 3rd-order [`QtaContour`] layered with zero-mean-anchored
 /// analytical Fujisaki (1984/2004) phrase commands directly from an already scheduled phoneme
 /// timeline (from [`schedule_utterance`]).
@@ -1860,6 +1957,7 @@ pub fn build_qta_targets_from_scheduled(
     // Partition `scheduled` into alternating speech-clause runs and pause/breath/non-speech spans.
     let mut raw_targets: Vec<PitchTarget> = Vec::with_capacity(scheduled.len());
     let mut phrase_commands: Vec<FujisakiPhraseCommand> = Vec::new();
+    let mut cf0_impulses: Vec<Cf0Impulse> = Vec::new();
     let mut has_singing = false;
     let mut f0_shift_sum = 0.0_f64;
     let mut spoken_syl_count = 0usize;
@@ -1909,6 +2007,7 @@ pub fn build_qta_targets_from_scheduled(
                 spoken_syl_count += 1;
             }
         }
+        push_clause_cf0_impulses(&syllables, habits, &mut cf0_impulses);
         push_clause_phrase_command(&syllables, clause_kind, habits, &mut phrase_commands);
         let clause_phrase_mean = if let (Some(first_syl), Some(last_syl)) =
             (syllables.first(), syllables.last())
@@ -1941,7 +2040,9 @@ pub fn build_qta_targets_from_scheduled(
         } else {
             0.0
         };
-        contour.with_soft_bound(center_st, limit_st)
+        contour
+            .with_cf0_impulses(cf0_impulses)
+            .with_soft_bound(center_st, limit_st)
     } else {
         contour
     }
@@ -3356,5 +3457,54 @@ mod tests {
                 "{name}: '-ing' must plunge >= 3.0 st below 'morn-': morn={morn_peak:+.2}, ing={ing_tail:+.2}"
             );
         }
+    }
+
+    #[test]
+    fn hombert_hanson_obstruent_cf0_lifts_post_voiceless_vowel_onset_with_c2_continuity() {
+        let habits = SpeakerProfile::neutral_male().habits;
+        let make_carrier = |cons: Phoneme| Utterance {
+            events: vec![
+                PhonemeEvent::with_duration(Phoneme::M, 0.3, 0.08),
+                PhonemeEvent::with_duration(Phoneme::Ah, 0.85, 0.14),
+                PhonemeEvent::with_duration(cons, 0.35, 0.07),
+                PhonemeEvent::with_duration(Phoneme::Ah, 0.85, 0.18),
+            ],
+            is_question: false,
+        };
+        let eval_onset_and_tail = |cons: Phoneme| -> (f32, f32, bool) {
+            let sched = schedule_utterance(&make_carrier(cons), &habits);
+            let qta = build_qta_targets_from_scheduled(&sched, &habits);
+            let v2 = sched.last().expect("second vowel");
+            for probe_t in [v2.start_s - 0.022, v2.start_s, v2.start_s + 0.008] {
+                let eps = 1e-7_f32;
+                let (v_l, a_l) = qta.derivative_at(probe_t - eps);
+                let (v_r, a_r) = qta.derivative_at(probe_t + eps);
+                assert!(
+                    (v_r - v_l - a_l * (2.0 * eps)).abs() < 1e-3 && (a_r - a_l).abs() < 1.5,
+                    "CF0 contour must stay C²-continuous across t={probe_t:.4}: a_l={a_l:.2}, a_r={a_r:.2}"
+                );
+            }
+            (
+                qta.semitones_at(v2.start_s + 0.008),
+                qta.semitones_at(v2.end_s - 0.020),
+                qta.has_embedded_cf0(),
+            )
+        };
+        let (voiceless_onset, voiceless_tail, has_cf0) = eval_onset_and_tail(Phoneme::F);
+        let (sonorant_onset, sonorant_tail, _) = eval_onset_and_tail(Phoneme::M);
+        let (voiced_onset, _, _) = eval_onset_and_tail(Phoneme::V);
+        assert!(has_cf0);
+        assert!(
+            voiceless_onset > sonorant_onset + 0.65,
+            "post-voiceless /f/ must elevate vowel onset F0 over /m/: f={voiceless_onset:+.3}, m={sonorant_onset:+.3}"
+        );
+        assert!(
+            voiced_onset < sonorant_onset - 0.20,
+            "post-voiced /v/ must depress vowel onset F0 below /m/: v={voiced_onset:+.3}, m={sonorant_onset:+.3}"
+        );
+        assert!(
+            (voiceless_tail - sonorant_tail).abs() < 0.25,
+            "CF0 perturbation must decay back onto syllable target by vowel tail"
+        );
     }
 }

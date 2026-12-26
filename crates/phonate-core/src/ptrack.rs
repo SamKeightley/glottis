@@ -1775,21 +1775,25 @@ impl PhonateTrack {
             } else {
                 qta.f0_hz_at(t_s, profile.habits.base_f0_hz)
             };
-            // Hombert, Ohala & Ewan (1979) consonantal F0 micro-prosody:
-            // - Post-voiceless obstruent lift: +1.15 st decaying over 45 ms.
+            // Hombert, Ohala & Ewan (1979) / Hanson (2009) consonantal F0 micro-prosody fallback
+            // when `qta` was constructed manually without embedded CF0 (avoiding double-counting):
+            // - Post-voiceless obstruent lift: exponential decay over 48 ms (~+1.10 st at +2 ms).
             // - Post-voiced obstruent (`B, D, G, V, Dh, Z, Zh`) depression: -0.45 st over 35 ms.
-            if non_speech.is_none()
+            if !qta.has_embedded_cf0()
+                && non_speech.is_none()
                 && active.director.sing_f0_hz.is_none()
                 && active.phoneme.is_vowel()
                 && ev_idx > 0
             {
                 let prev_ph = scheduled[ev_idx - 1].phoneme;
-                if prev_ph.is_voiceless() && since_start < 0.045 {
-                    let decay = 1.0 - since_start / 0.045;
-                    f0_hz *= 2.0_f32.powf((1.15 * decay) / 12.0);
+                if prev_ph.is_voiceless() && since_start < 0.048 {
+                    let u_cf0 = since_start / 0.048;
+                    let decay = (-since_start / 0.024).exp() * (1.0 - u_cf0 * u_cf0 * u_cf0);
+                    f0_hz *= 2.0_f32.powf((1.20 * decay) / 12.0);
                 } else if is_voiced_obstruent(prev_ph) && since_start < 0.035 {
-                    let decay = 1.0 - since_start / 0.035;
-                    f0_hz *= 2.0_f32.powf((-0.45 * decay) / 12.0);
+                    let u_cf0 = since_start / 0.035;
+                    let decay = (-since_start / 0.020).exp() * (1.0 - u_cf0 * u_cf0 * u_cf0);
+                    f0_hz *= 2.0_f32.powf((-0.46 * decay) / 12.0);
                 }
             }
             f0_hz = f0_hz.clamp(28.0, 1100.0);
