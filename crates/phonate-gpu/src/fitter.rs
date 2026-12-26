@@ -4,7 +4,7 @@
 //! Provides:
 //! - [`fit_anatomy_batched`]: 8-dimensional batched evolutionary anatomical fitter
 //!   (`tract_length_cm`, `pharynx_ratio`, `nasal_length_cm`, `wall_damping`, and 4-mode log-area
-//!   `tract_eigenmodes[0..4]`) against [`glottis_core::CloneReport::formants_hz`].
+//!   `tract_eigenmodes[0..4]`) against [`phonate_core::CloneReport::formants_hz`].
 //! - [`fit_voice_dna_gpu`]: Massively parallel 12-dimensional inverse-physics Voice DNA fitter
 //!   jointly evolving the 8 core anatomical dimensions plus `piriform_asymmetry_cm`,
 //!   `vallecula_depth_cm`, `epilarynx_twang`, and `habits.glottal_rd` against both batched 1D
@@ -13,11 +13,11 @@
 
 use core::f32::consts::{PI, TAU};
 
-use glottis_core::articulator::{ArticulatorTarget, build_tract_areas};
-use glottis_core::benchmark::{BYRNE_BANDS_HZ, measure_13band_ltas_db};
-use glottis_core::rng::Rng;
-use glottis_core::tract::{DEFAULT_NASAL_SEGMENTS, DEFAULT_TRACT_SEGMENTS, VocalTract};
-use glottis_core::{Anatomy, CloneReport, SpeakerProfile};
+use phonate_core::articulator::{ArticulatorTarget, build_tract_areas};
+use phonate_core::benchmark::{BYRNE_BANDS_HZ, measure_13band_ltas_db};
+use phonate_core::rng::Rng;
+use phonate_core::tract::{DEFAULT_NASAL_SEGMENTS, DEFAULT_TRACT_SEGMENTS, VocalTract};
+use phonate_core::{Anatomy, CloneReport, SpeakerProfile};
 
 use crate::default_nasal_areas;
 
@@ -39,7 +39,7 @@ const MAX_GPU_CHUNK_SIZE: usize = 512;
 /// Relative bandwidth of an ANSI S1.11 one-third-octave band (`2^(1/6) - 2^(-1/6)`).
 const ONE_THIRD_OCTAVE_BW_RATIO: f32 = 0.231_563_12;
 
-/// Anatomical and Voice DNA parameter bounds matching `glottis-core`.
+/// Anatomical and Voice DNA parameter bounds matching `phonate-core`.
 const TRACT_LEN_MIN: f32 = 13.2;
 const TRACT_LEN_MAX: f32 = 19.5;
 const PHARYNX_RATIO_MIN: f32 = 0.40;
@@ -167,7 +167,7 @@ pub fn fit_anatomy_batched(initial: &CloneReport, config: BatchFitConfig) -> Spe
 ///   dispatched in parallel via `wgpu` `crate::backend::GpuWaveguideEngine` when compiled with
 ///   `--features wgpu-backend` (with seamless CPU fallback otherwise); and
 /// - 13-band Byrne (1994) LTAS spectral-envelope accuracy against
-///   [`glottis_core::benchmark::measure_13band_ltas_db`] when `reference_samples` contains active
+///   [`phonate_core::benchmark::measure_13band_ltas_db`] when `reference_samples` contains active
 ///   speech audio, modeling twin asymmetric piriform notches, vallecula dip, epilaryngeal
 ///   `2.8–3.2 kHz` twang clustering, and Fant `Rd` glottal tilt directly on each candidate's
 ///   waveguide spectrum.
@@ -681,7 +681,7 @@ fn compute_candidate_spectrum(candidate: Anatomy, ir: &[f32]) -> (f32, [f32; FFT
         env *= step_decay;
     }
 
-    glottis_core::vocoder::fft_in_place(&mut re, &mut im);
+    phonate_core::vocoder::fft_in_place(&mut re, &mut im);
 
     let mut mag = [0.0_f32; FFT_SIZE / 2];
     for k in 0..(FFT_SIZE / 2) {
@@ -1091,7 +1091,7 @@ mod tests {
 
     #[test]
     fn fit_voice_dna_gpu_evolves_12d_bounds_and_reduces_joint_loss() {
-        use glottis_core::{SynthConfig, Synthesizer, text_to_utterance};
+        use phonate_core::{SynthConfig, Synthesizer, text_to_utterance};
         let _gpu_guard = crate::acquire_gpu_test_lock();
 
         // Synthesize a distinctive bright, twangy target voice reference with real 13-band LTAS.

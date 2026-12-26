@@ -1,18 +1,18 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/glottis-core",
-    "crates/glottis-gpu",
-    "crates/glottis-cli",
-    "crates/glottis-wasm",
+    "crates/phonate-core",
+    "crates/phonate-gpu",
+    "crates/phonate-cli",
+    "crates/phonate-wasm",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-authors = ["glottis contributors"]
-repository = "https://github.com/OctoKeights/glottis"
+authors = ["Phonate contributors"]
+repository = "https://github.com/SamKeightley/Phonate"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

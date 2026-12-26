@@ -1,5 +1,5 @@
 [package]
-name = "glottis-core"
+name = "phonate-core"
 description = "Zero-dependency safe Rust physical vocal-tract speech synthesizer core"
 version.workspace = true
 edition.workspace = true
@@ -11,4 +11,4 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-# Intentionally empty: glottis-core is strictly dependency-free safe Rust.
+# Intentionally empty: phonate-core is strictly dependency-free safe Rust.

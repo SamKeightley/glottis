@@ -12,7 +12,7 @@
 //!   geometry builders with piriform fossa side-branch recess, dental incisor diffraction baffle,
 //!   cheek-pouch cavities, giant scaling, and open PML radiation region beyond the lips.
 //! - [`FdtdTrackRenderConfig`] and [`render_track_fdtd_2d`]: Real-time 2D sagittal + transverse
-//!   staggered Yee FDTD speech renderer driven directly from a [`glottis_core::GlottisTrack`]
+//!   staggered Yee FDTD speech renderer driven directly from a [`phonate_core::GlottisTrack`]
 //!   with live vocal-tract aperture updates, glottal + oral constriction turbulence excitation,
 //!   and automatic `wgpu` GPU execution with seamless pure-Rust CPU fallback.
 //! - [`multimodal`] (re-exported as [`Multimodal3dSolver`] and [`MultimodalConfig`]): Blandin et
@@ -30,13 +30,13 @@ pub use multimodal::{Multimodal3dSolver, MultimodalConfig};
 
 use core::f32::consts::{PI, SQRT_2, TAU};
 
-use glottis_core::area_tables::resample_mri_area_with_anatomy;
-use glottis_core::formant::FormantFrame;
-use glottis_core::glottis::{GlottalControl, GlottalVoiceQuality};
-use glottis_core::prosody::Phoneme;
-use glottis_core::rng::Rng;
-use glottis_core::tract::DEFAULT_TRACT_SEGMENTS;
-use glottis_core::{
+use phonate_core::area_tables::resample_mri_area_with_anatomy;
+use phonate_core::formant::FormantFrame;
+use phonate_core::glottis::{GlottalControl, GlottalVoiceQuality};
+use phonate_core::prosody::Phoneme;
+use phonate_core::rng::Rng;
+use phonate_core::tract::DEFAULT_TRACT_SEGMENTS;
+use phonate_core::{
     ArticulatorySetting, BiometricState, GasMedium, GlottisTrack, LfGlottis, SpatialConfig,
     SpeakerProfile, SynthConfig, Synthesizer, TrackFrame,
 };
@@ -70,8 +70,8 @@ pub struct GpuTractConfig {
 
 impl Default for GpuTractConfig {
     fn default() -> Self {
-        let tract_segments = glottis_core::tract::DEFAULT_TRACT_SEGMENTS as u32;
-        let nasal_segments = glottis_core::tract::DEFAULT_NASAL_SEGMENTS as u32;
+        let tract_segments = phonate_core::tract::DEFAULT_TRACT_SEGMENTS as u32;
+        let nasal_segments = phonate_core::tract::DEFAULT_NASAL_SEGMENTS as u32;
         Self {
             batch_size: 64,
             tract_segments,
@@ -641,7 +641,7 @@ fn sample_area(areas_cm2: &[f32], offset: usize, span: usize) -> f32 {
 }
 
 /// Builds the default anatomical nasal-cavity cross-sectional area profile (cm²),
-/// matching `glottis_core::tract::VocalTract::new`.
+/// matching `phonate_core::tract::VocalTract::new`.
 pub(crate) fn default_nasal_areas(nasal_segments: usize) -> Vec<f32> {
     let n = nasal_segments.max(2);
     let mut nasal_areas = vec![1.6_f32; n];
@@ -879,7 +879,7 @@ fn build_fdtd_config_for_profile(
 /// and oral frication constriction shaping.
 fn build_track_areas_for_frame(
     tf: &TrackFrame,
-    eff_anatomy: &glottis_core::Anatomy,
+    eff_anatomy: &phonate_core::Anatomy,
     place_u: f32,
 ) -> [f32; DEFAULT_TRACT_SEGMENTS] {
     let mut areas = [2.0_f32; DEFAULT_TRACT_SEGMENTS];
@@ -1384,7 +1384,7 @@ impl FdtdSubstepResampler {
 }
 
 /// Applies 30 Hz DC blocking, loudness calibration, soft limiting into `[-1.0, 1.0]`, and optional
-/// propagation-delay-compensated hybrid blending with `glottis-core` formant synthesis.
+/// propagation-delay-compensated hybrid blending with `phonate-core` formant synthesis.
 fn finalize_fdtd_audio(
     fdtd_audio: &mut [f32],
     track: &GlottisTrack,
@@ -1773,7 +1773,7 @@ pub mod backend {
 
         block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
-                label: Some("glottis_gpu_headless_device"),
+                label: Some("phonate_gpu_headless_device"),
                 required_features: wgpu::Features::empty(),
                 required_limits,
                 memory_hints: wgpu::MemoryHints::Performance,
@@ -2852,10 +2852,10 @@ mod tests {
     #[cfg(feature = "wgpu-backend")]
     #[test]
     fn gpu_waveguide_matches_cpu_reference() {
-        use glottis_core::articulator::{ArticulatorTarget, build_tract_areas};
-        use glottis_core::profile::SpeakerProfile;
-        use glottis_core::rng::Rng;
-        use glottis_core::tract::{DEFAULT_NASAL_SEGMENTS, DEFAULT_TRACT_SEGMENTS, VocalTract};
+        use phonate_core::articulator::{ArticulatorTarget, build_tract_areas};
+        use phonate_core::profile::SpeakerProfile;
+        use phonate_core::rng::Rng;
+        use phonate_core::tract::{DEFAULT_NASAL_SEGMENTS, DEFAULT_TRACT_SEGMENTS, VocalTract};
         let _gpu_guard = crate::acquire_gpu_test_lock();
 
         let wall_damping = 0.012_f32;
