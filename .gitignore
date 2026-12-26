@@ -6,3 +6,4 @@
 *.gbank
 .DS_Store
 Thumbs.db
+.agents/handoff.md
