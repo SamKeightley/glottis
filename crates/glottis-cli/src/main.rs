@@ -23,14 +23,14 @@ use glottis_core::{
     BiometricState, CharacterGender, DiphoneBank, DirectorState, DirectorTrack, EmotionPreset,
     FULLBAND_ANALYSIS_SR_HZ, GasMedium, GlottalVoiceQuality, GlottalWavetable,
     GlottalWavetableBank, GlottisKind, GlottisTrack, LabSegment, MicProfile, Phoneme, PhonemeEvent,
-    SpatialConfig, SpeakerProfile, StoredGlottalSource, StreamingConverter, StreamingSynthesizer, SynthConfig,
-    Synthesizer, TractModel, Utterance, VocoderSynthOptions, WallMaterial,
-    analyze_wav_world_for_sr, apply_measured_identity, clone_voice_from_samples, compare_to_reference_audio,
-    compute_speaker_meta_for_sr, convert_voice, forced_align_utterance, optimize_cloned_profile,
-    measure_speaker_consonants, measure_speaker_pause_s, measure_speaker_vowels, parse_alignment_file,
-    run_intelligibility_benchmark, synthesize_world_frames, text_to_diphone_symbols,
-    text_to_utterance, utterance_to_diphone_targets, SpeakerConsonantTable, SpeakerVowelTable,
-    VoiceProfile,
+    SpatialConfig, SpeakerConsonantTable, SpeakerProfile, SpeakerVowelTable, StoredGlottalSource,
+    StreamingConverter, StreamingSynthesizer, SynthConfig, Synthesizer, TractModel, Utterance,
+    VocoderSynthOptions, VoiceProfile, WallMaterial, analyze_wav_world_for_sr,
+    apply_measured_identity, clone_voice_from_samples, compare_to_reference_audio,
+    compute_speaker_meta_for_sr, convert_voice, forced_align_text, measure_speaker_consonants,
+    measure_speaker_pause_s, measure_speaker_vowels, optimize_cloned_profile, parse_alignment_file,
+    run_intelligibility_benchmark, synthesize_world_frames, text_to_utterance,
+    utterance_to_diphone_targets,
 };
 
 const STREAM_CHUNK_SIZE: usize = 512;
@@ -71,6 +71,18 @@ enum EngineKind {
     Parametric,
 }
 
+/// Waveform generator used when speaking from a unit bank.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum VocoderMode {
+    /// Real recorded waveforms (`.gwav`) when available, otherwise WORLD.
+    #[default]
+    Auto,
+    /// Always use real recorded waveforms with TD-PSOLA (error if no `.gwav`).
+    Psola,
+    /// Always use the parametric WORLD vocoder.
+    World,
+}
+
 #[derive(Debug, Clone)]
 enum RunMode {
     Synthesize,
@@ -81,12 +93,27 @@ enum RunMode {
     Benchmark,
     Intelligibility,
     Fdtd2d,
-    CaptureScore { in_wav: String, out_score: String },
+    CaptureScore {
+        in_wav: String,
+        out_score: String,
+    },
     Reperform(String),
     RenderTrack(String),
     Multimodal3d,
-    BuildBank { corpus_dir: String, out_bank: String },
+    BuildBank {
+        corpus_dir: String,
+        out_bank: String,
+    },
+    BuildSpeaker {
+        corpus_dir: String,
+        out_profile: String,
+        out_bank: String,
+    },
     CopySynth(String),
+    Audit(String),
+    AuditCorpus(String),
+    AuditAlign(String),
+    AuditBank(String),
 }
 
 enum RenderedAudio {
@@ -108,6 +135,7 @@ struct CliArgs {
     bank_f0_max: Option<f32>,
     bank_sr: Option<u32>,
     align_from_bank: Option<String>,
+    align_passes: u8,
     graft_spec: Option<String>,
     graft_tract: Option<String>,
     graft_folds: Option<String>,
@@ -181,149 +209,377 @@ struct CliArgs {
     export_track: Option<String>,
     compare_ref: Option<String>,
     compare_wav: Option<String>,
+    vocoder: VocoderMode,
+    audit_lines: usize,
+    audit_out: Option<String>,
     wav_format: WavFormat,
     out_path: String,
     out_path_explicit: bool,
     show_help: bool,
 }
 
+type UtterancePcmRef<'a> = (
+    u16,
+    &'a [LabSegment],
+    &'a [glottis_core::AcousticFrame],
+    &'a [i16],
+);
+
+#[allow(clippy::too_many_lines)]
 fn print_usage() {
-    eprintln!("glottis-cli — physical vocal-tract speech synthesizer, cloner & converter");
+    eprintln!("glottis-cli â€” physical vocal-tract speech synthesizer, cloner & converter");
     eprintln!();
     eprintln!("USAGE:");
     eprintln!("  glottis-cli [VOICE SOURCE] [PHYSICS & DIRECTOR] [MODE] [OPTIONS]");
     eprintln!();
     eprintln!("VOICE SOURCE (pick one):");
-    eprintln!("  --clone <voice.wav>         Analyze a reference WAV and clone its vocal anatomy & habits");
-    eprintln!("  --optimize-steps <N>        Iterative synthesis-by-analysis refinement steps (default: 0)");
-    eprintln!("  --gpu-fit                   Refine cloned Voice DNA via batched GPU evolutionary fitting");
-    eprintln!("  --gpu-fit-pop <8..4096>     GPU evolutionary fitter population size (default: 64 with --gpu-fit)");
+    eprintln!(
+        "  --clone <voice.wav>         Analyze a reference WAV and clone its vocal anatomy & habits"
+    );
+    eprintln!(
+        "  --optimize-steps <N>        Iterative synthesis-by-analysis refinement steps (default: 0)"
+    );
+    eprintln!(
+        "  --gpu-fit                   Refine cloned Voice DNA via batched GPU evolutionary fitting"
+    );
+    eprintln!(
+        "  --gpu-fit-pop <8..4096>     GPU evolutionary fitter population size (default: 64 with --gpu-fit)"
+    );
     eprintln!("  --load-profile <file>       Load a saved .glottis speaker profile");
-    eprintln!("  --graft <t>,<g>,<h>         Voice Algebra: combine <tract>,<glottis>,<habits> presets or characters");
-    eprintln!("  --profile <name>            Core preset (male, female, narrator, veteran, giant, syrinx, morph)");
-    eprintln!("                              or 20 base characters (e.g. chloe, elena, marcus, walter; default: male)");
-    eprintln!("  --list-profiles             List all 6 core presets and 20 base character voices and exit");
+    eprintln!(
+        "  --graft <t>,<g>,<h>         Voice Algebra: combine <tract>,<glottis>,<habits> presets or characters"
+    );
+    eprintln!(
+        "  --profile <name>            Core preset (male, female, narrator, veteran, giant, syrinx, morph)"
+    );
+    eprintln!(
+        "                              or 20 base characters (e.g. chloe, elena, marcus, walter; default: male)"
+    );
+    eprintln!(
+        "  --list-profiles             List all 6 core presets and 20 base character voices and exit"
+    );
     eprintln!("  --save-profile <file>       Save the resolved/cloned speaker profile to disk");
     eprintln!();
     eprintln!("PHYSICS, BIOMETRICS, ACCENTS & 3D SPATIAL CONTROLS:");
-    eprintln!("  --gas <name>                Atmosphere: air, helium, sf6, trimix, alpine, alien-dense, martian-co2,");
+    eprintln!(
+        "  --gas <name>                Atmosphere: air, helium, sf6, trimix, alpine, alien-dense, martian-co2,"
+    );
     eprintln!("                              cryo-methane, hydrogen-helium (1D & 2D FDTD)");
-    eprintln!("  --material <name>           Wall metamaterial: mucosa, cello, brass, stone, glass, chitin");
-    eprintln!("  --age <5..95>               Physiological age modeling (pediatric growth to presbyphonia)");
-    eprintln!("  --emotion <preset>          Acting preset: neutral, authority, whisper, shout, exhausted, terrified, singing");
-    eprintln!("  --accent <preset>           Articulatory setting: neutral, american, rp, slavic, twang, french, tough");
-    eprintln!("  --congestion <0..1>         Sinus mucosal congestion (hyponasal head-cold turbinate occlusion)");
-    eprintln!("  --clench <0..1>             Mandibular jaw clenching (gritted-teeth oral compression)");
-    eprintln!("  --hydration <0..1>          Vocal-fold & mucosal hydration (0 = parched, 0.8 = healthy, 1 = lubricated)");
-    eprintln!("  --bpm <50..190>             Cardiac pulse rate in BPM (systolic/diastolic F0 & pressure modulation)");
-    eprintln!("  --adrenaline <0..1>         Sympathetic arousal drive (6-9 Hz tremor, pitch & breath tension)");
-    eprintln!("  --shiver <0..1>             Thermoregulatory cold shivering (7-10 Hz respiratory/laryngeal bursts)");
-    eprintln!("  --self-voice <0..1>         Cranial bone-conduction self-voice blend (185/520 Hz skull resonance)");
-    eprintln!("  --binaural                  Render 2-channel 3D stereo binaural WAV (Woodworth ITD + head shadow + pinna)");
-    eprintln!("  --azimuth <deg>             Binaural horizontal azimuth in degrees (-180..180, default: 0)");
-    eprintln!("  --elevation <deg>           Binaural vertical elevation in degrees (-90..90, default: 0)");
-    eprintln!("  --distance <meters>         Mic/listener distance in meters (close-mic <0.3m vs Lombard >1.5m)");
-    eprintln!("  --angle <degrees>           Speaker head turn in degrees (-180..180, 0 = on-axis)");
-    eprintln!("  --syrinx <ratio>            Avian dual-source secondary pitch ratio (e.g. 1.5; 1D & 2D FDTD)");
-    eprintln!("  --oq <0.25..0.88>           Klatt glottal Open Quotient override (smaller = pressed, larger = soft)");
-    eprintln!("  --sq <1.0..5.0>             Klatt glottal Speed Quotient / opening-to-closing skew override");
-    eprintln!("  --tilt <0..28>              Klatt spectral tilt attenuation in dB at 3 kHz (0 = bright, 18 = velvety)");
-    eprintln!("  --tension <-1.0..1.0>       Phonation tension continuum (-1 = slack/breathy, 0 = modal, +1 = pressed/tense)");
-    eprintln!("  --pharynx-ratio <0.35..0.62> Pharynx-to-tract length ratio (lower = bright oral, higher = deep pharyngeal)");
-    eprintln!("  --palatal-vault <-1.0..1.0> Palatal arch height (-1 = flat low palate, +1 = high cathedral vault)");
-    eprintln!("  --sibilant-sharpness <-1.0..1.0> Dentition sibilant sharpness (-1 = soft/lispy, +1 = keen bright /s, z, sh/)");
-    eprintln!("  --nasality <-0.5..0.5>      Baseline velopharyngeal coupling bias (-0.5 = denasal, +0.5 = warm mask nasality)");
-    eprintln!("  --prosody-dynamics <0.4..1.8> Stress-timed rhythmic contrast & metrical dynamics multiplier (default: 1.0)");
-    eprintln!("  --drift <0.0..1.0>          Slow 1-3 Hz neuromuscular motor-unit drift & return-phase micro-variation");
+    eprintln!(
+        "  --material <name>           Wall metamaterial: mucosa, cello, brass, stone, glass, chitin"
+    );
+    eprintln!(
+        "  --age <5..95>               Physiological age modeling (pediatric growth to presbyphonia)"
+    );
+    eprintln!(
+        "  --emotion <preset>          Acting preset: neutral, authority, whisper, shout, exhausted, terrified, singing"
+    );
+    eprintln!(
+        "  --accent <preset>           Articulatory setting: neutral, american, rp, slavic, twang, french, tough"
+    );
+    eprintln!(
+        "  --congestion <0..1>         Sinus mucosal congestion (hyponasal head-cold turbinate occlusion)"
+    );
+    eprintln!(
+        "  --clench <0..1>             Mandibular jaw clenching (gritted-teeth oral compression)"
+    );
+    eprintln!(
+        "  --hydration <0..1>          Vocal-fold & mucosal hydration (0 = parched, 0.8 = healthy, 1 = lubricated)"
+    );
+    eprintln!(
+        "  --bpm <50..190>             Cardiac pulse rate in BPM (systolic/diastolic F0 & pressure modulation)"
+    );
+    eprintln!(
+        "  --adrenaline <0..1>         Sympathetic arousal drive (6-9 Hz tremor, pitch & breath tension)"
+    );
+    eprintln!(
+        "  --shiver <0..1>             Thermoregulatory cold shivering (7-10 Hz respiratory/laryngeal bursts)"
+    );
+    eprintln!(
+        "  --self-voice <0..1>         Cranial bone-conduction self-voice blend (185/520 Hz skull resonance)"
+    );
+    eprintln!(
+        "  --binaural                  Render 2-channel 3D stereo binaural WAV (Woodworth ITD + head shadow + pinna)"
+    );
+    eprintln!(
+        "  --azimuth <deg>             Binaural horizontal azimuth in degrees (-180..180, default: 0)"
+    );
+    eprintln!(
+        "  --elevation <deg>           Binaural vertical elevation in degrees (-90..90, default: 0)"
+    );
+    eprintln!(
+        "  --distance <meters>         Mic/listener distance in meters (close-mic <0.3m vs Lombard >1.5m)"
+    );
+    eprintln!(
+        "  --angle <degrees>           Speaker head turn in degrees (-180..180, 0 = on-axis)"
+    );
+    eprintln!(
+        "  --syrinx <ratio>            Avian dual-source secondary pitch ratio (e.g. 1.5; 1D & 2D FDTD)"
+    );
+    eprintln!(
+        "  --oq <0.25..0.88>           Klatt glottal Open Quotient override (smaller = pressed, larger = soft)"
+    );
+    eprintln!(
+        "  --sq <1.0..5.0>             Klatt glottal Speed Quotient / opening-to-closing skew override"
+    );
+    eprintln!(
+        "  --tilt <0..28>              Klatt spectral tilt attenuation in dB at 3 kHz (0 = bright, 18 = velvety)"
+    );
+    eprintln!(
+        "  --tension <-1.0..1.0>       Phonation tension continuum (-1 = slack/breathy, 0 = modal, +1 = pressed/tense)"
+    );
+    eprintln!(
+        "  --pharynx-ratio <0.35..0.62> Pharynx-to-tract length ratio (lower = bright oral, higher = deep pharyngeal)"
+    );
+    eprintln!(
+        "  --palatal-vault <-1.0..1.0> Palatal arch height (-1 = flat low palate, +1 = high cathedral vault)"
+    );
+    eprintln!(
+        "  --sibilant-sharpness <-1.0..1.0> Dentition sibilant sharpness (-1 = soft/lispy, +1 = keen bright /s, z, sh/)"
+    );
+    eprintln!(
+        "  --nasality <-0.5..0.5>      Baseline velopharyngeal coupling bias (-0.5 = denasal, +0.5 = warm mask nasality)"
+    );
+    eprintln!(
+        "  --prosody-dynamics <0.4..1.8> Stress-timed rhythmic contrast & metrical dynamics multiplier (default: 1.0)"
+    );
+    eprintln!(
+        "  --drift <0.0..1.0>          Slow 1-3 Hz neuromuscular motor-unit drift & return-phase micro-variation"
+    );
     print_dna_usage();
     print_frontier_usage();
     eprintln!();
     eprintln!("MODE:");
-    eprintln!("  --text <sentence>           Synthesize English text with inline physics/acting tags:");
-    eprintln!("                              [stress], [whisper]..[/whisper], [breath], [pause:200ms], [sigh], [laugh],");
-    eprintln!("                              [grunt], [gasp], [throat-clear], [sing:a3]..[/sing], [emotion:<name>],");
-    eprintln!("                              [gas:<name>]..[/gas], [material:<name>]..[/material], [accent:<name>]..[/accent],");
-    eprintln!("                              [cold]..[/cold], [clenched]..[/clenched], [dry]..[/dry], [congestion:0.8],");
-    eprintln!("                              [clench:0.7], [hydration:0.2], [bpm:140], [adrenaline:0.8], [self-voice:0.4],");
-    eprintln!("                              [azimuth:45], [pitch:+2st], [oq:0.4->0.75], [sq:2.5], [tl:4->18],");
-    eprintln!("                              [f0:110->155->95], [larynx:-0.4->+0.3], [twang:0.1->0.7], [rate:0.85]");
-    eprintln!("  --export-track <file.gtrack> Export the compiled 2 ms high-resolution acoustic parameter track");
-    eprintln!("  --render-track <file.gtrack> Render audio directly from an edited 2 ms .gtrack parameter score");
+    eprintln!(
+        "  --text <sentence>           Synthesize English text with inline physics/acting tags:"
+    );
+    eprintln!(
+        "                              [stress], [whisper]..[/whisper], [breath], [pause:200ms], [sigh], [laugh],"
+    );
+    eprintln!(
+        "                              [grunt], [gasp], [throat-clear], [sing:a3]..[/sing], [emotion:<name>],"
+    );
+    eprintln!(
+        "                              [gas:<name>]..[/gas], [material:<name>]..[/material], [accent:<name>]..[/accent],"
+    );
+    eprintln!(
+        "                              [cold]..[/cold], [clenched]..[/clenched], [dry]..[/dry], [congestion:0.8],"
+    );
+    eprintln!(
+        "                              [clench:0.7], [hydration:0.2], [bpm:140], [adrenaline:0.8], [self-voice:0.4],"
+    );
+    eprintln!(
+        "                              [azimuth:45], [pitch:+2st], [oq:0.4->0.75], [sq:2.5], [tl:4->18],"
+    );
+    eprintln!(
+        "                              [f0:110->155->95], [larynx:-0.4->+0.3], [twang:0.1->0.7], [rate:0.85]"
+    );
+    eprintln!(
+        "  --export-track <file.gtrack> Export the compiled 2 ms high-resolution acoustic parameter track"
+    );
+    eprintln!(
+        "  --render-track <file.gtrack> Render audio directly from an edited 2 ms .gtrack parameter score"
+    );
     eprintln!("  --build-bank <dir> <out.gbank>");
-    eprintln!("                              Build a non-AI Multisyn v2 .gbank bank from wav/ + lab/ (.lab/.TextGrid) or txt/");
-    eprintln!("  --align-from <boot.gbank>   Enable pure-Rust Viterbi forced alignment from wav/ + txt/ for --build-bank");
-    eprintln!("  --bank-sr <16000|32000>     Override analysis sample rate (default: auto 32 kHz fullband for >=22 kHz WAVs)");
-    eprintln!("  --copy-synth <in.wav>       Run pure-DSP WORLD vocoder copy-synthesis (or Fant VTLN conversion with --profile)");
-    eprintln!("  --bank <path.gbank>         Explicit .gbank diphone bank for synthesis (auto-discovered in banks/ by default)");
+    eprintln!(
+        "                              Build a non-AI Multisyn v2 .gbank bank from wav/+lab/ (.lab/.TextGrid), txt/, or flat dir"
+    );
+    eprintln!("  --build-speaker <dir> <out.glottis> <out.gbank>");
+    eprintln!(
+        "                              Build a self-contained character .glottis profile + linked 2-pass .gbank unit bank"
+    );
+    eprintln!(
+        "  --align-from <boot.gbank>   Bootstrap pure-Rust Viterbi forced alignment from wav/ + txt/ (English & Ukrainian)"
+    );
+    eprintln!(
+        "  --align-passes <1..=4>      Forced-alignment passes for --build-bank/--build-speaker (default: 2 self-aligned)"
+    );
+    eprintln!(
+        "  --vocoder <auto|psola|world> Unit-bank waveform engine (auto = real recorded waveforms via .gwav when present)"
+    );
+    eprintln!(
+        "  --audit <clip.wav>          Objective voice quality audit (add --compare-ref <real.wav> for same-line DTW/MCD)"
+    );
+    eprintln!(
+        "  --audit-corpus <dir>        Held-out resynthesis audit of a profile/bank against real corpus lines"
+    );
+    eprintln!(
+        "  --audit-bank <bank.gbank>   Phone-label purity of a unit bank (2-fold Gaussian phone classifier)"
+    );
+    eprintln!(
+        "  --audit-lines <N>           Number of corpus lines for --audit-corpus (default: 8)"
+    );
+    eprintln!(
+        "  --audit-out <dir>           Write real / copy-synth / WORLD / PSOLA audit WAVs for listening"
+    );
+    eprintln!(
+        "  --bank-sr <16000|32000>     Override analysis sample rate (default: auto 32 kHz fullband for >=22 kHz WAVs)"
+    );
+    eprintln!(
+        "  --copy-synth <in.wav>       Run pure-DSP WORLD vocoder copy-synthesis (or Fant VTLN conversion with --profile)"
+    );
+    eprintln!(
+        "  --bank <path.gbank>         Explicit .gbank diphone bank for synthesis (auto-discovered in banks/ by default)"
+    );
     eprintln!("  --engine <auto|diphone|parametric>");
-    eprintln!("                              Synthesis engine selector (default: auto uses banks/*.gbank when present)");
-    eprintln!("  --bank-name <id>            Speaker name metadata for --build-bank (default: corpus directory name)");
-    eprintln!("  --bank-female               Mark --build-bank speaker metadata as female (default: male)");
-    eprintln!("  --bank-tract-cm <8..40>     Reference vocal-tract length in cm for --build-bank (default: 14.8 F / 17.4 M)");
-    eprintln!("  --bank-max-variants <0..256> Max diphone variants per pair (0 = full-corpus contiguous Multisyn, default: 0)");
-    eprintln!("  --bank-f0-min <40..400>     Minimum F0 analysis search bound in Hz for --build-bank/--copy-synth");
-    eprintln!("  --bank-f0-max <80..700>     Maximum F0 analysis search bound in Hz for --build-bank/--copy-synth");
-    eprintln!("  --convert <source.wav>      Speech-to-speech: preserve source acting/prosody with target anatomy");
-    eprintln!("  --pipe-convert              Real-time streaming voice conversion: raw LE f32 mono PCM stdin -> stdout (44.1 kHz)");
-    eprintln!("  --stream-morph <target>     Stream 512-sample chunks morphing live to a preset across /a e i o u/");
+    eprintln!(
+        "                              Synthesis engine selector (default: auto uses banks/*.gbank when present)"
+    );
+    eprintln!(
+        "  --bank-name <id>            Speaker name metadata for --build-bank (default: corpus directory name)"
+    );
+    eprintln!(
+        "  --bank-female               Mark --build-bank speaker metadata as female (default: male)"
+    );
+    eprintln!(
+        "  --bank-tract-cm <8..40>     Reference vocal-tract length in cm for --build-bank (default: 14.8 F / 17.4 M)"
+    );
+    eprintln!(
+        "  --bank-max-variants <0..256> Max diphone variants per pair (0 = full-corpus contiguous Multisyn, default: 0)"
+    );
+    eprintln!(
+        "  --bank-f0-min <40..400>     Minimum F0 analysis search bound in Hz for --build-bank/--copy-synth"
+    );
+    eprintln!(
+        "  --bank-f0-max <80..700>     Maximum F0 analysis search bound in Hz for --build-bank/--copy-synth"
+    );
+    eprintln!(
+        "  --convert <source.wav>      Speech-to-speech: preserve source acting/prosody with target anatomy"
+    );
+    eprintln!(
+        "  --pipe-convert              Real-time streaming voice conversion: raw LE f32 mono PCM stdin -> stdout (44.1 kHz)"
+    );
+    eprintln!(
+        "  --stream-morph <target>     Stream 512-sample chunks morphing live to a preset across /a e i o u/"
+    );
     eprintln!("  --capture-score <in.wav> <out.mscore>");
-    eprintln!("                              Invert a mono WAV recording into an editable physical .mscore muscle score");
-    eprintln!("  --reperform <score.mscore>  Re-perform a .mscore muscle score through the active speaker profile");
+    eprintln!(
+        "                              Invert a mono WAV recording into an editable physical .mscore muscle score"
+    );
+    eprintln!(
+        "  --reperform <score.mscore>  Re-perform a .mscore muscle score through the active speaker profile"
+    );
     eprintln!("  --direct-region <s:e:f0:lar:grav:p:r>");
-    eprintln!("                              Edit a region of --reperform (start_s:end_s:f0_st:larynx:gravel:pressure:rate)");
-    eprintln!("  --multimodal-3d             Inspect 3D multimodal (1,0)/(0,1) cutoffs & 500 Hz vs 6.5 kHz cross-mode energy");
-    eprintln!("                              (requires --features gpu; optionally pass --out <path.wav> to render probe WAV)");
-    eprintln!("  --benchmark                 Run CPU (and GPU when built with --features gpu) synthesis benchmarks");
-    eprintln!("  --intelligibility           Run 12-vowel Peterson-Barney, /r/, /l/, and 13-band LTAS conformance benchmark");
-    eprintln!("  --compare-ref <real.wav>    Compare rendered speech (or --compare-wav) against a real human voice WAV");
-    eprintln!("  --compare-wav <synth.wav>   Existing WAV file to diff against --compare-ref without re-synthesizing");
-    eprintln!("  --fdtd-2d                   Synthesize speech via 2D GPU Yee FDTD track renderer (requires --features gpu)");
+    eprintln!(
+        "                              Edit a region of --reperform (start_s:end_s:f0_st:larynx:gravel:pressure:rate)"
+    );
+    eprintln!(
+        "  --multimodal-3d             Inspect 3D multimodal (1,0)/(0,1) cutoffs & 500 Hz vs 6.5 kHz cross-mode energy"
+    );
+    eprintln!(
+        "                              (requires --features gpu; optionally pass --out <path.wav> to render probe WAV)"
+    );
+    eprintln!(
+        "  --benchmark                 Run CPU (and GPU when built with --features gpu) synthesis benchmarks"
+    );
+    eprintln!(
+        "  --intelligibility           Run 12-vowel Peterson-Barney, /r/, /l/, and 13-band LTAS conformance benchmark"
+    );
+    eprintln!(
+        "  --compare-ref <real.wav>    Compare rendered speech (or --compare-wav) against a real human voice WAV"
+    );
+    eprintln!(
+        "  --compare-wav <synth.wav>   Existing WAV file to diff against --compare-ref without re-synthesizing"
+    );
+    eprintln!(
+        "  --fdtd-2d                   Synthesize speech via 2D GPU Yee FDTD track renderer (requires --features gpu)"
+    );
     eprintln!();
     eprintln!("OUTPUT OPTIONS:");
     eprintln!("  --out <path.wav>            Output WAV path (default: glottis_demo.wav)");
     eprintln!("  --glottis <lf|two-mass|continuum>");
-    eprintln!("                              Vocal-fold excitation model (default: lf; alias: ribbon)");
+    eprintln!(
+        "                              Vocal-fold excitation model (default: lf; alias: ribbon)"
+    );
     eprintln!("  --tract <formant|waveguide|hybrid-waveguide>");
-    eprintln!("                              Vocal-tract acoustic engine (default: formant; alias: hybrid)");
-    eprintln!("  --sample-rate <Hz>          Output sample rate (e.g. 44100, 48000, 96000; default: 44100)");
+    eprintln!(
+        "                              Vocal-tract acoustic engine (default: formant; alias: hybrid)"
+    );
+    eprintln!(
+        "  --sample-rate <Hz>          Output sample rate (e.g. 44100, 48000, 96000; default: 44100)"
+    );
     eprintln!("  --oversample <1|2|4>        Internal physics oversampling factor (default: 2)");
-    eprintln!("  --wav-i24                   Write 24-bit studio PCM WAV (mono or stereo binaural)");
-    eprintln!("  --wav-f32                   Write 32-bit IEEE float WAV instead of 16-bit PCM (mono modes)");
+    eprintln!(
+        "  --wav-i24                   Write 24-bit studio PCM WAV (mono or stereo binaural)"
+    );
+    eprintln!(
+        "  --wav-f32                   Write 32-bit IEEE float WAV instead of 16-bit PCM (mono modes)"
+    );
     eprintln!("  --help                      Show this help message");
 }
 
 fn print_dna_usage() {
     eprintln!("  --mic <flat|condenser|broadcast|intimate|stage>");
-    eprintln!("                              Studio microphone & acoustic voicing profile (overrides anatomy.mic_profile)");
-    eprintln!("  --mucosal-ripple <0..1>     Superior-inferior vocal-fold mucosal-wave ripple amplitude");
-    eprintln!("  --glottal-skew <-0.25..0.25> Glottal pulse opening-vs-closing skew bias (Rothenberg/Alku NAQ)");
-    eprintln!("  --trachea <9..18>           Subglottal tracheal airway length in cm (shifts Sg1/Sg2 resonances)");
-    eprintln!("  --vowel-space <0.75..1.25>  Articulatory vowel-space expansion multiplier (compact vs hyper-articulate)");
-    eprintln!("  --tongue-fronting <-1..1>   Habitual tongue fronting/backing posture bias (-1 backed, +1 fronted)");
-    eprintln!("  --incisor-gap <0.5..4.0>    Upper-to-lower incisor jet gap in mm (shapes /s, z, sh/ frication)");
-    eprintln!("  --tempo-elasticity <0..1>   Foot-level stressed vs unstressed rhythm push/pull elasticity");
-    eprintln!("  --onset-softness <0..1>     Voicing onset softness (0 crisp glottal attack, 1 soft breathy onset)");
-    eprintln!("  --abduction <0..1>          Pre-voiceless glottal abduction anticipation strength");
-    eprintln!("  --declination <0.4..1.8>    Declarative F0 declination slope multiplier across clauses");
+    eprintln!(
+        "                              Studio microphone & acoustic voicing profile (overrides anatomy.mic_profile)"
+    );
+    eprintln!(
+        "  --mucosal-ripple <0..1>     Superior-inferior vocal-fold mucosal-wave ripple amplitude"
+    );
+    eprintln!(
+        "  --glottal-skew <-0.25..0.25> Glottal pulse opening-vs-closing skew bias (Rothenberg/Alku NAQ)"
+    );
+    eprintln!(
+        "  --trachea <9..18>           Subglottal tracheal airway length in cm (shifts Sg1/Sg2 resonances)"
+    );
+    eprintln!(
+        "  --vowel-space <0.75..1.25>  Articulatory vowel-space expansion multiplier (compact vs hyper-articulate)"
+    );
+    eprintln!(
+        "  --tongue-fronting <-1..1>   Habitual tongue fronting/backing posture bias (-1 backed, +1 fronted)"
+    );
+    eprintln!(
+        "  --incisor-gap <0.5..4.0>    Upper-to-lower incisor jet gap in mm (shapes /s, z, sh/ frication)"
+    );
+    eprintln!(
+        "  --tempo-elasticity <0..1>   Foot-level stressed vs unstressed rhythm push/pull elasticity"
+    );
+    eprintln!(
+        "  --onset-softness <0..1>     Voicing onset softness (0 crisp glottal attack, 1 soft breathy onset)"
+    );
+    eprintln!(
+        "  --abduction <0..1>          Pre-voiceless glottal abduction anticipation strength"
+    );
+    eprintln!(
+        "  --declination <0.4..1.8>    Declarative F0 declination slope multiplier across clauses"
+    );
     eprintln!("  --breath-intake <0..1>      Natural phrase-start respiratory inhalation level");
 }
 
 fn print_frontier_usage() {
     eprintln!("  --kargyraa <0..1>           Tuvan Kargyraa F0/2 ventricular subharmonic depth");
-    eprintln!("  --overtone-hz <400..6000>   Tuvan Sygit/Khoomei whistle overtone lock target frequency (Hz)");
-    eprintln!("  --overtone-strength <0..1>  Tuvan whistle overtone lock strength (default: 0.85 with --overtone-hz)");
+    eprintln!(
+        "  --overtone-hz <400..6000>   Tuvan Sygit/Khoomei whistle overtone lock target frequency (Hz)"
+    );
+    eprintln!(
+        "  --overtone-strength <0..1>  Tuvan whistle overtone lock strength (default: 0.85 with --overtone-hz)"
+    );
     eprintln!("  --syrinx-ratio2 <0..4>      Avian tri-source syrinx third harmonic chord ratio");
-    eprintln!("  --head-motion <0..1>        6-DOF dynamic studio head-sway microphone motion depth");
-    eprintln!("  --morph-to <profile>        Perceptual mid-utterance metamorphosis target profile");
+    eprintln!(
+        "  --head-motion <0..1>        6-DOF dynamic studio head-sway microphone motion depth"
+    );
+    eprintln!(
+        "  --morph-to <profile>        Perceptual mid-utterance metamorphosis target profile"
+    );
     eprintln!("  --graft-tract <profile>     Voice Algebra skull/tract geometry source override");
     eprintln!("  --graft-folds <profile>     Voice Algebra vocal-fold oscillator source override");
     eprintln!("  --graft-habits <profile>    Voice Algebra prosodic/motor habits source override");
     eprintln!("  --graft-space <profile>     4-way Voice Algebra acoustic space/wall/mic source");
-    eprintln!("  --size-scale <0.65..1.80>   4-way Voice Algebra proportional linear anatomical scale");
-    eprintln!("  --pitch-shift <-18..18>     4-way Voice Algebra log-frequency pitch shift in semitones");
-    eprintln!("  --synergy-arousal <-1..1>   Coupled neuromuscular arousal axis (-1 weary .. +1 urgent)");
-    eprintln!("  --synergy-warmth <-1..1>    Coupled neuromuscular warmth axis (-1 stern .. +1 smiling)");
-    eprintln!("  --synergy-dominance <-1..1> Coupled neuromuscular dominance axis (-1 intimate .. +1 commanding)");
+    eprintln!(
+        "  --size-scale <0.65..1.80>   4-way Voice Algebra proportional linear anatomical scale"
+    );
+    eprintln!(
+        "  --pitch-shift <-18..18>     4-way Voice Algebra log-frequency pitch shift in semitones"
+    );
+    eprintln!(
+        "  --synergy-arousal <-1..1>   Coupled neuromuscular arousal axis (-1 weary .. +1 urgent)"
+    );
+    eprintln!(
+        "  --synergy-warmth <-1..1>    Coupled neuromuscular warmth axis (-1 stern .. +1 smiling)"
+    );
+    eprintln!(
+        "  --synergy-dominance <-1..1> Coupled neuromuscular dominance axis (-1 intimate .. +1 commanding)"
+    );
     eprintln!("  --synergy-grit <0..1>       Coupled neuromuscular ventricular grit drive");
 }
 
@@ -392,6 +648,7 @@ where
         bank_f0_max: None,
         bank_sr: None,
         align_from_bank: None,
+        align_passes: 2,
         graft_spec: None,
         graft_tract: None,
         graft_folds: None,
@@ -465,6 +722,9 @@ where
         export_track: None,
         compare_ref: None,
         compare_wav: None,
+        vocoder: VocoderMode::Auto,
+        audit_lines: 8,
+        audit_out: None,
         wav_format: WavFormat::Pcm16,
         out_path: String::from("glottis_demo.wav"),
         out_path_explicit: false,
@@ -607,7 +867,12 @@ where
                 cli.tilt_db = parse_f32_range("--tilt", &next_val("--tilt")?, 0.0, 28.0)?;
             }
             "--tension" => {
-                cli.tension = Some(parse_f32_range("--tension", &next_val("--tension")?, -1.0, 1.0)?);
+                cli.tension = Some(parse_f32_range(
+                    "--tension",
+                    &next_val("--tension")?,
+                    -1.0,
+                    1.0,
+                )?);
             }
             "--pharynx-ratio" => {
                 cli.pharynx_ratio = Some(parse_f32_range(
@@ -859,6 +1124,7 @@ fn try_parse_frontier_flag(
     Ok(true)
 }
 
+#[allow(clippy::too_many_lines)]
 fn try_parse_diphone_flag(
     flag: &str,
     args: &mut impl Iterator<Item = String>,
@@ -877,8 +1143,53 @@ fn try_parse_diphone_flag(
                 out_bank,
             };
         }
+        "--build-speaker" => {
+            let corpus_dir = next_val()?;
+            let out_profile = next_val()?;
+            let out_bank = next_val()?;
+            cli.mode = RunMode::BuildSpeaker {
+                corpus_dir,
+                out_profile,
+                out_bank,
+            };
+        }
         "--copy-synth" => {
             cli.mode = RunMode::CopySynth(next_val()?);
+        }
+        "--audit" => {
+            cli.mode = RunMode::Audit(next_val()?);
+        }
+        "--audit-corpus" => {
+            cli.mode = RunMode::AuditCorpus(next_val()?);
+        }
+        "--audit-align" => {
+            cli.mode = RunMode::AuditAlign(next_val()?);
+        }
+        "--audit-bank" => {
+            cli.mode = RunMode::AuditBank(next_val()?);
+        }
+        "--audit-lines" => {
+            let raw = next_val()?;
+            let n = raw
+                .parse::<usize>()
+                .map_err(|err| format!("error: invalid {flag} `{raw}`: {err}"))?;
+            cli.audit_lines = n.clamp(1, 200);
+        }
+        "--audit-out" => {
+            cli.audit_out = Some(next_val()?);
+        }
+        "--vocoder" => {
+            let raw = next_val()?;
+            cli.vocoder = match raw.trim().to_ascii_lowercase().as_str() {
+                "auto" => VocoderMode::Auto,
+                "psola" | "waveform" | "real" => VocoderMode::Psola,
+                "world" | "parametric" => VocoderMode::World,
+                other => {
+                    return Err(format!(
+                        "error: unknown --vocoder `{other}` (expected: auto, psola, world)"
+                    ));
+                }
+            };
         }
         "--bank" => {
             cli.bank_path = Some(next_val()?);
@@ -927,6 +1238,16 @@ fn try_parse_diphone_flag(
         "--align-from" => {
             cli.align_from_bank = Some(next_val()?);
         }
+        "--align-passes" => {
+            let raw = next_val()?;
+            let passes = raw
+                .parse::<u8>()
+                .map_err(|err| format!("error: invalid {flag} `{raw}`: {err}"))?;
+            if !(1..=4).contains(&passes) {
+                return Err(format!("error: {flag} expects 1..=4, got `{passes}`"));
+            }
+            cli.align_passes = passes;
+        }
         "--bank-f0-min" => {
             cli.bank_f0_min = Some(parse_f32_range(flag, &next_val()?, 40.0, 400.0)?);
         }
@@ -962,15 +1283,110 @@ fn find_default_bank_file(filename: &str) -> Option<String> {
     None
 }
 
+fn is_safe_linked_bank_ref(bank_ref: &str) -> bool {
+    if bank_ref.is_empty()
+        || bank_ref.starts_with("\\\\")
+        || bank_ref.starts_with("//")
+        || bank_ref.contains('\0')
+    {
+        return false;
+    }
+    let path = Path::new(bank_ref);
+    let is_gbank = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gbank"));
+    if !is_gbank {
+        return false;
+    }
+    for comp in path.components() {
+        match comp {
+            std::path::Component::ParentDir => return false,
+            std::path::Component::Prefix(prefix) => {
+                if matches!(
+                    prefix.kind(),
+                    std::path::Prefix::UNC(..)
+                        | std::path::Prefix::VerbatimUNC(..)
+                        | std::path::Prefix::DeviceNS(..)
+                ) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn canonical_within_allowed_roots(candidate: &Path, profile_path: Option<&str>) -> Option<String> {
+    let canon = fs::canonicalize(candidate).ok()?;
+    if !canon.is_file() {
+        return None;
+    }
+    if let Some(prof_path) = profile_path
+        && let Some(parent) = Path::new(prof_path).parent()
+        && !parent.as_os_str().is_empty()
+        && let Ok(root) = fs::canonicalize(parent)
+        && canon.starts_with(&root)
+    {
+        return Some(canon.to_string_lossy().into_owned());
+    }
+    if let Ok(cwd) = std::env::current_dir()
+        && let Ok(cwd_canon) = fs::canonicalize(cwd)
+        && canon.starts_with(&cwd_canon)
+    {
+        return Some(canon.to_string_lossy().into_owned());
+    }
+    None
+}
+
+fn resolve_linked_unit_bank(profile_path: Option<&str>, bank_ref: &str) -> Option<String> {
+    if !is_safe_linked_bank_ref(bank_ref) {
+        return None;
+    }
+    let direct = Path::new(bank_ref);
+    if let Some(prof_path) = profile_path
+        && !direct.is_absolute()
+        && let Some(parent) = Path::new(prof_path).parent()
+        && !parent.as_os_str().is_empty()
+        && let Some(found) = canonical_within_allowed_roots(&parent.join(direct), profile_path)
+    {
+        return Some(found);
+    }
+    canonical_within_allowed_roots(direct, profile_path)
+}
+
 fn resolve_diphone_bank_path(
     cli: &CliArgs,
     profile: &SpeakerProfile,
+    profile_unit_bank: Option<&str>,
 ) -> Result<Option<String>, String> {
     if cli.engine == EngineKind::Parametric {
         return Ok(None);
     }
     if let Some(ref explicit) = cli.bank_path {
         return Ok(Some(explicit.clone()));
+    }
+    // A `.glottis` profile with its OWN linked `unit_bank=` uses that speaker's own bank
+    // automatically unless overridden by `--engine parametric` or explicit physical modes.
+    if let Some(linked) = profile_unit_bank {
+        let compat_auto = cli.glottis == GlottisKind::Lf
+            && cli.tract_model == TractModel::Formant
+            && cli.morph_to.is_none();
+        if cli.engine == EngineKind::Diphone || compat_auto {
+            if let Some(found) = resolve_linked_unit_bank(cli.load_profile.as_deref(), linked) {
+                return Ok(Some(found));
+            }
+            if cli.engine == EngineKind::Diphone {
+                return Err(format!(
+                    "error: profile linked unit bank `{linked}` was not found"
+                ));
+            }
+            eprintln!(
+                "note: profile linked unit bank `{linked}` not found; speaking from parametric profile"
+            );
+            return Ok(None);
+        }
     }
     if cli.engine == EngineKind::Auto
         && (cli.glottis != GlottisKind::Lf
@@ -1015,30 +1431,33 @@ fn resolve_diphone_bank_path(
     }
 }
 
-#[allow(clippy::too_many_lines)]
-fn run_build_bank(cli: &CliArgs, corpus_dir: &str, out_bank: &str) -> Result<(), String> {
-    let started = Instant::now();
-    let wav_dir = Path::new(corpus_dir).join("wav");
-    let lab_dir = Path::new(corpus_dir).join("lab");
-    let txt_dir = Path::new(corpus_dir).join("txt");
-    if !wav_dir.is_dir() {
+struct CorpusPair {
+    stem: String,
+    wav_path: std::path::PathBuf,
+    align_path: Option<std::path::PathBuf>,
+    txt_path: Option<std::path::PathBuf>,
+}
+
+fn collect_corpus_pairs(
+    corpus_dir: &str,
+    allow_txt_alignment: bool,
+) -> Result<Vec<CorpusPair>, String> {
+    let root = Path::new(corpus_dir);
+    if !root.is_dir() {
         return Err(format!(
-            "error: --build-bank expects `{corpus_dir}/wav` directory"
+            "error: corpus directory `{corpus_dir}` does not exist"
         ));
     }
-
-    let bootstrap_bank = if let Some(ref boot_path) = cli.align_from_bank {
-        Some(DiphoneBank::load_from_file(boot_path).map_err(|err| {
-            format!("error loading --align-from bootstrap bank `{boot_path}`: {err}")
-        })?)
+    let wav_sub = root.join("wav");
+    let wav_dir = if wav_sub.is_dir() {
+        wav_sub
     } else {
-        None
+        root.to_path_buf()
     };
+    let lab_dir = root.join("lab");
+    let txt_dir = root.join("txt");
 
-    // Pair each WAV with either a `.TextGrid`/`.lab` alignment file OR a `.txt` transcript
-    // (for pure-Rust Viterbi forced alignment when `--align-from` is active).
-    let mut pairs: Vec<(String, std::path::PathBuf, Option<std::path::PathBuf>, Option<std::path::PathBuf>)> =
-        Vec::new();
+    let mut pairs: Vec<CorpusPair> = Vec::new();
     let entries = fs::read_dir(&wav_dir)
         .map_err(|err| format!("error reading `{}`: {err}", wav_dir.display()))?;
     for entry in entries.flatten() {
@@ -1054,6 +1473,8 @@ fn run_build_bank(cli: &CliArgs, corpus_dir: &str, out_bank: &str) -> Result<(),
                 lab_dir.join(format!("{stem}.lab")),
                 wav_dir.join(format!("{stem}.TextGrid")),
                 wav_dir.join(format!("{stem}.lab")),
+                root.join(format!("{stem}.TextGrid")),
+                root.join(format!("{stem}.lab")),
             ]
             .into_iter()
             .find(|p| p.is_file());
@@ -1061,24 +1482,70 @@ fn run_build_bank(cli: &CliArgs, corpus_dir: &str, out_bank: &str) -> Result<(),
                 txt_dir.join(format!("{stem}.txt")),
                 wav_dir.join(format!("{stem}.normalized.txt")),
                 wav_dir.join(format!("{stem}.txt")),
+                root.join(format!("{stem}.normalized.txt")),
+                root.join(format!("{stem}.txt")),
             ]
             .into_iter()
             .find(|p| p.is_file());
-            if align_path.is_some() || (bootstrap_bank.is_some() && txt_path.is_some()) {
-                pairs.push((stem.to_owned(), wav_path, align_path, txt_path));
+            if align_path.is_some() || (allow_txt_alignment && txt_path.is_some()) {
+                pairs.push(CorpusPair {
+                    stem: stem.to_owned(),
+                    wav_path,
+                    align_path,
+                    txt_path,
+                });
             }
         }
     }
-    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    pairs.sort_by(|a, b| a.stem.cmp(&b.stem));
     if pairs.is_empty() {
         return Err(format!(
-            "error: no matching wav/*.wav + lab/*.{{lab,TextGrid}} (or txt/*.txt with --align-from) found in `{corpus_dir}`"
+            "error: no matching *.wav + *.{{lab,TextGrid}} (or *.txt with --align-from) found in `{corpus_dir}`"
         ));
     }
+    Ok(pairs)
+}
 
-    // Auto-select fullband 32 kHz (0–16 kHz studio air) when input WAVs are >= 22.05 kHz.
+#[derive(Clone, Copy)]
+struct BankBuildOverrides<'a> {
+    speaker_name: &'a str,
+    is_female: bool,
+    tract_cm: f32,
+    f0_min: f32,
+    f0_max: f32,
+    bootstrap_path: Option<&'a str>,
+}
+
+struct AnalyzedUtt {
+    utt_id: u16,
+    labs: Vec<LabSegment>,
+    frames: Vec<glottis_core::AcousticFrame>,
+    pcm: Vec<i16>,
+    forced_text: Option<String>,
+    align_conf: f32,
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_bank_from_corpus(
+    cli: &CliArgs,
+    corpus_dir: &str,
+    out_bank: &str,
+    overrides: BankBuildOverrides<'_>,
+) -> Result<DiphoneBank, String> {
+    let started = Instant::now();
+    let bootstrap_bank = if let Some(boot_path) = overrides.bootstrap_path {
+        Some(DiphoneBank::load_from_file(boot_path).map_err(|err| {
+            format!("error loading --align-from bootstrap bank `{boot_path}`: {err}")
+        })?)
+    } else {
+        None
+    };
+
+    let pairs = collect_corpus_pairs(corpus_dir, bootstrap_bank.is_some())?;
+
+    // Auto-select fullband 32 kHz (0â€“16 kHz studio air) when input WAVs are >= 22.05 kHz.
     let first_sr = pairs[0]
-        .1
+        .wav_path
         .to_str()
         .and_then(|p| read_wav(p).ok())
         .map_or(ANALYSIS_SR_HZ, |w| w.sample_rate);
@@ -1087,7 +1554,263 @@ fn run_build_bank(cli: &CliArgs, corpus_dir: &str, out_bank: &str) -> Result<(),
     } else {
         ANALYSIS_SR_HZ
     });
+    let max_variants = cli.bank_max_variants.min(256);
 
+    let threads = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .min(pairs.len().max(1));
+    println!(
+        "Analyzing {} sentences from `{corpus_dir}` across {threads} threads (src={} Hz -> analysis={} Hz, female={}, tract={:.1} cm, max_var={max_variants})...",
+        pairs.len(),
+        first_sr,
+        analysis_sr,
+        overrides.is_female,
+        overrides.tract_cm,
+    );
+
+    let indexed_pairs: Vec<(u16, CorpusPair)> = pairs
+        .into_iter()
+        .enumerate()
+        .take(usize::from(u16::MAX))
+        .map(|(i, p)| (i as u16, p))
+        .collect();
+    let chunk_size = indexed_pairs.len().div_ceil(threads).max(1);
+    let boot_ref = bootstrap_bank.as_ref();
+
+    let mut analyzed: Vec<AnalyzedUtt> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for chunk in indexed_pairs.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::with_capacity(chunk.len());
+                for (utt_id, pair) in chunk {
+                    let Some(wav_str) = pair.wav_path.to_str() else {
+                        continue;
+                    };
+                    let Ok(wav) = read_wav(wav_str) else {
+                        continue;
+                    };
+                    let frames = analyze_wav_world_for_sr(
+                        &wav.samples,
+                        wav.sample_rate,
+                        overrides.f0_min,
+                        overrides.f0_max,
+                        analysis_sr,
+                    );
+                    if frames.len() < 4 {
+                        continue;
+                    }
+                    let (labs, forced_text, align_conf) = if let Some(ref ap) = pair.align_path {
+                        let Ok(raw_lab) = fs::read_to_string(ap) else {
+                            continue;
+                        };
+                        let lab_text = raw_lab.trim_start_matches('\u{FEFF}');
+                        (parse_alignment_file(lab_text), None, 1.0_f32)
+                    } else if let (Some(tp), Some(boot)) = (&pair.txt_path, boot_ref) {
+                        let Ok(raw_txt) = fs::read_to_string(tp) else {
+                            continue;
+                        };
+                        let txt = raw_txt.trim_start_matches('\u{FEFF}').trim().to_owned();
+                        if txt.is_empty() {
+                            continue;
+                        }
+                        let (aligned, conf) = forced_align_text(&frames, &txt, boot);
+                        (aligned, Some(txt), conf)
+                    } else {
+                        continue;
+                    };
+                    if labs.len() >= 2 {
+                        let pcm = glottis_core::psola::resample_pcm_to_i16(
+                            &wav.samples,
+                            wav.sample_rate,
+                            analysis_sr,
+                        );
+                        local.push(AnalyzedUtt {
+                            utt_id: *utt_id,
+                            labs,
+                            frames,
+                            pcm,
+                            forced_text,
+                            align_conf,
+                        });
+                    }
+                }
+                local
+            }));
+        }
+        let mut merged = Vec::new();
+        for h in handles {
+            if let Ok(part) = h.join() {
+                merged.extend(part);
+            }
+        }
+        merged
+    });
+    analyzed.sort_by_key(|u| u.utt_id);
+    if analyzed.is_empty() {
+        return Err(String::from(
+            "error: failed to analyze any valid utterances",
+        ));
+    }
+
+    let total_frames: usize = analyzed.iter().map(|u| u.frames.len()).sum();
+    let mut all_frames = Vec::with_capacity(total_frames);
+    for utt in &analyzed {
+        all_frames.extend_from_slice(&utt.frames);
+    }
+    let meta = compute_speaker_meta_for_sr(
+        &all_frames,
+        overrides.speaker_name,
+        overrides.is_female,
+        overrides.tract_cm,
+        analysis_sr,
+    );
+
+    let forced_count = analyzed.iter().filter(|u| u.forced_text.is_some()).count();
+    let p1_min_conf = if forced_count >= 50 {
+        0.72_f32
+    } else {
+        0.45_f32
+    };
+    let p2_min_conf = if forced_count >= 50 {
+        0.76_f32
+    } else {
+        0.45_f32
+    };
+    let mut final_min_conf = p1_min_conf;
+    if cli.align_passes >= 2 && forced_count >= 10 {
+        let mut pass1_refs: Vec<(u16, &[LabSegment], &[glottis_core::AcousticFrame])> = analyzed
+            .iter()
+            .filter(|u| u.forced_text.is_none() || u.align_conf >= p1_min_conf)
+            .map(|u| (u.utt_id, u.labs.as_slice(), u.frames.as_slice()))
+            .collect();
+        if pass1_refs.len() < 8 {
+            pass1_refs = analyzed
+                .iter()
+                .map(|u| (u.utt_id, u.labs.as_slice(), u.frames.as_slice()))
+                .collect();
+        }
+        let p1_kept = pass1_refs.len();
+        let p1_mean_conf: f32 =
+            analyzed.iter().map(|u| u.align_conf).sum::<f32>() / (analyzed.len().max(1) as f32);
+        let pass1_bank =
+            DiphoneBank::build_from_utterances(meta.clone(), &pass1_refs, max_variants);
+        println!(
+            "  Pass 1 forced alignment: kept {p1_kept}/{forced_count} clean utts (mean conf={p1_mean_conf:.2}, {} pairs) -> running Pass 2 speaker self-alignment...",
+            pass1_bank.covered_pair_count()
+        );
+        let p2_chunk = analyzed.len().div_ceil(threads).max(1);
+        let p1_ref = &pass1_bank;
+        std::thread::scope(|scope| {
+            for chunk in analyzed.chunks_mut(p2_chunk) {
+                scope.spawn(move || {
+                    for utt in chunk.iter_mut() {
+                        if let Some(ref txt) = utt.forced_text {
+                            let (refined, conf) = forced_align_text(&utt.frames, txt, p1_ref);
+                            if refined.len() >= 2 {
+                                utt.labs = refined;
+                                utt.align_conf = conf;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let mut pass2_refs: Vec<(u16, &[LabSegment], &[glottis_core::AcousticFrame])> = analyzed
+            .iter()
+            .filter(|u| u.forced_text.is_none() || u.align_conf >= p2_min_conf)
+            .map(|u| (u.utt_id, u.labs.as_slice(), u.frames.as_slice()))
+            .collect();
+        if pass2_refs.len() < 8 {
+            pass2_refs = analyzed
+                .iter()
+                .map(|u| (u.utt_id, u.labs.as_slice(), u.frames.as_slice()))
+                .collect();
+        }
+        let p2_mean_conf: f32 = analyzed
+            .iter()
+            .filter(|u| u.forced_text.is_none() || u.align_conf >= p2_min_conf)
+            .map(|u| u.align_conf)
+            .sum::<f32>()
+            / (pass2_refs.len().max(1) as f32);
+        println!(
+            "  Pass 2 speaker self-alignment: retained {}/{} high-confidence utts (mean conf={p2_mean_conf:.2})",
+            pass2_refs.len(),
+            analyzed.len()
+        );
+        final_min_conf = if pass2_refs.len() < 8 {
+            f32::NEG_INFINITY
+        } else {
+            p2_min_conf
+        };
+    }
+    let hop_samples = (analysis_sr / 200) as usize;
+    let mut final_refs: Vec<UtterancePcmRef<'_>> = analyzed
+        .iter()
+        .filter(|u| u.forced_text.is_none() || u.align_conf >= final_min_conf)
+        .map(|u| {
+            (
+                u.utt_id,
+                u.labs.as_slice(),
+                u.frames.as_slice(),
+                u.pcm.as_slice(),
+            )
+        })
+        .collect();
+    if final_refs.is_empty() {
+        final_refs = analyzed
+            .iter()
+            .map(|u| {
+                (
+                    u.utt_id,
+                    u.labs.as_slice(),
+                    u.frames.as_slice(),
+                    u.pcm.as_slice(),
+                )
+            })
+            .collect();
+    }
+    let (bank, bank_pcm) =
+        DiphoneBank::build_from_utterances_with_pcm(meta, &final_refs, hop_samples, max_variants);
+
+    if let Some(parent) = Path::new(out_bank).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("error creating directory `{}`: {err}", parent.display()))?;
+    }
+    let encoded = bank.save_to_bytes();
+    fs::write(out_bank, &encoded)
+        .map_err(|err| format!("error writing `.gbank` file `{out_bank}`: {err}"))?;
+    let gwav_path = glottis_core::psola::companion_gwav_path(out_bank);
+    let pool = glottis_core::psola::WaveformPool::new(analysis_sr, bank_pcm);
+    if pool.matches_bank(&bank) {
+        pool.save_to_file(&gwav_path)?;
+        println!(
+            "  Saved real-waveform pool `{gwav_path}` ({:.1} MB, {} Hz) for TD-PSOLA playback",
+            (pool.pcm.len() * 2) as f64 / (1024.0 * 1024.0),
+            pool.sample_rate
+        );
+    } else {
+        eprintln!("warning: waveform pool length mismatch; `.gwav` not written");
+    }
+
+    let elapsed_s = started.elapsed().as_secs_f64();
+    let size_mb = (encoded.len() as f64) / (1024.0 * 1024.0);
+    println!(
+        "Built Multisyn v2 `{out_bank}` in {elapsed_s:.2}s ({size_mb:.2} MB): speaker=`{}`, sr={} Hz, median_F0={:.1} Hz, tract={:.1} cm, pairs={}/1681, units={}, pool_frames={} (from {} utts)",
+        bank.meta.name,
+        bank.meta.sample_rate,
+        bank.meta.base_f0_hz,
+        bank.meta.tract_length_cm,
+        bank.covered_pair_count(),
+        bank.units.len(),
+        bank.frame_pool.len(),
+        analyzed.len(),
+    );
+    Ok(bank)
+}
+
+fn run_build_bank(cli: &CliArgs, corpus_dir: &str, out_bank: &str) -> Result<(), String> {
     let speaker_name = cli.bank_name.clone().unwrap_or_else(|| {
         Path::new(corpus_dir)
             .file_name()
@@ -1105,130 +1828,192 @@ fn run_build_bank(cli: &CliArgs, corpus_dir: &str, out_bank: &str) -> Result<(),
     let f0_max = cli
         .bank_f0_max
         .unwrap_or(if is_female { 380.0 } else { 230.0 });
-    let max_variants = cli.bank_max_variants.min(256);
+    let _bank = build_bank_from_corpus(
+        cli,
+        corpus_dir,
+        out_bank,
+        BankBuildOverrides {
+            speaker_name: &speaker_name,
+            is_female,
+            tract_cm,
+            f0_min,
+            f0_max,
+            bootstrap_path: cli.align_from_bank.as_deref(),
+        },
+    )?;
+    Ok(())
+}
 
-    let threads = std::thread::available_parallelism()
-        .map_or(4, std::num::NonZeroUsize::get)
-        .min(pairs.len().max(1));
+fn resample_linear_mono(samples: &[f32], src_sr: u32, dst_sr: u32) -> Vec<f32> {
+    if src_sr == dst_sr || samples.is_empty() || src_sr == 0 || dst_sr == 0 {
+        return samples.to_vec();
+    }
+    let ratio = f64::from(src_sr) / f64::from(dst_sr);
+    let out_len = ((samples.len() as f64) / ratio).round().max(1.0) as usize;
+    let max_idx = samples.len() - 1;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = (i as f64) * ratio;
+        let lo = (pos.floor() as usize).min(max_idx);
+        let hi = (lo + 1).min(max_idx);
+        let frac = (pos - lo as f64) as f32;
+        out.push(samples[lo] * (1.0 - frac) + samples[hi] * frac);
+    }
+    out
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_build_speaker(
+    cli: &CliArgs,
+    corpus_dir: &str,
+    out_profile: &str,
+    out_bank: &str,
+) -> Result<(), String> {
+    let speaker_name = cli.bank_name.clone().unwrap_or_else(|| {
+        Path::new(corpus_dir)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("speaker")
+            .to_owned()
+    });
+    let pairs = collect_corpus_pairs(corpus_dir, true)?;
+
+    // 1. Assemble up to 42 seconds of clean audio from the speaker's clips for VoiceProfile cloning.
+    let mut clone_samples: Vec<f32> = Vec::new();
+    let mut clone_sr: u32 = 0;
+    let mut clips_used = 0usize;
+    let max_clone_s = 42.0_f64;
+    for pair in &pairs {
+        let Some(wav_str) = pair.wav_path.to_str() else {
+            continue;
+        };
+        let Ok(wav) = read_wav(wav_str) else {
+            continue;
+        };
+        if wav.samples.len() < (wav.sample_rate as usize / 5) {
+            continue;
+        }
+        if clone_sr == 0 {
+            clone_sr = wav.sample_rate;
+        }
+        let seg = resample_linear_mono(&wav.samples, wav.sample_rate, clone_sr);
+        clone_samples.extend_from_slice(&seg);
+        clone_samples.resize(clone_samples.len() + (clone_sr as usize / 4), 0.0);
+        clips_used += 1;
+        if (clone_samples.len() as f64) / f64::from(clone_sr) >= max_clone_s {
+            break;
+        }
+    }
+    if clone_samples.is_empty() || clone_sr == 0 {
+        return Err(format!(
+            "error: no readable WAV clips found in `{corpus_dir}` for speaker profile cloning"
+        ));
+    }
+
     println!(
-        "Analyzing {} sentences from `{corpus_dir}` across {threads} threads (src={} Hz -> analysis={} Hz, female={is_female}, tract={tract_cm:.1} cm, max_var={max_variants})...",
-        pairs.len(),
-        first_sr,
-        analysis_sr,
+        "Cloning speaker profile `{speaker_name}` from {clips_used} clips ({:.1}s @ {clone_sr} Hz)...",
+        (clone_samples.len() as f64) / f64::from(clone_sr)
     );
-
-    let indexed_pairs: Vec<(
-        u16,
-        std::path::PathBuf,
-        Option<std::path::PathBuf>,
-        Option<std::path::PathBuf>,
-    )> = pairs
-        .into_iter()
-        .enumerate()
-        .take(usize::from(u16::MAX))
-        .map(|(i, (_, w, a, t))| (i as u16, w, a, t))
-        .collect();
-    let chunk_size = indexed_pairs.len().div_ceil(threads).max(1);
-    let boot_ref = bootstrap_bank.as_ref();
-
-    let mut analyzed: Vec<(u16, Vec<LabSegment>, Vec<glottis_core::AcousticFrame>)> =
-        std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for chunk in indexed_pairs.chunks(chunk_size) {
-                handles.push(scope.spawn(move || {
-                    let mut local = Vec::with_capacity(chunk.len());
-                    for (utt_id, wav_path, align_path, txt_path) in chunk {
-                        let Some(wav_str) = wav_path.to_str() else {
-                            continue;
-                        };
-                        let Ok(wav) = read_wav(wav_str) else {
-                            continue;
-                        };
-                        let frames = analyze_wav_world_for_sr(
-                            &wav.samples,
-                            wav.sample_rate,
-                            f0_min,
-                            f0_max,
-                            analysis_sr,
-                        );
-                        if frames.len() < 4 {
-                            continue;
-                        }
-                        let labs = if let Some(ap) = align_path {
-                            let Ok(lab_text) = fs::read_to_string(ap) else {
-                                continue;
-                            };
-                            parse_alignment_file(&lab_text)
-                        } else if let (Some(tp), Some(boot)) = (txt_path, boot_ref) {
-                            let Ok(txt) = fs::read_to_string(tp) else {
-                                continue;
-                            };
-                            let syms = text_to_diphone_symbols(&txt);
-                            forced_align_utterance(&frames, &syms, boot)
-                        } else {
-                            continue;
-                        };
-                        if labs.len() >= 2 {
-                            local.push((*utt_id, labs, frames));
-                        }
-                    }
-                    local
-                }));
-            }
-            let mut merged = Vec::new();
-            for h in handles {
-                if let Ok(part) = h.join() {
-                    merged.extend(part);
-                }
-            }
-            merged
-        });
-    analyzed.sort_by_key(|(utt_id, _, _)| *utt_id);
-    if analyzed.is_empty() {
-        return Err(String::from("error: failed to analyze any valid utterances"));
+    let mut report = clone_voice_from_samples(&clone_samples, clone_sr, speaker_name.clone());
+    if cli.optimize_steps > 0 {
+        report = optimize_cloned_profile(report, &clone_samples, clone_sr, cli.optimize_steps);
+    }
+    let gpu_fit_pop = cli.gpu_fit_pop.unwrap_or(64).clamp(8, 4_096);
+    if cli.gpu_fit {
+        #[cfg(feature = "gpu")]
+        {
+            report.profile =
+                run_gpu_fit(&report, &clone_samples, clone_sr as f32, gpu_fit_pop, false);
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            return Err(format!(
+                "--gpu-fit (pop={gpu_fit_pop}) requires building glottis-cli with `--features gpu`"
+            ));
+        }
     }
 
-    let total_frames: usize = analyzed.iter().map(|(_, _, f)| f.len()).sum();
-    let mut all_frames = Vec::with_capacity(total_frames);
-    for (_, _, frames) in &analyzed {
-        all_frames.extend_from_slice(frames);
-    }
-    let meta = compute_speaker_meta_for_sr(
-        &all_frames,
-        &speaker_name,
-        is_female,
-        tract_cm,
-        analysis_sr,
-    );
+    let wavetable_bank =
+        build_wavetable_bank(&report.effort_wavetables, report.glottal_wavetable.as_ref());
+    let vowels = measure_speaker_vowels(&clone_samples, clone_sr);
+    let consonants = measure_speaker_consonants(&clone_samples, clone_sr);
+    let pause_median_s = measure_speaker_pause_s(&clone_samples, clone_sr);
+    apply_measured_identity(&mut report.profile, &vowels, &consonants);
 
-    let utt_refs: Vec<(u16, &[LabSegment], &[glottis_core::AcousticFrame])> = analyzed
+    let is_female = cli.bank_female || report.median_f0_hz >= 158.0;
+    let tract_cm = cli
+        .bank_tract_cm
+        .unwrap_or(report.profile.anatomy.tract_length_cm.clamp(11.0, 22.0));
+    let f0_min = cli
+        .bank_f0_min
+        .unwrap_or((report.median_f0_hz * 0.50).clamp(50.0, 140.0));
+    let f0_max = cli
+        .bank_f0_max
+        .unwrap_or((report.median_f0_hz * 2.15).clamp(180.0, 460.0));
+
+    // 2. Pick explicit `--align-from`, or auto-pick a same-sex studio bank if transcripts need
+    //    pure-Rust forced alignment.
+    let needs_forced_align = pairs
         .iter()
-        .map(|(id, labs, frames)| (*id, labs.as_slice(), frames.as_slice()))
-        .collect();
-    let bank = DiphoneBank::build_from_utterances(meta, &utt_refs, max_variants);
+        .any(|p| p.align_path.is_none() && p.txt_path.is_some());
+    let auto_boot = if cli.align_from_bank.is_none() && needs_forced_align {
+        let cands = if is_female {
+            ["studio_female_fullband.gbank", "us_female_slt.gbank"]
+        } else {
+            ["studio_male_fullband.gbank", "us_male_rms.gbank"]
+        };
+        cands.into_iter().find_map(find_default_bank_file)
+    } else {
+        None
+    };
+    let bootstrap_path = cli.align_from_bank.as_deref().or(auto_boot.as_deref());
+    if needs_forced_align && bootstrap_path.is_none() {
+        return Err(String::from(
+            "error: corpus contains .txt transcripts requiring forced alignment; pass `--align-from <boot.gbank>`",
+        ));
+    }
 
-    if let Some(parent) = Path::new(out_bank).parent()
+    let _bank = build_bank_from_corpus(
+        cli,
+        corpus_dir,
+        out_bank,
+        BankBuildOverrides {
+            speaker_name: &speaker_name,
+            is_female,
+            tract_cm,
+            f0_min,
+            f0_max,
+            bootstrap_path,
+        },
+    )?;
+
+    // 3. Save self-contained `.glottis` VoiceProfile linked directly to this speaker's own `.gbank`.
+    if let Some(parent) = Path::new(out_profile).parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)
             .map_err(|err| format!("error creating directory `{}`: {err}", parent.display()))?;
     }
-    let encoded = bank.save_to_bytes();
-    fs::write(out_bank, &encoded)
-        .map_err(|err| format!("error writing `.gbank` file `{out_bank}`: {err}"))?;
+    let saved = VoiceProfile::new(
+        report.profile,
+        StoredGlottalSource {
+            wavetable_bank,
+            glottal_manifold: report.glottal_manifold,
+        },
+    )
+    .with_vowels(vowels)
+    .with_consonants(consonants)
+    .with_pause_median_s(pause_median_s)
+    .with_unit_bank(out_bank);
+    saved
+        .save_to_file(out_profile)
+        .map_err(|err| format!("error saving speaker profile `{out_profile}`: {err}"))?;
 
-    let elapsed_s = started.elapsed().as_secs_f64();
-    let size_mb = (encoded.len() as f64) / (1024.0 * 1024.0);
     println!(
-        "Built Multisyn v2 `{out_bank}` in {elapsed_s:.2}s ({size_mb:.2} MB): speaker=`{}`, sr={} Hz, median_F0={:.1} Hz, tract={:.1} cm, pairs={}/1681, units={}, pool_frames={} (from {} utts)",
-        bank.meta.name,
-        bank.meta.sample_rate,
-        bank.meta.base_f0_hz,
-        bank.meta.tract_length_cm,
-        bank.covered_pair_count(),
-        bank.units.len(),
-        bank.frame_pool.len(),
-        analyzed.len(),
+        "Saved linked speaker profile `{speaker_name}` (F0={:.1} Hz, tract={tract_cm:.2} cm, vowels={}, fricatives={}, unit_bank=`{out_bank}`) -> {out_profile}",
+        report.median_f0_hz,
+        saved.vowels.len(),
+        saved.consonants.len(),
     );
     Ok(())
 }
@@ -1266,8 +2051,7 @@ fn run_copy_synth(
     accent: ArticulatorySetting,
     config: SynthConfig,
 ) -> Result<(Vec<f32>, String), String> {
-    let wav = read_wav(in_wav)
-        .map_err(|err| format!("error reading `{in_wav}`: {err}"))?;
+    let wav = read_wav(in_wav).map_err(|err| format!("error reading `{in_wav}`: {err}"))?;
     let f0_min = cli.bank_f0_min.unwrap_or(55.0);
     let f0_max = cli.bank_f0_max.unwrap_or(420.0);
     let analysis_sr = cli.bank_sr.unwrap_or(if wav.sample_rate >= 22_050 {
@@ -1430,11 +2214,11 @@ fn run_list_profiles() {
     let catalog = SpeakerProfile::character_catalog();
     for (heading, gender) in [
         (
-            "Base Characters — Women (10, Ages 18-60):",
+            "Base Characters â€” Women (10, Ages 18-60):",
             CharacterGender::Female,
         ),
         (
-            "Base Characters — Men (10, Ages 18-60):",
+            "Base Characters â€” Men (10, Ages 18-60):",
             CharacterGender::Male,
         ),
     ] {
@@ -1467,6 +2251,8 @@ struct ClonedGlottalSource {
     vowels: SpeakerVowelTable,
     consonants: SpeakerConsonantTable,
     pause_median_s: f32,
+    embedded_units: Option<DiphoneBank>,
+    unit_bank: Option<String>,
 }
 
 fn parse_graft_parts(
@@ -1488,12 +2274,10 @@ fn apply_voice_algebra(
     cli: &CliArgs,
     base: SpeakerProfile,
 ) -> Result<(SpeakerProfile, bool), String> {
-    let has_four_way = cli.graft_space.is_some()
-        || cli.size_scale.is_some()
-        || cli.pitch_shift_st.is_some();
-    let has_axis_override = cli.graft_tract.is_some()
-        || cli.graft_folds.is_some()
-        || cli.graft_habits.is_some();
+    let has_four_way =
+        cli.graft_space.is_some() || cli.size_scale.is_some() || cli.pitch_shift_st.is_some();
+    let has_axis_override =
+        cli.graft_tract.is_some() || cli.graft_folds.is_some() || cli.graft_habits.is_some();
 
     if !has_four_way && !has_axis_override && cli.graft_spec.is_none() {
         return Ok((base, false));
@@ -1517,13 +2301,15 @@ fn apply_voice_algebra(
 
     if !has_four_way {
         let grafted = SpeakerProfile::graft(&tract, &folds, &habits);
-        println!(
-            "Grafted voice `{}` (tract={:.2} cm, F0={:.1} Hz, rate={:.2}x)",
-            grafted.name,
-            grafted.anatomy.tract_length_cm,
-            grafted.habits.base_f0_hz,
-            grafted.habits.speaking_rate,
-        );
+        if !matches!(cli.mode, RunMode::PipeConvert) {
+            println!(
+                "Grafted voice `{}` (tract={:.2} cm, F0={:.1} Hz, rate={:.2}x)",
+                grafted.name,
+                grafted.anatomy.tract_length_cm,
+                grafted.habits.base_f0_hz,
+                grafted.habits.speaking_rate,
+            );
+        }
         return Ok((grafted, false));
     }
 
@@ -1558,12 +2344,12 @@ fn apply_voice_algebra(
         },
         label,
     );
-    println!(
-        "Composed 4-way Voice Algebra `{}` (tract={:.2} cm, F0={:.1} Hz, size={size_scale:.2}x, pitch={pitch_shift_semitones:+.1} st)",
-        composed.name,
-        composed.anatomy.tract_length_cm,
-        composed.habits.base_f0_hz,
-    );
+    if !matches!(cli.mode, RunMode::PipeConvert) {
+        println!(
+            "Composed 4-way Voice Algebra `{}` (tract={:.2} cm, F0={:.1} Hz, size={size_scale:.2}x, pitch={pitch_shift_semitones:+.1} st)",
+            composed.name, composed.anatomy.tract_length_cm, composed.habits.base_f0_hz,
+        );
+    }
     Ok((composed, cli.age_years.is_some()))
 }
 
@@ -1598,6 +2384,7 @@ fn write_output_wav(
     result.map_err(|err| format!("error writing `{path}` ({}): {err}", format.label()))
 }
 
+#[allow(clippy::too_many_lines)]
 fn resolve_cloned_profile(
     cli: &CliArgs,
     wav_path: &str,
@@ -1613,12 +2400,18 @@ fn resolve_cloned_profile(
     if cli.optimize_steps > 0 {
         report = optimize_cloned_profile(report, &wav.samples, wav.sample_rate, cli.optimize_steps);
     }
+    let pipe_mode = matches!(cli.mode, RunMode::PipeConvert);
     let gpu_fit_pop = cli.gpu_fit_pop.unwrap_or(64).clamp(8, 4_096);
     if cli.gpu_fit {
         #[cfg(feature = "gpu")]
         {
-            report.profile =
-                run_gpu_fit(&report, &wav.samples, wav.sample_rate as f32, gpu_fit_pop);
+            report.profile = run_gpu_fit(
+                &report,
+                &wav.samples,
+                wav.sample_rate as f32,
+                gpu_fit_pop,
+                pipe_mode,
+            );
         }
         #[cfg(not(feature = "gpu"))]
         {
@@ -1636,51 +2429,53 @@ fn resolve_cloned_profile(
         .glottal_manifold
         .as_ref()
         .map_or(0, |manifold| manifold.cycles.len());
-    println!(
-        "Analyzed `{wav_path}` ({} voiced frames @ {} Hz, opt_steps={}, gpu_fit={}):",
-        report.voiced_frames, wav.sample_rate, cli.optimize_steps, cli.gpu_fit
-    );
-    println!(
-        "  F0: {:.1} Hz (range {:.1} st) | Formants: F1={:.0} F2={:.0} F3={:.0} Hz",
-        report.median_f0_hz,
-        report.f0_range_semitones,
-        report.formants_hz[0],
-        report.formants_hz[1],
-        report.formants_hz[2],
-    );
-    println!(
-        "  Fitted anatomy: tract={:.2} cm, pharynx={:.2}, piriform={:.2} cm, chest={:.2}, Rd={:.2}, gravel={:.2}, SHR={:.2}, harmonicity={:.2}",
-        report.profile.anatomy.tract_length_cm,
-        report.profile.anatomy.pharynx_ratio,
-        report.profile.anatomy.piriform_length_cm,
-        report.profile.anatomy.chest_resonance,
-        report.profile.habits.glottal_rd,
-        report.profile.habits.gravel,
-        report.profile.habits.subharmonic,
-        report.harmonicity,
-    );
-    println!(
-        "  Tract eigenmodes: [{:.3}, {:.3}, {:.3}, {:.3}] | twang={:.2} | effort_wavetables={effort_count}/3 | manifold_cycles={manifold_cycles}",
-        report.profile.anatomy.tract_eigenmodes[0],
-        report.profile.anatomy.tract_eigenmodes[1],
-        report.profile.anatomy.tract_eigenmodes[2],
-        report.profile.anatomy.tract_eigenmodes[3],
-        report.profile.anatomy.epilarynx_twang,
-    );
+    if !pipe_mode {
+        println!(
+            "Analyzed `{wav_path}` ({} voiced frames @ {} Hz, opt_steps={}, gpu_fit={}):",
+            report.voiced_frames, wav.sample_rate, cli.optimize_steps, cli.gpu_fit
+        );
+        println!(
+            "  F0: {:.1} Hz (range {:.1} st) | Formants: F1={:.0} F2={:.0} F3={:.0} Hz",
+            report.median_f0_hz,
+            report.f0_range_semitones,
+            report.formants_hz[0],
+            report.formants_hz[1],
+            report.formants_hz[2],
+        );
+        println!(
+            "  Fitted anatomy: tract={:.2} cm, pharynx={:.2}, piriform={:.2} cm, chest={:.2}, Rd={:.2}, gravel={:.2}, SHR={:.2}, harmonicity={:.2}",
+            report.profile.anatomy.tract_length_cm,
+            report.profile.anatomy.pharynx_ratio,
+            report.profile.anatomy.piriform_length_cm,
+            report.profile.anatomy.chest_resonance,
+            report.profile.habits.glottal_rd,
+            report.profile.habits.gravel,
+            report.profile.habits.subharmonic,
+            report.harmonicity,
+        );
+        println!(
+            "  Tract eigenmodes: [{:.3}, {:.3}, {:.3}, {:.3}] | twang={:.2} | effort_wavetables={effort_count}/3 | manifold_cycles={manifold_cycles}",
+            report.profile.anatomy.tract_eigenmodes[0],
+            report.profile.anatomy.tract_eigenmodes[1],
+            report.profile.anatomy.tract_eigenmodes[2],
+            report.profile.anatomy.tract_eigenmodes[3],
+            report.profile.anatomy.epilarynx_twang,
+        );
+    }
     let bank = build_wavetable_bank(&report.effort_wavetables, report.glottal_wavetable.as_ref());
     let vowels = measure_speaker_vowels(&wav.samples, wav.sample_rate);
-    if vowels.is_present() {
+    if !pipe_mode && vowels.is_present() {
         println!("  speaker vowels: {} stored in the profile", vowels.len());
     }
     let consonants = measure_speaker_consonants(&wav.samples, wav.sample_rate);
-    if consonants.is_present() {
+    if !pipe_mode && consonants.is_present() {
         println!(
             "  speaker fricatives: {} stored in the profile",
             consonants.len()
         );
     }
     let pause_median_s = measure_speaker_pause_s(&wav.samples, wav.sample_rate);
-    if pause_median_s >= 0.05 {
+    if !pipe_mode && pause_median_s >= 0.05 {
         println!("  speaker pause: {pause_median_s:.3}s stored in the profile");
     }
     apply_measured_identity(&mut report.profile, &vowels, &consonants);
@@ -1692,29 +2487,48 @@ fn resolve_cloned_profile(
             vowels,
             consonants,
             pause_median_s,
+            embedded_units: None,
+            unit_bank: None,
         },
     ))
 }
 
+#[allow(clippy::too_many_lines)]
 fn resolve_profile(cli: &CliArgs) -> Result<(SpeakerProfile, ClonedGlottalSource), String> {
+    let pipe_mode = matches!(cli.mode, RunMode::PipeConvert);
     let (base_profile, cloned_source) = if let Some(ref profile_path) = cli.load_profile {
         let loaded = VoiceProfile::load_from_file(profile_path)
             .map_err(|err| format!("error loading profile `{profile_path}`: {err}"))?;
-        println!(
-            "Loaded speaker profile `{}` from `{profile_path}`",
-            loaded.speaker.name
-        );
-        if loaded.source.is_present() {
-            println!("  cloned glottal source: stored in profile");
-        }
-        if loaded.vowels.is_present() {
-            println!("  speaker vowels: {} stored in profile", loaded.vowels.len());
-        }
-        if loaded.consonants.is_present() {
+        if !pipe_mode {
             println!(
-                "  speaker fricatives: {} stored in profile",
-                loaded.consonants.len()
+                "Loaded speaker profile `{}` from `{profile_path}`",
+                loaded.speaker.name
             );
+            if loaded.source.is_present() {
+                println!("  cloned glottal source: stored in profile");
+            }
+            if loaded.vowels.is_present() {
+                println!(
+                    "  speaker vowels: {} stored in profile",
+                    loaded.vowels.len()
+                );
+            }
+            if loaded.consonants.is_present() {
+                println!(
+                    "  speaker fricatives: {} stored in profile",
+                    loaded.consonants.len()
+                );
+            }
+            if let Some(ref embedded) = loaded.units {
+                println!(
+                    "  speaker embedded unit bank: {} pairs, {} units stored in profile",
+                    embedded.covered_pair_count(),
+                    embedded.units.len()
+                );
+            }
+            if let Some(ref ub) = loaded.unit_bank {
+                println!("  speaker unit bank: `{ub}` stored in profile");
+            }
         }
         (
             loaded.speaker,
@@ -1724,6 +2538,8 @@ fn resolve_profile(cli: &CliArgs) -> Result<(SpeakerProfile, ClonedGlottalSource
                 vowels: loaded.vowels,
                 consonants: loaded.consonants,
                 pause_median_s: loaded.pause_median_s,
+                embedded_units: loaded.units,
+                unit_bank: loaded.unit_bank,
             },
         )
     } else if let Some(ref wav_path) = cli.clone_path {
@@ -1821,6 +2637,7 @@ fn resolve_morph_target(cli: &CliArgs) -> Result<Option<SpeakerProfile>, String>
         .transpose()
 }
 
+#[allow(clippy::large_types_passed_by_value)]
 fn build_synthesizer(
     profile: SpeakerProfile,
     config: SynthConfig,
@@ -1925,8 +2742,8 @@ fn build_binaural_config(cli: &CliArgs) -> BinauralConfig {
 }
 
 fn run_capture_score(in_wav: &str, out_score: &str) -> Result<(), String> {
-    let wav = read_wav(in_wav)
-        .map_err(|err| format!("error reading source audio `{in_wav}`: {err}"))?;
+    let wav =
+        read_wav(in_wav).map_err(|err| format!("error reading source audio `{in_wav}`: {err}"))?;
     let score = capture_muscle_score(&wav.samples, wav.sample_rate);
     let score_text = score.to_score_text();
     fs::write(out_score, score_text)
@@ -2023,10 +2840,7 @@ fn run_multimodal_3d(
 
     println!(
         "=== 3D Multimodal Cross-Mode Inspection (`{}`, L={:.2} cm, c={:.0} cm/s, fs={} Hz) ===",
-        profile.name,
-        mm_cfg.tract_length_cm,
-        mm_cfg.gas_sound_speed_cm_s,
-        sample_rate,
+        profile.name, mm_cfg.tract_length_cm, mm_cfg.gas_sound_speed_cm_s, sample_rate,
     );
 
     for (label, areas) in [("/a/ (vowel)", &ah_areas), ("/s/ (sibilant)", &s_areas)] {
@@ -2131,7 +2945,9 @@ fn run_multimodal_3d(
 fn build_director_and_spatial(cli: &CliArgs) -> (Option<DirectorTrack>, SpatialConfig) {
     let spatial_cfg = SpatialConfig {
         head_angle_deg: cli.angle_deg.unwrap_or(0.0),
-        mic_distance_m: cli.distance_m.unwrap_or(SpatialConfig::default().mic_distance_m),
+        mic_distance_m: cli
+            .distance_m
+            .unwrap_or(SpatialConfig::default().mic_distance_m),
         ..SpatialConfig::default()
     };
     let director = cli.emotion.map(|preset| {
@@ -2216,27 +3032,26 @@ fn run_gpu_fit(
     reference_samples: &[f32],
     sample_rate_hz: f32,
     population_size: usize,
+    pipe_mode: bool,
 ) -> SpeakerProfile {
     let config = glottis_gpu::fitter::BatchFitConfig {
         population_size: population_size.clamp(8, 4_096),
         ..glottis_gpu::fitter::BatchFitConfig::default()
     };
     let started = Instant::now();
-    let fitted = glottis_gpu::fitter::fit_voice_dna_gpu(
-        report,
-        reference_samples,
-        sample_rate_hz,
-        config,
-    );
+    let fitted =
+        glottis_gpu::fitter::fit_voice_dna_gpu(report, reference_samples, sample_rate_hz, config);
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-    println!(
-        "GPU Voice DNA evolutionary fit complete (pop={}, gens={}, {elapsed_ms:.2} ms): tract={:.2} cm, pharynx={:.3}, nasal={:.2} cm",
-        config.population_size,
-        config.generations,
-        fitted.anatomy.tract_length_cm,
-        fitted.anatomy.pharynx_ratio,
-        fitted.anatomy.nasal_length_cm,
-    );
+    if !pipe_mode {
+        println!(
+            "GPU Voice DNA evolutionary fit complete (pop={}, gens={}, {elapsed_ms:.2} ms): tract={:.2} cm, pharynx={:.3}, nasal={:.2} cm",
+            config.population_size,
+            config.generations,
+            fitted.anatomy.tract_length_cm,
+            fitted.anatomy.pharynx_ratio,
+            fitted.anatomy.nasal_length_cm,
+        );
+    }
     fitted
 }
 
@@ -2490,12 +3305,11 @@ fn run_gpu_benchmarks(profile: &SpeakerProfile) {
             excitations[0] = 1.0;
 
             let t0 = Instant::now();
-            match engine.synthesize_steps(&excitations) {
+            match engine.run_steps(&excitations) {
                 Ok(out) => {
                     let elapsed_s = t0.elapsed().as_secs_f64();
                     let steps_per_s = (fdtd_steps as f64) / elapsed_s.max(1e-9);
-                    let mcell_steps_per_s =
-                        (steps_per_s * f64::from(width * height)) / 1_000_000.0;
+                    let mcell_steps_per_s = (steps_per_s * f64::from(width * height)) / 1_000_000.0;
                     println!(
                         "GPU FDTD 2D (64x32x256):   {:.2} ms | {:.0} steps/s | {:.2} Mcell-steps/s (samples={})",
                         elapsed_s * 1000.0,
@@ -2581,7 +3395,10 @@ fn run_pipe_convert(profile: SpeakerProfile, config: SynthConfig) -> io::Result<
         for (i, &chunk) in chunks.iter().enumerate() {
             in_samples[i] = f32::from_le_bytes(chunk);
         }
-        converter.process_chunk(&in_samples[..sample_count], &mut out_samples[..sample_count]);
+        converter.process_chunk(
+            &in_samples[..sample_count],
+            &mut out_samples[..sample_count],
+        );
         for (i, &sample) in out_samples[..sample_count].iter().enumerate() {
             out_bytes[i * 4..(i + 1) * 4].copy_from_slice(&sample.to_le_bytes());
         }
@@ -2636,6 +3453,51 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
+    if let RunMode::BuildSpeaker {
+        ref corpus_dir,
+        ref out_profile,
+        ref out_bank,
+    } = cli.mode
+    {
+        if let Err(msg) = run_build_speaker(&cli, corpus_dir, out_profile, out_bank) {
+            eprintln!("{msg}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+    if let RunMode::Audit(ref wav_path) = cli.mode {
+        if let Err(msg) = run_audit_file(wav_path, cli.compare_ref.as_deref()) {
+            eprintln!("{msg}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+    if let RunMode::AuditAlign(ref corpus_dir) = cli.mode {
+        if let Err(msg) = run_audit_align(&cli, corpus_dir) {
+            eprintln!("{msg}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+    if let RunMode::AuditBank(ref bank_path) = cli.mode {
+        match DiphoneBank::load_from_file(bank_path) {
+            Ok(bank) => {
+                let purity = glottis_core::phone_check::bank_label_purity(&bank);
+                println!(
+                    "=== Phone-label purity: `{bank_path}` ({}, {} units) ===",
+                    bank.meta.name,
+                    bank.units.len()
+                );
+                println!("  {}", purity.summary());
+                println!("  top confusions: {}", purity.confusion_text(10));
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("error loading `{bank_path}`: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     if let Some(ref synth_wav_path) = cli.compare_wav {
         let Some(ref ref_wav_path) = cli.compare_ref else {
             eprintln!("error: --compare-wav requires --compare-ref <real_voice.wav>");
@@ -2655,6 +3517,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let RunMode::AuditCorpus(ref corpus_dir) = cli.mode {
+        if let Err(msg) = run_audit_corpus(&cli, corpus_dir, &profile, &cloned_source) {
+            eprintln!("{msg}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
     let morph_target = match resolve_morph_target(&cli) {
         Ok(target) => target,
         Err(msg) => {
@@ -2664,7 +3533,7 @@ fn main() -> ExitCode {
     };
 
     if let Some(ref save_path) = cli.save_profile {
-        let saved = VoiceProfile::new(
+        let mut saved = VoiceProfile::new(
             profile.clone(),
             StoredGlottalSource {
                 wavetable_bank: cloned_source.wavetable_bank,
@@ -2674,17 +3543,25 @@ fn main() -> ExitCode {
         .with_vowels(cloned_source.vowels)
         .with_consonants(cloned_source.consonants)
         .with_pause_median_s(cloned_source.pause_median_s);
+        if let Some(ref ub) = cloned_source.unit_bank {
+            saved = saved.with_unit_bank(ub.clone());
+        }
+        if let Some(ref embedded) = cloned_source.embedded_units {
+            saved = saved.with_units(embedded.clone());
+        }
         if let Err(err) = saved.save_to_file(save_path) {
             eprintln!("error saving profile `{save_path}`: {err}");
             return ExitCode::FAILURE;
         }
-        if saved.source.is_present() {
-            println!(
-                "Saved speaker profile `{}` with cloned glottal source -> {save_path}",
-                profile.name
-            );
-        } else {
-            println!("Saved speaker profile `{}` -> {save_path}", profile.name);
+        if !matches!(cli.mode, RunMode::PipeConvert) {
+            if saved.source.is_present() {
+                println!(
+                    "Saved speaker profile `{}` with cloned glottal source -> {save_path}",
+                    profile.name
+                );
+            } else {
+                println!("Saved speaker profile `{}` -> {save_path}", profile.name);
+            }
         }
     }
 
@@ -2713,7 +3590,12 @@ fn main() -> ExitCode {
         RunMode::ListProfiles
         | RunMode::Intelligibility
         | RunMode::CaptureScore { .. }
-        | RunMode::BuildBank { .. } => {
+        | RunMode::BuildBank { .. }
+        | RunMode::BuildSpeaker { .. }
+        | RunMode::Audit(_)
+        | RunMode::AuditCorpus(_)
+        | RunMode::AuditAlign(_)
+        | RunMode::AuditBank(_) => {
             unreachable!("handled above")
         }
         RunMode::CopySynth(ref in_wav) => {
@@ -2818,19 +3700,17 @@ fn main() -> ExitCode {
                 )
             }
         }
-        RunMode::Multimodal3d => {
-            match run_multimodal_3d(&profile, config, cli.out_path_explicit) {
-                Ok(Some(audio)) => (
-                    RenderedAudio::Mono(audio),
-                    format!("{} (3D multimodal probe)", profile.name),
-                ),
-                Ok(None) => return ExitCode::SUCCESS,
-                Err(msg) => {
-                    eprintln!("{msg}");
-                    return ExitCode::FAILURE;
-                }
+        RunMode::Multimodal3d => match run_multimodal_3d(&profile, config, cli.out_path_explicit) {
+            Ok(Some(audio)) => (
+                RenderedAudio::Mono(audio),
+                format!("{} (3D multimodal probe)", profile.name),
+            ),
+            Ok(None) => return ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("{msg}");
+                return ExitCode::FAILURE;
             }
-        }
+        },
         RunMode::StreamMorph(ref target_name) => {
             let dir_state = director.as_ref().map(|track| track.evaluate(0.0));
             match run_stream_morph(
@@ -2921,25 +3801,56 @@ fn main() -> ExitCode {
                     track.hop_s * 1000.0
                 );
             }
-            let resolved_bank = match resolve_diphone_bank_path(&cli, &profile) {
-                Ok(path) => path,
-                Err(msg) => {
-                    eprintln!("{msg}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            if let Some(ref bank_path) = resolved_bank {
-                let bank = match DiphoneBank::load_from_file(bank_path) {
-                    Ok(b) => b,
-                    Err(err) => {
-                        eprintln!("error loading diphone bank `{bank_path}`: {err}");
+            let resolved_bank =
+                match resolve_diphone_bank_path(&cli, &profile, cloned_source.unit_bank.as_deref())
+                {
+                    Ok(path) => path,
+                    Err(msg) => {
+                        eprintln!("{msg}");
                         return ExitCode::FAILURE;
                     }
                 };
+            let active_bank: Option<(String, DiphoneBank)> =
+                if let Some(ref bank_path) = resolved_bank {
+                    match DiphoneBank::load_from_file(bank_path) {
+                        Ok(b) => Some((bank_path.clone(), b)),
+                        Err(err) => {
+                            eprintln!("error loading diphone bank `{bank_path}`: {err}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                } else if cli.engine != EngineKind::Parametric
+                    && cli.glottis == GlottisKind::Lf
+                    && cli.tract_model == TractModel::Formant
+                    && cli.morph_to.is_none()
+                {
+                    cloned_source
+                        .embedded_units
+                        .map(|b| (String::from("<embedded in profile>"), b))
+                } else {
+                    None
+                };
+            if let Some((ref bank_path, ref bank)) = active_bank {
                 let sched_preview =
                     glottis_core::prosody::schedule_utterance(&utterance, &profile.habits);
                 let targets_preview = utterance_to_diphone_targets(&utterance, &sched_preview);
-                let (_, stats) = bank.select_units_viterbi_with_stats(&targets_preview);
+                let (sel_preview, stats) = bank.select_units_viterbi_with_stats(&targets_preview);
+                if std::env::var("GLOTTIS_SEL_DUMP").is_ok() {
+                    for s in &sel_preview {
+                        let u = &bank.units[s.unit_index];
+                        eprintln!(
+                            "  sel {:?}-{:?} utt={} seg={} len={} contig={} tgt={:.3}-{:.3}",
+                            u.left,
+                            u.right,
+                            u.utt_id,
+                            u.seg_idx,
+                            u.frame_len,
+                            s.is_contiguous_with_prev,
+                            s.start_s,
+                            s.end_s
+                        );
+                    }
+                }
                 let contig_pct = if stats.total_diphones > 1 {
                     100.0 * (stats.contiguous_joins as f32) / ((stats.total_diphones - 1) as f32)
                 } else {
@@ -2960,7 +3871,7 @@ fn main() -> ExitCode {
                 if cli.binaural {
                     let stereo = synth.synthesize_binaural_with_diphone_bank(
                         &utterance,
-                        &bank,
+                        bank,
                         director.as_ref(),
                         binaural_cfg,
                         biometrics,
@@ -2977,19 +3888,81 @@ fn main() -> ExitCode {
                         ),
                     )
                 } else {
-                    let mono = synth.synthesize_with_diphone_bank(
-                        &utterance,
-                        &bank,
-                        director.as_ref(),
-                        spatial_cfg,
-                        biometrics,
-                        accent,
-                        cli.self_voice,
-                    );
-                    (
-                        RenderedAudio::Mono(mono),
-                        format!("{} [diphone:{}]", profile.name, bank.meta.name),
-                    )
+                    let gwav_pool = if cli.vocoder == VocoderMode::World
+                        || bank_path.starts_with('<')
+                    {
+                        None
+                    } else {
+                        let gwav_path = glottis_core::psola::companion_gwav_path(bank_path);
+                        match glottis_core::psola::WaveformPool::load_from_file(&gwav_path) {
+                            Ok(pool) if pool.matches_bank(bank) => Some(pool),
+                            Ok(_) => {
+                                eprintln!(
+                                    "warning: `{gwav_path}` does not match the bank; using WORLD"
+                                );
+                                None
+                            }
+                            Err(_) => None,
+                        }
+                    };
+                    if cli.vocoder == VocoderMode::Psola && gwav_pool.is_none() {
+                        eprintln!(
+                            "error: --vocoder psola requires a matching `.gwav` next to `{bank_path}` (rebuild the bank)"
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                    if let Some(ref pool) = gwav_pool {
+                        if std::env::var("GLOTTIS_GWAV_CHECK").is_ok() {
+                            let hop = pool.hop_samples;
+                            let (mut sx, mut sy, mut sxx, mut syy, mut sxy, mut n) =
+                                (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+                            for (fi, fr) in bank.frame_pool.iter().enumerate().step_by(7) {
+                                let seg = &pool.pcm[fi * hop..(fi + 1) * hop];
+                                let ms = seg
+                                    .iter()
+                                    .map(|&v| f64::from(v) * f64::from(v))
+                                    .sum::<f64>()
+                                    / hop as f64;
+                                let y = 0.5 * (ms / (32768.0 * 32768.0) + 1e-12).ln();
+                                let x = f64::from(fr.log_energy);
+                                sx += x;
+                                sy += y;
+                                sxx += x * x;
+                                syy += y * y;
+                                sxy += x * y;
+                                n += 1.0;
+                            }
+                            let cov = sxy / n - (sx / n) * (sy / n);
+                            let r = cov
+                                / ((sxx / n - (sx / n).powi(2)).sqrt()
+                                    * (syy / n - (sy / n).powi(2)).sqrt());
+                            eprintln!(
+                                "gwav check: frame log-energy vs pcm log-rms correlation r = {r:.3} (n={n})"
+                            );
+                        }
+                        let mono = synth.synthesize_with_diphone_bank_psola(&utterance, bank, pool);
+                        (
+                            RenderedAudio::Mono(mono),
+                            format!(
+                                "{} [diphone:{}, real-waveform PSOLA]",
+                                profile.name, bank.meta.name
+                            ),
+                        )
+                    } else {
+                        let mono = synth.synthesize_with_diphone_bank(
+                            &utterance,
+                            bank,
+                            director.as_ref(),
+                            spatial_cfg,
+                            biometrics,
+                            accent,
+                            cli.self_voice,
+                        );
+                        (
+                            RenderedAudio::Mono(mono),
+                            format!("{} [diphone:{}]", profile.name, bank.meta.name),
+                        )
+                    }
                 }
             } else if cli.binaural {
                 let stereo = synth.synthesize_binaural(
@@ -3051,7 +4024,9 @@ fn main() -> ExitCode {
         }
         RenderedAudio::Stereo(frames) => {
             let write_res = match cli.wav_format {
-                WavFormat::Pcm24 => write_wav_stereo_i24(&cli.out_path, config.sample_rate, &frames),
+                WavFormat::Pcm24 => {
+                    write_wav_stereo_i24(&cli.out_path, config.sample_rate, &frames)
+                }
                 WavFormat::Pcm16 | WavFormat::Float32 => {
                     write_wav_stereo_i16(&cli.out_path, config.sample_rate, &frames)
                 }
@@ -3075,12 +4050,9 @@ fn main() -> ExitCode {
             if let Some(ref ref_wav_path) = cli.compare_ref {
                 let mono_downmix: Vec<f32> =
                     frames.iter().map(|f| f32::midpoint(f[0], f[1])).collect();
-                if let Err(msg) = run_compare_against_ref(
-                    &mono_downmix,
-                    config.sample_rate,
-                    &label,
-                    ref_wav_path,
-                ) {
+                if let Err(msg) =
+                    run_compare_against_ref(&mono_downmix, config.sample_rate, &label, ref_wav_path)
+                {
                     eprintln!("{msg}");
                     return ExitCode::FAILURE;
                 }
@@ -3108,6 +4080,606 @@ fn run_compare_against_ref(
     );
     println!();
     print!("{}", report.format_report());
+    Ok(())
+}
+
+/// Measures forced-aligner boundary accuracy (ms) against ground-truth `.TextGrid`/`.lab`
+/// alignments for corpora that ship both transcripts (`txt/`) and reference labels (`lab/`),
+/// running the same bootstrap + speaker self-alignment passes used by `--build-speaker`.
+#[allow(clippy::too_many_lines)]
+fn run_audit_align(cli: &CliArgs, corpus_dir: &str) -> Result<(), String> {
+    struct AlignCase {
+        stem: String,
+        frames: Vec<glottis_core::AcousticFrame>,
+        truth: Vec<LabSegment>,
+        text: String,
+        pred: Vec<LabSegment>,
+    }
+    let boot_path = cli
+        .align_from_bank
+        .as_deref()
+        .ok_or_else(|| String::from("error: --audit-align needs --align-from <boot.gbank>"))?;
+    let boot = DiphoneBank::load_from_file(boot_path)?;
+    let pairs = collect_corpus_pairs(corpus_dir, true)?;
+    let limit = cli.audit_lines.max(1) * 10;
+    let mut cases: Vec<AlignCase> = Vec::new();
+    for pair in pairs
+        .iter()
+        .filter(|p| p.align_path.is_some() && p.txt_path.is_some())
+        .take(limit)
+    {
+        let (Some(align_path), Some(txt_path)) = (&pair.align_path, &pair.txt_path) else {
+            continue;
+        };
+        let Some(wav_str) = pair.wav_path.to_str() else {
+            continue;
+        };
+        let Ok(wav) = read_wav(wav_str) else { continue };
+        let Ok(lab_text) = fs::read_to_string(align_path) else {
+            continue;
+        };
+        let Ok(raw_transcript) = fs::read_to_string(txt_path) else {
+            continue;
+        };
+        let truth = parse_alignment_file(lab_text.trim_start_matches('\u{FEFF}'));
+        let frames = analyze_wav_world_for_sr(
+            &wav.samples,
+            wav.sample_rate,
+            55.0,
+            420.0,
+            boot.meta.sample_rate,
+        );
+        let text = raw_transcript
+            .trim_start_matches('\u{FEFF}')
+            .trim()
+            .to_owned();
+        let (pred, _) = forced_align_text(&frames, &text, &boot);
+        cases.push(AlignCase {
+            stem: pair.stem.clone(),
+            frames,
+            truth,
+            text,
+            pred,
+        });
+    }
+    if cases.is_empty() {
+        return Err(String::from(
+            "error: no utterances with both lab/ ground truth and txt/ transcripts",
+        ));
+    }
+    let score = |cases: &[AlignCase], label: &str, dump: bool| {
+        let mut errors_ms: Vec<f32> = Vec::new();
+        let mut matched = 0usize;
+        let mut truth_total = 0usize;
+        let mut worst_dump: (f32, String) = (0.0, String::new());
+        for case in cases {
+            let truth: Vec<&LabSegment> = case
+                .truth
+                .iter()
+                .filter(|s| s.symbol != glottis_core::DiphoneSymbol::Pau)
+                .collect();
+            let pred: Vec<&LabSegment> = case
+                .pred
+                .iter()
+                .filter(|s| s.symbol != glottis_core::DiphoneSymbol::Pau)
+                .collect();
+            if truth.is_empty() || pred.is_empty() {
+                continue;
+            }
+            let (pred_len, truth_len) = (pred.len(), truth.len());
+            let mut dp = vec![0u16; (pred_len + 1) * (truth_len + 1)];
+            for pi in 1..=pred_len {
+                for tj in 1..=truth_len {
+                    dp[pi * (truth_len + 1) + tj] = if pred[pi - 1].symbol == truth[tj - 1].symbol {
+                        dp[(pi - 1) * (truth_len + 1) + tj - 1] + 1
+                    } else {
+                        dp[(pi - 1) * (truth_len + 1) + tj].max(dp[pi * (truth_len + 1) + tj - 1])
+                    };
+                }
+            }
+            let (mut pi, mut tj) = (pred_len, truth_len);
+            let mut utt_err = 0.0_f32;
+            let mut utt_cnt = 0usize;
+            let mut rows: Vec<String> = Vec::new();
+            while pi > 0 && tj > 0 {
+                if pred[pi - 1].symbol == truth[tj - 1].symbol {
+                    let err_ms = 1000.0 * (pred[pi - 1].start_s - truth[tj - 1].start_s).abs();
+                    errors_ms.push(err_ms);
+                    errors_ms.push(1000.0 * (pred[pi - 1].end_s - truth[tj - 1].end_s).abs());
+                    utt_err += err_ms;
+                    utt_cnt += 1;
+                    rows.push(format!(
+                        "{:?}\tpred {:.3}-{:.3}\ttruth {:.3}-{:.3}\terr {err_ms:.0} ms",
+                        truth[tj - 1].symbol,
+                        pred[pi - 1].start_s,
+                        pred[pi - 1].end_s,
+                        truth[tj - 1].start_s,
+                        truth[tj - 1].end_s
+                    ));
+                    matched += 1;
+                    pi -= 1;
+                    tj -= 1;
+                } else if dp[(pi - 1) * (truth_len + 1) + tj] >= dp[pi * (truth_len + 1) + tj - 1] {
+                    pi -= 1;
+                } else {
+                    tj -= 1;
+                }
+            }
+            truth_total += truth_len;
+            let utt_mae = utt_err / utt_cnt.max(1) as f32;
+            if utt_mae > worst_dump.0 {
+                rows.reverse();
+                worst_dump = (
+                    utt_mae,
+                    format!("[{}] MAE {utt_mae:.0} ms\n{}", case.stem, rows.join("\n")),
+                );
+            }
+        }
+        if errors_ms.is_empty() {
+            return;
+        }
+        errors_ms.sort_by(f32::total_cmp);
+        let k = errors_ms.len();
+        let mae = errors_ms.iter().sum::<f32>() / k as f32;
+        let pct =
+            |lim: f32| 100.0 * errors_ms.iter().filter(|&&e| e <= lim).count() as f32 / k as f32;
+        println!(
+            "=== {label}: {} utts, {matched}/{truth_total} phones matched ===",
+            cases.len()
+        );
+        println!(
+            "  boundary MAE {mae:.1} ms | median {:.1} ms | p90 {:.1} ms",
+            errors_ms[k / 2],
+            errors_ms[k * 9 / 10]
+        );
+        println!(
+            "  within 10 ms {:.1}% | within 20 ms {:.1}% | within 40 ms {:.1}% | over 100 ms {:.1}%",
+            pct(10.0),
+            pct(20.0),
+            pct(40.0),
+            100.0 - pct(100.0)
+        );
+        if dump {
+            println!("Worst utterance:\n{}", worst_dump.1);
+        }
+    };
+    let dump = std::env::var("GLOTTIS_ALIGN_DUMP").is_ok();
+    score(
+        &cases,
+        "Pass 1 (bootstrap bank)",
+        dump && cli.align_passes < 2,
+    );
+    for pass in 2..=cli.align_passes.max(1) {
+        let refs: Vec<(u16, &[LabSegment], &[glottis_core::AcousticFrame])> = cases
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (i as u16, c.pred.as_slice(), c.frames.as_slice()))
+            .collect();
+        let self_bank = DiphoneBank::build_from_utterances(boot.meta.clone(), &refs, 0);
+        for c in &mut cases {
+            let (pred, _) = forced_align_text(&c.frames, &c.text, &self_bank);
+            if pred.len() >= 2 {
+                c.pred = pred;
+            }
+        }
+        score(
+            &cases,
+            &format!("Pass {pass} (speaker self-alignment)"),
+            dump && pass == cli.align_passes,
+        );
+    }
+    Ok(())
+}
+
+fn run_audit_file(wav_path: &str, reference: Option<&str>) -> Result<(), String> {
+    let wav = read_wav(wav_path).map_err(|err| format!("error reading `{wav_path}`: {err}"))?;
+    let ref_wav = match reference {
+        Some(p) => {
+            Some(read_wav(p).map_err(|err| format!("error reading reference `{p}`: {err}"))?)
+        }
+        None => None,
+    };
+    let audit = glottis_core::audit::audit_voice_quality(
+        &wav.samples,
+        wav.sample_rate as f32,
+        wav_path,
+        ref_wav
+            .as_ref()
+            .map(|r| (r.samples.as_slice(), r.sample_rate as f32)),
+    );
+    print!("{}", audit.format_report());
+    Ok(())
+}
+
+#[derive(Default, Clone, Copy)]
+struct PhoneAccum {
+    n: usize,
+    top1: f32,
+    top3: f32,
+    broad: f32,
+    gop: f32,
+}
+
+impl PhoneAccum {
+    fn add(&mut self, r: &glottis_core::phone_check::PhoneRecognition) {
+        if r.phones == 0 {
+            return;
+        }
+        self.n += 1;
+        self.top1 += r.top1_pct;
+        self.top3 += r.top3_pct;
+        self.broad += r.broad_pct;
+        self.gop += r.mean_gop;
+    }
+
+    fn row(&self, name: &str) -> String {
+        let n = self.n.max(1) as f32;
+        format!(
+            "{name:<26} {:>7.1} {:>7.1} {:>8.1} {:>8.2}",
+            self.top1 / n,
+            self.top3 / n,
+            self.broad / n,
+            self.gop / n
+        )
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct AuditAccum {
+    n: usize,
+    mcd: f32,
+    f0_cents: f32,
+    vuv: f32,
+    f0_off: f32,
+    dur: f32,
+    splices: f32,
+    flat: f32,
+    p2v: f32,
+    score: f32,
+}
+
+impl AuditAccum {
+    fn add(&mut self, a: &glottis_core::audit::VoiceQualityAudit) {
+        self.n += 1;
+        if let Some(ref m) = a.reference {
+            self.mcd += m.mcd_db;
+            self.f0_cents += m.f0_rmse_cents;
+            self.vuv += m.vuv_error_pct;
+            self.f0_off += m.median_f0_delta_st.abs();
+            self.dur += m.duration_ratio;
+        }
+        self.splices += a.splices_per_s;
+        self.flat += a.flatness_2_5k;
+        self.p2v += a.formant_p2v_db;
+        self.score += a.score;
+    }
+
+    fn row(&self, name: &str) -> String {
+        let n = self.n.max(1) as f32;
+        format!(
+            "{name:<26} {:>7.2} {:>8.0} {:>7.1} {:>7.2} {:>6.2} {:>8.2} {:>7.3} {:>7.1} {:>6.0}",
+            self.mcd / n,
+            self.f0_cents / n,
+            self.vuv / n,
+            self.f0_off / n,
+            self.dur / n,
+            self.splices / n,
+            self.flat / n,
+            self.p2v / n,
+            self.score / n
+        )
+    }
+}
+
+/// Honest held-out resynthesis audit: for N real corpus lines, the line's own recording is
+/// removed from unit selection, its text is synthesized, and the result is compared frame by
+/// frame with the real recording (plus a WORLD copy-synthesis vocoder ceiling).
+#[allow(clippy::too_many_lines)]
+fn run_audit_corpus(
+    cli: &CliArgs,
+    corpus_dir: &str,
+    profile: &SpeakerProfile,
+    cloned_source: &ClonedGlottalSource,
+) -> Result<(), String> {
+    let bank_path = resolve_diphone_bank_path(cli, profile, cloned_source.unit_bank.as_deref())?
+        .ok_or_else(|| {
+            String::from("error: --audit-corpus needs a unit bank (linked profile or --bank)")
+        })?;
+    let mut bank = DiphoneBank::load_from_file(&bank_path)?;
+    let gwav_path = glottis_core::psola::companion_gwav_path(&bank_path);
+    let pool = glottis_core::psola::WaveformPool::load_from_file(&gwav_path)
+        .ok()
+        .filter(|p| p.matches_bank(&bank));
+    let sample_rate = cli.sample_rate.max(16_000);
+    let config = SynthConfig {
+        sample_rate,
+        ..SynthConfig::default()
+    };
+    let pairs = collect_corpus_pairs(corpus_dir, true)?;
+
+    // Candidate lines: non-empty transcript, 2-9 s long.
+    let mut candidates: Vec<(usize, String, glottis_core::wav::WavAudio)> = Vec::new();
+    let mut eligible: Vec<usize> = Vec::new();
+    for (idx, pair) in pairs.iter().enumerate() {
+        if let Some(ref tp) = pair.txt_path
+            && fs::read_to_string(tp)
+                .is_ok_and(|t| t.trim_start_matches('\u{FEFF}').trim().len() > 8)
+        {
+            eligible.push(idx);
+        }
+    }
+    let want = cli.audit_lines.max(1);
+    let stride = (eligible.len() / want).max(1);
+    for slot in 0..want {
+        let base = slot * stride + stride / 2;
+        for probe in 0..stride.min(40) {
+            let k = base + probe;
+            if k >= eligible.len() {
+                break;
+            }
+            let idx = eligible[k];
+            let pair = &pairs[idx];
+            let Some(wav_str) = pair.wav_path.to_str() else {
+                continue;
+            };
+            let Ok(wav) = read_wav(wav_str) else { continue };
+            let dur = wav.samples.len() as f32 / wav.sample_rate as f32;
+            if !(2.0..=9.0).contains(&dur) {
+                continue;
+            }
+            let Some(ref tp) = pair.txt_path else {
+                continue;
+            };
+            let text = fs::read_to_string(tp)
+                .map_err(|err| format!("error reading `{}`: {err}", tp.display()))?
+                .trim_start_matches('\u{FEFF}')
+                .trim()
+                .to_owned();
+            candidates.push((idx, text, wav));
+            break;
+        }
+    }
+    if candidates.is_empty() {
+        return Err(String::from(
+            "error: no eligible 2-9 s transcribed lines found for audit",
+        ));
+    }
+    if let Some(ref dir) = cli.audit_out {
+        fs::create_dir_all(dir).map_err(|err| format!("error creating `{dir}`: {err}"))?;
+    }
+
+    println!(
+        "=== Held-out resynthesis audit: `{}` ({} lines, bank `{bank_path}`, real-waveform pool: {}) ===",
+        profile.name,
+        candidates.len(),
+        if pool.is_some() { "yes" } else { "no" }
+    );
+    let (_, spatial_cfg) = build_director_and_spatial(cli);
+    let biometrics = build_biometrics(cli);
+    let accent = build_accent(cli);
+    let synth = Synthesizer::new(profile.clone(), config);
+    let copy_meta = bank.meta.clone();
+    let copy_profile = identity_profile_from_meta(&copy_meta);
+    let (mut acc_copy, mut acc_world, mut acc_psola) = (
+        AuditAccum::default(),
+        AuditAccum::default(),
+        AuditAccum::default(),
+    );
+    let mut worst_lines: Vec<(f32, String)> = Vec::new();
+
+    // Phone recognizability (Goodness of Pronunciation): speaker-dependent Gaussian phone
+    // models trained on the half of the bank that does NOT contain the audited line.
+    let purity = glottis_core::phone_check::bank_label_purity(&bank);
+    println!("  bank phone-label purity: {}", purity.summary());
+    let even_clf = glottis_core::phone_check::PhoneClassifier::from_bank(&bank, |u| u % 2 == 0);
+    let odd_clf = glottis_core::phone_check::PhoneClassifier::from_bank(&bank, |u| u % 2 == 1);
+    let mut phone_acc: [PhoneAccum; 4] = Default::default();
+    let mut psola_confusions: Vec<(
+        glottis_core::DiphoneSymbol,
+        glottis_core::DiphoneSymbol,
+        usize,
+    )> = Vec::new();
+
+    for (idx, text, wav) in &candidates {
+        let stem = pairs[*idx].stem.clone();
+        bank.set_excluded_utterance(Some(*idx as u16));
+        let reference = Some((wav.samples.as_slice(), wav.sample_rate as f32));
+        let mut utterance = text_to_utterance(text);
+        utterance.scale_pauses_to_speaker(cloned_source.pause_median_s);
+
+        let frames = analyze_wav_world_for_sr(
+            &wav.samples,
+            wav.sample_rate,
+            55.0,
+            420.0,
+            copy_meta.sample_rate,
+        );
+        let copy = synthesize_world_frames(
+            &frames,
+            &copy_meta,
+            &copy_profile,
+            BiometricState::default(),
+            ArticulatorySetting::default(),
+            VocoderSynthOptions {
+                sample_rate,
+                ..VocoderSynthOptions::default()
+            },
+        );
+        let a_copy =
+            glottis_core::audit::audit_voice_quality(&copy, sample_rate as f32, "copy", reference);
+        acc_copy.add(&a_copy);
+
+        let world = synth.synthesize_with_diphone_bank(
+            &utterance,
+            &bank,
+            None,
+            spatial_cfg,
+            biometrics,
+            accent,
+            0.0,
+        );
+        let a_world = glottis_core::audit::audit_voice_quality(
+            &world,
+            sample_rate as f32,
+            "world",
+            reference,
+        );
+        acc_world.add(&a_world);
+
+        let psola = pool
+            .as_ref()
+            .map(|p| synth.synthesize_with_diphone_bank_psola(&utterance, &bank, p));
+        let a_psola = psola.as_ref().map(|s| {
+            glottis_core::audit::audit_voice_quality(s, sample_rate as f32, "psola", reference)
+        });
+        if let Some(ref a) = a_psola {
+            acc_psola.add(a);
+        }
+
+        let best = a_psola.as_ref().unwrap_or(&a_world);
+        let worst_spot = best
+            .reference
+            .as_ref()
+            .and_then(|m| m.worst_segments.first().copied())
+            .map_or_else(String::new, |(t, v)| format!(" worst @{t:.2}s ({v:.1} dB)"));
+        println!(
+            "  [{stem}] {} | MCD copy {:.2} / world {:.2}{} | {}{}",
+            if text.chars().count() > 48 {
+                format!("{}...", text.chars().take(45).collect::<String>())
+            } else {
+                text.clone()
+            },
+            a_copy.reference.as_ref().map_or(0.0, |m| m.mcd_db),
+            a_world.reference.as_ref().map_or(0.0, |m| m.mcd_db),
+            a_psola
+                .as_ref()
+                .and_then(|a| a.reference.as_ref())
+                .map_or_else(String::new, |m| format!(" / psola {:.2}", m.mcd_db)),
+            best.grade.label(),
+            worst_spot
+        );
+        worst_lines.push((best.score, format!("[{stem}] {}", best.issues.join("; "))));
+
+        let clf = if *idx % 2 == 0 { &odd_clf } else { &even_clf };
+        let recognize = |samples: &[f32], sr: u32| {
+            let fr = analyze_wav_world_for_sr(samples, sr, 55.0, 420.0, copy_meta.sample_rate);
+            let (labs, _) = forced_align_text(&fr, text, &bank);
+            clf.recognize_alignment(&fr, &labs)
+        };
+        let r_real = recognize(&wav.samples, wav.sample_rate);
+        let r_copy = recognize(&copy, sample_rate);
+        let r_world = recognize(&world, sample_rate);
+        let r_psola = psola.as_ref().map(|s| recognize(s, sample_rate));
+        println!(
+            "      phones top-1 %: real {:.0} / copy {:.0} / world {:.0}{}",
+            r_real.top1_pct,
+            r_copy.top1_pct,
+            r_world.top1_pct,
+            r_psola
+                .as_ref()
+                .map_or_else(String::new, |r| format!(" / psola {:.0}", r.top1_pct))
+        );
+        phone_acc[0].add(&r_real);
+        phone_acc[1].add(&r_copy);
+        phone_acc[2].add(&r_world);
+        if let Some(ref r) = r_psola {
+            phone_acc[3].add(r);
+            for &(e, g, n) in &r.confusions {
+                if let Some(slot) = psola_confusions.iter_mut().find(|c| c.0 == e && c.1 == g) {
+                    slot.2 += n;
+                } else {
+                    psola_confusions.push((e, g, n));
+                }
+            }
+        }
+
+        if let Some(ref dir) = cli.audit_out {
+            let base = Path::new(dir);
+            let _ = write_wav_i16(
+                base.join(format!("{stem}_0_real.wav")),
+                wav.sample_rate,
+                &wav.samples,
+            );
+            let _ = write_wav_i16(
+                base.join(format!("{stem}_1_copysynth.wav")),
+                sample_rate,
+                &copy,
+            );
+            let _ = write_wav_i16(
+                base.join(format!("{stem}_2_world.wav")),
+                sample_rate,
+                &world,
+            );
+            if let Some(ref s) = psola {
+                let _ = write_wav_i16(base.join(format!("{stem}_3_psola.wav")), sample_rate, s);
+            }
+        }
+    }
+    bank.set_excluded_utterance(None);
+
+    println!();
+    println!(
+        "{:<26} {:>7} {:>8} {:>7} {:>7} {:>6} {:>8} {:>7} {:>7} {:>6}",
+        "System (mean)",
+        "MCD dB",
+        "F0 cents",
+        "V/UV %",
+        "|dF0|st",
+        "dur x",
+        "splice/s",
+        "flat",
+        "P2V dB",
+        "score"
+    );
+    println!("{}", "-".repeat(100));
+    println!("{}", acc_copy.row("WORLD copy-synth (ceiling)"));
+    println!("{}", acc_world.row("Unit bank + WORLD vocoder"));
+    if acc_psola.n > 0 {
+        println!("{}", acc_psola.row("Unit bank + real-wave PSOLA"));
+    }
+    println!();
+    println!(
+        "{:<26} {:>7} {:>7} {:>8} {:>8}   (held-out Gaussian phone classifier, forced-aligned to the text)",
+        "Phone recognizability", "top-1%", "top-3%", "broad %", "GOP"
+    );
+    println!("{}", "-".repeat(100));
+    for (acc, name) in phone_acc.iter().zip([
+        "Real recording",
+        "WORLD copy-synth (ceiling)",
+        "Unit bank + WORLD vocoder",
+        "Unit bank + real-wave PSOLA",
+    ]) {
+        if acc.n > 0 {
+            println!("{}", acc.row(name));
+        }
+    }
+    if !psola_confusions.is_empty() {
+        psola_confusions.sort_by_key(|item| std::cmp::Reverse(item.2));
+        let txt: Vec<String> = psola_confusions
+            .iter()
+            .take(10)
+            .map(|&(e, g, n)| format!("{}→{} ×{n}", e.as_str(), g.as_str()))
+            .collect();
+        println!(
+            "Most frequent PSOLA phone confusions (expected→heard): {}",
+            txt.join(", ")
+        );
+    }
+    if phone_acc[0].n > 0 && phone_acc[3].n > 0 {
+        let real = phone_acc[0].top1 / phone_acc[0].n as f32;
+        let synth = phone_acc[3].top1 / phone_acc[3].n as f32;
+        println!(
+            "Synthesized phones are recognized {:.0}% as often as the actor's own phones (top-1 {synth:.1}% vs {real:.1}%).",
+            100.0 * synth / real.max(1e-3)
+        );
+    }
+
+    worst_lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+    println!();
+    println!("Lowest-scoring lines (best available system):");
+    for (score, line) in worst_lines.iter().take(3) {
+        println!("  {score:5.0}  {line}");
+    }
     Ok(())
 }
 
@@ -3318,18 +4890,13 @@ mod tests {
         assert_eq!(dp.bank_path.as_deref(), Some("banks/us_female_slt.gbank"));
         assert!(dp.profile_explicit);
 
-        let loaded = parse_args_from([
-            "--load-profile",
-            "speaker.glottis",
-            "--text",
-            "You alive?",
-        ])
-        .expect("parse loaded profile");
+        let loaded = parse_args_from(["--load-profile", "speaker.glottis", "--text", "You alive?"])
+            .expect("parse loaded profile");
         assert!(
-            resolve_diphone_bank_path(&loaded, &SpeakerProfile::neutral_male())
+            resolve_diphone_bank_path(&loaded, &SpeakerProfile::neutral_male(), None)
                 .expect("resolve loaded profile engine")
                 .is_none(),
-            "a loaded profile must speak from the profile, not a foreign unit bank"
+            "a loaded profile without a linked unit_bank must speak from the profile, not a foreign unit bank"
         );
         let loaded_diphone = parse_args_from([
             "--load-profile",
@@ -3343,11 +4910,42 @@ mod tests {
         ])
         .expect("parse explicit diphone profile");
         assert_eq!(
-            resolve_diphone_bank_path(&loaded_diphone, &SpeakerProfile::neutral_male())
+            resolve_diphone_bank_path(&loaded_diphone, &SpeakerProfile::neutral_male(), None)
                 .expect("explicit bank")
                 .as_deref(),
             Some("banks/us_male_rms.gbank")
         );
+
+        let bs = parse_args_from([
+            "--build-speaker",
+            "skif_uk",
+            "profiles/skif_uk.glottis",
+            "banks/skif_uk.gbank",
+            "--bank-name",
+            "skif-uk",
+            "--align-passes",
+            "2",
+        ])
+        .expect("parse --build-speaker flags");
+        assert!(matches!(
+            bs.mode,
+            RunMode::BuildSpeaker {
+                ref corpus_dir,
+                ref out_profile,
+                ref out_bank,
+            } if corpus_dir == "skif_uk"
+                && out_profile == "profiles/skif_uk.glottis"
+                && out_bank == "banks/skif_uk.gbank"
+        ));
+        assert_eq!(bs.align_passes, 2);
+        assert_eq!(
+            parse_args_from(["--align-passes", "4"])
+                .expect("accept up to 4 align passes")
+                .align_passes,
+            4
+        );
+        assert!(parse_args_from(["--align-passes", "0"]).is_err());
+        assert!(parse_args_from(["--align-passes", "5"]).is_err());
 
         let cs = parse_args_from(["--copy-synth", "input.wav", "--out", "copy.wav"])
             .expect("parse copy-synth flags");
@@ -3768,6 +5366,50 @@ mod tests {
         assert!(parse_args_from(["--synergy-grit", "1.2"]).is_err());
     }
 
+    #[test]
+    fn linked_unit_bank_rejects_traversal_unc_and_non_gbank_paths() {
+        assert!(!is_safe_linked_bank_ref(r"\\attacker\share\evil.gbank"));
+        assert!(!is_safe_linked_bank_ref("//attacker/share/evil.gbank"));
+        assert!(!is_safe_linked_bank_ref("../banks/evil.gbank"));
+        assert!(!is_safe_linked_bank_ref("banks/../secret.gbank"));
+        assert!(!is_safe_linked_bank_ref("/etc/passwd"));
+        assert!(!is_safe_linked_bank_ref("README.md"));
+        assert!(is_safe_linked_bank_ref("banks/skif_en.gbank"));
+        assert!(
+            resolve_linked_unit_bank(Some("profiles/a.glottis"), r"\\attacker\share\evil.gbank")
+                .is_none()
+        );
+        assert!(resolve_linked_unit_bank(Some("profiles/a.glottis"), "../Cargo.toml").is_none());
+    }
+
+    #[test]
+    fn pipe_convert_parses_with_graft_and_voice_algebra_profiles() {
+        let female = SpeakerProfile::neutral_female();
+        let veteran = SpeakerProfile::gravelly_veteran();
+        let narrator = SpeakerProfile::crisp_narrator();
+        let male = SpeakerProfile::neutral_male();
+
+        let grafted = parse_args_from(["--graft", "female,veteran,narrator", "--pipe-convert"])
+            .expect("parse grafted pipe-convert");
+        assert!(matches!(grafted.mode, RunMode::PipeConvert));
+        let (prof, _) = resolve_profile(&grafted).expect("resolve grafted profile");
+        assert!((prof.anatomy.tract_length_cm - female.anatomy.tract_length_cm).abs() < 1e-4);
+        assert!((prof.habits.gravel - veteran.habits.gravel).abs() < 1e-4);
+        assert!(
+            (prof.habits.articulator_stiffness_hz - narrator.habits.articulator_stiffness_hz).abs()
+                < 1e-4
+        );
+
+        let algebra =
+            parse_args_from(["--profile", "male", "--pitch-shift", "-3", "--pipe-convert"])
+                .expect("parse voice-algebra pipe-convert");
+        assert!(matches!(algebra.mode, RunMode::PipeConvert));
+        let (alg_prof, _) = resolve_profile(&algebra).expect("resolve algebra profile");
+        let expected_f0 = male.habits.base_f0_hz * 2.0_f32.powf(-3.0 / 12.0);
+        assert!((alg_prof.habits.base_f0_hz - expected_f0).abs() < 1e-2);
+        assert!((alg_prof.anatomy.tract_length_cm - male.anatomy.tract_length_cm).abs() < 1e-4);
+    }
+
     #[cfg(feature = "gpu")]
     #[test]
     fn multimodal_3d_inspection_and_probe_render_cleanly() {
@@ -3786,6 +5428,11 @@ mod tests {
             probe
                 .iter()
                 .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
+        let rms = (probe.iter().map(|s| s * s).sum::<f32>() / (probe.len() as f32)).sqrt();
+        assert!(
+            rms > 1e-4,
+            "multimodal 3D probe must emit non-silent audio, got rms={rms}"
         );
     }
 }
