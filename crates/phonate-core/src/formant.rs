@@ -1833,26 +1833,45 @@ impl FormantTract {
             }
         }
 
-        // Sub-millisecond intra-cycle open-phase glottal coupling (Fant 1986; Stevens 1998;
-        // Hanson 1997): during glottal opening, vocal-tract coupling into the subglottal trachea
-        // widens `B1..B5` proportional to `open_phase_norm` and `anatomy.subglottal_coupling`
-        // (exact baseline match at default `subglottal_coupling == 0.30`).
+        // Sub-millisecond intra-cycle closed- vs. open-phase glottal coupling (Fant 1986;
+        // Stevens 1998; Plumpe, Quatieri & Krauss 1999; Hanson 1997):
+        // - Closed phase (`open_phi < 0.16` during firm modal voicing): high glottal termination
+        //   impedance decouples the trachea so `B1` and `B2` narrow slightly for crisp post-GCI
+        //   free-decay formant ringing (releasing automatically when a breathy chink stays open).
+        // - Open phase (`open_phi > 0`): nonlinear tracheal conductance widens `B1..B5` and shifts
+        //   `F1`/`F2` upward proportionally to `subglottal_coupling`.
         let open_phi = sanitize(coupling.open_phase_norm, 0.0, 1.0, 0.0);
         let breath_c = sanitize(coupling.breathiness, 0.0, 1.0, 0.08);
         let asp_mod = sanitize(coupling.aspiration_mod, 0.25, 1.25, 1.0);
         let sub_coup = sanitize(eff_anatomy.subglottal_coupling, 0.0, 1.0, 0.30);
         let sub_coup_ratio = (sub_coup / 0.30).clamp(0.0, 2.4);
+        let chink_area = sanitize(eff_anatomy.glottal_rest_area_cm2, 0.0, 0.08, 0.015);
+        let open_damping = 0.35 * open_phi + 0.65 * open_phi * open_phi;
+        if frame.av > 0.20 && open_phi < 0.16 && asp_mod < 0.60 {
+            let adduction_drive = ((0.60 - asp_mod) / 0.30).clamp(0.0, 1.0);
+            let seal_tightness = ((1.0 - 2.4 * breath_c)
+                * (1.0 - (chink_area / 0.045).clamp(0.0, 1.0)))
+            .clamp(0.0, 1.0);
+            if seal_tightness > 1e-3 {
+                let closed_w = (1.0 - (open_phi / 0.16)) * adduction_drive;
+                let coup_w = (0.50 + 0.50 * sub_coup_ratio).clamp(0.40, 1.50);
+                b[0] =
+                    (b[0] * (1.0 - 0.09 * closed_w * seal_tightness * coup_w)).clamp(42.0, 900.0);
+                b[1] =
+                    (b[1] * (1.0 - 0.05 * closed_w * seal_tightness * coup_w)).clamp(58.0, 1_200.0);
+            }
+        }
         if open_phi > 1e-4 {
-            let chink_area = sanitize(eff_anatomy.glottal_rest_area_cm2, 0.0, 0.08, 0.015);
             let chink_b1 = ((chink_area - 0.012).max(0.0) / 0.03) * 14.0;
             let coup_factor = (0.45 + 0.55 * sub_coup_ratio).clamp(0.35, 1.75);
-            let delta_b1 = (22.0 + 24.0 * breath_c + chink_b1) * open_phi * fs_sqrt * coup_factor;
-            let delta_b2 = (5.0 + 6.0 * breath_c) * open_phi * fs_sqrt * coup_factor;
-            let delta_b3 = (4.0 + 5.0 * breath_c) * open_phi * fs_sqrt * coup_factor;
-            let delta_b4 = (5.0 + 4.0 * breath_c) * open_phi * fs_sqrt * coup_factor;
-            let delta_b5 = (6.0 + 4.0 * breath_c) * open_phi * fs_sqrt * coup_factor;
-            b[0] = (b[0] + delta_b1).clamp(48.0, 900.0);
-            b[1] = (b[1] + delta_b2).clamp(65.0, 1_200.0);
+            let delta_b1 =
+                (22.0 + 24.0 * breath_c + chink_b1) * open_damping * fs_sqrt * coup_factor;
+            let delta_b2 = (5.0 + 6.0 * breath_c) * open_damping * fs_sqrt * coup_factor;
+            let delta_b3 = (4.0 + 5.0 * breath_c) * open_damping * fs_sqrt * coup_factor;
+            let delta_b4 = (5.0 + 4.0 * breath_c) * open_damping * fs_sqrt * coup_factor;
+            let delta_b5 = (6.0 + 4.0 * breath_c) * open_damping * fs_sqrt * coup_factor;
+            b[0] = (b[0] + delta_b1).clamp(42.0, 900.0);
+            b[1] = (b[1] + delta_b2).clamp(58.0, 1_200.0);
             b[2] = (b[2] + delta_b3).clamp(90.0, 1_400.0);
             b[3] = (b[3] + delta_b4).clamp(120.0, 1_600.0);
             b[4] = (b[4] + delta_b5).clamp(160.0, 1_800.0);
@@ -1862,9 +1881,9 @@ impl FormantTract {
             // (`+18..+36 Hz`) and `F2` mildly (`+6..+14 Hz`) while keeping closed-phase targets
             // exact (`ΔF == 0` when `open_phi == 0`) and preserving strict formant ordering.
             let shift_f1_hz =
-                ((20.0 + 18.0 * breath_c) * open_phi * fs_sqrt * coup_factor).min(f[0] * 0.075);
+                ((20.0 + 18.0 * breath_c) * open_damping * fs_sqrt * coup_factor).min(f[0] * 0.075);
             let shift_f2_hz =
-                ((7.0 + 6.0 * breath_c) * open_phi * fs_sqrt * coup_factor).min(f[1] * 0.025);
+                ((7.0 + 6.0 * breath_c) * open_damping * fs_sqrt * coup_factor).min(f[1] * 0.025);
             let nyq_cap = sr * 0.42 - 1.0;
             if f[1] < nyq_cap {
                 let f1_max = f[1].max((f[2] - 80.0).min(nyq_cap));
@@ -1899,8 +1918,9 @@ impl FormantTract {
         let chest_amt = sanitize(anatomy.chest_resonance, 0.0, 1.0, 0.35);
         let trachea_cm = sanitize(eff_anatomy.trachea_length_cm, 9.0, 18.0, 12.5);
         let sg_scale = ((12.5 / trachea_cm) * gas_scale_sg).clamp(0.45, 2.60);
-        let sg_depth = (open_phi * (0.20 + 0.35 * breath_c + 0.25 * chest_amt) * sub_coup_ratio)
-            .clamp(0.0, 0.92);
+        let sg_depth =
+            (open_damping * (0.20 + 0.35 * breath_c + 0.25 * chest_amt) * sub_coup_ratio)
+                .clamp(0.0, 0.92);
         let sg1_f = (600.0 * sg_scale).clamp(240.0, sr * 0.40);
         let sg2_f = (1_450.0 * sg_scale).clamp(600.0, sr * 0.41);
         let sg1_bw_z = lerp(190.0, 148.0, sg_depth);
@@ -5941,6 +5961,55 @@ mod tests {
             "gasp aspiration ({}) must exceed low-breathiness laugh ({})",
             f_open.ah,
             f_laugh.ah
+        );
+    }
+
+    #[test]
+    fn closed_phase_gci_ringing_sharpens_b1_q_relative_to_open_phase_tracheal_damping() {
+        let mut male = SpeakerProfile::neutral_male().anatomy;
+        male.room_mix = 0.0;
+        let bio = BiometricState::healthy();
+        let accent = ArticulatorySetting::neutral();
+        let sr = 48_000.0_f32;
+        let mut ah = FormantFrame::canonical_for_phoneme(Phoneme::Ah, false);
+        ah.ah = 0.0;
+        ah.af = 0.0;
+
+        let probe_b1 = |open_phi: f32, breath: f32| -> f32 {
+            let mut tr = FormantTract::new();
+            let mut rng = Rng::new(77);
+            for _ in 0..8 {
+                let _ = tr.step_hires(
+                    &ah,
+                    0.25,
+                    0.0,
+                    IntraCycleCoupling {
+                        open_phase_norm: open_phi,
+                        aspiration_mod: (0.30 + 0.90 * open_phi).clamp(0.25, 1.25),
+                        breathiness: breath,
+                    },
+                    &male,
+                    &bio,
+                    &accent,
+                    sr,
+                    &mut rng,
+                );
+            }
+            tr.r_casc[0].cached_bw
+        };
+
+        let b1_closed_modal = probe_b1(0.0, 0.04);
+        let b1_mid_modal = probe_b1(0.18, 0.04);
+        let b1_open_modal = probe_b1(1.0, 0.04);
+        let b1_closed_breathy = probe_b1(0.0, 0.48);
+
+        assert!(
+            b1_closed_modal < b1_mid_modal - 3.0 && b1_open_modal > b1_closed_modal + 24.0,
+            "modal GCI closed phase must sharpen B1 Q relative to open phase: closed={b1_closed_modal:.2}, mid={b1_mid_modal:.2}, open={b1_open_modal:.2}"
+        );
+        assert!(
+            b1_closed_breathy > b1_closed_modal + 3.0,
+            "unsealed breathy chink must release closed-phase B1 sharpening: breathy={b1_closed_breathy:.2}, modal={b1_closed_modal:.2}"
         );
     }
 }

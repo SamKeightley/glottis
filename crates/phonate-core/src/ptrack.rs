@@ -703,6 +703,47 @@ fn smooth_formants_qta_zero_phase(
     }
 }
 
+/// Applies speaker-calibrated Stevens (1998) laryngeal `F1`-cutback and tracheal `B1` damping
+/// after inertial jaw Task-Dynamics smoothing (strictly zero-cost identity when `vot_scale ≈ 1.0`).
+fn apply_speaker_vot_f1_cutback(
+    frames: &mut [TrackFrame],
+    scheduled: &[ScheduledPhoneme],
+    hop_s: f32,
+    vot_scale: f32,
+) {
+    let delta_vot = (vot_scale - 1.0).clamp(-0.35, 0.55);
+    if delta_vot.abs() <= 1e-3 || frames.is_empty() {
+        return;
+    }
+    for (idx, seg) in scheduled.iter().enumerate() {
+        if idx == 0
+            || !seg.phoneme.is_vowel()
+            || !scheduled[idx - 1].phoneme.is_plosive()
+            || !scheduled[idx - 1].phoneme.is_voiceless()
+            || !matches!(
+                scheduled[idx - 1].phase,
+                ArticulationPhase::Burst | ArticulationPhase::Aspiration
+            )
+        {
+            continue;
+        }
+        let win_s = (0.022 * vot_scale.clamp(0.70, 1.45)).min((seg.end_s - seg.start_s) * 0.55);
+        if win_s <= 1e-4 {
+            continue;
+        }
+        let start_fi = ((seg.start_s / hop_s).ceil() as usize).min(frames.len());
+        let end_fi = (((seg.start_s + win_s) / hop_s).ceil() as usize).min(frames.len());
+        for frame in &mut frames[start_fi..end_fi] {
+            let u = ((frame.time_s - seg.start_s) / win_s).clamp(0.0, 1.0);
+            let env = 0.5 + 0.5 * (PI * u).cos();
+            let f1_max = (frame.formant.f[1] - 80.0).max(210.0);
+            frame.formant.f[0] =
+                (frame.formant.f[0] - 140.0 * delta_vot * env).clamp(210.0, f1_max);
+            frame.formant.b[0] = (frame.formant.b[0] + 45.0 * delta_vot * env).clamp(40.0, 600.0);
+        }
+    }
+}
+
 /// Neutral schwa reference `[F1, F2, F3]` (Hz) used as the centralization anchor in
 /// Lindblom's (1963/1990) H&H (Hyper- and Hypo-Articulation) model.
 const LINDBLOM_NEUTRAL_F_HZ: [f32; 3] = [500.0, 1500.0, 2500.0];
@@ -1449,6 +1490,10 @@ impl PhonateTrack {
         let creak_onset = sanitize(profile.habits.phrase_final_creak_onset, 0.55, 0.95, 0.78);
         let creak_span = (1.0 - creak_onset).max(0.05);
         let asp_soft = sanitize(profile.habits.aspiration_softness, 0.0, 1.0, 0.50);
+        let vot_scale = sanitize(profile.habits.vot_scale, 0.65, 1.55, 1.0);
+        let vot_burst_gain = vot_scale.sqrt().clamp(0.82, 1.22);
+        let vot_asp_gain = (0.35 + 0.65 * vot_scale).clamp(0.75, 1.32);
+        let f1_cutback_s = (0.012 + 0.022 * (vot_scale - 1.0)).clamp(0.006, 0.028);
         let breath_lvl = sanitize(profile.habits.breath_intake_level, 0.0, 1.0, 0.35);
         let base_oq = fant_baseline_oq(profile.habits.glottal_rd);
         let abduct_lead_s = 0.025 + 0.020 * abduct_ant;
@@ -1582,6 +1627,21 @@ impl PhonateTrack {
                 // Suppress FormantTrack's midpoint `left_ah` bleed after a tapered release puff.
                 formant.ah = 0.0;
                 formant.af = 0.0;
+            } else if non_speech.is_none()
+                && active.phoneme.is_plosive()
+                && active.phoneme.is_voiceless()
+                && active.allophone != Allophone::Glottalized
+            {
+                match active.phase {
+                    ArticulationPhase::Burst => {
+                        formant.af = (formant.af * vot_burst_gain).clamp(0.0, 1.20);
+                    }
+                    ArticulationPhase::Aspiration => {
+                        formant.ah = (formant.ah * vot_asp_gain).clamp(0.0, 0.95);
+                        formant.b[0] += 32.0 * (vot_scale - 1.0).max(0.0);
+                    }
+                    ArticulationPhase::Closure | ArticulationPhase::Normal => {}
+                }
             }
 
             // 1. Sub-phonemic Vowel-Inherent Spectral Change (VISC) + coronal /u/ fronting +
@@ -1638,10 +1698,11 @@ impl PhonateTrack {
                     }
                 }
 
-                // Crisp Stevens (1998) F1-cutback after voiceless stop VOT into a vowel (12 ms)
+                // Crisp Stevens (1998) F1-cutback after voiceless stop VOT into a vowel
+                // (12 ms at neutral `vot_scale == 1.0`, scaled proportionally to speaker VOT)
                 // without depressing the vowel's open F1 nucleus target.
                 if ev_idx > 0
-                    && since_start < 0.012
+                    && since_start < f1_cutback_s
                     && scheduled[ev_idx - 1].phoneme.is_plosive()
                     && scheduled[ev_idx - 1].phoneme.is_voiceless()
                     && matches!(
@@ -1649,7 +1710,7 @@ impl PhonateTrack {
                         ArticulationPhase::Burst | ArticulationPhase::Aspiration
                     )
                 {
-                    let u_on = (since_start / 0.012).clamp(0.0, 1.0);
+                    let u_on = (since_start / f1_cutback_s).clamp(0.0, 1.0);
                     formant.f[0] =
                         lerp(280.0, formant.f[0], 0.55 + 0.45 * u_on).clamp(210.0, 920.0);
                     formant.b[0] += 16.0 * (1.0 - u_on);
@@ -1775,21 +1836,25 @@ impl PhonateTrack {
             } else {
                 qta.f0_hz_at(t_s, profile.habits.base_f0_hz)
             };
-            // Hombert, Ohala & Ewan (1979) consonantal F0 micro-prosody:
-            // - Post-voiceless obstruent lift: +1.15 st decaying over 45 ms.
+            // Hombert, Ohala & Ewan (1979) / Hanson (2009) consonantal F0 micro-prosody fallback
+            // when `qta` was constructed manually without embedded CF0 (avoiding double-counting):
+            // - Post-voiceless obstruent lift: exponential decay over 48 ms (~+1.10 st at +2 ms).
             // - Post-voiced obstruent (`B, D, G, V, Dh, Z, Zh`) depression: -0.45 st over 35 ms.
-            if non_speech.is_none()
+            if !qta.has_embedded_cf0()
+                && non_speech.is_none()
                 && active.director.sing_f0_hz.is_none()
                 && active.phoneme.is_vowel()
                 && ev_idx > 0
             {
                 let prev_ph = scheduled[ev_idx - 1].phoneme;
-                if prev_ph.is_voiceless() && since_start < 0.045 {
-                    let decay = 1.0 - since_start / 0.045;
-                    f0_hz *= 2.0_f32.powf((1.15 * decay) / 12.0);
+                if prev_ph.is_voiceless() && since_start < 0.048 {
+                    let u_cf0 = since_start / 0.048;
+                    let decay = (-since_start / 0.024).exp() * (1.0 - u_cf0 * u_cf0 * u_cf0);
+                    f0_hz *= 2.0_f32.powf((1.20 * decay) / 12.0);
                 } else if is_voiced_obstruent(prev_ph) && since_start < 0.035 {
-                    let decay = 1.0 - since_start / 0.035;
-                    f0_hz *= 2.0_f32.powf((-0.45 * decay) / 12.0);
+                    let u_cf0 = since_start / 0.035;
+                    let decay = (-since_start / 0.020).exp() * (1.0 - u_cf0 * u_cf0 * u_cf0);
+                    f0_hz *= 2.0_f32.powf((-0.46 * decay) / 12.0);
                 }
             }
             f0_hz = f0_hz.clamp(28.0, 1100.0);
@@ -2277,6 +2342,7 @@ impl PhonateTrack {
         apply_lips_task_dynamics(&mut frames, &lip_targets, hop, stiff_hz);
         apply_velum_task_dynamics(&mut frames, &velum_targets, hop, stiff_hz);
         smooth_formants_qta_zero_phase(&mut frames, hop, stiff_hz);
+        apply_speaker_vot_f1_cutback(&mut frames, scheduled, hop, vot_scale);
         smooth_larynx_task_dynamics(&mut frames, hop, stiff_hz);
         smooth_lung_pressure(&mut frames, hop);
 
@@ -4771,5 +4837,99 @@ mod tests {
 
         let bad_hop = "# glottis-track v1 hop_ms=NaN\n0.0 120 700 1200 2500 3500 80 100 120 1 0 0 0.5 2 5 0 0 275 0 0 800 AH\n";
         assert!(GlottisTrack::from_text(bad_hop).is_err());
+    }
+
+    #[test]
+    fn speaker_vot_scale_calibrates_plosive_burst_aspiration_and_f1_cutback_window() {
+        use crate::prosody::{PhonemeEvent, Utterance};
+
+        let utt = Utterance {
+            events: vec![
+                PhonemeEvent::new(Phoneme::T, 0.90),
+                PhonemeEvent::new(Phoneme::Ah, 0.90),
+            ],
+            is_question: false,
+        };
+        let build_for_vot = |vot_scale: f32| {
+            let mut prof = SpeakerProfile::neutral_male();
+            prof.habits.vot_scale = vot_scale;
+            let sched = schedule_utterance(&utt, &prof.habits);
+            let qta = build_qta_targets_from_scheduled(&sched, &prof.habits);
+            let track = PhonateTrack::compile(&sched, &qta, &prof, None, DEFAULT_TRACK_HOP_S);
+            (sched, track)
+        };
+
+        let (sched_lo, track_lo) = build_for_vot(0.68);
+        let (sched_hi, track_hi) = build_for_vot(1.42);
+
+        let burst_lo = sched_lo
+            .iter()
+            .find(|s| s.phoneme == Phoneme::T && s.phase == ArticulationPhase::Burst)
+            .expect("low-VOT burst");
+        let burst_hi = sched_hi
+            .iter()
+            .find(|s| s.phoneme == Phoneme::T && s.phase == ArticulationPhase::Burst)
+            .expect("high-VOT burst");
+        let asp_lo = sched_lo
+            .iter()
+            .find(|s| s.phoneme == Phoneme::T && s.phase == ArticulationPhase::Aspiration)
+            .expect("low-VOT aspiration");
+        let asp_hi = sched_hi
+            .iter()
+            .find(|s| s.phoneme == Phoneme::T && s.phase == ArticulationPhase::Aspiration)
+            .expect("high-VOT aspiration");
+        let vowel_lo = sched_lo
+            .iter()
+            .find(|s| s.phoneme.is_vowel())
+            .expect("low-VOT vowel");
+
+        assert!(
+            (burst_hi.end_s - burst_hi.start_s) > (burst_lo.end_s - burst_lo.start_s) * 1.30,
+            "high vot_scale must widen plosive burst duration"
+        );
+        assert!(
+            (asp_hi.end_s - asp_hi.start_s) > (asp_lo.end_s - asp_lo.start_s) * 1.80,
+            "high vot_scale must widen plosive aspiration duration"
+        );
+        assert!(
+            track_hi
+                .sample_at(f32::midpoint(burst_hi.start_s, burst_hi.end_s))
+                .formant
+                .af
+                > track_lo
+                    .sample_at(f32::midpoint(burst_lo.start_s, burst_lo.end_s))
+                    .formant
+                    .af
+                    * 1.25,
+            "high vot_scale must strengthen plosive release burst energy"
+        );
+        assert!(
+            track_hi
+                .sample_at(f32::midpoint(asp_hi.start_s, asp_hi.end_s))
+                .formant
+                .ah
+                > track_lo
+                    .sample_at(f32::midpoint(asp_lo.start_s, asp_lo.end_s))
+                    .formant
+                    .ah
+                    * 1.25,
+            "high vot_scale must strengthen plosive aspiration amplitude"
+        );
+
+        // Compile against a common scheduled timeline to isolate Stevens F1-cutback duration
+        // (~8.6 ms at vot_scale=0.68 vs ~16.6 ms at vot_scale=1.42) from CV jaw-opening lead.
+        let mut prof_lo = SpeakerProfile::neutral_male();
+        prof_lo.habits.vot_scale = 0.68;
+        let mut prof_hi = SpeakerProfile::neutral_male();
+        prof_hi.habits.vot_scale = 1.42;
+        let qta_ref = build_qta_targets_from_scheduled(&sched_lo, &prof_lo.habits);
+        let cut_hi =
+            PhonateTrack::compile(&sched_lo, &qta_ref, &prof_hi, None, DEFAULT_TRACK_HOP_S);
+        let f1_lo_10ms = track_lo.sample_at(vowel_lo.start_s + 0.010).formant.f[0];
+        let f1_hi_10ms = cut_hi.sample_at(vowel_lo.start_s + 0.010).formant.f[0];
+        assert!(
+            f1_hi_10ms < f1_lo_10ms - 12.0,
+            "high vot_scale must extend Stevens F1-cutback window at +10 ms: hi={f1_hi_10ms:.1}, lo={f1_lo_10ms:.1}"
+        );
     }
 }

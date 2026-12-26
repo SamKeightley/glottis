@@ -2483,6 +2483,7 @@ pub(crate) fn schedule_utterance_with_accent(
     let mut cursor = 0.0_f32;
     let mut out = Vec::with_capacity(total_events + total_events / 2);
 
+    let has_word_boundaries = utterance.events.iter().any(|e| e.director.word_initial);
     let word_syllables = compute_word_syllable_counts(&utterance.events);
     let foot_scales = compute_foot_scales(&utterance.events, habits.prosodic_dynamics);
     let elastic_scales = compute_elastic_tempo_scales(&utterance.events, habits.tempo_elasticity);
@@ -2910,7 +2911,7 @@ pub(crate) fn schedule_utterance_with_accent(
                 .and_then(|code| AccentPreset::all().get(code as usize).copied())
                 .map_or(accent, AccentPreset::setting)
                 .clamped();
-            let burst_dur = base_burst * event_accent.vot_scale / local_rate;
+            let burst_dur = (base_burst * vot_scale.sqrt() * event_accent.vot_scale) / local_rate;
             let aspiration_dur =
                 (base_aspiration * vot_scale * event_accent.vot_scale) / local_rate;
 
@@ -3129,15 +3130,85 @@ pub(crate) fn schedule_utterance_with_accent(
             } else {
                 1.0
             };
-            // True English pre-fortis clipping: shorten vowels before same-word voiceless coda
-            // obstruents (`0.74×`) and lengthen before voiced coda obstruents (`1.16×`).
-            let coda_scale = if ev.duration_s.is_none() && ev.phoneme.is_vowel() {
-                if let Some(n) = next_ev.filter(|n| {
+            // True English pre-fortis clipping & pre-lenis lengthening (Klatt 1976 Rules 6–7):
+            // - Vowels & full diphthongs shorten (`0.74×`) before tautosyllabic voiceless coda
+            //   obstruents and lengthen (`1.16×`) before voiced coda obstruents.
+            // - Vowels before `sonorant + coda obstruent` clusters (`"sent"` vs `"send"`) scale
+            //   anticipatorily (`0.86×` vs `1.10×`), and the coda sonorant itself scales (`0.80×`
+            //   vs `1.16×`).
+            let is_coda_sonorant_ph = |ph: Phoneme| {
+                matches!(
+                    ph,
+                    Phoneme::M | Phoneme::N | Phoneme::Ng | Phoneme::L | Phoneme::R
+                )
+            };
+            let same_word_speech = |cand: Option<PhonemeEvent>| {
+                cand.filter(|n| {
                     n.director.vocal_kind == VocalEventKind::Speech && !n.director.word_initial
-                }) {
+                })
+            };
+            let is_tautosyllabic_coda_obs = |obs_idx: usize| -> bool {
+                has_word_boundaries
+                    && !same_word_speech(utterance.events.get(obs_idx + 1).copied()).is_some_and(
+                        |after| {
+                            after.phoneme.is_vowel()
+                                || matches!(
+                                    after.phoneme,
+                                    Phoneme::L | Phoneme::R | Phoneme::W | Phoneme::Y
+                                )
+                        },
+                    )
+            };
+            let coda_scale = if ev.duration_s.is_none() && ev.phoneme.is_vowel() {
+                let post_vowel_ev = if is_diphthong_nucleus {
+                    same_word_speech(utterance.events.get(idx + 2).copied())
+                } else {
+                    same_word_speech(next_ev)
+                };
+                if let Some(n) = post_vowel_ev {
                     if n.phoneme.is_voiceless() && n.phoneme != Phoneme::H {
                         0.74
                     } else if is_voiced_obstruent(n.phoneme) {
+                        1.16
+                    } else if is_coda_sonorant_ph(n.phoneme) {
+                        let after_son_idx = if is_diphthong_nucleus {
+                            idx + 3
+                        } else {
+                            idx + 2
+                        };
+                        if is_tautosyllabic_coda_obs(after_son_idx)
+                            && let Some(obs) =
+                                same_word_speech(utterance.events.get(after_son_idx).copied())
+                        {
+                            if obs.phoneme.is_voiceless() && obs.phoneme != Phoneme::H {
+                                0.86
+                            } else if is_voiced_obstruent(obs.phoneme) {
+                                1.10
+                            } else {
+                                1.0
+                            }
+                        } else {
+                            1.0
+                        }
+                    } else {
+                        1.0
+                    }
+                } else {
+                    1.0
+                }
+            } else if ev.duration_s.is_none()
+                && !ev.director.word_initial
+                && allophone != Allophone::Syllabic
+                && is_coda_sonorant_ph(ev.phoneme)
+                && prev_ev.is_some_and(|p| {
+                    p.director.vocal_kind == VocalEventKind::Speech && p.phoneme.is_vowel()
+                })
+                && is_tautosyllabic_coda_obs(idx + 1)
+            {
+                if let Some(obs) = same_word_speech(next_ev) {
+                    if obs.phoneme.is_voiceless() && obs.phoneme != Phoneme::H {
+                        0.80
+                    } else if is_voiced_obstruent(obs.phoneme) {
                         1.16
                     } else {
                         1.0
@@ -3148,18 +3219,31 @@ pub(crate) fn schedule_utterance_with_accent(
             } else {
                 1.0
             };
-            // Polysyllabic shortening on stressed vowels weighted by `habits.prosodic_dynamics`.
-            let poly_scale =
-                if ev.duration_s.is_none() && ev.phoneme.is_vowel() && effective_stress >= 0.45 {
+            // Klatt (1976) polysyllabic word compression weighted by `habits.prosodic_dynamics`:
+            // progressive compression through 4+ syllable words on stressed nuclei (`1.0 -> 0.90 ->
+            // 0.81 -> 0.75 -> 0.72`) plus brisk compression on non-final unstressed medial vowels
+            // inside 3+ syllable words.
+            let poly_scale = if ev.duration_s.is_none() && ev.phoneme.is_vowel() {
+                if effective_stress >= 0.45 {
                     let base_poly = match word_syllables[idx] {
                         0 | 1 => 1.0,
                         2 => 0.90,
-                        _ => 0.81,
+                        3 => 0.81,
+                        4 => 0.75,
+                        _ => 0.72,
                     };
                     weighted_rhythm_scale(base_poly, habits.prosodic_dynamics)
+                } else if word_syllables[idx] >= 3
+                    && upcoming_vowel_phrase_break(&utterance.events, idx) == PhraseBreakKind::None
+                {
+                    let base_unstr_poly = if word_syllables[idx] == 3 { 0.90 } else { 0.85 };
+                    weighted_rhythm_scale(base_unstr_poly, habits.prosodic_dynamics)
                 } else {
                     1.0
-                };
+                }
+            } else {
+                1.0
+            };
             // Consonant-cluster compression (`0.84×`) on adjacent non-affricate consonants
             // (excluding syllabic nuclei and lenited intervocalic obstruents).
             let cluster_scale = if ev.duration_s.is_none()
@@ -5553,5 +5637,132 @@ mod tests {
                 "heavy-cluster /d/ in `{phrase}` should transition smoothly in ~32 ms, got {total_d:.4} s"
             );
         }
+    }
+
+    #[test]
+    fn klatt_diphthong_and_tautosyllabic_sonorant_coda_voicing() {
+        use Phoneme::{Ah, B, D, Ee, Eh, Er, Ih, N, S, T, W};
+
+        let habits = SpeakerProfile::neutral_male().habits;
+        let mut word_init = EventDirectorMod::neutral();
+        word_init.word_initial = true;
+        let mk_word = |segs: &[(Phoneme, f32)]| Utterance {
+            events: segs
+                .iter()
+                .enumerate()
+                .map(|(i, &(ph, st))| {
+                    let ev = PhonemeEvent::new(ph, st);
+                    if i == 0 {
+                        ev.with_director(word_init)
+                    } else {
+                        ev
+                    }
+                })
+                .collect(),
+            is_question: false,
+        };
+        let sum_dur = |sc: &[ScheduledPhoneme], keep: fn(Phoneme) -> bool| -> f32 {
+            sc.iter()
+                .filter(|s| keep(s.phoneme))
+                .map(|s| s.end_s - s.start_s)
+                .sum()
+        };
+
+        let fortis_diph = schedule_utterance(
+            &mk_word(&[(B, 0.25), (Ah, 0.85), (Ee, 0.30), (T, 0.25)]),
+            &habits,
+        );
+        let lenis_diph = schedule_utterance(
+            &mk_word(&[(B, 0.25), (Ah, 0.85), (Ee, 0.30), (D, 0.25)]),
+            &habits,
+        );
+        let ratio_diph =
+            sum_dur(&lenis_diph, Phoneme::is_vowel) / sum_dur(&fortis_diph, Phoneme::is_vowel);
+        assert!(ratio_diph > 1.45, "bide/bite ratio={ratio_diph:.3}");
+
+        let fortis_son = schedule_utterance(
+            &mk_word(&[(S, 0.25), (Eh, 0.85), (N, 0.30), (T, 0.25)]),
+            &habits,
+        );
+        let lenis_son = schedule_utterance(
+            &mk_word(&[(S, 0.25), (Eh, 0.85), (N, 0.30), (D, 0.25)]),
+            &habits,
+        );
+        assert!(
+            sum_dur(&lenis_son, |p| matches!(p, Eh | N))
+                > sum_dur(&fortis_son, |p| matches!(p, Eh | N)) * 1.25
+        );
+
+        let medial_fortis = schedule_utterance(
+            &mk_word(&[(W, 0.25), (Ih, 0.85), (N, 0.30), (T, 0.25), (Er, 0.25)]),
+            &habits,
+        );
+        let medial_lenis = schedule_utterance(
+            &mk_word(&[(W, 0.25), (Ih, 0.85), (N, 0.30), (D, 0.25), (Er, 0.25)]),
+            &habits,
+        );
+        let medial_ratio = sum_dur(&medial_lenis, |p| matches!(p, Ih | N))
+            / sum_dur(&medial_fortis, |p| matches!(p, Ih | N));
+        assert!(
+            (medial_ratio - 1.0).abs() < 0.08,
+            "heterosyllabic medial onset must stay neutral: ratio={medial_ratio:.3}"
+        );
+    }
+
+    #[test]
+    fn klatt_four_syllable_word_compresses_further_than_three_syllable() {
+        use Phoneme::{Ae, Ah, D, Ee, L, M, N, Schwa};
+
+        let habits = SpeakerProfile::neutral_male().habits;
+        let mut word_init = EventDirectorMod::neutral();
+        word_init.word_initial = true;
+        let mk_poly = |segs: &[(Phoneme, f32)]| {
+            let mut events: Vec<PhonemeEvent> = segs
+                .iter()
+                .enumerate()
+                .map(|(i, &(ph, st))| {
+                    let ev = PhonemeEvent::new(ph, st);
+                    if i == 0 {
+                        ev.with_director(word_init)
+                    } else {
+                        ev
+                    }
+                })
+                .collect();
+            events.push(PhonemeEvent::new(M, 0.25).with_director(word_init));
+            events.push(PhonemeEvent::new(Ah, 0.85));
+            Utterance {
+                events,
+                is_question: false,
+            }
+        };
+        let three_syl = mk_poly(&[
+            (M, 0.25),
+            (Ae, 0.85),
+            (N, 0.25),
+            (Schwa, 0.25),
+            (L, 0.25),
+            (Ee, 0.30),
+        ]);
+        let four_syl = mk_poly(&[
+            (M, 0.25),
+            (Ae, 0.85),
+            (N, 0.25),
+            (Schwa, 0.25),
+            (D, 0.25),
+            (Schwa, 0.25),
+            (L, 0.25),
+            (Ee, 0.30),
+        ]);
+        let ae_dur = |utt: &Utterance| -> f32 {
+            let ae = schedule_utterance(utt, &habits)
+                .into_iter()
+                .find(|s| s.phoneme == Ae)
+                .expect("Ae");
+            ae.end_s - ae.start_s
+        };
+        let ae_3 = ae_dur(&three_syl);
+        let ae_4 = ae_dur(&four_syl);
+        assert!(ae_4 < ae_3 * 0.95, "4-syl ({ae_4:.4}) vs 3-syl ({ae_3:.4})");
     }
 }
