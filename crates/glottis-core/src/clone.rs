@@ -14,6 +14,18 @@ use crate::rng::Rng;
 use crate::synth::{SynthConfig, Synthesizer};
 use crate::vowel_table::{SPEAKER_VOWELS, SpeakerVowel, SpeakerVowelTable};
 
+/// Source vowel inventory used to bucket measured speaker vowels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SourceLanguage {
+    /// Full English vowel inventory.
+    English,
+    /// Six-vowel Ukrainian inventory, mapped to the closest available speaker-vowel slots.
+    Ukrainian,
+    /// Use the full available inventory without language-specific restrictions.
+    #[default]
+    LanguageAgnostic,
+}
+
 /// Speed of sound in warm humid vocal-tract air (cm/s).
 const SOUND_SPEED_CM_S: f32 = 35_000.0;
 /// Internal analysis sample rate (Hz) for clean `QCP-WLP` formant separation through `F4`/`F5`
@@ -237,6 +249,10 @@ fn clone_voice_internal(
         vad_threshold,
         voiced_rms_median,
         fallback.habits.breath_intake_level,
+        samples,
+        frame_len,
+        hop_len,
+        sr,
     );
 
     // Local jitter (relative frame-to-frame F0 perturbation).
@@ -2178,6 +2194,57 @@ fn goertzel_power(windowed: &[f64], sr: f64, freq_hz: f64) -> f64 {
     (prev1 * prev1 + prev2 * prev2 - coeff * prev1 * prev2).max(0.0)
 }
 
+fn spectral_flatness_from_powers(powers: &[f32]) -> f32 {
+    if powers.is_empty() {
+        return 0.0;
+    }
+    let log_mean = powers
+        .iter()
+        .map(|power| power.max(1e-20).ln())
+        .sum::<f32>()
+        / powers.len() as f32;
+    let arithmetic_mean = powers.iter().sum::<f32>() / powers.len() as f32;
+    (log_mean.exp() / arithmetic_mean.max(1e-20)).clamp(0.0, 1.0)
+}
+
+fn frame_spectral_flatness(
+    frame: &[f32],
+    sample_rate: f32,
+    low_hz: f32,
+    high_hz: f32,
+    bins: usize,
+) -> f32 {
+    if frame.len() < 16 || bins < 2 || sample_rate <= 0.0 {
+        return 0.0;
+    }
+    let samples: Vec<f64> = frame.iter().map(|sample| f64::from(*sample)).collect();
+    let powers: Vec<f32> = (0..bins)
+        .map(|index| {
+            let fraction = index as f32 / (bins - 1) as f32;
+            let frequency = low_hz + (high_hz - low_hz) * fraction;
+            goertzel_power(&samples, f64::from(sample_rate), f64::from(frequency)) as f32
+        })
+        .collect();
+    spectral_flatness_from_powers(&powers)
+}
+
+fn zero_crossing_rate_hz(frame: &[f32], sample_rate: f32) -> f32 {
+    if frame.len() < 2 || sample_rate <= 0.0 {
+        return 0.0;
+    }
+    let mean = frame.iter().map(|sample| f64::from(*sample)).sum::<f64>() / frame.len() as f64;
+    let mut crossings = 0usize;
+    let mut previous = f64::from(frame[0]) - mean;
+    for sample in &frame[1..] {
+        let current = f64::from(*sample) - mean;
+        if (current >= 0.0 && previous < 0.0) || (current < 0.0 && previous >= 0.0) {
+            crossings += 1;
+        }
+        previous = current;
+    }
+    crossings as f32 * sample_rate / (2.0 * (frame.len() - 1) as f32)
+}
+
 /// Computes autocorrelation LPC coefficients `A(z) = 1 + sum_{k=1..=order} a[k] z^{-k}`
 /// (`order <= MAX_LPC_ORDER`).
 fn compute_lpc_coeffs(windowed: &[f64], order: usize) -> Option<[f64; MAX_LPC_ORDER + 1]> {
@@ -2233,22 +2300,12 @@ pub(crate) fn compute_rms(frame: &[f32]) -> f32 {
     (sum_sq / (frame.len() as f32)).sqrt()
 }
 
-/// Writes vowel-space and sibilant identity from tables already measured for a profile.
+/// Writes sibilant identity from measured tables. Vowel identity is applied by the vowel table.
 pub fn apply_measured_identity(
     profile: &mut SpeakerProfile,
-    vowels: &SpeakerVowelTable,
+    _vowels: &SpeakerVowelTable,
     consonants: &SpeakerConsonantTable,
 ) {
-    let front = vowels
-        .get(Phoneme::Ee)
-        .or_else(|| vowels.get(Phoneme::Ih))
-        .or_else(|| vowels.get(Phoneme::Eh));
-    if let (Some(ah), Some(front)) = (vowels.get(Phoneme::Ah), front) {
-        let spread = (front.f_hz[1] - ah.f_hz[1]).max(200.0);
-        profile.anatomy.vowel_space_expansion = (spread / 1_100.0).clamp(0.75, 1.25);
-        let mean_f2 = f32::midpoint(front.f_hz[1], ah.f_hz[1]);
-        profile.anatomy.tongue_fronting_bias = ((mean_f2 - 1_750.0) / 500.0).clamp(-1.0, 1.0);
-    }
     if let Some(sibilant) = consonants
         .get(Phoneme::S)
         .or_else(|| consonants.get(Phoneme::Sh))
@@ -2325,6 +2382,43 @@ fn estimate_tempo_elasticity(frame_rms: &[f32], threshold: f32, hop_s: f32, fall
     if frame_rms.len() < 12 || hop_s <= 0.0 {
         return fallback;
     }
+    let silence_frames = (0.350 / hop_s).ceil() as usize;
+    let mut segments = Vec::new();
+    let mut segment_start = 0usize;
+    let mut index = 0usize;
+    while index < frame_rms.len() {
+        if frame_rms[index] >= threshold {
+            index += 1;
+            continue;
+        }
+        let silence_start = index;
+        while index < frame_rms.len() && frame_rms[index] < threshold {
+            index += 1;
+        }
+        if index - silence_start >= silence_frames {
+            if silence_start > segment_start {
+                segments.push(&frame_rms[segment_start..silence_start]);
+            }
+            segment_start = index;
+        }
+    }
+    if segment_start < frame_rms.len() {
+        segments.push(&frame_rms[segment_start..]);
+    }
+    if segments.len() > 1 {
+        let mut estimates: Vec<f32> = segments
+            .into_iter()
+            .filter_map(|segment| estimate_tempo_segment(segment, threshold, hop_s))
+            .collect();
+        return median(&mut estimates).unwrap_or(fallback);
+    }
+    estimate_tempo_segment(frame_rms, threshold, hop_s).unwrap_or(fallback)
+}
+
+fn estimate_tempo_segment(frame_rms: &[f32], threshold: f32, hop_s: f32) -> Option<f32> {
+    if frame_rms.len() < 12 {
+        return None;
+    }
     let mut smooth = vec![0.0_f32; frame_rms.len()];
     for (index, slot) in smooth.iter_mut().enumerate() {
         let lo = index.saturating_sub(2);
@@ -2349,11 +2443,11 @@ fn estimate_tempo_elasticity(frame_rms: &[f32], threshold: f32, hop_s: f32, fall
         }
     }
     if intervals.len() < 4 {
-        return fallback;
+        return None;
     }
     let mean = intervals.iter().sum::<f32>() / intervals.len() as f32;
     if mean <= 1e-4 {
-        return fallback;
+        return None;
     }
     let variance = intervals
         .iter()
@@ -2364,7 +2458,7 @@ fn estimate_tempo_elasticity(frame_rms: &[f32], threshold: f32, hop_s: f32, fall
         .sum::<f32>()
         / intervals.len() as f32;
     let cv = variance.sqrt() / mean;
-    (0.35 + cv).clamp(0.0, 1.0)
+    Some((0.35 + cv).clamp(0.0, 1.0))
 }
 
 fn estimate_vocal_effort(rms_voiced: &[f32], max_rms: f32, fallback: f32) -> f32 {
@@ -2375,21 +2469,55 @@ fn estimate_vocal_effort(rms_voiced: &[f32], max_rms: f32, fallback: f32) -> f32
     (0.34 + (median_rms / max_rms.max(1e-6)) * 0.55).clamp(0.28, 0.82)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn estimate_breath_intake_level(
     frame_rms: &[f32],
     vad_threshold: f32,
     voiced_median: f32,
     fallback: f32,
+    samples: &[f32],
+    frame_len: usize,
+    hop_len: usize,
+    sample_rate: f32,
 ) -> f32 {
     if voiced_median <= 1e-6 {
         return fallback;
     }
     let floor = vad_threshold * 0.25;
-    let mut breaths: Vec<f32> = frame_rms
-        .iter()
-        .copied()
-        .filter(|rms| *rms > floor && *rms < vad_threshold)
-        .collect();
+    let mut candidates = Vec::new();
+    for (index, &rms) in frame_rms.iter().enumerate() {
+        if rms <= floor || rms >= vad_threshold {
+            candidates.push(None);
+            continue;
+        }
+        let start = index * hop_len;
+        let Some(frame) = samples.get(start..start.saturating_add(frame_len)) else {
+            candidates.push(None);
+            continue;
+        };
+        let flatness = frame_spectral_flatness(frame, sample_rate, 300.0, 7_000.0, 12);
+        candidates.push((flatness >= 0.12).then_some(rms));
+    }
+
+    let mut breaths = Vec::new();
+    let stationary_frames = (0.350 * sample_rate / hop_len as f32).ceil() as usize;
+    let mut index = 0usize;
+    while index < candidates.len() {
+        if candidates[index].is_none() {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < candidates.len() && candidates[index].is_some() {
+            index += 1;
+        }
+        let run: Vec<f32> = candidates[start..index].iter().flatten().copied().collect();
+        let mean = run.iter().sum::<f32>() / run.len() as f32;
+        let variance = run.iter().map(|rms| (rms - mean).powi(2)).sum::<f32>() / run.len() as f32;
+        if run.len() < stationary_frames || mean <= 1e-8 || variance.sqrt() / mean >= 0.08 {
+            breaths.extend(run);
+        }
+    }
     if breaths.len() < 4 {
         return fallback;
     }
@@ -2484,7 +2612,20 @@ pub fn measure_speaker_vot_scale(samples: &[f32], sample_rate: u32) -> f32 {
             }
         }
         let dur = (index - back) as f32 * hop_s;
-        if (0.020..=0.120).contains(&dur) {
+        let closure_frames = (0.025 / hop_s).ceil() as usize;
+        let mut closure_start = back;
+        while closure_start > 0 && rms[closure_start - 1] < threshold * 0.15 {
+            closure_start -= 1;
+        }
+        let has_closure = back.saturating_sub(closure_start) >= closure_frames;
+        let burst_jump = back > 0 && rms[back] >= rms[back - 1] * 4.0;
+        let burst_frame = (back * hop_len).min(samples.len());
+        let burst_end = burst_frame.saturating_add(frame_len).min(samples.len());
+        let burst_peak = samples[burst_frame..burst_end]
+            .iter()
+            .fold(0.0_f32, |max, sample| max.max(sample.abs()));
+        let impulsive_burst = rms[back] > 1e-6 && burst_peak / rms[back] >= 3.5;
+        if has_closure && burst_jump && impulsive_burst && (0.020..=0.120).contains(&dur) {
             onsets.push(dur);
         }
     }
@@ -2626,7 +2767,8 @@ pub(crate) fn estimate_pitch_yin(
 #[cfg(test)]
 pub(crate) fn estimate_formants_lpc(frame: &[f32], sr: f32) -> Option<[f32; 3]> {
     let order = if sr > 13_500.0 { 18 } else { 14 };
-    estimate_formants_lpc_with_order_f4(frame, sr, order, 220.0).map(|(f123, _)| f123)
+    estimate_formants_lpc_with_order_and_bandwidths(frame, sr, order, 220.0)
+        .map(|(f123, _, _)| f123)
 }
 
 /// Estimates `[F1, F2, F3]` in Hz using Quasi-Closed-Phase Weighted Linear Prediction
@@ -2656,6 +2798,17 @@ fn estimate_formants_qcp_with_f4(
     order: usize,
     min_f1_hz: f32,
 ) -> Option<([f32; 3], Option<f32>)> {
+    estimate_formants_qcp_with_f4_and_bandwidths(frame, sr, f0_hz, order, min_f1_hz)
+        .map(|(f123, f4, _)| (f123, f4))
+}
+
+fn estimate_formants_qcp_with_f4_and_bandwidths(
+    frame: &[f32],
+    sr: f32,
+    f0_hz: Option<f32>,
+    order: usize,
+    min_f1_hz: f32,
+) -> Option<([f32; 3], Option<f32>, [f32; 4])> {
     let order = order.clamp(6, MAX_LPC_ORDER);
     let n = frame.len();
     if n <= order + 4 {
@@ -2709,7 +2862,7 @@ fn estimate_formants_qcp_with_f4(
                     let mut roots = [(0.0_f64, 0.0_f64); MAX_LPC_ORDER];
                     find_monic_roots(&coeffs_f64, &mut roots[..order]);
                     if let Some(formants) =
-                        select_formants4_from_roots(&roots[..order], sr, min_f1_hz)
+                        select_formants4_with_bandwidths_from_roots(&roots[..order], sr, min_f1_hz)
                     {
                         return Some(formants);
                     }
@@ -2718,18 +2871,15 @@ fn estimate_formants_qcp_with_f4(
         }
     }
 
-    estimate_formants_lpc_with_order_f4(frame, sr, order, min_f1_hz)
+    estimate_formants_lpc_with_order_and_bandwidths(frame, sr, order, min_f1_hz)
 }
 
-/// Estimates `([F1, F2, F3], Option<F4>)` in Hz via `order`-th-order autocorrelation LPC
-/// (`order <= MAX_LPC_ORDER`), rejecting poles below `min_f1_hz` (such as fundamental `F0`
-/// locking on high-pitched voices) and enforcing physical `[F1, F2, F3, F4]` band separation.
-fn estimate_formants_lpc_with_order_f4(
+fn estimate_formants_lpc_with_order_and_bandwidths(
     frame: &[f32],
     sr: f32,
     order: usize,
     min_f1_hz: f32,
-) -> Option<([f32; 3], Option<f32>)> {
+) -> Option<([f32; 3], Option<f32>, [f32; 4])> {
     let order = order.clamp(6, MAX_LPC_ORDER);
     let n = frame.len();
     if n <= order + 4 {
@@ -2771,37 +2921,17 @@ fn estimate_formants_lpc_with_order_f4(
     let mut roots = [(0.0_f64, 0.0_f64); MAX_LPC_ORDER];
     find_monic_roots(&a[1..=order], &mut roots[..order]);
 
-    select_formants4_from_roots(&roots[..order], sr, min_f1_hz)
-}
-
-/// Picks `[F1, F2, F3]` from a sorted `(freq_hz, bandwidth_hz)` pole slice respecting physical
-/// vocal-tract formant bands (including female/child `F3` up to `3800 Hz`).
-fn pick_f123_from_poles(poles: &[(f32, f32)], min_f1_hz: f32) -> Option<[f32; 3]> {
-    let f1 = poles
-        .iter()
-        .find(|&&(f, _)| (min_f1_hz..=1150.0).contains(&f))
-        .map(|&(f, _)| f)?;
-    let f2_min = (f1 + 220.0).max(650.0);
-    let f2 = poles
-        .iter()
-        .find(|&&(f, _)| (f2_min..=3150.0).contains(&f))
-        .map(|&(f, _)| f)?;
-    let f3_min = (f2 + 280.0).max(1850.0);
-    let f3 = poles
-        .iter()
-        .find(|&&(f, _)| (f3_min..=3800.0).contains(&f))
-        .map(|&(f, _)| f)?;
-    Some([f1, f2, f3])
+    select_formants4_with_bandwidths_from_roots(&roots[..order], sr, min_f1_hz)
 }
 
 /// Extracts `([F1, F2, F3], Option<F4>)` in Hz from complex LPC roots, merging split poles,
 /// preferring crisp vocal-tract resonances (`bw < 550 Hz`) over broad tilt poles, and tracking
 /// female/child `F3` up to `3800 Hz` and `F4` up to `4750 Hz`.
-fn select_formants4_from_roots(
+fn select_formants4_with_bandwidths_from_roots(
     roots: &[(f64, f64)],
     sr: f32,
     min_f1_hz: f32,
-) -> Option<([f32; 3], Option<f32>)> {
+) -> Option<([f32; 3], Option<f32>, [f32; 4])> {
     let sr_f64 = f64::from(sr);
     let max_freq = (0.48 * sr).min(5_200.0);
     let mut raw_poles: Vec<(f32, f32)> = Vec::with_capacity(roots.len() / 2);
@@ -2843,18 +2973,39 @@ fn select_formants4_from_roots(
         .copied()
         .filter(|&(_, bw)| bw < 550.0)
         .collect();
-    let [f1, f2, f3] = pick_f123_from_poles(&sharp_poles, min_f1_hz)
-        .or_else(|| pick_f123_from_poles(&poles, min_f1_hz))?;
+    let [p1, p2, p3] = pick_formant_poles(&sharp_poles, min_f1_hz)
+        .or_else(|| pick_formant_poles(&poles, min_f1_hz))?;
+    let [f1, f2, f3] = [p1.0, p2.0, p3.0];
 
     let f4_min = (f3 + 320.0).max(2850.0);
-    let f4 = poles
+    let f4_pole = poles
         .iter()
         .find(|&&(f, bw)| {
             bw < 700.0 && (f4_min..=4750.0).contains(&f) && f >= f3 * 1.15 && f <= f3 * 1.75
         })
-        .map(|&(f, _)| f);
+        .copied();
+    let f4 = f4_pole.map(|(freq, _)| freq);
+    let bandwidths = [p1.1, p2.1, p3.1, f4_pole.map_or(0.0, |(_, bw)| bw)];
 
-    Some(([f1, f2, f3], f4))
+    Some(([f1, f2, f3], f4, bandwidths))
+}
+
+fn pick_formant_poles(poles: &[(f32, f32)], min_f1_hz: f32) -> Option<[(f32, f32); 3]> {
+    let p1 = poles
+        .iter()
+        .find(|&&(f, _)| (min_f1_hz..=1150.0).contains(&f))
+        .copied()?;
+    let f2_min = (p1.0 + 220.0).max(650.0);
+    let p2 = poles
+        .iter()
+        .find(|&&(f, _)| (f2_min..=3150.0).contains(&f))
+        .copied()?;
+    let f3_min = (p2.0 + 280.0).max(1850.0);
+    let p3 = poles
+        .iter()
+        .find(|&&(f, _)| (f3_min..=3800.0).contains(&f))
+        .copied()?;
+    Some([p1, p2, p3])
 }
 
 /// Finds all complex roots of the monic polynomial `z^p + a[1] z^{p-1} + ... + a[p]`
@@ -2899,13 +3050,12 @@ fn find_monic_roots(coeffs: &[f64], roots: &mut [(f64, f64)]) {
     }
 }
 
-/// Anti-aliased boxcar downsampling of mono audio to `target_sr` if `src_sr > target_sr`.
+/// Boxcar downsampling of mono audio to `target_sr` if `src_sr > target_sr`.
 pub(crate) fn downsample_linear(samples: &[f32], src_sr: f32, target_sr: f32) -> (Vec<f32>, f32) {
     if src_sr <= target_sr * 1.05 {
         return (samples.to_vec(), src_sr);
     }
-    // f32 cannot represent every sample index past 2^24, so a long 48 kHz
-    // reference can round the window start past the end of the buffer.
+    // f32 cannot represent every sample index past 2^24, so use f64 for long input buffers.
     let ratio = f64::from(src_sr) / f64::from(target_sr);
     let window = (ratio.ceil() as usize).max(1);
     let out_len = ((samples.len() as f64) / ratio).floor() as usize;
@@ -2918,6 +3068,52 @@ pub(crate) fn downsample_linear(samples: &[f32], src_sr: f32, target_sr: f32) ->
         let end = (start + window).min(samples.len());
         let avg = samples[start..end].iter().sum::<f32>() / ((end - start).max(1) as f32);
         out.push(avg);
+    }
+    (out, target_sr)
+}
+
+/// Zero-phase Blackman-windowed sinc low-pass resampling before LPC decimation.
+fn downsample_lpc_antialiased(samples: &[f32], src_sr: f32, target_sr: f32) -> (Vec<f32>, f32) {
+    const HALF_TAPS: isize = 48;
+    if src_sr <= target_sr {
+        return (samples.to_vec(), src_sr);
+    }
+    let ratio = f64::from(src_sr) / f64::from(target_sr);
+    let out_len = ((samples.len() as f64) / ratio).floor() as usize;
+    let cutoff = 0.42 * f64::from(target_sr) / f64::from(src_sr);
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let center = i as f64 * ratio;
+        let center_index = center.floor() as isize;
+        let frac = center - center_index as f64;
+        let mut weighted = 0.0_f64;
+        let mut weight_sum = 0.0_f64;
+        for tap in -HALF_TAPS..=HALF_TAPS {
+            let offset = tap as f64 - frac;
+            let window_pos = offset / (HALF_TAPS as f64 + 1.0);
+            let window = 0.42
+                + 0.5 * (std::f64::consts::PI * window_pos).cos()
+                + 0.08 * (TAU * window_pos).cos();
+            let arg = TAU * cutoff * offset;
+            let sinc = if arg.abs() < 1e-12 {
+                1.0
+            } else {
+                arg.sin() / arg
+            };
+            let weight = 2.0 * cutoff * sinc * window;
+            let sample_index = center_index + tap;
+            if let Ok(index) = usize::try_from(sample_index)
+                && let Some(&sample) = samples.get(index)
+            {
+                weighted += f64::from(sample) * weight;
+                weight_sum += weight;
+            }
+        }
+        out.push(if weight_sum.abs() > 1e-12 {
+            (weighted / weight_sum) as f32
+        } else {
+            0.0
+        });
     }
     (out, target_sr)
 }
@@ -2942,6 +3138,7 @@ fn compute_relative_perturbation(values: &[f32], max_jump_ratio: f32) -> Option<
 
 /// Measures fricative noise peaks from reference audio for storage in a speaker profile.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn measure_speaker_consonants(samples: &[f32], sample_rate: u32) -> SpeakerConsonantTable {
     let mut table = SpeakerConsonantTable::empty();
     if samples.len() < 512 || sample_rate < 8_000 {
@@ -2955,6 +3152,7 @@ pub fn measure_speaker_consonants(samples: &[f32], sample_rate: u32) -> SpeakerC
     let bands: Vec<f32> = (0..27).map(|step| 1_600.0 + step as f32 * 400.0).collect();
     let mut peaks: [Vec<f32>; 4] = std::array::from_fn(|_| Vec::new());
     let mut centroids: [Vec<f32>; 4] = std::array::from_fn(|_| Vec::new());
+    let mut observations = Vec::new();
     let max_rms = {
         let mut peak = 1e-6_f32;
         let mut start = 0usize;
@@ -2969,6 +3167,7 @@ pub fn measure_speaker_consonants(samples: &[f32], sample_rate: u32) -> SpeakerC
     while start + frame_len <= samples.len() {
         let frame = &samples[start..start + frame_len];
         let rms = compute_rms(frame);
+        let mut observation = None;
         if rms > max_rms * 0.08 {
             let voiced = estimate_pitch_yin(frame, sr, 60.0, 420.0)
                 .is_some_and(|(_, aperiodicity)| aperiodicity < 0.38);
@@ -2977,11 +3176,13 @@ pub fn measure_speaker_consonants(samples: &[f32], sample_rate: u32) -> SpeakerC
             let mut total = 0.0_f32;
             let mut peak_hz = bands[0];
             let mut peak_power = 0.0_f32;
+            let mut powers = Vec::new();
             for &freq in &bands {
                 if freq >= sr * 0.45 {
                     continue;
                 }
                 let power = goertzel_power(&windowed, f64::from(sr), f64::from(freq)) as f32;
+                powers.push(power);
                 weighted += power * freq;
                 total += power;
                 if power > peak_power {
@@ -2991,9 +3192,11 @@ pub fn measure_speaker_consonants(samples: &[f32], sample_rate: u32) -> SpeakerC
             }
             if total > 1e-8 {
                 let centroid = weighted / total;
+                let flatness = spectral_flatness_from_powers(&powers);
+                let zcr_hz = zero_crossing_rate_hz(frame, sr);
                 // A high sibilant peak stays measurable even when YIN reports a weak pitch.
                 let sibilant_like = peak_hz >= 5_200.0 && centroid >= 4_600.0;
-                if !voiced || sibilant_like {
+                if (!voiced || sibilant_like) && flatness >= 0.04 && zcr_hz >= 1_200.0 {
                     let slot = if sibilant_like {
                         Some(0)
                     } else if (2_400.0..5_200.0).contains(&peak_hz) && centroid >= 2_600.0 {
@@ -3006,13 +3209,34 @@ pub fn measure_speaker_consonants(samples: &[f32], sample_rate: u32) -> SpeakerC
                         None
                     };
                     if let Some(slot) = slot {
-                        peaks[slot].push(peak_hz);
-                        centroids[slot].push(centroid);
+                        observation = Some((slot, peak_hz, centroid));
                     }
                 }
             }
         }
+        observations.push(observation);
         start += hop_len;
+    }
+
+    let min_run = (0.040 * sr / hop_len as f32).ceil() as usize;
+    let mut index = 0usize;
+    while index < observations.len() {
+        let Some((slot, _, _)) = observations[index] else {
+            index += 1;
+            continue;
+        };
+        let run_start = index;
+        while index < observations.len()
+            && observations[index].is_some_and(|observation| observation.0 == slot)
+        {
+            index += 1;
+        }
+        if index - run_start >= min_run {
+            for observation in observations[run_start..index].iter().flatten() {
+                peaks[slot].push(observation.1);
+                centroids[slot].push(observation.2);
+            }
+        }
     }
 
     let phonemes = [Phoneme::S, Phoneme::Sh, Phoneme::F, Phoneme::Th];
@@ -3040,56 +3264,85 @@ pub fn measure_speaker_consonants(samples: &[f32], sample_rate: u32) -> SpeakerC
 
 /// Measures steady vowel formants from reference audio for storage in a speaker profile.
 ///
-/// Frames are assigned to the nearest canonical vowel after a tract-length scale taken
-/// from the recording's median `F3`. The returned table is what speaking uses later.
+/// The source language selects the vowel inventory used to bucket stable three-hop observations.
 #[must_use]
-pub fn measure_speaker_vowels(samples: &[f32], sample_rate: u32) -> SpeakerVowelTable {
+#[allow(clippy::too_many_lines)]
+pub fn measure_speaker_vowels(
+    samples: &[f32],
+    sample_rate: u32,
+    source_language: SourceLanguage,
+) -> SpeakerVowelTable {
     let mut table = SpeakerVowelTable::empty();
     if samples.len() < 256 || sample_rate < 8_000 {
         return table;
     }
     let sr = sample_rate as f32;
-    let (lpc_audio, lpc_sr) = downsample_linear(samples, sr, LPC_TARGET_SR);
+    let (lpc_audio, lpc_sr) = downsample_lpc_antialiased(samples, sr, LPC_TARGET_SR);
+    if sr > LPC_TARGET_SR && compute_rms(&lpc_audio) < compute_rms(samples) * 0.01 {
+        return table;
+    }
     let frame_len = ((lpc_sr * 0.040).round() as usize).clamp(256, 1024);
     let hop_len = ((lpc_sr * 0.010).round() as usize).max(32);
     if lpc_audio.len() < frame_len {
         return table;
     }
 
-    let mut observations: Vec<(f32, [f32; 4])> = Vec::new();
+    let mut observations: Vec<Option<([f32; 4], [f32; 4])>> = Vec::new();
     let mut f3_vals = Vec::new();
     let mut start = 0usize;
     while start + frame_len <= lpc_audio.len() {
         let frame = &lpc_audio[start..start + frame_len];
-        if let Some((f0, aperiodicity)) = estimate_pitch_yin(frame, lpc_sr, 60.0, 420.0)
+        let observation = if let Some((f0, aperiodicity)) =
+            estimate_pitch_yin(frame, lpc_sr, 60.0, 420.0)
             && aperiodicity < 0.45
         {
             let order = lpc_order_for_f0(f0, lpc_sr);
             let min_f1 = (f0 * 1.15).clamp(220.0, 340.0);
-            if let Some(([f1, f2, f3], f4_opt)) =
-                estimate_formants_qcp_with_f4(frame, lpc_sr, Some(f0), order, min_f1)
+            if let Some(([f1, f2, f3], f4_opt, bandwidths)) =
+                estimate_formants_qcp_with_f4_and_bandwidths(frame, lpc_sr, Some(f0), order, min_f1)
             {
                 let f4 = f4_opt
                     .filter(|hz| *hz > f3 + 250.0 && (2_700.0..=4_300.0).contains(hz))
                     .unwrap_or(0.0);
-                observations.push((f0, [f1, f2, f3, f4]));
                 f3_vals.push(f3);
+                Some(([f1, f2, f3, f4], bandwidths))
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
+        observations.push(observation);
         start += hop_len;
     }
     let Some(median_f3) = median(&mut f3_vals) else {
         return table;
     };
-    let tract_scale = (median_f3 / 2_500.0).clamp(0.72, 1.45);
+    let reference_f3 = if source_language == SourceLanguage::Ukrainian {
+        2_600.0
+    } else {
+        2_500.0
+    };
+    let tract_scale = (median_f3 / reference_f3).clamp(0.72, 1.45);
 
-    let mut buckets: [Vec<[f32; 4]>; 12] = std::array::from_fn(|_| Vec::new());
-    for &(_, formants) in &observations {
+    let inventory = vowel_inventory(source_language);
+    let mut buckets: [Vec<([f32; 4], [f32; 4])>; 12] = std::array::from_fn(|_| Vec::new());
+    for window in observations.windows(3) {
+        let (Some((previous, _)), Some((current, current_bw)), Some((next, _))) =
+            (window[0], window[1], window[2])
+        else {
+            continue;
+        };
+        if !stable_formant_triplet(previous, current, next) {
+            continue;
+        }
         let mut best = None;
         let mut best_dist = f32::MAX;
-        for (index, phoneme) in SPEAKER_VOWELS.iter().copied().enumerate() {
-            let canon = canonical_vowel_hz(phoneme);
-            let dist = vowel_distance(formants, canon, tract_scale);
+        for &(phoneme, canon) in &inventory {
+            let Some(index) = SPEAKER_VOWELS.iter().position(|&slot| slot == phoneme) else {
+                continue;
+            };
+            let dist = vowel_distance(current, canon, tract_scale);
             if dist < best_dist {
                 best_dist = dist;
                 best = Some(index);
@@ -3098,24 +3351,32 @@ pub fn measure_speaker_vowels(samples: &[f32], sample_rate: u32) -> SpeakerVowel
         if best_dist <= 0.11
             && let Some(index) = best
         {
-            buckets[index].push(formants);
+            buckets[index].push((current, current_bw));
         }
     }
 
     for (index, phoneme) in SPEAKER_VOWELS.iter().copied().enumerate() {
-        if buckets[index].len() < 6 {
+        if buckets[index].len() < 4 {
             continue;
         }
         let mut f1 = Vec::with_capacity(buckets[index].len());
         let mut f2 = Vec::with_capacity(buckets[index].len());
         let mut f3 = Vec::with_capacity(buckets[index].len());
         let mut f4 = Vec::with_capacity(buckets[index].len());
-        for formants in &buckets[index] {
+        let mut b1 = Vec::with_capacity(buckets[index].len());
+        let mut b2 = Vec::with_capacity(buckets[index].len());
+        let mut b3 = Vec::with_capacity(buckets[index].len());
+        let mut b4 = Vec::with_capacity(buckets[index].len());
+        for (formants, bandwidths) in &buckets[index] {
             f1.push(formants[0]);
             f2.push(formants[1]);
             f3.push(formants[2]);
+            b1.push(bandwidths[0]);
+            b2.push(bandwidths[1]);
+            b3.push(bandwidths[2]);
             if formants[3] > 80.0 {
                 f4.push(formants[3]);
+                b4.push(bandwidths[3]);
             }
         }
         let (Some(m1), Some(m2), Some(m3)) = (median(&mut f1), median(&mut f2), median(&mut f3))
@@ -3127,16 +3388,50 @@ pub fn measure_speaker_vowels(samples: &[f32], sample_rate: u32) -> SpeakerVowel
         } else {
             0.0
         };
+        let mb1 = median(&mut b1).unwrap_or(0.0);
+        let mb2 = median(&mut b2).unwrap_or(0.0);
+        let mb3 = median(&mut b3).unwrap_or(0.0);
+        let mb4 = if b4.len() >= 4 {
+            median(&mut b4).unwrap_or(0.0)
+        } else {
+            0.0
+        };
         table.set(
             phoneme,
             SpeakerVowel {
                 f_hz: [m1, m2, m3, m4],
-                b_hz: [0.0; 4],
+                b_hz: [mb1, mb2, mb3, mb4],
                 frames: buckets[index].len().min(u16::MAX as usize) as u16,
             },
         );
     }
     table
+}
+
+fn vowel_inventory(source_language: SourceLanguage) -> Vec<(Phoneme, [f32; 4])> {
+    match source_language {
+        SourceLanguage::English | SourceLanguage::LanguageAgnostic => SPEAKER_VOWELS
+            .iter()
+            .copied()
+            .map(|phoneme| (phoneme, canonical_vowel_hz(phoneme)))
+            .collect(),
+        SourceLanguage::Ukrainian => vec![
+            (Phoneme::Ee, [300.0, 2_500.0, 3_200.0, 4_100.0]),
+            (Phoneme::Ih, [420.0, 1_900.0, 2_600.0, 3_500.0]),
+            (Phoneme::Eh, [550.0, 1_800.0, 2_600.0, 3_500.0]),
+            (Phoneme::Ah, [750.0, 1_200.0, 2_500.0, 3_400.0]),
+            (Phoneme::Aw, [570.0, 950.0, 2_500.0, 3_400.0]),
+            (Phoneme::Oo, [350.0, 900.0, 2_300.0, 3_300.0]),
+        ],
+    }
+}
+
+fn stable_formant_pair(a: [f32; 4], b: [f32; 4]) -> bool {
+    (a[0] - b[0]).abs() <= 45.0 && (a[1] - b[1]).abs() <= 90.0
+}
+
+fn stable_formant_triplet(previous: [f32; 4], current: [f32; 4], next: [f32; 4]) -> bool {
+    stable_formant_pair(previous, current) && stable_formant_pair(current, next)
 }
 
 fn canonical_vowel_hz(phoneme: Phoneme) -> [f32; 4] {
@@ -3159,12 +3454,21 @@ fn canonical_vowel_hz(phoneme: Phoneme) -> [f32; 4] {
 fn vowel_distance(measured: [f32; 4], canonical: [f32; 4], tract_scale: f32) -> f32 {
     let mut dist = 0.0_f32;
     let weights = [1.3_f32, 1.6, 0.7, 0.25];
+    let mut weight_sum = 0.0_f32;
     for index in 0..4 {
+        if measured[index] <= 80.0 {
+            continue;
+        }
         let expected = (canonical[index] * tract_scale).max(80.0);
         let rel = (measured[index] - expected) / expected;
         dist += weights[index] * rel * rel;
+        weight_sum += weights[index];
     }
-    dist
+    if weight_sum > 0.0 {
+        dist / weight_sum
+    } else {
+        f32::MAX
+    }
 }
 
 /// Computes the median of a slice (mutating its order).
@@ -3187,6 +3491,54 @@ mod tests {
     use crate::prosody::{Phoneme, Utterance};
     use crate::synth::{SynthConfig, Synthesizer};
     use crate::text::text_to_utterance;
+
+    fn synthetic_formant_vowel(formants: [f32; 4], sample_rate: u32, duration_s: f32) -> Vec<f32> {
+        let length = (sample_rate as f32 * duration_s) as usize;
+        let radii = [90.0_f32, 120.0, 150.0, 200.0]
+            .map(|bandwidth| (-std::f32::consts::PI * bandwidth / sample_rate as f32).exp());
+        let angles =
+            formants.map(|frequency| std::f32::consts::TAU * frequency / sample_rate as f32);
+        let mut states = [[0.0_f32; 2]; 4];
+        let mut output = Vec::with_capacity(length);
+        for sample_index in 0..length {
+            let mut value = if sample_index % (sample_rate as usize / 120) == 0 {
+                1.0
+            } else {
+                0.0
+            };
+            for index in 0..4 {
+                let radius = radii[index];
+                let filtered = value + 2.0 * radius * angles[index].cos() * states[index][0]
+                    - radius * radius * states[index][1];
+                states[index][1] = states[index][0];
+                states[index][0] = filtered;
+                value = filtered;
+            }
+            output.push(value);
+        }
+        let peak = output.iter().copied().map(f32::abs).fold(0.0, f32::max);
+        if peak > 0.0 {
+            for sample in &mut output {
+                *sample *= 0.8 / peak;
+            }
+        }
+        output
+    }
+
+    #[test]
+    fn vowel_candidates_require_three_stable_formant_hops() {
+        let steady = [500.0, 1_500.0, 2_500.0, 3_500.0];
+        assert!(stable_formant_triplet(
+            steady,
+            [520.0, 1_550.0, 2_520.0, 3_510.0],
+            [530.0, 1_580.0, 2_530.0, 3_520.0],
+        ));
+        assert!(!stable_formant_triplet(
+            steady,
+            [550.0, 1_550.0, 2_520.0, 3_510.0],
+            [610.0, 1_580.0, 2_530.0, 3_520.0],
+        ));
+    }
 
     #[test]
     fn slower_reference_keeps_a_speaking_rate_below_the_old_floor() {
@@ -3248,7 +3600,7 @@ mod tests {
     }
 
     #[test]
-    fn measured_vowels_widen_a_spread_vowel_space() {
+    fn measured_vowels_do_not_shift_anatomy_against_the_stored_table() {
         let mut vowels = SpeakerVowelTable::empty();
         vowels.set(
             Phoneme::Ah,
@@ -3267,9 +3619,16 @@ mod tests {
             },
         );
         let mut profile = SpeakerProfile::neutral_male();
+        let baseline = profile.anatomy;
         apply_measured_identity(&mut profile, &vowels, &SpeakerConsonantTable::empty());
-        assert!(profile.anatomy.vowel_space_expansion > 1.05);
-        assert!(profile.anatomy.tongue_fronting_bias > 0.0);
+        assert_eq!(
+            profile.anatomy.vowel_space_expansion,
+            baseline.vowel_space_expansion
+        );
+        assert_eq!(
+            profile.anatomy.tongue_fronting_bias,
+            baseline.tongue_fronting_bias
+        );
     }
 
     #[test]
@@ -3324,6 +3683,81 @@ mod tests {
     }
 
     #[test]
+    fn repeated_sa_onsets_do_not_measure_stop_vot() {
+        let config = SynthConfig::default();
+        let audio = Synthesizer::new(SpeakerProfile::neutral_male(), config)
+            .synthesize(&text_to_utterance("sa sa sa sa"));
+        let scale = measure_speaker_vot_scale(&audio, config.sample_rate);
+        assert!(
+            (scale - 1.0).abs() < 0.01,
+            "fricative-vowel onsets produced VOT scale {scale}"
+        );
+    }
+
+    #[test]
+    fn measures_stop_vot_after_a_closure_and_release() {
+        let sample_rate = 16_000u32;
+        let mut audio = vec![0.0_f32; sample_rate as usize / 10];
+        let mut noise = 0x1234_abcd_u32;
+        for _ in 0..5 {
+            audio.extend(vec![0.0; sample_rate as usize / 10]);
+            audio.extend([0.9, -0.9]);
+            for _ in 0..sample_rate as usize / 20 {
+                noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                audio.push(((noise >> 8) as f32 / 16_777_216.0 - 0.5) * 0.08);
+            }
+            for index in 0..sample_rate as usize / 5 {
+                let time = index as f32 / sample_rate as f32;
+                audio.push(0.2 * (std::f32::consts::TAU * 120.0 * time).sin());
+            }
+        }
+        let scale = measure_speaker_vot_scale(&audio, sample_rate);
+        assert!(
+            (scale - 1.0).abs() > 0.01,
+            "stop releases did not produce VOT measurement: {scale}"
+        );
+    }
+
+    #[test]
+    fn short_stop_bursts_do_not_count_as_sustained_fricatives() {
+        let sample_rate = 16_000u32;
+        let mut samples = vec![0.0_f32; sample_rate as usize / 2];
+        let impulse_index = samples.len() / 2;
+        samples[impulse_index] = 0.9;
+        let table = measure_speaker_consonants(&samples, sample_rate);
+        assert!(!table.is_present());
+    }
+
+    #[test]
+    fn stationary_broadband_noise_does_not_inflate_breath_intake() {
+        let sample_rate = 16_000.0_f32;
+        let frame_len = 512;
+        let hop_len = 160;
+        let mut state = 0x1234_abcd_u32;
+        let samples: Vec<f32> = (0..sample_rate as usize)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((state >> 8) as f32 / 16_777_216.0 - 0.5) * 0.04
+            })
+            .collect();
+        let frame_rms: Vec<f32> = (0..=(samples.len() - frame_len) / hop_len)
+            .map(|index| compute_rms(&samples[index * hop_len..index * hop_len + frame_len]))
+            .collect();
+        let fallback = 0.37;
+        let measured = estimate_breath_intake_level(
+            &frame_rms,
+            0.1,
+            0.2,
+            fallback,
+            &samples,
+            frame_len,
+            hop_len,
+            sample_rate,
+        );
+        assert_eq!(measured, fallback);
+    }
+
+    #[test]
     fn measures_an_internal_pause() {
         let sample_rate = 16_000;
         let mut samples = vec![0.2_f32; sample_rate / 2];
@@ -3373,7 +3807,8 @@ mod tests {
         let audio = synth.synthesize(&text_to_utterance(
             "See the father go, and sit on the bird.",
         ));
-        let table = measure_speaker_vowels(&audio, config.sample_rate);
+        let table =
+            measure_speaker_vowels(&audio, config.sample_rate, SourceLanguage::LanguageAgnostic);
         assert!(
             table.len() >= 4,
             "expected several measured vowels, got {}",
@@ -3387,6 +3822,67 @@ mod tests {
             .expect("front vowel");
         assert!(front.f_hz[1] > ah.f_hz[1] + 400.0);
         assert!(ah.f_hz[0] > front.f_hz[0]);
+    }
+
+    #[test]
+    fn ukrainian_vowel_measurement_uses_six_slots_and_pole_bandwidths() {
+        let sample_rate = 16_000;
+        let ukrainian_formants = [
+            [300.0, 2_500.0, 3_200.0, 4_100.0],
+            [420.0, 1_900.0, 2_600.0, 3_500.0],
+            [550.0, 1_800.0, 2_600.0, 3_500.0],
+            [750.0, 1_200.0, 2_500.0, 3_400.0],
+            [570.0, 950.0, 2_500.0, 3_400.0],
+            [350.0, 900.0, 2_300.0, 3_300.0],
+        ];
+        let mut audio = Vec::new();
+        for formants in ukrainian_formants {
+            audio.extend(synthetic_formant_vowel(formants, sample_rate, 0.35));
+        }
+        let table = measure_speaker_vowels(&audio, sample_rate, SourceLanguage::Ukrainian);
+        assert_eq!(table.len(), 6);
+        for phoneme in [
+            Phoneme::Ee,
+            Phoneme::Ih,
+            Phoneme::Eh,
+            Phoneme::Ah,
+            Phoneme::Aw,
+            Phoneme::Oo,
+        ] {
+            let vowel = table
+                .get(phoneme)
+                .unwrap_or_else(|| panic!("missing {phoneme:?}"));
+            assert!(vowel.b_hz[..3].iter().all(|&bandwidth| bandwidth > 0.0));
+        }
+        for english_only in [
+            Phoneme::Ae,
+            Phoneme::Uh,
+            Phoneme::Uu,
+            Phoneme::Oh,
+            Phoneme::Er,
+            Phoneme::Schwa,
+        ] {
+            assert!(table.get(english_only).is_none());
+        }
+    }
+
+    #[test]
+    fn high_frequency_energy_does_not_alias_into_vowel_measurement() {
+        let sample_rate = 48_000_u32;
+        let samples: Vec<f32> = (0..sample_rate)
+            .map(|index| {
+                let time = index as f32 / sample_rate as f32;
+                0.2 * (std::f32::consts::TAU * 9_000.0 * time).sin()
+                    + 0.2 * (std::f32::consts::TAU * 16_500.0 * time).sin()
+                    + 0.2 * (std::f32::consts::TAU * 17_500.0 * time).sin()
+            })
+            .collect();
+        let table = measure_speaker_vowels(&samples, sample_rate, SourceLanguage::LanguageAgnostic);
+        assert!(
+            !table.is_present(),
+            "out-of-band tones created {} vowel measurements",
+            table.len()
+        );
     }
 
     #[test]
