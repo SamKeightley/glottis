@@ -2160,12 +2160,16 @@ impl LfGlottis {
         } else {
             param_gate
         };
+        let nominal_te = lf_timing_params(rd, total_skew).1;
+        let oq_excess = (self.lf_coeffs.te - nominal_te).clamp(-0.35, 0.40);
+        let dsm_effort =
+            (effort + 0.16 * ((pressure_pos - 800.0) / 550.0).clamp(-0.65, 1.0)).clamp(0.0, 1.0);
         let (voiced_dsm, stochastic_glottal, max_voiced_freq_hz) = self.dsm.process(
             combined_deriv * amp_scale,
             DsmParams {
                 rd,
                 breathiness: eff_breathiness,
-                vocal_effort: effort,
+                vocal_effort: dsm_effort,
                 phonation_tension: tension,
                 epilarynx_twang: twang,
                 age_years: anatomy.age_years,
@@ -2174,6 +2178,7 @@ impl LfGlottis {
                 startup_breathy_env,
                 voicing: self.smooth_voicing,
                 closure_gate,
+                oq_excess,
             },
             rng,
             dt,

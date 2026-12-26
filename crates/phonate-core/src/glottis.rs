@@ -36,7 +36,7 @@ pub(crate) const DEFAULT_MAX_VOICED_FREQ_HZ: f32 = 3_450.0;
 /// Lower physical bound on Drugman DSM / Stylianou HNM maximum voiced frequency `F_m` (Hz).
 const MIN_MAX_VOICED_FREQ_HZ: f32 = 2_000.0;
 /// Upper physical bound on Drugman DSM / Stylianou HNM maximum voiced frequency `F_m` (Hz).
-const MAX_MAX_VOICED_FREQ_HZ: f32 = 4_800.0;
+const MAX_MAX_VOICED_FREQ_HZ: f32 = 5_100.0;
 /// Gentle 2-pole Butterworth ultrasonic roll-off cutoff (Hz) on Band 3 stochastic glottal jet
 /// noise (`10.2 kHz`) balancing silky voiced upper air with accurate `5.5 kHz` power matching.
 const DSM_ULTRASONIC_LPF_HZ: f64 = 10_200.0;
@@ -655,10 +655,14 @@ pub(crate) struct DsmParams {
     /// Smooth intra-cycle post-GCI turbulence gate in `[0.0, 1.55]` (`0.50` = unit mean)
     /// shaping the physiological Hilbert envelope right after glottal closure.
     pub closure_gate: f32,
+    /// Dynamic open-quotient excess `te_eff - te_nominal(rd)` in `[-0.35, 0.40]` (`0.0` = steady
+    /// unmodulated modal phonation; positive during Löfqvist pre-voiceless abduction & phrase-end
+    /// release, negative during pressed focal accents).
+    pub oq_excess: f32,
 }
 
 /// Computes the instantaneous Drugman DSM / Stylianou HNM maximum voiced frequency `F_m`
-/// in Hz (`2_000.0..=4_800.0`) from voice quality, effort, tension, age, and voicing startup.
+/// in Hz (`2_000.0..=5_100.0`) from voice quality, dynamic `OQ`, effort, tension, age, and onset.
 #[must_use]
 pub(crate) fn compute_max_voiced_freq_hz(params: DsmParams) -> f32 {
     let rd = if params.rd.is_finite() {
@@ -725,6 +729,18 @@ pub(crate) fn compute_max_voiced_freq_hz(params: DsmParams) -> f32 {
     let elder_bow = ((age - 55.0) / 40.0).clamp(0.0, 1.0);
     let age_delta = -420.0 * elder_bow;
     let startup_delta = -650.0 * startup;
+    let oq_ex = if params.oq_excess.is_finite() {
+        params.oq_excess.clamp(-0.35, 0.40)
+    } else {
+        0.0
+    };
+    let oq_delta = if oq_ex > 0.030 {
+        -2_400.0 * (oq_ex - 0.030)
+    } else if oq_ex < -0.020 {
+        3_400.0 * (-0.020 - oq_ex)
+    } else {
+        0.0
+    };
 
     (DEFAULT_MAX_VOICED_FREQ_HZ
         + rd_delta
@@ -733,7 +749,8 @@ pub(crate) fn compute_max_voiced_freq_hz(params: DsmParams) -> f32 {
         + tension_delta
         + twang_delta
         + age_delta
-        + startup_delta)
+        + startup_delta
+        + oq_delta)
         .clamp(MIN_MAX_VOICED_FREQ_HZ, MAX_MAX_VOICED_FREQ_HZ)
 }
 
@@ -2040,13 +2057,16 @@ impl TwoMassGlottis {
 
         let eff_rd =
             (habits.glottal_rd + self.fatigue_level * 0.45 + elder_bow * 0.04).clamp(0.3, 2.7);
+        let dsm_effort = (habits.vocal_effort
+            + 0.16 * ((lung_pressure_pa.max(0.0) - 800.0) / 550.0).clamp(-0.65, 1.0))
+        .clamp(0.0, 1.0);
         let closure_gate = self.compute_post_gci_closure_gate(det_dc_free, target_f0_hz, dt);
         let (voiced_dsm, stochastic_glottal, max_voiced_freq_hz) = self.dsm.process(
             det_dc_free,
             DsmParams {
                 rd: eff_rd,
                 breathiness: voiced_asp_gain,
-                vocal_effort: habits.vocal_effort,
+                vocal_effort: dsm_effort,
                 phonation_tension: tension,
                 epilarynx_twang: twang,
                 age_years: anatomy.age_years,
@@ -2055,6 +2075,7 @@ impl TwoMassGlottis {
                 startup_breathy_env: 0.0,
                 voicing: voicing_clamped,
                 closure_gate,
+                oq_excess: 0.0,
             },
             rng,
             dt,
@@ -3232,13 +3253,16 @@ impl ContinuumGlottis {
 
         let eff_rd =
             (habits.glottal_rd + self.fatigue_level * 0.45 + elder_bow * 0.04).clamp(0.3, 2.7);
+        let dsm_effort = (habits.vocal_effort
+            + 0.16 * ((lung_pressure_pa.max(0.0) - 800.0) / 550.0).clamp(-0.65, 1.0))
+        .clamp(0.0, 1.0);
         let closure_gate = self.compute_post_gci_closure_gate(det_dc_free, target_f0_hz, dt);
         let (voiced_dsm, stochastic_glottal, max_voiced_freq_hz) = self.dsm.process(
             det_dc_free,
             DsmParams {
                 rd: eff_rd,
                 breathiness: voiced_asp_gain,
-                vocal_effort: habits.vocal_effort,
+                vocal_effort: dsm_effort,
                 phonation_tension: tension,
                 epilarynx_twang: twang,
                 age_years: anatomy.age_years,
@@ -3247,6 +3271,7 @@ impl ContinuumGlottis {
                 startup_breathy_env: 0.0,
                 voicing: voicing_clamped,
                 closure_gate,
+                oq_excess: 0.0,
             },
             rng,
             dt,
@@ -4222,6 +4247,7 @@ mod tests {
             startup_breathy_env: 0.0,
             voicing: 1.0,
             closure_gate: 0.5,
+            oq_excess: 0.0,
         };
 
         let modal_fm = compute_max_voiced_freq_hz(base);
@@ -4286,6 +4312,30 @@ mod tests {
             stoch_silent.abs() < 1e-6,
             "silence must mute stochastic glottal jet to exact zero, got {stoch_silent}"
         );
+
+        // Dynamic open-quotient modulation sweeps F_m downward during Löfqvist pre-voiceless
+        // glottal abduction and upward up to 5.1 kHz during pressed high-effort accents.
+        let abducted_fm = compute_max_voiced_freq_hz(DsmParams {
+            oq_excess: 0.26,
+            ..base
+        });
+        let pressed_focal_fm = compute_max_voiced_freq_hz(DsmParams {
+            rd: 0.52,
+            breathiness: 0.01,
+            vocal_effort: 0.96,
+            phonation_tension: 0.70,
+            epilarynx_twang: 0.85,
+            oq_excess: -0.14,
+            ..base
+        });
+        assert!(
+            abducted_fm < modal_fm - 450.0 && abducted_fm >= MIN_MAX_VOICED_FREQ_HZ,
+            "glottal abduction OQ opening must lower F_m smoothly: abducted={abducted_fm:.1}, modal={modal_fm:.1}"
+        );
+        assert!(
+            (4_550.0..=MAX_MAX_VOICED_FREQ_HZ).contains(&pressed_focal_fm),
+            "pressed focal climax should reach 4550..=5100 Hz ceiling: got {pressed_focal_fm:.1}"
+        );
     }
 
     #[test]
@@ -4349,6 +4399,7 @@ mod tests {
             startup_breathy_env: 0.0,
             voicing: 1.0,
             closure_gate: 0.5,
+            oq_excess: 0.0,
         };
         let pressed_params = DsmParams {
             rd: 0.60,
@@ -4592,6 +4643,7 @@ mod tests {
             startup_breathy_env: 0.0,
             voicing: 1.0,
             closure_gate: 0.5,
+            oq_excess: 0.0,
         };
         let a_elena = compute_band_aperiodicity(elena_params);
         assert!(
