@@ -549,13 +549,13 @@ pub fn synthesize_diphone_psola(
     let pool_sr = pool.sample_rate;
     let pool_sr_f = f64::from(pool_sr);
     let total_dur_s = targets.last().map_or(0.0_f32, |seg| seg.end_s).max(0.0);
-    let (selected, _stats) = bank.select_units_viterbi_with_stats(targets);
+    let f0_anchor = build_f0_anchor_config(bank, targets, qta_contour, profile);
+    let (selected, _stats) =
+        bank.select_units_viterbi_with_qta(targets, qta_contour, f0_anchor.ref_f0);
     if selected.is_empty() {
         let n_out = ((f64::from(total_dur_s) * f64::from(out_sr)).round() as usize).max(1);
         return vec![0.0_f32; n_out];
     }
-
-    let f0_anchor = build_f0_anchor_config(bank, targets, qta_contour, profile);
     let pause_cfg = PauseSynthesisConfig {
         ref_voiced_rms: estimate_selected_voiced_rms(bank, pool, &selected),
         breath_level: if profile.habits.breath_intake_level.is_finite() {
@@ -1256,9 +1256,90 @@ fn render_voiced_span_psola(
     }
 
     let span_t0 = compute_local_periods(span_marks, sr_f);
+    let mean_shift_st =
+        estimate_span_pitch_shift_st(span_marks, &span_t0, run_frames, target_f0_hz, params, sr_f);
+
+    if mean_shift_st <= 2.20 {
+        return overlap_add_voiced_grains(
+            run_f64,
+            0,
+            span_marks,
+            &span_t0,
+            run_frames,
+            target_f0_hz,
+            params,
+        );
+    }
+
+    let lpc_out = render_voiced_span_lpc_psola(
+        run_f64,
+        span_marks,
+        &span_t0,
+        run_frames,
+        target_f0_hz,
+        params,
+    );
+    if mean_shift_st >= 3.00 {
+        return lpc_out;
+    }
+
+    let direct_out = overlap_add_voiced_grains(
+        run_f64,
+        0,
+        span_marks,
+        &span_t0,
+        run_frames,
+        target_f0_hz,
+        params,
+    );
+    let alpha = ((mean_shift_st - 2.20) / 0.80).clamp(0.0, 1.0);
+    direct_out
+        .into_iter()
+        .zip(lpc_out)
+        .map(|(d, l)| d * (1.0 - alpha) + l * alpha)
+        .collect()
+}
+
+fn estimate_span_pitch_shift_st(
+    span_marks: &[usize],
+    span_t0: &[f64],
+    run_frames: &[AcousticFrame],
+    target_f0_hz: &[f32],
+    params: VoicedSpanParams,
+    sr_f: f64,
+) -> f64 {
+    let src_span_f = (params.ext_src_end - params.ext_src_start).max(1) as f64;
+    let tgt_span_f = params.ext_tgt_len.max(1) as f64;
+    let total_tgt_f = params.total_tgt_len.max(1) as f64;
+    let mut sum_st = 0.0_f64;
+    for (&mark, &t0_src) in span_marks.iter().zip(span_t0) {
+        let u_span =
+            ((mark.saturating_sub(params.ext_src_start) as f64) / src_span_f).clamp(0.0, 1.0);
+        let t_syn = u_span * tgt_span_f;
+        let global_frac = (((params.ext_tgt_start as f64) + t_syn) / total_tgt_f).clamp(0.0, 1.0);
+        let frame_f0 = local_f0_at_sample(run_frames, mark, params.hop_samples, sr_f / t0_src);
+        let syn_period =
+            compute_clamped_syn_period(t0_src, sr_f, target_f0_hz, global_frac, frame_f0);
+        sum_st += (12.0 * (t0_src / syn_period.max(1.0)).log2()).abs();
+    }
+    sum_st / (span_marks.len().max(1) as f64)
+}
+
+fn overlap_add_voiced_grains(
+    signal: &[f64],
+    signal_offset: usize,
+    span_marks: &[usize],
+    span_t0: &[f64],
+    run_frames: &[AcousticFrame],
+    target_f0_hz: &[f32],
+    params: VoicedSpanParams,
+) -> Vec<f64> {
+    let out_len = params.ext_tgt_len;
+    let sr_f = f64::from(params.sr);
     let src_span_f = (params.ext_src_end - params.ext_src_start).max(1) as f64;
     let tgt_span_f = out_len as f64;
     let total_tgt_f = params.total_tgt_len.max(1) as f64;
+    let sig_off_f = signal_offset as f64;
 
     let mut acc = vec![0.0_f64; out_len];
     let mut win_sum = vec![0.0_f64; out_len];
@@ -1273,8 +1354,8 @@ fn render_voiced_span_psola(
         sr_f / span_t0[0],
     );
     emit_pre_boundary_ghosts(
-        run_f64,
-        span_marks[0] as f64,
+        signal,
+        (span_marks[0] as f64) - sig_off_f,
         span_t0[0],
         first_t_syn,
         init_t0_syn,
@@ -1283,7 +1364,7 @@ fn render_voiced_span_psola(
     );
 
     let mut t_syn = first_t_syn;
-    let mut last_mark_pos = span_marks[0] as f64;
+    let mut last_mark_pos = (span_marks[0] as f64) - sig_off_f;
     let mut last_t0_src = span_t0[0];
     let mut prev_syn_period = init_t0_syn;
     let max_iters = (out_len / 4).saturating_add(64);
@@ -1294,7 +1375,7 @@ fn render_voiced_span_psola(
         let u_span = (t_syn / tgt_span_f).clamp(0.0, 1.0);
         let t_src = (params.ext_src_start as f64) + u_span * src_span_f;
         let idx = nearest_mark_index(span_marks, t_src);
-        let mark_pos = span_marks[idx] as f64;
+        let mark_pos = (span_marks[idx] as f64) - sig_off_f;
         let src_period = span_t0[idx];
         let frame_f0 = local_f0_at_sample(
             run_frames,
@@ -1307,7 +1388,7 @@ fn render_voiced_span_psola(
             compute_clamped_syn_period(src_period, sr_f, target_f0_hz, global_frac, frame_f0);
         let half_w = src_period.clamp(0.5 * syn_period, 1.4 * src_period);
 
-        overlap_add_grain(run_f64, mark_pos, t_syn, half_w, &mut acc, &mut win_sum);
+        overlap_add_grain(signal, mark_pos, t_syn, half_w, &mut acc, &mut win_sum);
 
         last_mark_pos = mark_pos;
         last_t0_src = src_period;
@@ -1323,7 +1404,7 @@ fn render_voiced_span_psola(
             break;
         }
         overlap_add_grain(
-            run_f64,
+            signal,
             post_src,
             post_syn,
             post_half_w,
@@ -1342,6 +1423,298 @@ fn render_voiced_span_psola(
     acc
 }
 
+const MAX_LPC_ORDER: usize = 36;
+const LPC_PRE_EMPH: f64 = 0.94;
+
+/// Formant-preserving PARCOR lattice LPC-residual `TD-PSOLA` for voiced pitch shifts `> 1.5 st`.
+///
+/// Whitens the pre-emphasized voiced waveform into its glottal excitation residual via a
+/// bandwidth-expanded (`|k_m| <= 0.992`) time-varying PARCOR lattice analysis filter `A(z)`,
+/// executes GCI-synchronous `TD-PSOLA` on the whitened residual, and re-excites the time-aligned
+/// all-pole PARCOR synthesis lattice `1 / A(z)` so vocal-tract formants remain locked to the
+/// speaker's true anatomy instead of shifting proportionally with fundamental frequency.
+fn render_voiced_span_lpc_psola(
+    run_f64: &[f64],
+    span_marks: &[usize],
+    span_t0: &[f64],
+    run_frames: &[AcousticFrame],
+    target_f0_hz: &[f32],
+    params: VoicedSpanParams,
+) -> Vec<f64> {
+    let out_len = params.ext_tgt_len;
+    let order = ((params.sr as usize) / 1_000 + 4).clamp(16, MAX_LPC_ORDER);
+    let margin = ((f64::from(params.sr) / f64::from(MIN_VOICED_F0_HZ)).ceil() as usize)
+        .saturating_mul(2)
+        .max(64);
+    let ctx_start = params.ext_src_start.saturating_sub(margin);
+    let ctx_end = params.ext_src_end.saturating_add(margin).min(run_f64.len());
+    let ctx_len = ctx_end.saturating_sub(ctx_start);
+    if ctx_len <= order + 4 {
+        return overlap_add_voiced_grains(
+            run_f64,
+            0,
+            span_marks,
+            span_t0,
+            run_frames,
+            target_f0_hz,
+            params,
+        );
+    }
+
+    // 1. Pre-emphasize source context window `ctx_start..ctx_end`.
+    let mut pre = vec![0.0_f64; ctx_len];
+    let mut prev_x = if ctx_start > 0 {
+        run_f64[ctx_start - 1]
+    } else {
+        0.0
+    };
+    for (dst, &x) in pre.iter_mut().zip(&run_f64[ctx_start..ctx_end]) {
+        *dst = x - LPC_PRE_EMPH * prev_x;
+        prev_x = x;
+    }
+
+    // 2. Estimate PARCOR reflection vectors `k_frames` every `hop` samples across `pre`.
+    let hop = params.hop_samples.max(32);
+    let win_len = ((f64::from(params.sr) * 0.025).round() as usize)
+        .clamp(order + 8, 1_024)
+        .min(ctx_len);
+    let hann: Vec<f64> = (0..win_len)
+        .map(|i| 0.5 * (1.0 - (TAU * (i as f64 + 0.5) / win_len as f64).cos()))
+        .collect();
+    let n_k_frames = (ctx_len / hop).saturating_add(2).max(2);
+    let mut k_frames: Vec<[f64; MAX_LPC_ORDER]> = Vec::with_capacity(n_k_frames);
+    for fi in 0..n_k_frames {
+        let center = (fi * hop).min(ctx_len - 1);
+        k_frames.push(estimate_parcor_frame(&pre, center, &hann, order));
+    }
+
+    // 3. Time-varying PARCOR lattice inverse filter `A(z)` -> whitened glottal residual.
+    let mut residual = vec![0.0_f64; ctx_len];
+    let mut ana_state = [0.0_f64; MAX_LPC_ORDER];
+    let hop_f = hop as f64;
+    for (idx, &x_pre) in pre.iter().enumerate() {
+        let k = interp_parcor(&k_frames, (idx as f64) / hop_f, order);
+        residual[idx] = lattice_analysis_step(x_pre, &k, &mut ana_state, order);
+    }
+
+    // 4. GCI-synchronous TD-PSOLA on the whitened glottal excitation residual.
+    let e_syn = overlap_add_voiced_grains(
+        &residual,
+        ctx_start,
+        span_marks,
+        span_t0,
+        run_frames,
+        target_f0_hz,
+        params,
+    );
+
+    // 5. All-pole PARCOR lattice synthesis `1 / A(z)` at time-aligned vocal-tract coordinates,
+    //    warmed up over leading context `ctx_start..ext_src_start` for click-free entry.
+    let mut syn_state = [0.0_f64; MAX_LPC_ORDER];
+    let lead_len = params.ext_src_start.saturating_sub(ctx_start);
+    let mut prev_deemph = if ctx_start > 0 {
+        run_f64[ctx_start - 1]
+    } else {
+        0.0
+    };
+    for (idx, &res_val) in residual[..lead_len].iter().enumerate() {
+        let k = interp_parcor(&k_frames, (idx as f64) / hop_f, order);
+        let pre_hat = lattice_synthesis_step(res_val, &k, &mut syn_state, order);
+        prev_deemph = pre_hat + LPC_PRE_EMPH * prev_deemph;
+    }
+
+    let src_span_offset = lead_len as f64;
+    let src_span_len_f = (params.ext_src_end - params.ext_src_start).max(1) as f64;
+    let out_denom = out_len.max(1) as f64;
+    let mut synth = vec![0.0_f64; out_len];
+
+    for (out_idx, (&e_val, dst)) in e_syn.iter().zip(synth.iter_mut()).enumerate() {
+        let u_span = ((out_idx as f64) + 0.5) / out_denom;
+        let ctx_pos = src_span_offset + u_span * src_span_len_f;
+        let k = interp_parcor(&k_frames, ctx_pos / hop_f, order);
+        let pre_hat = lattice_synthesis_step(e_val, &k, &mut syn_state, order);
+        prev_deemph = pre_hat + LPC_PRE_EMPH * prev_deemph;
+        *dst = prev_deemph;
+    }
+
+    // Zero-phase mean subtraction + multi-period (90 ms window) envelope gain alignment so
+    // intra-cycle glottal pulses are never modulated at F0.
+    let mean_dc = synth.iter().sum::<f64>() / (synth.len().max(1) as f64);
+    for sample in &mut synth {
+        *sample -= mean_dc;
+    }
+    match_local_rms_envelope(
+        &mut synth,
+        &run_f64[params.ext_src_start..params.ext_src_end],
+        params.sr,
+    );
+    synth
+}
+
+fn estimate_parcor_frame(
+    pre: &[f64],
+    center: usize,
+    hann: &[f64],
+    order: usize,
+) -> [f64; MAX_LPC_ORDER] {
+    let win_len = hann.len();
+    let half = win_len / 2;
+    let mut win_buf = vec![0.0_f64; win_len];
+    for (i, &w) in hann.iter().enumerate() {
+        if let Some(src_i) = (center + i).checked_sub(half)
+            && src_i < pre.len()
+        {
+            win_buf[i] = pre[src_i] * w;
+        }
+    }
+
+    let mut r = [0.0_f64; MAX_LPC_ORDER + 1];
+    for lag in 0..=order {
+        let mut sum = 0.0_f64;
+        for i in 0..(win_len - lag) {
+            sum += win_buf[i] * win_buf[i + lag];
+        }
+        r[lag] = sum;
+    }
+    if !r[0].is_finite() || r[0] <= 1e-11 {
+        return [0.0; MAX_LPC_ORDER];
+    }
+
+    // Diagonal white-noise floor + gentle 0.994^m lag-window bandwidth expansion.
+    r[0] *= 1.000_2;
+    let mut gamma = 0.994_f64;
+    for item in r.iter_mut().take(order + 1).skip(1) {
+        *item *= gamma;
+        gamma *= 0.994;
+    }
+
+    let mut a = [0.0_f64; MAX_LPC_ORDER + 1];
+    let mut a_prev = [0.0_f64; MAX_LPC_ORDER + 1];
+    let mut k_out = [0.0_f64; MAX_LPC_ORDER];
+    let mut err = r[0];
+
+    for m in 1..=order {
+        let mut num = r[m];
+        for i in 1..m {
+            num += a_prev[i] * r[m - i];
+        }
+        if err <= 1e-13 {
+            break;
+        }
+        let km = (-num / err).clamp(-0.992, 0.992);
+        k_out[m - 1] = km;
+        a[m] = km;
+        for i in 1..m {
+            a[i] = a_prev[i] + km * a_prev[m - i];
+        }
+        err *= 1.0 - km * km;
+        a_prev[1..=m].copy_from_slice(&a[1..=m]);
+    }
+    k_out
+}
+
+#[inline]
+fn interp_parcor(
+    k_frames: &[[f64; MAX_LPC_ORDER]],
+    frame_pos: f64,
+    order: usize,
+) -> [f64; MAX_LPC_ORDER] {
+    let max_idx = (k_frames.len() - 1) as f64;
+    let pos = frame_pos.clamp(0.0, max_idx);
+    let lo = (pos.floor() as usize).min(k_frames.len() - 1);
+    let hi = (lo + 1).min(k_frames.len() - 1);
+    let frac = pos - (lo as f64);
+    let mut out = [0.0_f64; MAX_LPC_ORDER];
+    for (m, slot) in out.iter_mut().enumerate().take(order) {
+        *slot = (k_frames[lo][m] * (1.0 - frac) + k_frames[hi][m] * frac).clamp(-0.992, 0.992);
+    }
+    out
+}
+
+#[inline]
+fn lattice_analysis_step(
+    x_in: f64,
+    k: &[f64; MAX_LPC_ORDER],
+    state: &mut [f64; MAX_LPC_ORDER],
+    order: usize,
+) -> f64 {
+    let mut f_cur = x_in;
+    let mut b_next = [0.0_f64; MAX_LPC_ORDER];
+    let mut b_in = x_in;
+    for m in 0..order {
+        let b_del = state[m];
+        let km = k[m];
+        let f_next = f_cur + km * b_del;
+        let b_out = b_del + km * f_cur;
+        b_next[m] = b_in;
+        b_in = b_out;
+        f_cur = f_next;
+    }
+    state[..order].copy_from_slice(&b_next[..order]);
+    f_cur
+}
+
+#[inline]
+fn lattice_synthesis_step(
+    res_in: f64,
+    k: &[f64; MAX_LPC_ORDER],
+    state: &mut [f64; MAX_LPC_ORDER],
+    order: usize,
+) -> f64 {
+    let mut f_cur = res_in;
+    let mut b_cur = [0.0_f64; MAX_LPC_ORDER + 1];
+    for m in (0..order).rev() {
+        let b_del = state[m];
+        let km = k[m];
+        f_cur -= km * b_del;
+        b_cur[m + 1] = b_del + km * f_cur;
+    }
+    b_cur[0] = f_cur;
+    state[..order].copy_from_slice(&b_cur[..order]);
+    f_cur
+}
+
+fn match_local_rms_envelope(synth: &mut [f64], src_span: &[f64], sr: u32) {
+    if synth.is_empty() || src_span.is_empty() {
+        return;
+    }
+    // 45 ms half-window (90 ms full window >= 4-10 pitch periods) prevents intra-cycle pumping.
+    let half_w = ((f64::from(sr) * 0.045).round() as usize).max(64);
+    let src_env = moving_rms(src_span, half_w);
+    let syn_env = moving_rms(synth, half_w);
+    let src_max = (src_env.len() - 1) as f64;
+    let syn_denom = synth.len().max(1) as f64;
+
+    for (idx, (sample, &s_rms)) in synth.iter_mut().zip(&syn_env).enumerate() {
+        if s_rms <= 1e-5 {
+            continue;
+        }
+        let pos = (((idx as f64) + 0.5) / syn_denom * src_max).clamp(0.0, src_max);
+        let lo = (pos.floor() as usize).min(src_env.len() - 1);
+        let hi = (lo + 1).min(src_env.len() - 1);
+        let frac = pos - (lo as f64);
+        let ref_rms = src_env[lo] * (1.0 - frac) + src_env[hi] * frac;
+        let gain = (ref_rms / s_rms).clamp(0.60, 1.65);
+        *sample *= gain;
+    }
+}
+
+fn moving_rms(buf: &[f64], half_w: usize) -> Vec<f64> {
+    let n = buf.len();
+    let mut prefix = vec![0.0_f64; n + 1];
+    for (i, &v) in buf.iter().enumerate() {
+        prefix[i + 1] = prefix[i] + v * v;
+    }
+    (0..n)
+        .map(|i| {
+            let lo = i.saturating_sub(half_w);
+            let hi = (i + half_w + 1).min(n);
+            let mean_sq = (prefix[hi] - prefix[lo]).max(0.0) / ((hi - lo).max(1) as f64);
+            mean_sq.sqrt()
+        })
+        .collect()
+}
+
 fn compute_clamped_syn_period(
     t0_src: f64,
     sr_f: f64,
@@ -1353,7 +1726,7 @@ fn compute_clamped_syn_period(
     let max_f0 = f64::from(MAX_VOICED_F0_HZ);
     let f0_src = (sr_f / t0_src).clamp(min_f0, max_f0);
     let raw_f0_tgt = sample_target_f0_frac(target_f0_hz, global_frac, fallback_f0);
-    let pitch_ratio = (raw_f0_tgt / f0_src).clamp(0.78, 1.28);
+    let pitch_ratio = (raw_f0_tgt / f0_src).clamp(0.66, 1.52);
     let f0_eff = (f0_src * pitch_ratio).clamp(min_f0, max_f0);
     sr_f / f0_eff
 }
@@ -1891,7 +2264,6 @@ fn render_selected_run(
     }
 
     let nat_len = run_frames.len();
-    let is_contiguous_run = run.len() >= 2;
     let unit_spans: Vec<(usize, usize, usize)> = run
         .iter()
         .map(|sel| {
@@ -1903,52 +2275,7 @@ fn render_selected_run(
             (u_start, u_bound.min(u_end), u_end)
         })
         .collect();
-
-    let run_med_f0 = median_voiced_f0(run_frames).unwrap_or(f64::from(anchor.bank_base_f0)) as f32;
-    let native = (anchor.ref_f0 - anchor.bank_base_f0).abs() < 0.5;
-
-    // Desired macro intonation for this run (zero-meaned QTA, averaged over its voiced frames).
-    let mut macro_sum = 0.0_f32;
-    let mut macro_cnt = 0usize;
-    for (frame_idx, frame) in run_frames.iter().enumerate() {
-        if is_voiced_frame(frame) {
-            let target_t_s =
-                map_run_target_time(&unit_spans, run, nat_len, (frame_idx as f32) + 0.5);
-            macro_sum +=
-                (qta_contour.semitones_at(target_t_s) - anchor.mean_qta_st).clamp(-3.5, 3.5);
-            macro_cnt += 1;
-        }
-    }
-    let macro_mean_st = if macro_cnt > 0 {
-        macro_sum / macro_cnt as f32
-    } else {
-        0.0
-    };
-    let nat_med_st = 12.0 * (run_med_f0 / anchor.bank_base_f0.max(1.0)).log2();
-    let speaker_shift_st = 12.0 * (anchor.ref_f0 / anchor.bank_base_f0.max(1.0)).log2();
-
-    // Keep the recorded pitch contour intact inside every run (natural human micro- and
-    // macro-intonation); only nudge the whole run by a constant offset toward the sentence
-    // intonation so neighbouring runs line up. Small offsets are dropped entirely so the real
-    // waveform plays back untouched (no PSOLA processing artifacts).
-    let mut run_offset_st = (0.5 * (macro_mean_st - nat_med_st)).clamp(-2.0, 2.0);
-    if native && run_offset_st.abs() < 0.6 {
-        run_offset_st = 0.0;
-    }
-    let total_shift_st = if native {
-        run_offset_st
-    } else {
-        speaker_shift_st + run_offset_st
-    };
-    let ratio_f0 = 2.0_f32.powf(total_shift_st / 12.0);
-    let mut target_f0_hz = vec![0.0_f32; nat_len];
-    for (frame_idx, frame) in run_frames.iter().enumerate() {
-        if is_voiced_frame(frame) {
-            target_f0_hz[frame_idx] =
-                (frame.f0_hz * ratio_f0).clamp(MIN_VOICED_F0_HZ, MAX_VOICED_F0_HZ);
-        }
-    }
-    let _ = is_contiguous_run;
+    let target_f0_hz = build_run_target_f0_hz(run_frames, &unit_spans, run, qta_contour, anchor);
 
     let nat_dur_s = ((nat_len as f32) * FRAME_HOP_S).max(FRAME_HOP_S);
     let tgt_dur_s: f32 = run
@@ -1981,6 +2308,58 @@ fn render_selected_run(
     ))
 }
 
+fn build_run_target_f0_hz(
+    run_frames: &[AcousticFrame],
+    unit_spans: &[(usize, usize, usize)],
+    run: &[SelectedDiphone],
+    qta_contour: &QtaContour,
+    anchor: F0AnchorConfig,
+) -> Vec<f32> {
+    let nat_len = run_frames.len();
+    let is_contiguous_run = run.len() >= 2;
+    let run_med_f0 = median_voiced_f0(run_frames).unwrap_or(f64::from(anchor.bank_base_f0)) as f32;
+    let native = (anchor.ref_f0 - anchor.bank_base_f0).abs() < 0.5;
+
+    let mut macro_sum = 0.0_f32;
+    let mut macro_cnt = 0usize;
+    for (frame_idx, frame) in run_frames.iter().enumerate() {
+        if is_voiced_frame(frame) {
+            let target_t_s =
+                map_run_target_time(unit_spans, run, nat_len, (frame_idx as f32) + 0.5);
+            macro_sum +=
+                (qta_contour.semitones_at(target_t_s) - anchor.mean_qta_st).clamp(-3.5, 3.5);
+            macro_cnt += 1;
+        }
+    }
+    let macro_mean_st = if macro_cnt > 0 {
+        macro_sum / macro_cnt as f32
+    } else {
+        0.0
+    };
+    let nat_med_st = 12.0 * (run_med_f0 / anchor.bank_base_f0.max(1.0)).log2();
+    let speaker_shift_st = 12.0 * (anchor.ref_f0 / anchor.bank_base_f0.max(1.0)).log2();
+
+    let mut run_offset_st = (0.55 * (macro_mean_st - nat_med_st)).clamp(-2.2, 2.2);
+    if native && run_offset_st.abs() < 0.65 {
+        run_offset_st = 0.0;
+    }
+    let total_shift_st = if native {
+        run_offset_st
+    } else {
+        speaker_shift_st + run_offset_st
+    };
+    let ratio_f0 = 2.0_f32.powf(total_shift_st / 12.0);
+    let mut target_f0_hz = vec![0.0_f32; nat_len];
+    for (frame_idx, frame) in run_frames.iter().enumerate() {
+        if is_voiced_frame(frame) {
+            target_f0_hz[frame_idx] =
+                (frame.f0_hz * ratio_f0).clamp(MIN_VOICED_F0_HZ, MAX_VOICED_F0_HZ);
+        }
+    }
+    let _ = is_contiguous_run;
+    target_f0_hz
+}
+
 fn append_rendered_run(
     out_core: &mut Vec<f64>,
     rendered: &[f64],
@@ -2004,13 +2383,21 @@ fn append_rendered_run(
     let is_stop_or_pause = first_sel.target_left == DiphoneSymbol::Pau
         || first_sel.target_left.is_plosive()
         || first_sel.target_left.is_affricate();
+    let is_voiced_sonorant = first_sel.target_left.is_vowel()
+        || first_sel.target_left.is_liquid_glide()
+        || first_sel.target_left.is_nasal();
     if is_stop_or_pause {
         let xfade = ((sr_f * 0.0035).round() as usize).max(1);
         let search = ((sr_f * 0.0015).round() as usize).max(1);
         wsola_append(out_core, rendered, xfade, search, false);
+    } else if is_voiced_sonorant {
+        // ±7.5 ms lag search covers ±T0/2 down to 67 Hz so deep male vowels always phase-lock.
+        let xfade = ((sr_f * 0.018).round() as usize).max(8);
+        let search = ((sr_f * 0.0075).round() as usize).max(4);
+        wsola_append(out_core, rendered, xfade, search, true);
     } else {
-        let xfade = ((sr_f * 0.012).round() as usize).max(4);
-        let search = ((sr_f * 0.004).round() as usize).max(2);
+        let xfade = ((sr_f * 0.011).round() as usize).max(4);
+        let search = ((sr_f * 0.0045).round() as usize).max(2);
         wsola_append(out_core, rendered, xfade, search, true);
     }
 }
@@ -3105,5 +3492,141 @@ mod tests {
         let mut bytes = pool.save_to_bytes();
         bytes.push(0xAA);
         assert!(WaveformPool::load_from_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn parcor_lattice_analysis_and_synthesis_invert_to_machine_precision() {
+        let sr = 16_000_u32;
+        let order = 20usize;
+        let n = 800usize;
+        let sig: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = i as f64 / f64::from(sr);
+                0.55 * (TAU * 115.0 * t).sin()
+                    + 0.30 * (TAU * 710.0 * t).sin()
+                    + 0.14 * (TAU * 1_240.0 * t).cos()
+            })
+            .collect();
+        let hann: Vec<f64> = (0..320_u32)
+            .map(|i| 0.5 * (1.0 - (TAU * (f64::from(i) + 0.5) / 320.0).cos()))
+            .collect();
+        let k0 = estimate_parcor_frame(&sig, 200, &hann, order);
+        let k1 = estimate_parcor_frame(&sig, 600, &hann, order);
+        let k_frames = [k0, k1];
+
+        let mut ana_state = [0.0_f64; MAX_LPC_ORDER];
+        let mut syn_state = [0.0_f64; MAX_LPC_ORDER];
+        let mut max_err = 0.0_f64;
+        for (i, &x) in sig.iter().enumerate() {
+            let k = interp_parcor(&k_frames, (i as f64) / (n as f64), order);
+            let res = lattice_analysis_step(x, &k, &mut ana_state, order);
+            let x_hat = lattice_synthesis_step(res, &k, &mut syn_state, order);
+            max_err = max_err.max((x - x_hat).abs());
+        }
+        assert!(
+            max_err < 1e-12,
+            "PARCOR analysis/synthesis must be exact algebraic inverses, max_err={max_err:e}"
+        );
+    }
+
+    #[test]
+    fn lpc_psola_preserves_formant_peak_under_five_semitone_pitch_shifts() {
+        // Synthesize a resonant 1-formant + 2-formant vowel at F0 = 110 Hz, F1 = 720 Hz (B1 = 80 Hz).
+        let sr = 16_000_u32;
+        let hop = 80usize;
+        let n_frames = 80usize;
+        let n_samples = n_frames * hop;
+        let f0_src = 110.0_f64;
+        let f1_true = 720.0_f64;
+        let bw1 = 85.0_f64;
+        let r1 = (-PI * bw1 / f64::from(sr)).exp();
+        let theta1 = TAU * f1_true / f64::from(sr);
+        let a1 = -2.0 * r1 * theta1.cos();
+        let a2 = r1 * r1;
+
+        let mut pcm = vec![0i16; n_samples];
+        let mut z1 = 0.0_f64;
+        let mut z2 = 0.0_f64;
+        let period = (f64::from(sr) / f0_src).round() as usize;
+        for (i, dst) in pcm.iter_mut().enumerate() {
+            // Glottal-like bipolar impulse doublet once per period so GCI tracker locks cleanly.
+            let phase = i % period;
+            let exc = match phase {
+                0 => 1.0,
+                1 => -0.75,
+                2 => -0.25,
+                _ => 0.0,
+            };
+            let y = exc - a1 * z1 - a2 * z2;
+            z2 = z1;
+            z1 = y;
+            *dst = (y * 2_400.0).clamp(-30_000.0, 30_000.0).round() as i16;
+        }
+        let frames: Vec<AcousticFrame> = (0..n_frames)
+            .map(|_| AcousticFrame {
+                mcep: [0.0; 40],
+                ap: [0.05; 5],
+                f0_hz: f0_src as f32,
+                log_energy: -2.2,
+                voiced: true,
+                tilt_db: 0.0,
+            })
+            .collect();
+
+        // Measure dominant spectral-envelope peak frequency via smoothed DFT band power (350..1350 Hz).
+        let dominant_f1_hz = |sig: &[f64]| -> f64 {
+            let mid = &sig[sig.len() / 4..(sig.len() * 3) / 4];
+            let mut best_hz = 350.0_f64;
+            let mut best_e = -1.0_f64;
+            let mut probe_hz = 400.0_f64;
+            while probe_hz <= 1_250.0 {
+                // Average energy across a 130 Hz window around `probe_hz` so harmonic spacing washes out.
+                let mut band_e = 0.0_f64;
+                for off in [-50.0, -25.0, 0.0, 25.0, 50.0] {
+                    let w = TAU * (probe_hz + off) / f64::from(sr);
+                    let (mut re, mut im) = (0.0_f64, 0.0_f64);
+                    for (n, &s) in mid.iter().enumerate() {
+                        let ang = w * (n as f64);
+                        re += s * ang.cos();
+                        im -= s * ang.sin();
+                    }
+                    band_e += re * re + im * im;
+                }
+                if band_e > best_e {
+                    best_e = band_e;
+                    best_hz = probe_hz;
+                }
+                probe_hz += 15.0;
+            }
+            best_hz
+        };
+
+        let f0_up = (f0_src * 2.0_f64.powf(5.0 / 12.0)) as f32; // +5.0 st (~146.8 Hz; naive shift -> F1 = 961 Hz!)
+        let f0_dn = (f0_src * 2.0_f64.powf(-4.5 / 12.0)) as f32; // -4.5 st (~84.8 Hz; naive shift -> F1 = 555 Hz!)
+
+        let out_up = render_run_psola(&pcm, &frames, &vec![f0_up; n_frames], n_samples, sr, hop);
+        let out_dn = render_run_psola(&pcm, &frames, &vec![f0_dn; n_frames], n_samples, sr, hop);
+
+        let meas_f0_up = estimate_f0_autocorr(&out_up[1_000..5_000], sr, 70.0, 240.0);
+        let meas_f0_dn = estimate_f0_autocorr(&out_dn[1_000..5_000], sr, 60.0, 200.0);
+        assert!(
+            ((meas_f0_up - f64::from(f0_up)) / f64::from(f0_up)).abs() < 0.07,
+            "LPC-PSOLA +5 st pitch tracking error: got {meas_f0_up:.1} Hz vs {f0_up:.1} Hz"
+        );
+        assert!(
+            ((meas_f0_dn - f64::from(f0_dn)) / f64::from(f0_dn)).abs() < 0.07,
+            "LPC-PSOLA -4.5 st pitch tracking error: got {meas_f0_dn:.1} Hz vs {f0_dn:.1} Hz"
+        );
+
+        let f1_up = dominant_f1_hz(&out_up);
+        let f1_dn = dominant_f1_hz(&out_dn);
+        assert!(
+            (f1_up - f1_true).abs() <= 95.0,
+            "LPC-PSOLA +5 st shifted F1 instead of locking vocal tract: F1={f1_up:.0} Hz (true {f1_true:.0} Hz, naive 961 Hz)"
+        );
+        assert!(
+            (f1_dn - f1_true).abs() <= 95.0,
+            "LPC-PSOLA -4.5 st shifted F1 instead of locking vocal tract: F1={f1_dn:.0} Hz (true {f1_true:.0} Hz, naive 555 Hz)"
+        );
     }
 }
