@@ -1,6 +1,6 @@
 [package]
-name = "glottis-gpu"
-description = "wgpu compute-shader backend for glottis vocal-tract physics"
+name = "phonate-gpu"
+description = "wgpu compute-shader backend for Phonate vocal-tract physics"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,7 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-glottis-core = { path = "../glottis-core" }
+phonate-core = { path = "../phonate-core" }
 wgpu = { version = "24", optional = true }
 
 [features]

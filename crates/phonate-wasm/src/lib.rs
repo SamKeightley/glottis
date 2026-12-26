@@ -1,6 +1,6 @@
-//! WebAssembly and Web Audio host wrapper around [`glottis_core`].
+//! WebAssembly and Web Audio host wrapper around [`phonate_core`].
 //!
-//! By default this crate compiles as strictly safe, zero-external-dependency Rust (`glottis-core`
+//! By default this crate compiles as strictly safe, zero-external-dependency Rust (`phonate-core`
 //! only), exposing [`WasmEngine`] for embedding in WebAssembly hosts or native Rust callers.
 //! Enable the optional `wasm-bindings` feature to export JavaScript-facing bindings via
 //! `wasm-bindgen`.
@@ -9,13 +9,13 @@
 
 use std::fmt::Write as _;
 
-use glottis_core::articulator::ArkitFaceFrame;
-use glottis_core::director::NeuromuscularSynergy;
-use glottis_core::lf_glottis::GlottalManifold;
-use glottis_core::profile::VoiceAlgebraSpec;
-use glottis_core::stream::MpeVoiceState;
-use glottis_core::wav::{decode_wav, encode_wav_i16, encode_wav_stereo_i16};
-use glottis_core::{
+use phonate_core::articulator::ArkitFaceFrame;
+use phonate_core::director::NeuromuscularSynergy;
+use phonate_core::lf_glottis::GlottalManifold;
+use phonate_core::profile::VoiceAlgebraSpec;
+use phonate_core::stream::MpeVoiceState;
+use phonate_core::wav::{decode_wav, encode_wav_i16, encode_wav_stereo_i16};
+use phonate_core::{
     AccentPreset, ArticulatorySetting, BinauralConfig, BiometricState, DirectorState,
     DirectorTrack, EmotionPreset, FacialRig, GasMedium, GlottisKind, MicProfile, Phoneme,
     SpatialConfig, SpeakerProfile, StoredGlottalSource, StreamingSynthesizer, SynthConfig,

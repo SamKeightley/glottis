@@ -44,11 +44,20 @@ pub use diphone_lab::{
 /// fast Viterbi spectral join scoring.
 pub const JOIN_FEAT_DIM: usize = 12;
 
-/// Binary magic header bytes identifying a `.gbank` diphone bank file.
-pub const GBANK_MAGIC: &[u8; 8] = b"GLOTBANK";
+/// Binary magic header bytes identifying a `.pbank` Phonate unit bank file.
+pub const PBANK_MAGIC: &[u8; 8] = b"PHONBANK";
 
-/// Current binary format version for `.gbank` v2 contiguous frame-pool diphone bank files.
-pub const GBANK_VERSION: u16 = 2;
+/// Legacy binary magic header bytes accepted when reading pre-rename `.gbank` files.
+pub const LEGACY_GBANK_MAGIC: &[u8; 8] = b"GLOTBANK";
+
+/// Compatibility alias for [`PBANK_MAGIC`].
+pub const GBANK_MAGIC: &[u8; 8] = PBANK_MAGIC;
+
+/// Current binary format version for `.pbank` / `.gbank` v2 contiguous frame-pool unit banks.
+pub const PBANK_VERSION: u16 = 2;
+
+/// Compatibility alias for [`PBANK_VERSION`].
+pub const GBANK_VERSION: u16 = PBANK_VERSION;
 
 /// Exact encoded byte size of one quantized [`AcousticFrame`] inside a `.gbank` v2 file
 /// (`40 * i16` `mcep` + `5 * u8` `ap` + `u16` `f0_hz` + `i16` `log_energy` = `89` bytes).
@@ -615,7 +624,7 @@ impl DiphoneUnit {
     }
 
     /// Returns the cached median voiced fundamental frequency in Hz across this unit's frames,
-    /// returning `None` when no voiced frames exceed [`MIN_VOICED_F0_HZ`].
+    /// returning `None` when no voiced frames exceed `MIN_VOICED_F0_HZ` (`40.0 Hz`).
     #[must_use]
     pub fn median_voiced_f0_hz(&self) -> Option<f32> {
         (self.median_f0_hz.is_finite() && self.median_f0_hz > MIN_VOICED_F0_HZ)
@@ -979,8 +988,8 @@ impl DiphoneBank {
             + self.units.len() * UNIT_DESCRIPTOR_BYTES_V2;
         let mut out = Vec::with_capacity(est_bytes);
 
-        out.extend_from_slice(GBANK_MAGIC);
-        out.extend_from_slice(&GBANK_VERSION.to_le_bytes());
+        out.extend_from_slice(PBANK_MAGIC);
+        out.extend_from_slice(&PBANK_VERSION.to_le_bytes());
 
         let mut name_end = self.meta.name.len().min(usize::from(u16::MAX));
         while name_end > 0 && !self.meta.name.is_char_boundary(name_end) {
@@ -1034,9 +1043,9 @@ impl DiphoneBank {
     pub fn load_from_bytes(bytes: &[u8]) -> Result<Self, String> {
         let mut rd = ByteReader::new(bytes);
         let magic = rd.read_bytes(8)?;
-        if magic != GBANK_MAGIC {
+        if magic != PBANK_MAGIC && magic != LEGACY_GBANK_MAGIC {
             return Err(String::from(
-                "invalid .gbank magic header (expected GLOTBANK)",
+                "invalid .pbank/.gbank magic header (expected PHONBANK or GLOTBANK)",
             ));
         }
         let version = rd.read_u16()?;
@@ -6318,5 +6327,20 @@ Object class = \"TextGrid\"
         assert!((segs[1].start_s - 0.10).abs() < 1e-6 && (segs[1].end_s - 0.26).abs() < 1e-6);
         assert_eq!(segs[2].symbol, DiphoneSymbol::Ae);
         assert!((segs[2].start_s - 0.26).abs() < 1e-6 && (segs[2].end_s - 0.40).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pbank_writer_and_legacy_gbank_reader_both_roundtrip() {
+        let bank = DiphoneBank::from_units(BankSpeakerMeta::default(), Vec::new());
+        let pbank_bytes = bank.save_to_bytes();
+        assert_eq!(&pbank_bytes[..8], PBANK_MAGIC);
+        let decoded_new = DiphoneBank::load_from_bytes(&pbank_bytes).expect("decode PHONBANK");
+        assert_eq!(decoded_new.units.len(), 0);
+
+        let mut legacy_bytes = pbank_bytes;
+        legacy_bytes[..8].copy_from_slice(LEGACY_GBANK_MAGIC);
+        let decoded_legacy =
+            DiphoneBank::load_from_bytes(&legacy_bytes).expect("decode legacy GLOTBANK");
+        assert_eq!(decoded_legacy.meta.name, decoded_new.meta.name);
     }
 }

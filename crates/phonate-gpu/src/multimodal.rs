@@ -22,7 +22,7 @@
 use core::f32::consts::{PI, SQRT_2, TAU};
 use core::f64::consts::{PI as PI_F64, TAU as TAU_F64};
 
-use glottis_core::tract::DEFAULT_TRACT_SEGMENTS;
+use phonate_core::tract::DEFAULT_TRACT_SEGMENTS;
 
 /// Number of acoustic waveguide modes modeled per longitudinal segment: `(0,0)`, `(1,0)`, `(0,1)`.
 pub const N_MODES: usize = 3;

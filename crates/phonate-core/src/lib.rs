@@ -1,6 +1,6 @@
 //! Zero-dependency safe Rust physical vocal-tract speech synthesis engine.
 //!
-//! `glottis-core` implements the full CPU reference pipeline:
+//! `phonate-core` implements the full CPU reference pipeline:
 //! - [`profile`]: Speaker anatomy and motor-habit profiles.
 //! - [`clone`]: Pure-Rust DSP acoustic analyzer and anatomical voice cloner from reference audio.
 //! - [`convert`]: Physical speech-to-speech (voice-to-voice) conversion onto a target [`SpeakerProfile`].
@@ -30,7 +30,9 @@ pub mod diphone;
 pub mod director;
 pub mod formant;
 pub mod glottis;
-pub mod gtrack;
+pub mod ptrack;
+/// Backward-compatible module alias for [`ptrack`].
+pub use ptrack as gtrack;
 pub mod lf_glottis;
 mod loudness;
 pub mod lungs;
@@ -88,18 +90,16 @@ pub use consonant_table::{SpeakerConsonant, SpeakerConsonantTable};
 pub use convert::{StreamingConverter, convert_voice};
 pub use diphone::{
     DiphoneBank, DiphoneSelectStats, DiphoneSymbol, DiphoneUnit, GBANK_MAGIC, GBANK_VERSION,
-    LabSegment, SelectedDiphone, TargetSegment, forced_align_confidence, forced_align_text,
-    forced_align_utterance, parse_alignment_file, parse_cmu_arctic_lab, parse_praat_textgrid,
-    text_to_diphone_symbols, utterance_to_diphone_targets,
+    LEGACY_GBANK_MAGIC, LabSegment, PBANK_MAGIC, PBANK_VERSION, SelectedDiphone, TargetSegment,
+    forced_align_confidence, forced_align_text, forced_align_utterance, parse_alignment_file,
+    parse_cmu_arctic_lab, parse_praat_textgrid, text_to_diphone_symbols,
+    utterance_to_diphone_targets,
 };
 pub use director::{DirectorState, DirectorTrack, EmotionPreset, NeuromuscularSynergy};
 pub use formant::{
     FormantFrame, FormantTrack, FormantTract, IntraCycleCoupling, OversampleDecimator,
 };
 pub use glottis::{ContinuumGlottis, GlottalCycleState, GlottalVoiceQuality, RIBBON_STRIPS};
-pub use gtrack::{
-    DEFAULT_TRACK_HOP_S, GlottisTrack, TrackFrame, phoneme_from_code, phoneme_to_code,
-};
 pub use lf_glottis::{GlottalManifold, GlottalWavetable, GlottalWavetableBank, LfGlottis};
 pub use lungs::{
     LungModel, LungOutput, NonSpeechFrame, NonSpeechKind, evaluate_non_speech,
@@ -117,6 +117,9 @@ pub use profile::{
 pub use prosody::{
     Allophone, ArticulationPhase, ClauseKind, DiphthongKind, DiscourseMelody, EventDirectorMod,
     Phoneme, PhonemeEvent, ScheduledPhoneme, Utterance, VocalEventKind, accent_code_from_name,
+};
+pub use ptrack::{
+    DEFAULT_TRACK_HOP_S, GlottisTrack, PhonateTrack, TrackFrame, phoneme_from_code, phoneme_to_code,
 };
 pub use qta::{
     PitchTarget, QtaContour, QtaDimensionFilter, QtaState, build_qta_targets,

@@ -3,7 +3,7 @@
 //! Evaluates:
 //! 1. **All-12-Vowel Peterson–Barney (1952) Bark Accuracy**, American English `/r/` `F3`
 //!    drop, and dark coda `/ɫ/` vs. light onset `/l/` `F2` contrast through dry anechoic
-//!    [`VocalTract`] impulse responses.
+//!    [`crate::tract::VocalTract`] / [`FormantTract`] impulse responses.
 //! 2. **13-Band Byrne (1994) LTAS Conformance** (ANSI S1.11 one-third-octave band levels
 //!    via multi-probe active-frame Goertzel analysis) and `F3 - F1` spectral tilt on
 //!    synthesized running English speech across built-in [`SpeakerProfile`] voices.
@@ -121,7 +121,7 @@ impl IntelligibilityReport {
     #[must_use]
     pub fn format_summary(&self) -> String {
         let mut out = String::with_capacity(2048);
-        let _ = writeln!(out, "=== Glottis Automated Intelligibility Benchmark ===");
+        let _ = writeln!(out, "=== Phonate Automated Intelligibility Benchmark ===");
         let _ = writeln!(
             out,
             "{:<7} {:>20} {:>20} {:>10}",
@@ -761,7 +761,7 @@ impl ReferenceComparisonReport {
         let r = &self.reference;
         let _ = writeln!(
             out,
-            "=== glottis Real-Recording Acoustic Forensic Comparison ==="
+            "=== Phonate Real-Recording Acoustic Forensic Comparison ==="
         );
         let _ = writeln!(
             out,
