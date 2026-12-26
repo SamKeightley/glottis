@@ -98,6 +98,14 @@ cargo run --release -p glottis-cli -- \
 cargo run --release -p glottis-cli -- \
   --copy-synth reference_voice.wav --sample-rate 48000 --out copy_synth.wav
 
+# Extract a reference performance's timing, pitch, energy, pauses, and estimated delivery
+cargo run --release -p glottis-cli -- \
+  --extract-prosody original_ukrainian.wav --out-json prosody.json
+
+# Apply the Ukrainian Zone articulatory setting to English synthesis
+cargo run -p glottis-cli -- \
+  --accent ukrainian-zone --text "Stay close." --out zone.wav
+
 # Clone a voice from a reference WAV, refine it iteratively, save the profile, and speak new text
 cargo run -p glottis-cli -- \
   --clone reference_voice.wav \
@@ -112,6 +120,17 @@ cargo run -p glottis-cli -- \
   --convert my_recording.wav \
   --out converted.wav
 ```
+
+Prosody extraction downmixes WAV input to mono. It uses 10 ms RMS windows and a
+peak-relative silence threshold; `active_speech_s` excludes all detected silent
+windows, while `pauses_s` includes only internal silent runs of at least 120 ms.
+Contours cover the entire recording in consecutive 100 ms bins (including a
+partial final bin). Pitch is in semitones relative to the utterance's median
+voiced F0; unvoiced bins and unavailable pitch statistics are `null`. Energy is
+in dB relative to the median active 10 ms RMS, with a -80 dB floor. A fully
+silent clip reports its entire duration as leading silence. Delivery and effort
+are rough heuristics based on recording level and voicing, not calibrated vocal
+effort: microphone gain, noise, and mastering can change the estimates.
 
 ### GPU-Accelerated Modes (`--features gpu`)
 

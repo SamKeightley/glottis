@@ -42,13 +42,13 @@
 | Compact data model, clamps, & physical invariant tests | [`crates/glottis-core/src/vowel_table.rs`](./crates/glottis-core/src/vowel_table.rs) |
 | Safe feature-gated cross-crate ABI boundary (`WasmEngine`) | [`crates/glottis-wasm/src/lib.rs`](./crates/glottis-wasm/src/lib.rs) |
 
-- **Legacy Quarantine (Do Not Imitate):** Flow-only `GlottalWavetable` (`has_derivative == false` in `lf_glottis.rs` → use QCP derivative wavetables / `GlottalManifold`); `.gbank` v1 & per-unit `DiphoneUnit::frames` (`diphone.rs` → use v2 shared `frame_pool`); 2.0 ms `.gtrack` hop (`gtrack.rs` → use `0.0005` s); bare `SpeakerProfile` file I/O (`profile.rs` → use `VoiceProfile`); `GpuFdtd2dEngine::synthesize_steps` alias (`glottis-gpu` → use `run_steps`); `apply_legacy_hard_rms_lock` (`synth.rs` → use contour-preserving loudness).
+- **Legacy Quarantine (Do Not Imitate):** Flow-only `GlottalWavetable` (`has_derivative == false` in `lf_glottis.rs` → use QCP derivative wavetables / `GlottalManifold`); `.gbank` v1 & per-unit `DiphoneUnit::frames` (`diphone.rs` → use v2 shared `frame_pool`); 2.0 ms `.gtrack` hop (`gtrack.rs` → use `0.0005` s); bare `SpeakerProfile` file I/O (`profile.rs` → use `VoiceProfile`); `GpuFdtd2dEngine::synthesize_steps` alias (`glottis-gpu` → use `run_steps`).
 
 ## Known Landmines & Non-Obvious Rules
 
 - **Clean-room & CI invariants:** `glottis-core` stays at 0 external deps (`std` only); workspace forbids `unsafe_code`; strictly 0% AI/neural models; CI fails on any `missing_docs` or `clippy::pedantic` warning (`-D warnings`); `rustfmt.toml` enforces LF (`newline_style = "Unix"`—avoid Windows CRLF).
 - **Optional-feature blind spots:** `cargo test --workspace` skips `glottis-gpu`'s `wgpu-backend`, `glottis-cli`'s `gpu` paths, and `glottis-wasm`'s `wasm-bindings` JS ABI validation. Always run the **Multi-Target Check** above when touching those crates.
-- **Cross-boundary contracts:** `VocalTract::step()` must maintain `< 1e-4` RMS parity with `waveguide_1d.wgsl` (add enhanced acoustics only in `step_audio_coupled()`); `web/index.html` calls `WasmEngine` methods by exact `snake_case` name inside silent `try/catch` blocks; `glottis-cli --pipe-convert` streams raw little-endian `f32` PCM on stdout—never print logs to stdout in pipe mode.
+- **Cross-boundary contracts:** `VocalTract::step()` must maintain `< 1e-4` RMS parity with `waveguide_1d.wgsl` (add enhanced acoustics only in `step_audio_coupled()`); `web/index.html` calls `WasmEngine` methods by exact `snake_case` name inside silent `try/catch` blocks; `glottis-cli --pipe-convert` and `--post-stdin --post-stdout` stream raw little-endian `f32` PCM on stdout—never print logs to stdout in pipe mode.
 - **Speaker isolation & stale docs:** `--load-profile` must never auto-discover generic `banks/studio_*.gbank` (only its own `unit_bank=` / embedded bank). `docs/SPEC.md` and `docs/PLAN.md` predate the current defaults (`TractModel::Formant` + `GlottisKind::Lf`, and Multisyn v2 `.gbank` in CLI auto mode)—consult [`docs/architecture.md`](./docs/architecture.md) and code.
 
 ## On-Demand Context Hub

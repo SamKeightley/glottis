@@ -2610,6 +2610,10 @@ pub struct FormantTract {
     smooth_gas_c: f32,
     /// Whether `smooth_gas_c` has been initialized.
     smooth_gas_init: bool,
+    /// Smoothed speaker-specific formant offsets across phoneme boundaries.
+    smooth_vowel_f_delta: [f32; 4],
+    /// Smoothed speaker-specific bandwidth offsets across phoneme boundaries.
+    smooth_vowel_b_delta: [f32; 4],
     /// Speaker vowel formants loaded from the profile. Empty keeps generic targets.
     vowel_table: crate::vowel_table::SpeakerVowelTable,
     /// Speaker fricative spectra loaded from the profile.
@@ -2697,6 +2701,8 @@ impl FormantTract {
             smooth_init: false,
             smooth_gas_c: REF_SOUND_SPEED_CM_S,
             smooth_gas_init: false,
+            smooth_vowel_f_delta: [0.0; 4],
+            smooth_vowel_b_delta: [0.0; 4],
             vowel_table: crate::vowel_table::SpeakerVowelTable::empty(),
             consonant_table: crate::consonant_table::SpeakerConsonantTable::empty(),
         }
@@ -2705,6 +2711,59 @@ impl FormantTract {
     /// Applies the speaker vowel table stored in the loaded profile.
     pub fn set_vowel_table(&mut self, table: crate::vowel_table::SpeakerVowelTable) {
         self.vowel_table = table;
+        self.smooth_vowel_f_delta = [0.0; 4];
+        self.smooth_vowel_b_delta = [0.0; 4];
+    }
+
+    pub(crate) fn resolve_formants_smoothed(
+        &mut self,
+        frame: &FormantFrame,
+        anatomy: &Anatomy,
+        bio: &BiometricState,
+        accent: &ArticulatorySetting,
+        sample_rate_hz: f32,
+        update_rate_hz: f32,
+    ) -> ([f32; 10], [f32; 10], f32) {
+        let sr = sample_rate_hz.max(8_000.0);
+        let update_rate = update_rate_hz.max(1.0);
+        let target_gas_c = sanitize(
+            anatomy.gas_sound_speed_cm_s,
+            8_000.0,
+            150_000.0,
+            REF_SOUND_SPEED_CM_S,
+        );
+        if self.smooth_gas_init {
+            let gas_alpha = (1.0 - (-1.0 / (update_rate * 0.020)).exp()).clamp(1e-4, 1.0);
+            self.smooth_gas_c += (target_gas_c - self.smooth_gas_c) * gas_alpha;
+        } else {
+            self.smooth_gas_c = target_gas_c;
+            self.smooth_gas_init = true;
+        }
+        let mut eff_anatomy = *anatomy;
+        eff_anatomy.gas_sound_speed_cm_s = self.smooth_gas_c;
+        let mut spoken = *frame;
+        self.consonant_table.apply_to_frame(&mut spoken);
+        let (mut formants, mut bandwidths, scale) =
+            Self::resolve_formants_10(&spoken, &eff_anatomy, bio, accent, sr);
+        let (target_f, target_b) =
+            self.vowel_table
+                .resolved_deltas(spoken.phoneme, &eff_anatomy, bio, accent, sr);
+        let alpha = (1.0 - (-1.0 / (update_rate * 0.025)).exp()).clamp(1e-4, 1.0);
+        for index in 0..4 {
+            self.smooth_vowel_f_delta[index] +=
+                (target_f[index] - self.smooth_vowel_f_delta[index]) * alpha;
+            self.smooth_vowel_b_delta[index] +=
+                (target_b[index] - self.smooth_vowel_b_delta[index]) * alpha;
+        }
+        if self.vowel_table.is_present() {
+            crate::vowel_table::SpeakerVowelTable::apply_deltas(
+                &mut formants,
+                &mut bandwidths,
+                &self.smooth_vowel_f_delta,
+                &self.smooth_vowel_b_delta,
+            );
+        }
+        (formants, bandwidths, scale)
     }
 
     /// Applies the speaker fricative table stored in the loaded profile.
@@ -3096,37 +3155,54 @@ impl FormantTract {
         sample_rate_hz: f32,
         rng: &mut Rng,
     ) -> TractRadiation {
-        let sr = sample_rate_hz.max(8_000.0);
-        // Smooth mid-utterance gas speed changes (~20 ms) to prevent abrupt IIR filter state jumps.
-        let target_gas_c = sanitize(
-            anatomy.gas_sound_speed_cm_s,
-            8_000.0,
-            150_000.0,
-            REF_SOUND_SPEED_CM_S,
+        let (formants, bandwidths, scale) = self.resolve_formants_smoothed(
+            frame,
+            anatomy,
+            bio,
+            accent,
+            sample_rate_hz,
+            sample_rate_hz,
         );
-        if self.smooth_gas_init {
-            let gas_alpha = (1.0 - (-1.0 / (sr * 0.020)).exp()).clamp(1e-4, 1.0);
-            self.smooth_gas_c += (target_gas_c - self.smooth_gas_c) * gas_alpha;
-        } else {
-            self.smooth_gas_c = target_gas_c;
-            self.smooth_gas_init = true;
-        }
+        self.step_hires_resolved(
+            frame,
+            voiced_deriv,
+            glottal_flow_cm3_s,
+            coupling,
+            anatomy,
+            bio,
+            accent,
+            sample_rate_hz,
+            formants,
+            bandwidths,
+            scale,
+            rng,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub(crate) fn step_hires_resolved(
+        &mut self,
+        frame: &FormantFrame,
+        voiced_deriv: f32,
+        glottal_flow_cm3_s: f32,
+        coupling: IntraCycleCoupling,
+        anatomy: &Anatomy,
+        bio: &BiometricState,
+        accent: &ArticulatorySetting,
+        sample_rate_hz: f32,
+        resolved_formants: [f32; 10],
+        resolved_bandwidths: [f32; 10],
+        freq_scale: f32,
+        rng: &mut Rng,
+    ) -> TractRadiation {
+        let sr = sample_rate_hz.max(8_000.0);
         let mut eff_anatomy = *anatomy;
         eff_anatomy.gas_sound_speed_cm_s = self.smooth_gas_c;
         let mut spoken = *frame;
         self.consonant_table.apply_to_frame(&mut spoken);
         let frame = &spoken;
-        let (mut f, mut b, freq_scale) =
-            Self::resolve_formants_10(frame, &eff_anatomy, bio, accent, sr);
-        self.vowel_table.apply_to_resolved(
-            frame.phoneme,
-            &eff_anatomy,
-            bio,
-            accent,
-            sr,
-            &mut f,
-            &mut b,
-        );
+        let mut f = resolved_formants;
+        let mut b = resolved_bandwidths;
         let fs_sqrt = freq_scale.sqrt().clamp(0.7, 1.5);
         let twang = sanitize(anatomy.epilarynx_twang, 0.0, 1.0, 0.0);
         let gas_scale_sg =
@@ -3984,11 +4060,32 @@ impl SpeakerVowelTable {
         formants_hz: &mut [f32],
         bandwidths_hz: &mut [f32],
     ) {
+        if formants_hz.len() < 4 || bandwidths_hz.len() < 4 {
+            return;
+        }
+        if self.get(phoneme).is_none() || !phoneme.is_vowel() {
+            return;
+        }
+        let (formant_delta, bandwidth_delta) =
+            self.resolved_deltas(phoneme, anatomy, bio, accent, sample_rate_hz);
+        Self::apply_deltas(formants_hz, bandwidths_hz, &formant_delta, &bandwidth_delta);
+    }
+
+    pub(crate) fn resolved_deltas(
+        &self,
+        phoneme: Phoneme,
+        anatomy: &Anatomy,
+        bio: &BiometricState,
+        accent: &ArticulatorySetting,
+        sample_rate_hz: f32,
+    ) -> ([f32; 4], [f32; 4]) {
+        let mut formant_delta = [0.0; 4];
+        let mut bandwidth_delta = [0.0; 4];
         let Some(target) = self.get(phoneme) else {
-            return;
+            return (formant_delta, bandwidth_delta);
         };
-        if !phoneme.is_vowel() || formants_hz.len() < 4 || bandwidths_hz.len() < 4 {
-            return;
+        if !phoneme.is_vowel() {
+            return (formant_delta, bandwidth_delta);
         }
         let canonical = FormantFrame::canonical_for_phoneme(phoneme, false);
         let (resolved, resolved_bw, _) =
@@ -3998,11 +4095,26 @@ impl SpeakerVowelTable {
                 continue;
             }
             let canon = resolved[index].max(80.0);
-            let delta = (target.f_hz[index] - canon).clamp(-0.24 * canon, 0.24 * canon);
-            formants_hz[index] = (formants_hz[index] + delta).clamp(80.0, 8_500.0);
+            formant_delta[index] = (target.f_hz[index] - canon).clamp(-0.24 * canon, 0.24 * canon);
             if target.b_hz[index] > 20.0 {
-                let bw_delta = (target.b_hz[index] - resolved_bw[index]).clamp(-80.0, 80.0);
-                bandwidths_hz[index] = (bandwidths_hz[index] + bw_delta).clamp(30.0, 700.0);
+                bandwidth_delta[index] =
+                    (target.b_hz[index] - resolved_bw[index]).clamp(-80.0, 80.0);
+            }
+        }
+        (formant_delta, bandwidth_delta)
+    }
+
+    pub(crate) fn apply_deltas(
+        formants_hz: &mut [f32],
+        bandwidths_hz: &mut [f32],
+        formant_delta: &[f32; 4],
+        bandwidth_delta: &[f32; 4],
+    ) {
+        for index in 0..4 {
+            formants_hz[index] = (formants_hz[index] + formant_delta[index]).clamp(80.0, 8_500.0);
+            if bandwidth_delta[index] != 0.0 {
+                bandwidths_hz[index] =
+                    (bandwidths_hz[index] + bandwidth_delta[index]).clamp(30.0, 700.0);
             }
         }
         for index in 1..4 {
@@ -4019,19 +4131,18 @@ impl SpeakerConsonantTable {
         let Some(target) = self.get(frame.phoneme) else {
             return;
         };
-        let anchor = match frame.phoneme {
-            Phoneme::S | Phoneme::Z => frame.parallel_f[4],
-            Phoneme::Sh | Phoneme::Zh => frame.parallel_f[2],
-            Phoneme::F | Phoneme::V | Phoneme::Th | Phoneme::Dh => frame.parallel_f[3],
+        let (anchor, constriction_index) = match frame.phoneme {
+            Phoneme::S | Phoneme::Z => (frame.parallel_f[4], 4),
+            Phoneme::Sh | Phoneme::Zh => (frame.parallel_f[2], 2),
+            Phoneme::F | Phoneme::V | Phoneme::Th | Phoneme::Dh => (frame.parallel_f[3], 3),
             _ => return,
         };
         if anchor < 200.0 || target.peak_hz < 800.0 {
             return;
         }
         let scale = (target.peak_hz / anchor).clamp(0.72, 1.55);
-        for freq in &mut frame.parallel_f {
-            *freq = (*freq * scale).clamp(400.0, 12_000.0);
-        }
+        frame.parallel_f[constriction_index] =
+            (frame.parallel_f[constriction_index] * scale).clamp(400.0, 12_000.0);
         if frame.fric_zero_hz > 1.0 {
             frame.fric_zero_hz = (frame.fric_zero_hz * scale).clamp(400.0, 11_000.0);
         }
@@ -4044,6 +4155,75 @@ mod tests {
     use crate::profile::{GasMedium, SpeakerProfile};
     use crate::prosody::schedule_utterance;
     use crate::text::text_to_utterance;
+
+    #[test]
+    fn speaker_vowel_offsets_slew_across_measured_to_unmeasured_vowels() {
+        let profile = SpeakerProfile::neutral_male();
+        let bio = BiometricState::healthy();
+        let accent = ArticulatorySetting::neutral();
+        let sample_rate = 48_000.0;
+        let mut frame = FormantFrame::canonical_for_phoneme(Phoneme::Ah, false);
+        let (canonical_f, canonical_b, _) =
+            FormantTract::resolve_formants(&frame, &profile.anatomy, &bio, &accent, sample_rate);
+        let mut vowels = crate::vowel_table::SpeakerVowelTable::empty();
+        vowels.set(
+            Phoneme::Ah,
+            crate::vowel_table::SpeakerVowel {
+                f_hz: [
+                    canonical_f[0] + 200.0,
+                    canonical_f[1],
+                    canonical_f[2],
+                    canonical_f[3],
+                ],
+                b_hz: [
+                    canonical_b[0] + 80.0,
+                    canonical_b[1],
+                    canonical_b[2],
+                    canonical_b[3],
+                ],
+                frames: 32,
+            },
+        );
+        let mut tract = FormantTract::new();
+        tract.set_vowel_table(vowels);
+        let mut previous = tract.resolve_formants_smoothed(
+            &frame,
+            &profile.anatomy,
+            &bio,
+            &accent,
+            sample_rate,
+            1_000.0,
+        );
+        for _ in 1..200 {
+            previous = tract.resolve_formants_smoothed(
+                &frame,
+                &profile.anatomy,
+                &bio,
+                &accent,
+                sample_rate,
+                1_000.0,
+            );
+        }
+        frame.phoneme = Phoneme::Schwa;
+        let next = tract.resolve_formants_smoothed(
+            &frame,
+            &profile.anatomy,
+            &bio,
+            &accent,
+            sample_rate,
+            1_000.0,
+        );
+        assert!(
+            (next.0[0] - previous.0[0]).abs() < 20.0,
+            "formant offset stepped by {:.1} Hz",
+            next.0[0] - previous.0[0]
+        );
+        assert!(
+            (next.1[0] - previous.1[0]).abs() < 10.0,
+            "bandwidth offset stepped by {:.1} Hz",
+            next.1[0] - previous.1[0]
+        );
+    }
 
     fn goertzel_mag(signal: &[f64], freq_hz: f64, sr_hz: f64) -> f64 {
         let coeff = 2.0 * (std::f64::consts::TAU * freq_hz / sr_hz).cos();
@@ -7117,5 +7297,24 @@ mod tests {
             "high /s/ stayed capped at {}",
             frame.parallel_f[4]
         );
+    }
+
+    #[test]
+    fn shifting_a_sibilant_preserves_lower_cavity_resonators() {
+        use crate::consonant_table::SpeakerConsonant;
+
+        let mut frame = FormantFrame::canonical_for_phoneme(Phoneme::S, false);
+        let lower_cavity = frame.parallel_f[..4].to_vec();
+        let mut table = SpeakerConsonantTable::empty();
+        table.set(
+            Phoneme::S,
+            SpeakerConsonant {
+                peak_hz: frame.parallel_f[4] * 1.12,
+                centroid_hz: frame.parallel_f[4],
+                frames: 9,
+            },
+        );
+        table.apply_to_frame(&mut frame);
+        assert_eq!(&frame.parallel_f[..4], lower_cavity.as_slice());
     }
 }

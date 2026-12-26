@@ -32,10 +32,12 @@ pub mod formant;
 pub mod glottis;
 pub mod gtrack;
 pub mod lf_glottis;
+mod loudness;
 pub mod lungs;
 pub mod nlp;
 pub mod performance;
 pub mod phone_check;
+pub mod post;
 pub mod profile;
 pub mod prosody;
 pub mod psola;
@@ -75,11 +77,12 @@ pub use biometrics::{
     apply_jaw_clench, apply_nasal_congestion, cardiac_modulation, hydration_effects,
 };
 pub use clone::{
-    CloneReport, apply_measured_identity, build_ame_weights, clone_voice_from_samples,
-    compute_qcp_lpc_coeffs, estimate_epilarynx_twang, estimate_subharmonic_ratio,
-    estimate_tract_eigenmodes, extract_effort_glottal_wavetables, extract_glottal_manifold,
-    extract_glottal_wavetable, measure_speaker_consonants, measure_speaker_pause_s,
-    measure_speaker_vot_scale, measure_speaker_vowels, optimize_cloned_profile,
+    CloneReport, SourceLanguage, apply_measured_identity, build_ame_weights,
+    clone_voice_from_samples, compute_qcp_lpc_coeffs, estimate_epilarynx_twang,
+    estimate_subharmonic_ratio, estimate_tract_eigenmodes, extract_effort_glottal_wavetables,
+    extract_glottal_manifold, extract_glottal_wavetable, measure_speaker_consonants,
+    measure_speaker_pause_s, measure_speaker_vot_scale, measure_speaker_vowels,
+    optimize_cloned_profile,
 };
 pub use consonant_table::{SpeakerConsonant, SpeakerConsonantTable};
 pub use convert::{StreamingConverter, convert_voice};
@@ -106,6 +109,7 @@ pub use nlp::{
     AffectiveTone, DiscourseAnalysis, DiscourseRole, PosTag, TokenAnalysis, analyze_discourse,
 };
 pub use performance::{MuscleFrame, MuscleScore, capture_muscle_score, reperform_muscle_score};
+pub use post::{HnmSplit, PostConfig, Respirator, VoicingFrame, hnm_split, parse_biometrics};
 pub use profile::{
     Anatomy, CharacterGender, CharacterInfo, GasMedium, MicProfile, SpeakerProfile, SpeakingHabits,
     VoiceAlgebraSpec, WallMaterial,

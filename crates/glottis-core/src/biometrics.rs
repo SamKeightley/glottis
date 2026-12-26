@@ -507,6 +507,12 @@ pub struct ArticulatorySetting {
     /// Habitual vertical larynx height setting (`-1.0` = lowered/dark, `0.0` = neutral,
     /// `+1.0` = raised/bright).
     pub larynx_bias: f32,
+    /// Habitual lateral velarization (`0.0..=1.0`; enabled at `0.5`).
+    pub lateral_velarization: f32,
+    /// Multiplier for stop aspiration duration (`0.5..=1.5`, `1.0` = unchanged).
+    pub vot_scale: f32,
+    /// Voiced excitation bias for speech /h/ (`0.0..=1.0`).
+    pub h_voicing: f32,
 }
 
 impl Default for ArticulatorySetting {
@@ -527,6 +533,9 @@ impl ArticulatorySetting {
             nasal_bias: 0.0,
             jaw_bias: 0.0,
             larynx_bias: 0.0,
+            lateral_velarization: 0.0,
+            vot_scale: 1.0,
+            h_voicing: 0.0,
         }
     }
 
@@ -541,6 +550,9 @@ impl ArticulatorySetting {
             nasal_bias: sanitize(self.nasal_bias, -0.3, 0.5, 0.0),
             jaw_bias: sanitize(self.jaw_bias, -1.0, 1.0, 0.0),
             larynx_bias: sanitize(self.larynx_bias, -1.0, 1.0, 0.0),
+            lateral_velarization: sanitize(self.lateral_velarization, 0.0, 1.0, 0.0),
+            vot_scale: sanitize(self.vot_scale, 0.5, 1.5, 1.0),
+            h_voicing: sanitize(self.h_voicing, 0.0, 1.0, 0.0),
         }
     }
 }
@@ -564,12 +576,14 @@ pub enum AccentPreset {
     CrispFrench,
     /// Gritted Tough setting: tightly restricted jaw, lowered dark larynx, retracted pharynx.
     GrittedTough,
+    /// Ukrainian setting: slightly retracted tongue, velarized laterals, shorter VOT, and voiced /h/.
+    UkrainianZone,
 }
 
 impl AccentPreset {
-    /// Returns all seven built-in [`AccentPreset`] variants in canonical order.
+    /// Returns all eight built-in [`AccentPreset`] variants in canonical order.
     #[must_use]
-    pub const fn all() -> [Self; 7] {
+    pub const fn all() -> [Self; 8] {
         [
             Self::Neutral,
             Self::GeneralAmerican,
@@ -578,6 +592,7 @@ impl AccentPreset {
             Self::NasalTwang,
             Self::CrispFrench,
             Self::GrittedTough,
+            Self::UkrainianZone,
         ]
     }
 
@@ -592,6 +607,7 @@ impl AccentPreset {
             Self::NasalTwang => "nasal-twang",
             Self::CrispFrench => "crisp-french",
             Self::GrittedTough => "gritted-tough",
+            Self::UkrainianZone => "ukrainian-zone",
         }
     }
 
@@ -619,6 +635,9 @@ impl AccentPreset {
             "gritted-tough" | "gritted_tough" | "gritted" | "tough" | "grit" => {
                 Some(Self::GrittedTough)
             }
+            "ukrainian-zone" | "ukrainian_zone" | "ukrainian" | "ukraine" | "ua" => {
+                Some(Self::UkrainianZone)
+            }
             _ => None,
         }
     }
@@ -636,6 +655,7 @@ impl AccentPreset {
                 nasal_bias: 0.06,
                 jaw_bias: 0.22,
                 larynx_bias: -0.05,
+                ..ArticulatorySetting::neutral()
             },
             Self::ReceivedPronunciation => ArticulatorySetting {
                 tongue_backing: -0.18,
@@ -645,6 +665,7 @@ impl AccentPreset {
                 nasal_bias: -0.08,
                 jaw_bias: -0.12,
                 larynx_bias: 0.12,
+                ..ArticulatorySetting::neutral()
             },
             Self::DarkSlavic => ArticulatorySetting {
                 tongue_backing: 0.72,
@@ -654,6 +675,7 @@ impl AccentPreset {
                 nasal_bias: -0.05,
                 jaw_bias: -0.18,
                 larynx_bias: -0.50,
+                ..ArticulatorySetting::neutral()
             },
             Self::NasalTwang => ArticulatorySetting {
                 tongue_backing: -0.35,
@@ -663,6 +685,7 @@ impl AccentPreset {
                 nasal_bias: 0.36,
                 jaw_bias: 0.15,
                 larynx_bias: 0.42,
+                ..ArticulatorySetting::neutral()
             },
             Self::CrispFrench => ArticulatorySetting {
                 tongue_backing: -0.58,
@@ -672,6 +695,7 @@ impl AccentPreset {
                 nasal_bias: 0.18,
                 jaw_bias: -0.08,
                 larynx_bias: 0.15,
+                ..ArticulatorySetting::neutral()
             },
             Self::GrittedTough => ArticulatorySetting {
                 tongue_backing: 0.38,
@@ -681,6 +705,19 @@ impl AccentPreset {
                 nasal_bias: -0.10,
                 jaw_bias: -0.78,
                 larynx_bias: -0.45,
+                ..ArticulatorySetting::neutral()
+            },
+            Self::UkrainianZone => ArticulatorySetting {
+                tongue_backing: 0.12,
+                dentalization: 0.48,
+                rhoticity: 0.35,
+                lip_rounding_bias: 0.08,
+                nasal_bias: 0.02,
+                jaw_bias: 0.05,
+                larynx_bias: -0.12,
+                lateral_velarization: 1.0,
+                vot_scale: 0.72,
+                h_voicing: 0.55,
             },
         }
     }
@@ -1083,6 +1120,87 @@ mod tests {
             assert_eq!(neutral_areas[i].to_bits(), schwa[i].to_bits());
         }
         assert!((accent_velum_bias(0.25, &AccentPreset::Neutral.setting()) - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ukrainian_zone_alias_and_setting_parameters_are_valid() {
+        assert_eq!(
+            AccentPreset::from_name("Ukrainian-Zone"),
+            Some(AccentPreset::UkrainianZone)
+        );
+        assert_eq!(
+            AccentPreset::from_name("UA"),
+            Some(AccentPreset::UkrainianZone)
+        );
+        assert_eq!(AccentPreset::UkrainianZone.as_str(), "ukrainian-zone");
+        assert_eq!(
+            AccentPreset::all().last(),
+            Some(&AccentPreset::UkrainianZone)
+        );
+
+        let setting = AccentPreset::UkrainianZone.setting();
+        assert!((-1.0..=1.0).contains(&setting.tongue_backing));
+        assert!((-1.0..=1.0).contains(&setting.dentalization));
+        assert!((0.0..=1.0).contains(&setting.rhoticity));
+        assert!((-1.0..=1.0).contains(&setting.lip_rounding_bias));
+        assert!((-0.3..=0.5).contains(&setting.nasal_bias));
+        assert!((-1.0..=1.0).contains(&setting.jaw_bias));
+        assert!((-1.0..=1.0).contains(&setting.larynx_bias));
+        assert!(setting.tongue_backing > 0.0 && setting.tongue_backing < 0.3);
+        assert_eq!(setting.lateral_velarization, 1.0);
+        assert_eq!(setting.vot_scale, 0.72);
+        assert!(setting.h_voicing > 0.0 && setting.h_voicing <= 1.0);
+        assert_eq!(setting, setting.clamped());
+
+        let out_of_bounds = ArticulatorySetting {
+            lateral_velarization: 2.0,
+            vot_scale: -1.0,
+            h_voicing: f32::NAN,
+            ..setting
+        }
+        .clamped();
+        assert_eq!(out_of_bounds.lateral_velarization, 1.0);
+        assert_eq!(out_of_bounds.vot_scale, 0.5);
+        assert_eq!(out_of_bounds.h_voicing, 0.0);
+
+        let opposite = ArticulatorySetting {
+            lateral_velarization: -1.0,
+            vot_scale: 2.0,
+            h_voicing: 2.0,
+            ..setting
+        }
+        .clamped();
+        assert_eq!(opposite.lateral_velarization, 0.0);
+        assert_eq!(opposite.vot_scale, 1.5);
+        assert_eq!(opposite.h_voicing, 1.0);
+
+        let nonfinite = ArticulatorySetting {
+            lateral_velarization: f32::INFINITY,
+            vot_scale: f32::NAN,
+            h_voicing: f32::NEG_INFINITY,
+            ..setting
+        }
+        .clamped();
+        assert_eq!(nonfinite.lateral_velarization, 0.0);
+        assert_eq!(nonfinite.vot_scale, 1.0);
+        assert_eq!(nonfinite.h_voicing, 0.0);
+
+        let mut neutral_areas = *mri_area_table(Phoneme::Ah);
+        let mut backed_areas = neutral_areas;
+        apply_articulatory_setting(
+            &mut neutral_areas,
+            Phoneme::Ah,
+            &ArticulatorySetting::neutral(),
+        );
+        apply_articulatory_setting(
+            &mut backed_areas,
+            Phoneme::Ah,
+            &ArticulatorySetting {
+                tongue_backing: setting.tongue_backing,
+                ..ArticulatorySetting::neutral()
+            },
+        );
+        assert!(backed_areas[14] < neutral_areas[14]);
     }
 
     #[test]

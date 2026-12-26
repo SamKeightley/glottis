@@ -1,6 +1,6 @@
 # `crates/glottis-core` — Local Agent Guide
 
-> Zero-dependency pure-Rust DSP & physical speech core (~93k LOC, 36 `.rs` files). Inherit root [`AGENTS.md`](../../AGENTS.md).
+> Zero-dependency pure-Rust DSP & physical speech core (~95k LOC, 39 `.rs` files). Inherit root [`AGENTS.md`](../../AGENTS.md).
 
 ## Local Commands
 - Package tests: `cargo test -p glottis-core`
