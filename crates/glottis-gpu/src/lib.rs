@@ -834,10 +834,7 @@ fn build_fdtd_config_for_profile(
         35_000.0
     };
     let gas_rho_g_cm3 = if profile.anatomy.gas_density_g_cm3.is_finite() {
-        profile
-            .anatomy
-            .gas_density_g_cm3
-            .clamp(0.000_05, 0.02)
+        profile.anatomy.gas_density_g_cm3.clamp(0.000_05, 0.02)
     } else {
         0.001_14
     };
@@ -1034,7 +1031,8 @@ fn carve_nasal_velum_pocket(
         return;
     }
 
-    let max_depth = ((velum * (height as f32) * 0.16).round() as usize).clamp(1, (height / 5).max(1));
+    let max_depth =
+        ((velum * (height as f32) * 0.16).round() as usize).clamp(1, (height / 5).max(1));
     let y_min = pml_margin;
     let y_max = height.saturating_sub(pml_margin);
     let span_f = (nasal_end - nasal_start).max(1) as f32;
@@ -1173,7 +1171,11 @@ impl FdtdExcitationGen {
             let rc = 1.0 / (TAU * 3_500.0);
             (dt_audio / (rc + dt_audio)).clamp(0.0, 1.0)
         };
-        let gas_scale = (profile.anatomy.gas_sound_speed_cm_s.clamp(8_000.0, 150_000.0) / 35_000.0)
+        let gas_scale = (profile
+            .anatomy
+            .gas_sound_speed_cm_s
+            .clamp(8_000.0, 150_000.0)
+            / 35_000.0)
             .clamp(0.35, 3.0);
         let len_scale = (17.5 / profile.anatomy.tract_length_cm.clamp(8.0, 40.0)).clamp(0.45, 2.0);
         let freq_scale = (gas_scale * len_scale).clamp(0.35, 3.2);
@@ -1192,9 +1194,8 @@ impl FdtdExcitationGen {
             eff_habits.gravel = (eff_habits.gravel + tf.gravel_boost).clamp(0.0, 1.0);
 
             self.glottis.set_tract_f1_hz(tf.formant.f[0]);
-            self.glottis.set_epilarynx_inertance(
-                (1.0 + 1.4 * eff_anatomy.epilarynx_twang).clamp(0.5, 3.0),
-            );
+            self.glottis
+                .set_epilarynx_inertance((1.0 + 1.4 * eff_anatomy.epilarynx_twang).clamp(0.5, 3.0));
             self.glottis.set_voice_quality(GlottalVoiceQuality {
                 oq_override: (tf.oq > 0.0).then_some(tf.oq),
                 sq_override: (tf.sq > 0.0).then_some(tf.sq),
@@ -1220,9 +1221,9 @@ impl FdtdExcitationGen {
 
             let raw_asp = self.rng.next_bipolar() * tf.formant.ah.clamp(0.0, 1.0) * 0.45;
             self.asp_lpf += (raw_asp - self.asp_lpf) * asp_alpha;
-            let glottis_val =
-                (cycle.flow_derivative * tf.formant.av.clamp(0.0, 1.5) + self.asp_lpf)
-                    .clamp(-2.5, 2.5);
+            let glottis_val = (cycle.flow_derivative * tf.formant.av.clamp(0.0, 1.5)
+                + self.asp_lpf)
+                .clamp(-2.5, 2.5);
             glottis_out.push(glottis_val);
 
             let af = tf.formant.af.clamp(0.0, 1.5);
@@ -1959,9 +1960,19 @@ pub mod backend {
                 &bind_group_layout,
                 "waveguide_bg_ab",
                 [
-                    &params_buffer, &areas_buffer, &excitation_buffer, &fwd_a, &bwd_a, &fwd_b,
-                    &bwd_b, &lip_output_buffer, &nasal_areas_buffer, &nasal_fwd_a, &nasal_bwd_a,
-                    &nasal_fwd_b, &nasal_bwd_b,
+                    &params_buffer,
+                    &areas_buffer,
+                    &excitation_buffer,
+                    &fwd_a,
+                    &bwd_a,
+                    &fwd_b,
+                    &bwd_b,
+                    &lip_output_buffer,
+                    &nasal_areas_buffer,
+                    &nasal_fwd_a,
+                    &nasal_bwd_a,
+                    &nasal_fwd_b,
+                    &nasal_bwd_b,
                 ],
             );
             let bind_group_ba = Self::create_bind_group(
@@ -1969,9 +1980,19 @@ pub mod backend {
                 &bind_group_layout,
                 "waveguide_bg_ba",
                 [
-                    &params_buffer, &areas_buffer, &excitation_buffer, &fwd_b, &bwd_b, &fwd_a,
-                    &bwd_a, &lip_output_buffer, &nasal_areas_buffer, &nasal_fwd_b, &nasal_bwd_b,
-                    &nasal_fwd_a, &nasal_bwd_a,
+                    &params_buffer,
+                    &areas_buffer,
+                    &excitation_buffer,
+                    &fwd_b,
+                    &bwd_b,
+                    &fwd_a,
+                    &bwd_a,
+                    &lip_output_buffer,
+                    &nasal_areas_buffer,
+                    &nasal_fwd_b,
+                    &nasal_bwd_b,
+                    &nasal_fwd_a,
+                    &nasal_bwd_a,
                 ],
             );
 
@@ -2198,12 +2219,11 @@ pub mod backend {
             label: &str,
             buffers: [&wgpu::Buffer; 13],
         ) -> wgpu::BindGroup {
-            let entries: [wgpu::BindGroupEntry<'_>; 13] = core::array::from_fn(|i| {
-                wgpu::BindGroupEntry {
+            let entries: [wgpu::BindGroupEntry<'_>; 13] =
+                core::array::from_fn(|i| wgpu::BindGroupEntry {
                     binding: i as u32,
                     resource: buffers[i].as_entire_binding(),
-                }
-            });
+                });
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),
                 layout,
@@ -2378,12 +2398,11 @@ pub mod backend {
             layout: &wgpu::BindGroupLayout,
             buffers: [&wgpu::Buffer; 6],
         ) -> wgpu::BindGroup {
-            let entries: [wgpu::BindGroupEntry<'_>; 6] = core::array::from_fn(|i| {
-                wgpu::BindGroupEntry {
+            let entries: [wgpu::BindGroupEntry<'_>; 6] =
+                core::array::from_fn(|i| wgpu::BindGroupEntry {
                     binding: i as u32,
                     resource: buffers[i].as_entire_binding(),
-                }
-            });
+                });
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("glottis_fdtd_2d_bg"),
                 layout,
@@ -2735,7 +2754,11 @@ mod tests {
             build_anatomical_sagittal_mask(&cfg, &areas, SagittalMaskOptions::default());
 
         assert_eq!(default_mask.len(), width * height);
-        assert!(default_mask.iter().all(|&v| v.is_finite() && (0.0..=1.0).contains(&v)));
+        assert!(
+            default_mask
+                .iter()
+                .all(|&v| v.is_finite() && (0.0..=1.0).contains(&v))
+        );
 
         // Acoustic centerline remains strictly open air through the dental baffle and lips.
         for x in (cfg.glottis_x as usize)..=(cfg.lip_x as usize) {
@@ -2819,7 +2842,11 @@ mod tests {
         );
 
         // Verify length mismatch returns an error cleanly.
-        assert!(engine_dual.run_steps_dual_source(&glottis_exc, &[0.0; 4]).is_err());
+        assert!(
+            engine_dual
+                .run_steps_dual_source(&glottis_exc, &[0.0; 4])
+                .is_err()
+        );
     }
 
     #[cfg(feature = "wgpu-backend")]
@@ -2882,13 +2909,19 @@ mod tests {
             let gpu_rad = gpu_combined - 0.92 * prev_gpu_combined;
             prev_gpu_combined = gpu_combined;
 
-            assert!(gpu_rad.is_finite(), "GPU output non-finite at step {step_idx}");
+            assert!(
+                gpu_rad.is_finite(),
+                "GPU output non-finite at step {step_idx}"
+            );
             let diff = (cpu_rad - gpu_rad).abs();
             max_diff = max_diff.max(diff);
             cpu_energy += cpu_rad * cpu_rad;
         }
 
-        assert!(cpu_energy > 1e-4, "expected non-trivial impulse response energy");
+        assert!(
+            cpu_energy > 1e-4,
+            "expected non-trivial impulse response energy"
+        );
         assert!(
             max_diff < 1e-4,
             "CPU vs GPU waveguide mismatch: max_diff={max_diff}"
@@ -3006,8 +3039,15 @@ mod tests {
         helium_profile.anatomy.gas_density_g_cm3 = he_rho;
         let he_audio = render_track_fdtd_2d(&track, &helium_profile, cfg);
         assert_eq!(he_audio.len(), expected_len);
-        assert!(he_audio.iter().all(|&s| s.is_finite() && (-1.0..=1.0).contains(&s)));
-        assert!(rms(&he_audio) > 1e-3, "expected non-zero Helium 2D FDTD audio");
+        assert!(
+            he_audio
+                .iter()
+                .all(|&s| s.is_finite() && (-1.0..=1.0).contains(&s))
+        );
+        assert!(
+            rms(&he_audio) > 1e-3,
+            "expected non-zero Helium 2D FDTD audio"
+        );
 
         let hybrid_audio = render_track_fdtd_2d(
             &track,
@@ -3084,7 +3124,11 @@ mod tests {
         // Full end-to-end track render using the live wgpu backend.
         let rendered = render_track_fdtd_2d(&track, &profile, cfg);
         assert_ne!(rendered.len(), 0);
-        assert!(rendered.iter().all(|&s| s.is_finite() && (-1.0..=1.0).contains(&s)));
+        assert!(
+            rendered
+                .iter()
+                .all(|&s| s.is_finite() && (-1.0..=1.0).contains(&s))
+        );
         let energy: f32 = rendered.iter().map(|&v| v * v).sum();
         assert!(
             energy > 1e-2,
