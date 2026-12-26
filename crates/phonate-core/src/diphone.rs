@@ -484,6 +484,10 @@ pub struct DiphoneUnit {
     pub end_voiced: bool,
     /// Cached median voiced fundamental frequency in Hz (`0.0` when completely unvoiced).
     pub median_f0_hz: f32,
+    /// Cached voiced fundamental frequency in Hz near unit start (`0.0` when unvoiced).
+    pub start_f0_hz: f32,
+    /// Cached voiced fundamental frequency in Hz near unit end (`0.0` when unvoiced).
+    pub end_f0_hz: f32,
     /// Temporary staging buffer populated by [`Self::new`] and drained into
     /// [`DiphoneBank::frame_pool`] by [`DiphoneBank::from_units`]; empty in `.gbank` v2 banks.
     pub frames: Vec<AcousticFrame>,
@@ -491,6 +495,10 @@ pub struct DiphoneUnit {
     pub start_feat: [f32; JOIN_FEAT_DIM],
     /// First [`JOIN_FEAT_DIM`] (`12`) `mcep` coefficients at unit end for fast Viterbi joins.
     pub end_feat: [f32; JOIN_FEAT_DIM],
+    /// Per-hop `mcep` velocity (`Δmcep`) at unit start for `C¹` Viterbi spectral join scoring.
+    pub start_delta_feat: [f32; JOIN_FEAT_DIM],
+    /// Per-hop `mcep` velocity (`Δmcep`) at unit end for `C¹` Viterbi spectral join scoring.
+    pub end_delta_feat: [f32; JOIN_FEAT_DIM],
 }
 
 impl DiphoneUnit {
@@ -510,18 +518,7 @@ impl DiphoneUnit {
         frames: Vec<AcousticFrame>,
     ) -> Self {
         let frame_len = frames.len().min(usize::from(u16::MAX)) as u16;
-        let start_feat = frames
-            .first()
-            .map_or([0.0; JOIN_FEAT_DIM], extract_join_feat);
-        let end_feat = frames
-            .last()
-            .map_or([0.0; JOIN_FEAT_DIM], extract_join_feat);
-        let start_energy = frames.first().map_or(-13.8, |f| f.log_energy);
-        let end_energy = frames.last().map_or(-13.8, |f| f.log_energy);
-        let start_voiced = frames.first().is_some_and(|f| f.voiced);
-        let end_voiced = frames.last().is_some_and(|f| f.voiced);
-        let median_f0_hz = compute_median_voiced_f0_hz(&frames).unwrap_or(0.0);
-        Self {
+        let mut unit = Self {
             left,
             right,
             stress_class,
@@ -532,15 +529,22 @@ impl DiphoneUnit {
             boundary_frame: boundary_frame.min(frame_len),
             frame_start: 0,
             frame_len,
-            start_energy,
-            end_energy,
-            start_voiced,
-            end_voiced,
-            median_f0_hz,
-            frames,
-            start_feat,
-            end_feat,
-        }
+            start_energy: -13.8,
+            end_energy: -13.8,
+            start_voiced: false,
+            end_voiced: false,
+            median_f0_hz: 0.0,
+            start_f0_hz: 0.0,
+            end_f0_hz: 0.0,
+            frames: Vec::new(),
+            start_feat: [0.0; JOIN_FEAT_DIM],
+            end_feat: [0.0; JOIN_FEAT_DIM],
+            start_delta_feat: [0.0; JOIN_FEAT_DIM],
+            end_delta_feat: [0.0; JOIN_FEAT_DIM],
+        };
+        unit.refresh_cached_stats(&frames);
+        unit.frames = frames;
+        unit
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -573,9 +577,13 @@ impl DiphoneUnit {
             start_voiced: false,
             end_voiced: false,
             median_f0_hz: 0.0,
+            start_f0_hz: 0.0,
+            end_f0_hz: 0.0,
             frames: Vec::new(),
             start_feat: [0.0; JOIN_FEAT_DIM],
             end_feat: [0.0; JOIN_FEAT_DIM],
+            start_delta_feat: [0.0; JOIN_FEAT_DIM],
+            end_delta_feat: [0.0; JOIN_FEAT_DIM],
         };
         unit.refresh_cached_stats(slice);
         unit
@@ -586,11 +594,15 @@ impl DiphoneUnit {
             .first()
             .map_or([0.0; JOIN_FEAT_DIM], extract_join_feat);
         self.end_feat = slice.last().map_or([0.0; JOIN_FEAT_DIM], extract_join_feat);
+        self.start_delta_feat = compute_edge_delta_feat(slice, true);
+        self.end_delta_feat = compute_edge_delta_feat(slice, false);
         self.start_energy = slice.first().map_or(-13.8, |f| f.log_energy);
         self.end_energy = slice.last().map_or(-13.8, |f| f.log_energy);
         self.start_voiced = slice.first().is_some_and(|f| f.voiced);
         self.end_voiced = slice.last().is_some_and(|f| f.voiced);
         self.median_f0_hz = compute_median_voiced_f0_hz(slice).unwrap_or(0.0);
+        self.start_f0_hz = compute_edge_voiced_f0_hz(slice, true);
+        self.end_f0_hz = compute_edge_voiced_f0_hz(slice, false);
     }
 
     /// Total duration of this diphone unit in seconds.
@@ -635,6 +647,41 @@ impl DiphoneUnit {
 #[inline]
 fn extract_join_feat(frame: &AcousticFrame) -> [f32; JOIN_FEAT_DIM] {
     std::array::from_fn(|k| frame.mcep[k])
+}
+
+fn compute_edge_delta_feat(slice: &[AcousticFrame], at_start: bool) -> [f32; JOIN_FEAT_DIM] {
+    let n = slice.len();
+    if n < 2 {
+        return [0.0; JOIN_FEAT_DIM];
+    }
+    if at_start {
+        if n >= 3 {
+            std::array::from_fn(|k| 0.5 * (slice[2].mcep[k] - slice[0].mcep[k]))
+        } else {
+            std::array::from_fn(|k| slice[1].mcep[k] - slice[0].mcep[k])
+        }
+    } else if n >= 3 {
+        std::array::from_fn(|k| 0.5 * (slice[n - 1].mcep[k] - slice[n - 3].mcep[k]))
+    } else {
+        std::array::from_fn(|k| slice[n - 1].mcep[k] - slice[n - 2].mcep[k])
+    }
+}
+
+fn compute_edge_voiced_f0_hz(slice: &[AcousticFrame], at_start: bool) -> f32 {
+    if at_start {
+        for frame in slice.iter().take(2) {
+            if frame.voiced && frame.f0_hz.is_finite() && frame.f0_hz > MIN_VOICED_F0_HZ {
+                return frame.f0_hz;
+            }
+        }
+    } else {
+        for frame in slice.iter().rev().take(2) {
+            if frame.voiced && frame.f0_hz.is_finite() && frame.f0_hz > MIN_VOICED_F0_HZ {
+                return frame.f0_hz;
+            }
+        }
+    }
+    0.0
 }
 
 fn compute_median_voiced_f0_hz(frames: &[AcousticFrame]) -> Option<f32> {
@@ -865,7 +912,7 @@ impl DiphoneBank {
             }
         }
 
-        if utterances.len() >= 40 {
+        if utterances.len() >= 16 {
             purge_acoustic_outlier_candidates(&raw_pool, &mut buckets);
         }
         Self::finish_harvest(meta, &raw_pool, None, 0, buckets, max_variants_per_pair).0
@@ -915,7 +962,7 @@ impl DiphoneBank {
             }
         }
 
-        if utterances.len() >= 40 {
+        if utterances.len() >= 16 {
             purge_acoustic_outlier_candidates(&raw_pool, &mut buckets);
         }
         Self::finish_harvest(
@@ -1130,10 +1177,47 @@ impl DiphoneBank {
         &self,
         targets: &[TargetSegment],
     ) -> (Vec<SelectedDiphone>, DiphoneSelectStats) {
+        self.select_units_viterbi_internal(targets, None)
+    }
+
+    /// Selects the optimal [`DiphoneUnit`] path guided by [`QtaContour`] target fundamental
+    /// frequency (`target_base_f0_hz`), preferring units recorded near the desired prosodic
+    /// pitch register so downstream PSOLA / WORLD synthesis requires minimal pitch warping.
+    #[must_use]
+    pub fn select_units_viterbi_with_qta(
+        &self,
+        targets: &[TargetSegment],
+        qta_contour: &QtaContour,
+        target_base_f0_hz: f32,
+    ) -> (Vec<SelectedDiphone>, DiphoneSelectStats) {
+        self.select_units_viterbi_internal(targets, Some((qta_contour, target_base_f0_hz)))
+    }
+
+    fn select_units_viterbi_internal(
+        &self,
+        targets: &[TargetSegment],
+        qta_guidance: Option<(&QtaContour, f32)>,
+    ) -> (Vec<SelectedDiphone>, DiphoneSelectStats) {
         if self.units.is_empty() || targets.is_empty() {
             return (Vec::new(), DiphoneSelectStats::default());
         }
-        let base_requests = build_target_requests(targets);
+        let f0_guidance = qta_guidance.map(|(qta, req_base_f0)| {
+            let bank_f0 =
+                if self.meta.base_f0_hz.is_finite() && self.meta.base_f0_hz > MIN_VOICED_F0_HZ {
+                    self.meta.base_f0_hz
+                } else {
+                    120.0
+                };
+            let anchor_f0 = if req_base_f0.is_finite() && req_base_f0 > MIN_VOICED_F0_HZ {
+                let shift_st = (12.0 * (req_base_f0 / bank_f0).log2()).clamp(-6.0, 6.0);
+                bank_f0 * 2.0_f32.powf(shift_st / 12.0)
+            } else {
+                bank_f0
+            };
+            let mean_qta_st = compute_mean_voiced_target_qta_st(targets, qta);
+            (qta, anchor_f0, mean_qta_st)
+        });
+        let base_requests = build_target_requests_guided(targets, f0_guidance);
         if base_requests.is_empty() {
             return (Vec::new(), DiphoneSelectStats::default());
         }
@@ -1158,6 +1242,36 @@ impl DiphoneBank {
         let selected = self.backtrack_viterbi_path(&requests, &active_pools, &lattice);
         let stats = compute_select_stats(&selected);
         (selected, stats)
+    }
+
+    /// Prunes mislabeled forced-alignment outlier units in place using Witt & Young (2000)
+    /// Goodness-of-Pronunciation (`GOP`) diagonal-Gaussian core-frame models trained on this
+    /// bank, keeping at least `min_variants_per_pair` units in every populated `(left, right)`
+    /// bucket and compacting `frame_pool`. Returns the number of pruned units.
+    pub fn prune_gop_outliers(&mut self, min_variants_per_pair: usize) -> usize {
+        if self.units.len() < 8 || self.frame_pool.is_empty() {
+            return 0;
+        }
+        let before = self.units.len();
+        let mut buckets: Vec<Vec<HarvestedCandidate>> =
+            (0..NUM_DIPHONE_PAIRS).map(|_| Vec::new()).collect();
+        for unit in std::mem::take(&mut self.units) {
+            let slot = DiphoneSymbol::pair_index(unit.left, unit.right);
+            buckets[slot].push(HarvestedCandidate { unit, quality: 0.0 });
+        }
+        purge_acoustic_outlier_candidates_with_floor(
+            &self.frame_pool,
+            &mut buckets,
+            min_variants_per_pair.max(1),
+        );
+        let mut retained: Vec<DiphoneUnit> = Vec::with_capacity(before);
+        for bucket in buckets {
+            retained.extend(bucket.into_iter().map(|c| c.unit));
+        }
+        let pruned = before.saturating_sub(retained.len());
+        let compact_pool = compact_frame_pool(&self.frame_pool, &mut retained, None);
+        *self = Self::from_pool_and_units(self.meta.clone(), compact_pool, retained);
+        pruned
     }
 
     fn lookahead_bonus(&self, unit_idx: usize, step: usize, requests: &[DiphoneRequest]) -> f32 {
@@ -1408,7 +1522,14 @@ impl DiphoneBank {
             return Vec::new();
         }
         let total_dur_s = targets.last().map_or(0.0, |seg| seg.end_s).max(0.0);
-        let selected = self.select_units_viterbi(targets);
+        let own_speaker = self.meta.name == profile.name
+            || profile.name.strip_prefix("clone:") == Some(self.meta.name.as_str());
+        let sel_base_f0 = if own_speaker && self.meta.base_f0_hz > MIN_VOICED_F0_HZ {
+            self.meta.base_f0_hz
+        } else {
+            profile.habits.base_f0_hz
+        };
+        let (selected, _) = self.select_units_viterbi_with_qta(targets, qta_contour, sel_base_f0);
         if selected.is_empty() {
             let n_frames = (total_dur_s / FRAME_HOP_S).round().max(1.0) as usize;
             return vec![silence_frame(); n_frames];
@@ -1933,6 +2054,7 @@ fn push_bridged_request(
         right_ctx: req.right.context_class(),
         target_left_dur_s: (first_dur - bridge_half).max(FRAME_HOP_S),
         target_right_dur_s: bridge_half.max(FRAME_HOP_S),
+        target_f0_hz: req.target_f0_hz,
         start_s: req.start_s,
         boundary_s: (req.boundary_s - bridge_half).max(req.start_s),
         end_s: req.boundary_s,
@@ -1946,6 +2068,7 @@ fn push_bridged_request(
         right_ctx: req.right_ctx,
         target_left_dur_s: bridge_half.max(FRAME_HOP_S),
         target_right_dur_s: (second_dur - bridge_half).max(FRAME_HOP_S),
+        target_f0_hz: req.target_f0_hz,
         start_s: req.boundary_s,
         boundary_s: (req.boundary_s + bridge_half).min(req.end_s),
         end_s: req.end_s,
@@ -2720,9 +2843,55 @@ struct DiphoneRequest {
     right_ctx: u8,
     target_left_dur_s: f32,
     target_right_dur_s: f32,
+    target_f0_hz: Option<f32>,
     start_s: f32,
     boundary_s: f32,
     end_s: f32,
+}
+
+const fn is_voiced_diphone_symbol(sym: DiphoneSymbol) -> bool {
+    sym.is_vowel()
+        || sym.is_nasal()
+        || sym.is_liquid_glide()
+        || matches!(
+            sym,
+            DiphoneSymbol::B
+                | DiphoneSymbol::D
+                | DiphoneSymbol::G
+                | DiphoneSymbol::V
+                | DiphoneSymbol::Dh
+                | DiphoneSymbol::Z
+                | DiphoneSymbol::Zh
+                | DiphoneSymbol::Jh
+        )
+}
+
+fn compute_mean_voiced_target_qta_st(targets: &[TargetSegment], qta_contour: &QtaContour) -> f32 {
+    let mut sum_st = 0.0_f64;
+    let mut count = 0usize;
+    for seg in targets {
+        if !is_voiced_diphone_symbol(seg.symbol) {
+            continue;
+        }
+        let dur = seg.duration_s();
+        if dur <= 1e-4 {
+            continue;
+        }
+        let n_steps = ((dur / FRAME_HOP_S).round() as usize).max(1);
+        for step in 0..n_steps {
+            let t_s = seg.start_s + dur * ((step as f32 + 0.5) / n_steps as f32);
+            let st = qta_contour.semitones_at(t_s);
+            if st.is_finite() {
+                sum_st += f64::from(st);
+                count += 1;
+            }
+        }
+    }
+    if count > 0 {
+        (sum_st / count as f64) as f32
+    } else {
+        0.0
+    }
 }
 
 fn pad_target_segments(targets: &[TargetSegment]) -> Vec<TargetSegment> {
@@ -2755,7 +2924,10 @@ fn pad_target_segments(targets: &[TargetSegment]) -> Vec<TargetSegment> {
     padded
 }
 
-fn build_target_requests(targets: &[TargetSegment]) -> Vec<DiphoneRequest> {
+fn build_target_requests_guided(
+    targets: &[TargetSegment],
+    f0_guidance: Option<(&QtaContour, f32, f32)>,
+) -> Vec<DiphoneRequest> {
     let padded = pad_target_segments(targets);
     if padded.len() < 2 {
         return Vec::new();
@@ -2827,6 +2999,23 @@ fn build_target_requests(targets: &[TargetSegment]) -> Vec<DiphoneRequest> {
         } else {
             DiphoneSymbol::Pau.context_class()
         };
+        let left_v = is_voiced_diphone_symbol(left_seg.symbol);
+        let right_v = is_voiced_diphone_symbol(right_seg.symbol);
+        let target_f0_hz = if let Some((qta, anchor_f0, mean_qta_st)) = f0_guidance
+            && (left_v || right_v)
+        {
+            let probe_s = match (left_v, right_v) {
+                (true, true) => f32::midpoint(start_s, end_s),
+                (true, false) => f32::midpoint(start_s, boundary_s),
+                (false, true) => f32::midpoint(boundary_s, end_s),
+                (false, false) => boundary_s,
+            };
+            let delta_st = ((qta.semitones_at(probe_s) - mean_qta_st) * MACRO_F0_EXCURSION_SCALE)
+                .clamp(-7.5, 8.5);
+            Some((anchor_f0 * 2.0_f32.powf(delta_st / 12.0)).clamp(MIN_VOICED_F0_HZ, 900.0))
+        } else {
+            None
+        };
 
         requests.push(DiphoneRequest {
             left: left_seg.symbol,
@@ -2837,6 +3026,7 @@ fn build_target_requests(targets: &[TargetSegment]) -> Vec<DiphoneRequest> {
             right_ctx,
             target_left_dur_s: left_half,
             target_right_dur_s: right_half,
+            target_f0_hz,
             start_s,
             boundary_s,
             end_s,
@@ -3266,6 +3456,31 @@ fn is_contiguous_pair(prev: &DiphoneUnit, cur: &DiphoneUnit) -> bool {
         && prev.right != DiphoneSymbol::Pau
 }
 
+const fn phone_join_sensitivity(sym: DiphoneSymbol) -> f32 {
+    if matches!(
+        sym,
+        DiphoneSymbol::Pau | DiphoneSymbol::P | DiphoneSymbol::T | DiphoneSymbol::K
+    ) {
+        0.50
+    } else if sym.is_vowel() || sym.is_liquid_glide() {
+        1.35
+    } else if sym.is_nasal() {
+        1.10
+    } else if matches!(
+        sym,
+        DiphoneSymbol::F
+            | DiphoneSymbol::Th
+            | DiphoneSymbol::S
+            | DiphoneSymbol::Sh
+            | DiphoneSymbol::Hh
+            | DiphoneSymbol::Ch
+    ) {
+        0.68
+    } else {
+        0.90
+    }
+}
+
 fn compute_target_cost(unit: &DiphoneUnit, req: &DiphoneRequest, fallback_penalty: f32) -> f32 {
     let stress_diff = unit.stress_class.abs_diff(req.stress_class);
     let stress_cost = match stress_diff {
@@ -3296,7 +3511,29 @@ fn compute_target_cost(unit: &DiphoneUnit, req: &DiphoneRequest, fallback_penalt
     let target_dur = (req.target_left_dur_s + req.target_right_dur_s).max(FRAME_HOP_S);
     let dur_cost = 1.4 * (unit_dur / target_dur).ln().abs();
 
-    stress_cost + final_cost + left_ctx_cost + right_ctx_cost + dur_cost + fallback_penalty
+    // Generous ±2.0 st natural-prosody deadband so contiguous multi-phone chains stay unbroken,
+    // ramping steeply above 2.0..4.5 st to reject shouted/out-of-register outlier recordings.
+    let f0_cost = if let Some(tgt_f0) = req.target_f0_hz
+        && tgt_f0 > MIN_VOICED_F0_HZ
+        && unit.median_f0_hz > MIN_VOICED_F0_HZ
+    {
+        let diff_st = (12.0 * (unit.median_f0_hz / tgt_f0).log2()).abs().min(12.0);
+        if diff_st <= 2.0 {
+            0.06 * diff_st
+        } else {
+            0.12 + 0.36 * (diff_st - 2.0) + 0.38 * (diff_st - 4.5).max(0.0)
+        }
+    } else {
+        0.0
+    };
+
+    stress_cost
+        + final_cost
+        + left_ctx_cost
+        + right_ctx_cost
+        + dur_cost
+        + f0_cost
+        + fallback_penalty
 }
 
 fn compute_join_cost(prev: &DiphoneUnit, cur: &DiphoneUnit) -> f32 {
@@ -3305,29 +3542,43 @@ fn compute_join_cost(prev: &DiphoneUnit, cur: &DiphoneUnit) -> f32 {
     }
 
     let mut sq_dist = 0.0_f32;
+    let mut delta_sq = 0.0_f32;
     for k in 0..JOIN_FEAT_DIM {
         let diff = prev.end_feat[k] - cur.start_feat[k];
         sq_dist += diff * diff;
+        let v_diff = prev.end_delta_feat[k] - cur.start_delta_feat[k];
+        delta_sq += v_diff * v_diff;
     }
     let cep_cost = 0.35 * sq_dist.sqrt();
+    let delta_cep_cost = 0.18 * delta_sq.sqrt();
     let energy_cost = 2.4 * (prev.end_energy() - cur.start_energy()).abs();
     let voice_cost = if prev.end_voiced() == cur.start_voiced() {
         0.0
     } else {
         2.5
     };
+    let prev_edge_f0 = if prev.end_f0_hz > MIN_VOICED_F0_HZ {
+        prev.end_f0_hz
+    } else {
+        prev.median_f0_hz
+    };
+    let cur_edge_f0 = if cur.start_f0_hz > MIN_VOICED_F0_HZ {
+        cur.start_f0_hz
+    } else {
+        cur.median_f0_hz
+    };
     let f0_cost = if prev.end_voiced()
         && cur.start_voiced()
-        && prev.median_f0_hz > MIN_VOICED_F0_HZ
-        && cur.median_f0_hz > MIN_VOICED_F0_HZ
+        && prev_edge_f0 > MIN_VOICED_F0_HZ
+        && cur_edge_f0 > MIN_VOICED_F0_HZ
     {
-        0.24 * (12.0 * (prev.median_f0_hz / cur.median_f0_hz).log2())
-            .abs()
-            .min(12.0)
+        let st_jump = (12.0 * (prev_edge_f0 / cur_edge_f0).log2()).abs().min(12.0);
+        0.28 * st_jump + 0.20 * (st_jump - 2.5).max(0.0)
     } else {
         0.0
     };
-    cep_cost + energy_cost + voice_cost + f0_cost
+    let sensitivity = phone_join_sensitivity(cur.left);
+    sensitivity * (cep_cost + delta_cep_cost + energy_cost + f0_cost) + voice_cost
 }
 
 fn silence_frame() -> AcousticFrame {
@@ -4359,86 +4610,96 @@ fn build_bootstrap_acoustic_models(
     models
 }
 
-fn mean_half_emission_cost(half: &[AcousticFrame], model: &SymbolAcousticModel) -> f32 {
+fn steady_half_core(half: &[AcousticFrame], is_left_half: bool) -> &[AcousticFrame] {
+    if half.len() < 3 {
+        return half;
+    }
+    if is_left_half {
+        let end = ((half.len() * 3) / 5).max(1);
+        &half[..end]
+    } else {
+        let start = ((half.len() * 2) / 5).min(half.len() - 1);
+        &half[start..]
+    }
+}
+
+#[inline]
+fn gop_frame_cost(model: &SymbolAcousticModel, frame: &AcousticFrame) -> f32 {
+    let mut cep_nll = 0.0_f32;
+    for d in 1..ALIGN_MCEP_DIMS {
+        let diff = frame.mcep[d] - model.mcep_mean[d];
+        let var = model.mcep_var[d];
+        cep_nll += f32::midpoint((diff * diff) / var, var.ln());
+    }
+    let e_diff = if model.is_pau {
+        (frame.log_energy - model.energy_mean).max(0.0)
+    } else {
+        frame.log_energy - model.energy_mean
+    };
+    let energy_nll = f32::midpoint((e_diff * e_diff) / model.energy_var, model.energy_var.ln());
+    let vp = if frame.voiced {
+        model.voiced_prob
+    } else {
+        1.0 - model.voiced_prob
+    };
+    let voice_nll = -vp.clamp(0.01, 0.99).ln();
+    let (ap_mid, ap_hi) = frame_ap_summary(frame);
+    let d_mid = ap_mid - model.ap_mid_mean;
+    let d_hi = ap_hi - model.ap_hi_mean;
+    let ap_nll = f32::midpoint((d_mid * d_mid) / model.ap_mid_var, model.ap_mid_var.ln())
+        + f32::midpoint((d_hi * d_hi) / model.ap_hi_var, model.ap_hi_var.ln());
+    0.75 * cep_nll + 1.5 * energy_nll + 3.6 * voice_nll + 1.4 * ap_nll
+}
+
+fn mean_half_gop_cost(half: &[AcousticFrame], model: &SymbolAcousticModel) -> f32 {
     if half.is_empty() {
         return 0.0;
     }
-    let sum: f32 = half.iter().map(|f| model.emission_cost(f)).sum();
+    let sum: f32 = half.iter().map(|f| gop_frame_cost(model, f)).sum();
     sum / (half.len() as f32)
 }
 
 fn half_mislabel_excess(
     half: &[AcousticFrame],
     sym: DiphoneSymbol,
+    is_left_half: bool,
     models: &[SymbolAcousticModel; NUM_DIPHONE_SYMBOLS],
     observed: &[bool; NUM_DIPHONE_SYMBOLS],
 ) -> (f32, f32) {
     if sym == DiphoneSymbol::Pau || half.is_empty() {
         return (0.0, 0.0);
     }
-    let own_cost = mean_half_emission_cost(half, &models[sym.index()]);
+    let core = steady_half_core(half, is_left_half);
+    let own_cost = mean_half_gop_cost(core, &models[sym.index()]);
     let own_cls = sym.context_class();
-    let mut best_other = f32::INFINITY;
+    let tight_subs = tight_allophone_substitutes(sym);
+    let mut best_excess = 0.0_f32;
     for (idx, &other) in DiphoneSymbol::ALL.iter().enumerate() {
-        if !observed[idx] || other == DiphoneSymbol::Pau || other.context_class() == own_cls {
+        if !observed[idx]
+            || other == sym
+            || other == DiphoneSymbol::Pau
+            || tight_subs.contains(&other)
+        {
             continue;
         }
-        let c = mean_half_emission_cost(half, &models[idx]);
-        if c < best_other {
-            best_other = c;
-        }
+        let other_cost = mean_half_gop_cost(core, &models[idx]);
+        let raw_excess = (own_cost - other_cost).max(0.0);
+        let weight = if other.context_class() == own_cls {
+            0.85
+        } else {
+            1.0
+        };
+        best_excess = best_excess.max(raw_excess * weight);
     }
-    let excess = if best_other.is_finite() {
-        (own_cost - best_other).max(0.0)
-    } else {
-        0.0
-    };
-    (own_cost, excess)
+    (own_cost, best_excess)
 }
 
-/// Removes forced-alignment outlier units from dense diphone buckets (`len >= 5`) in large
-/// corpora (`>= 40` utterances) by comparing each unit's acoustic frames against the speaker's
-/// own corpus-wide per-symbol Gaussian/voicing/aperiodicity models.
-#[allow(clippy::too_many_lines)]
-fn purge_acoustic_outlier_candidates(
-    raw_pool: &[AcousticFrame],
-    buckets: &mut [Vec<HarvestedCandidate>],
+fn fit_gop_symbol_models(
+    acc: &BootstrapAccum,
+) -> (
+    [SymbolAcousticModel; NUM_DIPHONE_SYMBOLS],
+    [bool; NUM_DIPHONE_SYMBOLS],
 ) {
-    let mut acc = BootstrapAccum {
-        sum_mcep: [[0.0; ALIGN_MCEP_DIMS]; NUM_DIPHONE_SYMBOLS],
-        sq_mcep: [[0.0; ALIGN_MCEP_DIMS]; NUM_DIPHONE_SYMBOLS],
-        sum_e: [0.0; NUM_DIPHONE_SYMBOLS],
-        sq_e: [0.0; NUM_DIPHONE_SYMBOLS],
-        sum_ap_mid: [0.0; NUM_DIPHONE_SYMBOLS],
-        sq_ap_mid: [0.0; NUM_DIPHONE_SYMBOLS],
-        sum_ap_hi: [0.0; NUM_DIPHONE_SYMBOLS],
-        sq_ap_hi: [0.0; NUM_DIPHONE_SYMBOLS],
-        voiced_cnt: [0; NUM_DIPHONE_SYMBOLS],
-        counts: [0; NUM_DIPHONE_SYMBOLS],
-        speech_sum: [0.0; ALIGN_MCEP_DIMS],
-        speech_cnt: 0,
-    };
-
-    for bucket in buckets.iter() {
-        for cand in bucket {
-            let s = cand.unit.frame_start as usize;
-            let e = s
-                .saturating_add(usize::from(cand.unit.frame_len))
-                .min(raw_pool.len());
-            if e <= s {
-                continue;
-            }
-            let slice = &raw_pool[s..e];
-            let bound = usize::from(cand.unit.boundary_frame).min(slice.len());
-            for frame in &slice[..bound] {
-                acc.push(cand.unit.left, frame);
-            }
-            for frame in &slice[bound..] {
-                acc.push(cand.unit.right, frame);
-            }
-        }
-    }
-
     let mut global_speech_mean = [0.0_f32; ALIGN_MCEP_DIMS];
     if acc.speech_cnt > 0 {
         for (d, slot) in global_speech_mean.iter_mut().enumerate() {
@@ -4451,23 +4712,23 @@ fn purge_acoustic_outlier_candidates(
     let mut observed = [false; NUM_DIPHONE_SYMBOLS];
     for s in 0..NUM_DIPHONE_SYMBOLS {
         let n = acc.counts[s];
-        if n >= 8 {
+        if n >= 6 {
             observed[s] = true;
             let nf = n as f64;
             let mut mcep_mean = [0.0_f32; ALIGN_MCEP_DIMS];
             let mut mcep_var = [1.0_f32; ALIGN_MCEP_DIMS];
             for d in 0..ALIGN_MCEP_DIMS {
                 let mu = acc.sum_mcep[s][d] / nf;
-                let var = (acc.sq_mcep[s][d] / nf - mu * mu).max(0.35);
+                let var = (acc.sq_mcep[s][d] / nf - mu * mu).max(0.28);
                 mcep_mean[d] = mu as f32;
                 mcep_var[d] = var as f32;
             }
             let e_mu = acc.sum_e[s] / nf;
-            let e_var = (acc.sq_e[s] / nf - e_mu * e_mu).max(0.55);
+            let e_var = (acc.sq_e[s] / nf - e_mu * e_mu).max(0.45);
             let ap_mid_mu = acc.sum_ap_mid[s] / nf;
-            let ap_mid_var = (acc.sq_ap_mid[s] / nf - ap_mid_mu * ap_mid_mu).max(0.04);
+            let ap_mid_var = (acc.sq_ap_mid[s] / nf - ap_mid_mu * ap_mid_mu).max(0.035);
             let ap_hi_mu = acc.sum_ap_hi[s] / nf;
-            let ap_hi_var = (acc.sq_ap_hi[s] / nf - ap_hi_mu * ap_hi_mu).max(0.04);
+            let ap_hi_var = (acc.sq_ap_hi[s] / nf - ap_hi_mu * ap_hi_mu).max(0.035);
             let vp = ((acc.voiced_cnt[s] as f64 + 0.5) / (nf + 1.0)).clamp(0.02, 0.98) as f32;
             models[s] = SymbolAcousticModel {
                 mcep_mean,
@@ -4485,10 +4746,122 @@ fn purge_acoustic_outlier_candidates(
             };
         }
     }
+    (models, observed)
+}
 
+/// Removes forced-alignment outlier units from diphone buckets using two-pass outlier-trimmed
+/// Witt & Young (2000) Goodness-of-Pronunciation (`GOP`) excess log-likelihood against
+/// steady-state core-frame Gaussian/voicing/aperiodicity models.
+fn purge_acoustic_outlier_candidates(
+    raw_pool: &[AcousticFrame],
+    buckets: &mut [Vec<HarvestedCandidate>],
+) {
+    purge_acoustic_outlier_candidates_with_floor(raw_pool, buckets, 3);
+}
+
+#[allow(clippy::too_many_lines)]
+fn purge_acoustic_outlier_candidates_with_floor(
+    raw_pool: &[AcousticFrame],
+    buckets: &mut [Vec<HarvestedCandidate>],
+    min_keep_per_bucket: usize,
+) {
+    let empty_acc = || BootstrapAccum {
+        sum_mcep: [[0.0; ALIGN_MCEP_DIMS]; NUM_DIPHONE_SYMBOLS],
+        sq_mcep: [[0.0; ALIGN_MCEP_DIMS]; NUM_DIPHONE_SYMBOLS],
+        sum_e: [0.0; NUM_DIPHONE_SYMBOLS],
+        sq_e: [0.0; NUM_DIPHONE_SYMBOLS],
+        sum_ap_mid: [0.0; NUM_DIPHONE_SYMBOLS],
+        sq_ap_mid: [0.0; NUM_DIPHONE_SYMBOLS],
+        sum_ap_hi: [0.0; NUM_DIPHONE_SYMBOLS],
+        sq_ap_hi: [0.0; NUM_DIPHONE_SYMBOLS],
+        voiced_cnt: [0; NUM_DIPHONE_SYMBOLS],
+        counts: [0; NUM_DIPHONE_SYMBOLS],
+        speech_sum: [0.0; ALIGN_MCEP_DIMS],
+        speech_cnt: 0,
+    };
+
+    let mut pass1_acc = empty_acc();
+    for bucket in buckets.iter() {
+        for cand in bucket {
+            let s = cand.unit.frame_start as usize;
+            let e = s
+                .saturating_add(usize::from(cand.unit.frame_len))
+                .min(raw_pool.len());
+            if e <= s {
+                continue;
+            }
+            let slice = &raw_pool[s..e];
+            let bound = usize::from(cand.unit.boundary_frame).min(slice.len());
+            for frame in steady_half_core(&slice[..bound], true) {
+                pass1_acc.push(cand.unit.left, frame);
+            }
+            for frame in steady_half_core(&slice[bound..], false) {
+                pass1_acc.push(cand.unit.right, frame);
+            }
+        }
+    }
+    let (pass1_models, pass1_obs) = fit_gop_symbol_models(&pass1_acc);
+
+    // Pass 2: re-estimate clean Gaussian phone models excluding suspect halves (`excess > 2.2`)
+    // so gross misalignments cannot inflate their own symbol's variance or skew its mean.
+    let mut trimmed_acc = empty_acc();
+    for bucket in buckets.iter() {
+        for cand in bucket {
+            let s = cand.unit.frame_start as usize;
+            let e = s
+                .saturating_add(usize::from(cand.unit.frame_len))
+                .min(raw_pool.len());
+            if e <= s {
+                continue;
+            }
+            let slice = &raw_pool[s..e];
+            let bound = usize::from(cand.unit.boundary_frame).min(slice.len());
+            let (_, l_exc) = half_mislabel_excess(
+                &slice[..bound],
+                cand.unit.left,
+                true,
+                &pass1_models,
+                &pass1_obs,
+            );
+            if l_exc <= 2.2 {
+                for frame in steady_half_core(&slice[..bound], true) {
+                    trimmed_acc.push(cand.unit.left, frame);
+                }
+            }
+            let (_, r_exc) = half_mislabel_excess(
+                &slice[bound..],
+                cand.unit.right,
+                false,
+                &pass1_models,
+                &pass1_obs,
+            );
+            if r_exc <= 2.2 {
+                for frame in steady_half_core(&slice[bound..], false) {
+                    trimmed_acc.push(cand.unit.right, frame);
+                }
+            }
+        }
+    }
+    for s in 0..NUM_DIPHONE_SYMBOLS {
+        if trimmed_acc.counts[s] < 6 && pass1_acc.counts[s] >= 6 {
+            trimmed_acc.sum_mcep[s] = pass1_acc.sum_mcep[s];
+            trimmed_acc.sq_mcep[s] = pass1_acc.sq_mcep[s];
+            trimmed_acc.sum_e[s] = pass1_acc.sum_e[s];
+            trimmed_acc.sq_e[s] = pass1_acc.sq_e[s];
+            trimmed_acc.sum_ap_mid[s] = pass1_acc.sum_ap_mid[s];
+            trimmed_acc.sq_ap_mid[s] = pass1_acc.sq_ap_mid[s];
+            trimmed_acc.sum_ap_hi[s] = pass1_acc.sum_ap_hi[s];
+            trimmed_acc.sq_ap_hi[s] = pass1_acc.sq_ap_hi[s];
+            trimmed_acc.voiced_cnt[s] = pass1_acc.voiced_cnt[s];
+            trimmed_acc.counts[s] = pass1_acc.counts[s];
+        }
+    }
+    let (models, observed) = fit_gop_symbol_models(&trimmed_acc);
+
+    let min_bucket_size = min_keep_per_bucket.saturating_add(1).max(2);
     for bucket in buckets.iter_mut() {
         let len = bucket.len();
-        if len < 5 {
+        if len < min_bucket_size {
             continue;
         }
         let mut scored: Vec<(usize, f32, f32)> = Vec::with_capacity(len);
@@ -4504,22 +4877,22 @@ fn purge_acoustic_outlier_candidates(
             let slice = &raw_pool[s..e];
             let bound = usize::from(cand.unit.boundary_frame).min(slice.len());
             let (l_fit, l_exc) =
-                half_mislabel_excess(&slice[..bound], cand.unit.left, &models, &observed);
+                half_mislabel_excess(&slice[..bound], cand.unit.left, true, &models, &observed);
             let (r_fit, r_exc) =
-                half_mislabel_excess(&slice[bound..], cand.unit.right, &models, &observed);
+                half_mislabel_excess(&slice[bound..], cand.unit.right, false, &models, &observed);
             let mislabel = l_exc + r_exc;
             let rank = mislabel + 0.45 * (l_fit + r_fit) - 0.5 * cand.quality;
             scored.push((idx, rank, mislabel));
         }
         scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
 
-        // Only drop gross cross-class mislabels so clean utterances keep unbroken contiguous
-        // multi-phone chains (no percentage cap that would punch holes in good recordings).
-        let min_keep = 4usize.min(len);
+        // Drop gross GOP misalignments (both cross-class and severe intra-class confusions) while
+        // preserving clean contiguous multi-phone chains.
+        let min_keep = min_keep_per_bucket.min(len);
         let mut keep_flags = vec![false; len];
         let mut kept = 0usize;
         for &(idx, _, mislabel) in &scored {
-            if kept >= min_keep && mislabel > 7.5 {
+            if kept >= min_keep && mislabel > 5.6 {
                 continue;
             }
             keep_flags[idx] = true;
@@ -6342,5 +6715,314 @@ Object class = \"TextGrid\"
         let decoded_legacy =
             DiphoneBank::load_from_bytes(&legacy_bytes).expect("decode legacy GLOTBANK");
         assert_eq!(decoded_legacy.meta.name, decoded_new.meta.name);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn viterbi_qta_target_f0_selects_matching_pitch_register() {
+        let mk_voiced_frames = |f0: f32, n: usize| -> Vec<AcousticFrame> {
+            (0..n)
+                .map(|_| AcousticFrame {
+                    mcep: [0.2; MCEP_ORDER],
+                    ap: [0.1; AP_BANDS],
+                    f0_hz: f0,
+                    log_energy: -2.4,
+                    voiced: true,
+                    tilt_db: 0.0,
+                })
+                .collect()
+        };
+        let mk_unvoiced_frames = |n: usize| -> Vec<AcousticFrame> {
+            (0..n)
+                .map(|_| AcousticFrame {
+                    mcep: [0.0; MCEP_ORDER],
+                    ap: [0.95; AP_BANDS],
+                    f0_hz: 0.0,
+                    log_energy: -6.5,
+                    voiced: false,
+                    tilt_db: 0.0,
+                })
+                .collect()
+        };
+        let pau_ctx = DiphoneSymbol::Pau.context_class();
+        let u_pau_s = DiphoneUnit::new(
+            DiphoneSymbol::Pau,
+            DiphoneSymbol::S,
+            1,
+            pau_ctx,
+            DiphoneSymbol::Aa.context_class(),
+            1,
+            0,
+            2,
+            mk_unvoiced_frames(6),
+        );
+        let mk_s_aa = |f0: f32, utt_id: u16| {
+            let mut frames = mk_unvoiced_frames(3);
+            frames.extend(mk_voiced_frames(f0, 5));
+            DiphoneUnit::new(
+                DiphoneSymbol::S,
+                DiphoneSymbol::Aa,
+                1,
+                pau_ctx,
+                DiphoneSymbol::Pau.context_class(),
+                utt_id,
+                1,
+                3,
+                frames,
+            )
+        };
+        let mk_aa_pau = |f0: f32, utt_id: u16| {
+            let mut frames = mk_voiced_frames(f0, 5);
+            frames.extend(mk_unvoiced_frames(3));
+            DiphoneUnit::new(
+                DiphoneSymbol::Aa,
+                DiphoneSymbol::Pau,
+                2,
+                DiphoneSymbol::S.context_class(),
+                pau_ctx,
+                utt_id,
+                2,
+                5,
+                frames,
+            )
+        };
+
+        let meta = BankSpeakerMeta {
+            base_f0_hz: 115.0,
+            ..BankSpeakerMeta::default()
+        };
+        let bank = DiphoneBank::from_units(
+            meta,
+            vec![
+                u_pau_s,
+                mk_s_aa(104.0, 10),
+                mk_aa_pau(104.0, 10),
+                mk_s_aa(168.0, 20),
+                mk_aa_pau(168.0, 20),
+            ],
+        );
+        let targets = [
+            TargetSegment {
+                symbol: DiphoneSymbol::Pau,
+                start_s: 0.0,
+                end_s: 0.03,
+                stress_class: 0,
+                is_phrase_final: false,
+                is_breath: false,
+            },
+            TargetSegment {
+                symbol: DiphoneSymbol::S,
+                start_s: 0.03,
+                end_s: 0.11,
+                stress_class: 1,
+                is_phrase_final: false,
+                is_breath: false,
+            },
+            TargetSegment {
+                symbol: DiphoneSymbol::Aa,
+                start_s: 0.11,
+                end_s: 0.25,
+                stress_class: 2,
+                is_phrase_final: true,
+                is_breath: false,
+            },
+            TargetSegment {
+                symbol: DiphoneSymbol::Pau,
+                start_s: 0.25,
+                end_s: 0.30,
+                stress_class: 0,
+                is_phrase_final: true,
+                is_breath: false,
+            },
+        ];
+
+        let flat_qta = QtaContour::from_targets(
+            vec![crate::qta::PitchTarget {
+                start_s: 0.03,
+                end_s: 0.25,
+                slope_st_per_s: 0.0,
+                intercept_st: 0.0,
+                lambda_hz: 24.0,
+            }],
+            0.0,
+        );
+
+        let (sel_low, _) = bank.select_units_viterbi_with_qta(&targets, &flat_qta, 104.0);
+        let (sel_high, _) = bank.select_units_viterbi_with_qta(&targets, &flat_qta, 168.0);
+        let picked_low_f0 = bank.units[sel_low[1].unit_index].median_f0_hz;
+        let picked_high_f0 = bank.units[sel_high[1].unit_index].median_f0_hz;
+        assert!(
+            picked_low_f0 < 120.0,
+            "expected modal low unit (~104 Hz) for 104 Hz target, got {picked_low_f0}"
+        );
+        assert!(
+            picked_high_f0 > 150.0,
+            "expected high-pitched unit (~168 Hz) for 168 Hz target, got {picked_high_f0}"
+        );
+    }
+
+    #[test]
+    fn join_cost_penalizes_edge_f0_delta_mcep_and_vowel_splice_sensitivity() {
+        let mk_ramp_unit = |left: DiphoneSymbol,
+                            right: DiphoneSymbol,
+                            utt_id: u16,
+                            f0_a: f32,
+                            f0_b: f32,
+                            slope_mcep: f32| {
+            let frames: Vec<AcousticFrame> = (0..5)
+                .map(|i| {
+                    let u = i as f32 / 4.0;
+                    let mut mcep = [0.0_f32; MCEP_ORDER];
+                    mcep[1] = 1.0 + slope_mcep * (i as f32 - 2.0);
+                    AcousticFrame {
+                        mcep,
+                        ap: [0.1; AP_BANDS],
+                        f0_hz: f0_a + (f0_b - f0_a) * u,
+                        log_energy: -2.5,
+                        voiced: true,
+                        tilt_db: 0.0,
+                    }
+                })
+                .collect();
+            // Force matching static edge feature so Δmcep and edge-F0 drive the difference.
+            let mut frames = frames;
+            frames[0].mcep[1] = 1.0;
+            frames[4].mcep[1] = 1.0;
+            DiphoneUnit::new(left, right, 1, 0, 0, utt_id, 1, 2, frames)
+        };
+
+        // `prev` rises from 100 -> 140 Hz (median 120 Hz) with positive Δmcep (+0.4/hop).
+        let prev = mk_ramp_unit(DiphoneSymbol::P, DiphoneSymbol::Aa, 1, 100.0, 140.0, 0.4);
+        // `good_cur` starts at 140 -> 100 Hz (median 120 Hz!) and continues positive Δmcep.
+        let good_cur = mk_ramp_unit(DiphoneSymbol::Aa, DiphoneSymbol::N, 2, 140.0, 100.0, 0.4);
+        // `bad_cur` has the EXACT SAME median F0 (120 Hz) and edge mcep, but starts at 100 Hz
+        // and reverses Δmcep (-0.4/hop).
+        let bad_cur = mk_ramp_unit(DiphoneSymbol::Aa, DiphoneSymbol::N, 3, 100.0, 140.0, -0.4);
+
+        let good_cost = compute_join_cost(&prev, &good_cur);
+        let bad_cost = compute_join_cost(&prev, &bad_cur);
+        assert!(
+            bad_cost > good_cost + 1.5,
+            "edge-F0 + Δmcep mismatch should be heavily penalized: good={good_cost:.3}, bad={bad_cost:.3}"
+        );
+
+        // Phone-class join sensitivity: mid-vowel splice (`Aa`) >> voiceless stop splice (`T`).
+        let mut stop_prev = prev.clone();
+        stop_prev.right = DiphoneSymbol::T;
+        let mut stop_bad = bad_cur.clone();
+        stop_bad.left = DiphoneSymbol::T;
+        let stop_cost = compute_join_cost(&stop_prev, &stop_bad);
+        assert!(
+            bad_cost > stop_cost * 2.5,
+            "mid-vowel join cost ({bad_cost:.3}) must exceed voiceless stop join cost ({stop_cost:.3}) by >2.5x"
+        );
+    }
+
+    #[test]
+    fn prune_gop_outliers_removes_mislabeled_units_without_emptying_buckets() {
+        let vowel_aa = |e: f32| {
+            let mut mcep = [0.0_f32; MCEP_ORDER];
+            mcep[1..5].copy_from_slice(&[1.8, -0.9, 0.4, 0.1]);
+            AcousticFrame {
+                mcep,
+                ap: [0.05, 0.08, 0.12, 0.25, 0.35],
+                f0_hz: 115.0,
+                log_energy: e,
+                voiced: true,
+                tilt_db: 0.0,
+            }
+        };
+        let vowel_iy = |e: f32| {
+            let mut mcep = [0.0_f32; MCEP_ORDER];
+            mcep[1..5].copy_from_slice(&[-1.7, 1.4, -0.8, 0.3]);
+            AcousticFrame {
+                mcep,
+                ap: [0.05, 0.07, 0.10, 0.22, 0.30],
+                f0_hz: 122.0,
+                log_energy: e,
+                voiced: true,
+                tilt_db: 0.0,
+            }
+        };
+        let fric_s = |e: f32| {
+            let mut mcep = [0.0_f32; MCEP_ORDER];
+            mcep[1..5].copy_from_slice(&[-1.9, -0.8, 0.6, -0.2]);
+            AcousticFrame {
+                mcep,
+                ap: [0.92, 0.94, 0.95, 0.97, 0.98],
+                f0_hz: 0.0,
+                log_energy: e,
+                voiced: false,
+                tilt_db: 0.0,
+            }
+        };
+
+        let mut units = Vec::new();
+        for u in 0..4u16 {
+            let mut f_aa_s = vec![vowel_aa(-2.2 + 0.05 * f32::from(u)); 4];
+            f_aa_s.extend(vec![fric_s(-5.0); 4]);
+            units.push(DiphoneUnit::new(
+                DiphoneSymbol::Aa,
+                DiphoneSymbol::S,
+                1,
+                0,
+                0,
+                u,
+                0,
+                4,
+                f_aa_s,
+            ));
+
+            let mut f_iy_s = vec![vowel_iy(-2.3 + 0.05 * f32::from(u)); 4];
+            f_iy_s.extend(vec![fric_s(-5.1); 4]);
+            units.push(DiphoneUnit::new(
+                DiphoneSymbol::Iy,
+                DiphoneSymbol::S,
+                1,
+                0,
+                0,
+                10 + u,
+                0,
+                4,
+                f_iy_s,
+            ));
+        }
+        // Inject two gross misalignments into `(Aa, S)`:
+        // 1) Cross-class misalignment: pure unvoiced `/s/` hiss mislabeled `(Aa, S)` (`utt_id = 98`).
+        units.push(DiphoneUnit::new(
+            DiphoneSymbol::Aa,
+            DiphoneSymbol::S,
+            1,
+            0,
+            0,
+            98,
+            0,
+            4,
+            vec![fric_s(-5.2); 8],
+        ));
+        // 2) Intra-class vowel misalignment: `/i/` frames mislabeled `(Aa, S)` (`utt_id = 99`).
+        let mut wrong_vowel = vec![vowel_iy(-2.3); 4];
+        wrong_vowel.extend(vec![fric_s(-5.0); 4]);
+        units.push(DiphoneUnit::new(
+            DiphoneSymbol::Aa,
+            DiphoneSymbol::S,
+            1,
+            0,
+            0,
+            99,
+            0,
+            4,
+            wrong_vowel,
+        ));
+
+        let mut bank = DiphoneBank::from_units(BankSpeakerMeta::default(), units);
+        let pruned = bank.prune_gop_outliers(2);
+        assert_eq!(
+            pruned, 2,
+            "expected both cross-class and intra-class GOP outliers pruned"
+        );
+        let kept_aa_s = bank.units_for_pair(DiphoneSymbol::Aa, DiphoneSymbol::S);
+        assert_eq!(kept_aa_s.len(), 4);
+        assert!(kept_aa_s.iter().all(|u| u.utt_id < 90));
     }
 }
