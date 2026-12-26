@@ -999,6 +999,31 @@ impl VocalTract {
         &mut self.areas
     }
 
+    /// Returns the sorted `(ptr, capacity)` multiset of all 13 internal heap-allocated waveguide
+    /// buffers so tests can verify zero heap reallocations across real-time audio callbacks
+    /// (sorting accounts for pointer-pair `std::mem::swap` ping-pong updates).
+    #[cfg(test)]
+    pub(crate) fn heap_fingerprints(&self) -> [(usize, usize); 13] {
+        let fp = |v: &Vec<f32>| (v.as_ptr() as usize, v.capacity());
+        let mut out = [
+            fp(&self.fwd),
+            fp(&self.bwd),
+            fp(&self.next_fwd),
+            fp(&self.next_bwd),
+            fp(&self.areas),
+            fp(&self.nasal_fwd),
+            fp(&self.nasal_bwd),
+            fp(&self.next_nasal_fwd),
+            fp(&self.next_nasal_bwd),
+            fp(&self.nasal_areas),
+            fp(&self.wall_vel),
+            fp(&self.wall_disp),
+            fp(&self.locked_target_areas),
+        ];
+        out.sort_unstable();
+        out
+    }
+
     /// Tunes the current vocal-tract cross-sectional areas toward Peterson–Barney target
     /// formants `target_f` (`[F1, F2, F3]` in Hz) using Story & Titze (1998/2006) acoustic
     /// sensitivity perturbation ([`crate::area_tables::lock_area_to_formants`]), returning the

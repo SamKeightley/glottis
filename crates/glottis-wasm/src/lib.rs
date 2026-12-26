@@ -2098,6 +2098,27 @@ mod tests {
     }
 
     #[test]
+    fn binaural_into_reuses_scratch_buffer_across_webaudio_quanta() {
+        let mut engine = WasmEngine::new(48_000);
+        engine.set_binaural(30.0, 10.0, 0.4, 0.0, 0.15);
+        let mut out = [0.0_f32; 256]; // 128 stereo frames
+        engine.render_chunk_binaural_into(&mut out);
+        let ptr_before = engine.binaural_scratch.as_ptr() as usize;
+        let cap_before = engine.binaural_scratch.capacity();
+        assert!(cap_before >= 128);
+
+        for step in 0..128 {
+            if step == 32 {
+                engine.set_mpe_state(180.0, 0.5, 0.7, 0.6, 0.2, true);
+            }
+            engine.render_chunk_binaural_into(&mut out);
+            assert_eq!(engine.binaural_scratch.as_ptr() as usize, ptr_before);
+            assert_eq!(engine.binaural_scratch.capacity(), cap_before);
+        }
+        assert_finite_bounded(&out, "binaural_into_zero_realloc");
+    }
+
+    #[test]
     fn web_studio_wasm_bridge_methods_all_exist_on_wasm_engine() {
         let html_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
