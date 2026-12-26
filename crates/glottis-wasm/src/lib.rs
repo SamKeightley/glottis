@@ -18,8 +18,9 @@ use glottis_core::wav::{decode_wav, encode_wav_i16, encode_wav_stereo_i16};
 use glottis_core::{
     AccentPreset, ArticulatorySetting, BinauralConfig, BiometricState, DirectorState,
     DirectorTrack, EmotionPreset, FacialRig, GasMedium, GlottisKind, MicProfile, Phoneme,
-    SpatialConfig, SpeakerProfile, StreamingSynthesizer, SynthConfig, Synthesizer, TractModel,
-    WallMaterial, clone_voice_from_samples, text_to_utterance,
+    SpatialConfig, SpeakerProfile, StoredGlottalSource, StreamingSynthesizer, SynthConfig,
+    Synthesizer, TractModel, VoiceProfile, WallMaterial, clone_voice_from_samples,
+    text_to_utterance,
 };
 #[cfg(feature = "wasm-bindings")]
 use wasm_bindgen::prelude::wasm_bindgen;
@@ -61,17 +62,18 @@ pub struct WasmEngine {
     facial_rig: Option<FacialRig>,
     streaming_target: Option<(Phoneme, f32, bool)>,
     streaming: StreamingSynthesizer,
+    binaural_scratch: Vec<[f32; 2]>,
 }
 
 #[cfg_attr(feature = "wasm-bindings", wasm_bindgen)]
 impl WasmEngine {
-    /// Creates a new [`WasmEngine`] configured for `sample_rate` Hz (clamped to at least 8 kHz)
+    /// Creates a new [`WasmEngine`] configured for `sample_rate` Hz (clamped to `8..=192` kHz)
     /// using the default [`SpeakerProfile::neutral_male`] voice.
     #[cfg_attr(feature = "wasm-bindings", wasm_bindgen(constructor))]
     #[must_use]
     pub fn new(sample_rate: u32) -> Self {
         let config = SynthConfig {
-            sample_rate: sample_rate.max(8_000),
+            sample_rate: sample_rate.clamp(8_000, 192_000),
             ..SynthConfig::default()
         };
         let profile = SpeakerProfile::neutral_male();
@@ -98,6 +100,7 @@ impl WasmEngine {
             facial_rig: None,
             streaming_target: None,
             streaming,
+            binaural_scratch: vec![[0.0_f32; 2]; 512],
         }
     }
 
@@ -260,8 +263,7 @@ impl WasmEngine {
         })?;
         let mut state = preset.to_state();
         state.effort = clamp_finite(effort, 0.0, 1.0, state.effort);
-        state.epilarynx_twang_offset =
-            clamp_finite(twang, -0.5, 1.0, state.epilarynx_twang_offset);
+        state.epilarynx_twang_offset = clamp_finite(twang, -0.5, 1.0, state.epilarynx_twang_offset);
         state.tremor = clamp_finite(tremor, 0.0, 1.0, state.tremor);
         state.vibrato_depth = clamp_finite(vibrato_depth, 0.0, 1.5, state.vibrato_depth);
         state.sing_f0_hz = if sing_f0_hz.is_finite() && sing_f0_hz > 0.0 {
@@ -366,20 +368,17 @@ impl WasmEngine {
     ) {
         let a = &mut self.profile.anatomy;
         a.trachea_length_cm = clamp_finite(trachea_length_cm, 9.0, 18.0, a.trachea_length_cm);
-        a.subglottal_coupling =
-            clamp_finite(subglottal_coupling, 0.0, 1.0, a.subglottal_coupling);
+        a.subglottal_coupling = clamp_finite(subglottal_coupling, 0.0, 1.0, a.subglottal_coupling);
         a.maxillary_sinus_hz =
             clamp_finite(maxillary_sinus_hz, 500.0, 1_100.0, a.maxillary_sinus_hz);
-        a.nasal_tract_damping =
-            clamp_finite(nasal_tract_damping, 0.5, 2.0, a.nasal_tract_damping);
+        a.nasal_tract_damping = clamp_finite(nasal_tract_damping, 0.5, 2.0, a.nasal_tract_damping);
         a.vowel_space_expansion =
             clamp_finite(vowel_space_expansion, 0.75, 1.25, a.vowel_space_expansion);
         a.tongue_fronting_bias =
             clamp_finite(tongue_fronting_bias, -1.0, 1.0, a.tongue_fronting_bias);
         a.incisor_gap_mm = clamp_finite(incisor_gap_mm, 0.5, 4.0, a.incisor_gap_mm);
         a.mucosal_ripple = clamp_finite(mucosal_ripple, 0.0, 1.0, a.mucosal_ripple);
-        a.glottal_skew_bias =
-            clamp_finite(glottal_skew_bias, -0.25, 0.25, a.glottal_skew_bias);
+        a.glottal_skew_bias = clamp_finite(glottal_skew_bias, -0.25, 0.25, a.glottal_skew_bias);
         self.base_profile.anatomy = self.profile.anatomy;
         self.streaming.set_profile(self.profile.clone());
     }
@@ -412,10 +411,8 @@ impl WasmEngine {
         );
         h.abduction_anticipation =
             clamp_finite(abduction_anticipation, 0.0, 1.0, h.abduction_anticipation);
-        h.aspiration_softness =
-            clamp_finite(aspiration_softness, 0.0, 1.0, h.aspiration_softness);
-        h.breath_intake_level =
-            clamp_finite(breath_intake_level, 0.0, 1.0, h.breath_intake_level);
+        h.aspiration_softness = clamp_finite(aspiration_softness, 0.0, 1.0, h.aspiration_softness);
+        h.breath_intake_level = clamp_finite(breath_intake_level, 0.0, 1.0, h.breath_intake_level);
         h.declination_slope = clamp_finite(declination_slope, 0.4, 1.8, h.declination_slope);
         h.accent_peak_alignment =
             clamp_finite(accent_peak_alignment, -1.0, 1.0, h.accent_peak_alignment);
@@ -588,12 +585,17 @@ impl WasmEngine {
         };
         self.overtone_lock_strength = clamp_finite(overtone_strength, 0.0, 1.0, 0.0);
         self.syrinx_ratio_2 = clamp_finite(syrinx_ratio_2, 0.0, 4.0, 0.0);
+        self.streaming.set_kargyraa_depth(self.kargyraa_depth);
+        self.streaming
+            .set_overtone_lock(self.overtone_lock_hz, self.overtone_lock_strength);
+        self.streaming.set_syrinx_second_ratio(self.syrinx_ratio_2);
     }
 
     /// Sets the natural `6-DOF` head-sway micro-motion depth (`0.0..=1.0`, `0.0` disables)
-    /// applied to close-mic radiation and desk micro-reflections during offline synthesis.
+    /// applied to close-mic radiation and desk micro-reflections.
     pub fn set_head_motion_depth(&mut self, depth: f32) {
         self.head_motion_depth = clamp_finite(depth, 0.0, 1.0, 0.0);
+        self.streaming.set_head_motion_depth(self.head_motion_depth);
     }
 
     /// Sets an offline mid-utterance speaker metamorphosis target preset.
@@ -624,6 +626,7 @@ impl WasmEngine {
         };
         let dur = clamp_finite(duration_s, 0.0, 60.0, 0.0);
         self.streaming.start_profile_morph(target.clone(), dur);
+        self.streaming.set_glottal_manifold(None);
         self.base_profile = target.clone();
         self.profile = target;
         self.cloned_manifold = None;
@@ -785,16 +788,25 @@ impl WasmEngine {
     pub fn clone_from_wav_bytes(&mut self, wav_bytes: &[u8]) -> Result<String, String> {
         let wav = decode_wav(wav_bytes).map_err(|err| format!("failed to decode WAV: {err}"))?;
         let report = clone_voice_from_samples(&wav.samples, wav.sample_rate, "cloned");
-        let text = report.profile.to_profile_text();
         self.apply_profile(report.profile);
         self.cloned_manifold = report.glottal_manifold;
-        Ok(text)
+        self.streaming
+            .set_glottal_manifold(self.cloned_manifold.as_ref());
+        Ok(self.profile_text())
     }
 
-    /// Returns the active speaker profile formatted as key-value text.
+    /// Returns the active speaker profile (and any cloned glottal manifold) formatted as
+    /// key-value [`VoiceProfile`] text.
     #[must_use]
     pub fn profile_text(&self) -> String {
-        self.profile.to_profile_text()
+        VoiceProfile::new(
+            self.profile.clone(),
+            StoredGlottalSource {
+                wavetable_bank: None,
+                glottal_manifold: self.cloned_manifold.clone(),
+            },
+        )
+        .to_profile_text()
     }
 
     /// Synthesizes English `text` (including optional inline tags such as `[stress]`, `[whisper]`,
@@ -878,18 +890,31 @@ impl WasmEngine {
         self.streaming.render_chunk(out);
     }
 
+    /// Renders stereo 3D binaural audio frames from the live streaming synthesizer directly into
+    /// an interleaved `[L0, R0, L1, R1, ...]` slice without steady-state heap allocations.
+    pub fn render_chunk_binaural_into(&mut self, out_interleaved: &mut [f32]) {
+        let num_frames = out_interleaved.len() / 2;
+        if num_frames == 0 {
+            return;
+        }
+        if self.binaural_scratch.len() < num_frames {
+            self.binaural_scratch.resize(num_frames, [0.0_f32; 2]);
+        }
+        let scratch = &mut self.binaural_scratch[..num_frames];
+        self.streaming.render_chunk_binaural(scratch);
+        for (idx, &[left, right]) in scratch.iter().enumerate() {
+            out_interleaved[idx * 2] = left;
+            out_interleaved[idx * 2 + 1] = right;
+        }
+    }
+
     /// Renders `num_frames` stereo 3D binaural audio frames from the live streaming synthesizer
     /// and returns interleaved floating-point samples `[L0, R0, L1, R1, ...]` of length
     /// `2 * num_frames` in `[-1.0, 1.0]`.
     #[must_use]
     pub fn render_chunk_binaural_interleaved(&mut self, num_frames: usize) -> Vec<f32> {
-        let mut frames = vec![[0.0_f32; 2]; num_frames];
-        self.streaming.render_chunk_binaural(&mut frames);
-        let mut interleaved = Vec::with_capacity(num_frames * 2);
-        for [l, r] in frames {
-            interleaved.push(l);
-            interleaved.push(r);
-        }
+        let mut interleaved = vec![0.0_f32; num_frames.saturating_mul(2)];
+        self.render_chunk_binaural_into(&mut interleaved);
         interleaved
     }
 }
@@ -1037,13 +1062,24 @@ impl WasmEngine {
     fn rebuild_streaming(&mut self) {
         let arkit = self.streaming.arkit_frame();
         let mpe = self.streaming.mpe_state();
-        let mut streaming = StreamingSynthesizer::new(self.profile.clone(), self.config);
+        let morph_rem = self.streaming.morph_remaining_s();
+        let start_profile = if morph_rem.is_some() {
+            self.streaming.profile().clone()
+        } else {
+            self.profile.clone()
+        };
+        let mut streaming = StreamingSynthesizer::new(start_profile, self.config);
         streaming.set_director(self.director);
         streaming.set_spatial(self.spatial);
         streaming.set_binaural(self.binaural);
         streaming.set_biometrics(self.biometrics);
         streaming.set_accent(self.accent);
         streaming.set_self_voice(self.self_voice_mix);
+        streaming.set_kargyraa_depth(self.kargyraa_depth);
+        streaming.set_overtone_lock(self.overtone_lock_hz, self.overtone_lock_strength);
+        streaming.set_syrinx_second_ratio(self.syrinx_ratio_2);
+        streaming.set_head_motion_depth(self.head_motion_depth);
+        streaming.set_glottal_manifold(self.cloned_manifold.as_ref());
         if let Some(frame) = arkit {
             streaming.set_arkit_frame(frame);
         } else if let Some(rig) = self.facial_rig {
@@ -1051,6 +1087,11 @@ impl WasmEngine {
         }
         if !mpe.is_neutral() {
             streaming.set_mpe_state(mpe);
+        }
+        if let Some(rem) = morph_rem
+            && rem > 1e-4
+        {
+            streaming.start_profile_morph(self.profile.clone(), rem);
         }
         if let Some((phoneme, f0, whisper)) = self.streaming_target {
             streaming.set_target(phoneme, f0, whisper);
@@ -1089,6 +1130,7 @@ impl WasmEngine {
 
     fn apply_profile(&mut self, profile: SpeakerProfile) {
         self.streaming.set_profile(profile.clone());
+        self.streaming.set_glottal_manifold(None);
         self.base_profile = profile.clone();
         self.profile = profile;
         self.cloned_manifold = None;
@@ -1290,8 +1332,15 @@ mod tests {
         assert!(rms > 0.001, "{label}: expected audible RMS, got {rms}");
     }
 
+    fn slice_rms_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        (a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f32>() / (a.len().max(1) as f32))
+            .sqrt()
+    }
+
     #[test]
     fn phase_b_presets_veteran_giant_syrinx_render_cleanly() {
+        let mut renders = Vec::new();
         for (preset, expected_name) in [
             ("veteran", "gravelly-veteran"),
             ("giant", "giant-titan"),
@@ -1300,9 +1349,27 @@ mod tests {
             let mut engine = WasmEngine::new(44_100);
             engine.set_preset(preset).expect("valid Phase B preset");
             assert_eq!(engine.profile().name, expected_name);
+            match preset {
+                "veteran" => assert!(engine.profile().habits.gravel > 0.1),
+                "giant" => assert!(engine.profile().anatomy.tract_length_cm > 22.0),
+                "syrinx" => assert!(engine.profile().anatomy.syrinx_ratio > 0.0),
+                _ => unreachable!(),
+            }
             engine.set_target(Phoneme::Ah, engine.profile().habits.base_f0_hz, false);
             let streamed = render_stream(&mut engine, 40);
             assert_finite_bounded(&streamed, preset);
+            renders.push((preset, streamed));
+        }
+        for i in 0..renders.len() {
+            for j in (i + 1)..renders.len() {
+                let diff = slice_rms_diff(&renders[i].1, &renders[j].1);
+                assert!(
+                    diff > 0.01,
+                    "presets {} and {} must render audibly distinct streams, diff={diff}",
+                    renders[i].0,
+                    renders[j].0
+                );
+            }
         }
     }
 
@@ -1332,7 +1399,15 @@ mod tests {
         );
 
         // Non-finite BlendShapes clamp safely and clear_facial_rig restores clean rendering.
-        rigged.set_facial_rig(f32::NAN, f32::INFINITY, -1.0, 2.0, 0.0, 0.0, f32::NEG_INFINITY);
+        rigged.set_facial_rig(
+            f32::NAN,
+            f32::INFINITY,
+            -1.0,
+            2.0,
+            0.0,
+            0.0,
+            f32::NEG_INFINITY,
+        );
         let safe_out = render_stream(&mut rigged, 16);
         assert!(
             safe_out
@@ -1346,6 +1421,11 @@ mod tests {
 
     #[test]
     fn director_and_spatial_params_produce_bounded_audio() {
+        let mut baseline = WasmEngine::new(44_100);
+        baseline.set_target(Phoneme::Ah, 125.0, false);
+        let neutral_stream = render_stream(&mut baseline, 40);
+        assert_finite_bounded(&neutral_stream, "director_neutral_baseline");
+
         let mut engine = WasmEngine::new(44_100);
         assert!(
             engine
@@ -1360,17 +1440,43 @@ mod tests {
         engine.set_target(Phoneme::Ah, 125.0, false);
         let singing_stream = render_stream(&mut engine, 40);
         assert_finite_bounded(&singing_stream, "director_singing_stream");
+        assert!(
+            slice_rms_diff(&neutral_stream, &singing_stream) > 0.01,
+            "singing director + spatial params must audibly alter stream"
+        );
 
         let singing_tts = engine.synthesize_text("ah");
         assert_finite_bounded(&singing_tts, "director_singing_tts");
 
-        // `sing_f0_hz <= 0.0` disables singing pitch lock cleanly.
-        engine
+        // Compare near vs far spatial microphone distance on identical authority director.
+        let mut near_eng = WasmEngine::new(44_100);
+        near_eng
             .set_director_params("authority", 0.7, 0.25, 0.0, 0.0, 0.0)
             .expect("valid authority director");
-        engine.set_spatial_params(-45.0, 3.0);
-        let auth_stream = render_stream(&mut engine, 40);
-        assert_finite_bounded(&auth_stream, "director_authority_far");
+        near_eng.set_spatial_params(-45.0, 0.10);
+        near_eng.set_target(Phoneme::Ah, 125.0, false);
+        let near_stream = render_stream(&mut near_eng, 40);
+        assert_finite_bounded(&near_stream, "director_authority_near");
+
+        let mut far_eng = WasmEngine::new(44_100);
+        far_eng
+            .set_director_params("authority", 0.7, 0.25, 0.0, 0.0, 0.0)
+            .expect("valid authority director");
+        far_eng.set_spatial_params(-45.0, 3.0);
+        far_eng.set_target(Phoneme::Ah, 125.0, false);
+        let far_stream = render_stream(&mut far_eng, 40);
+        assert_finite_bounded(&far_stream, "director_authority_far");
+
+        let spatial_diff = slice_rms_diff(&near_stream, &far_stream);
+        assert!(
+            spatial_diff > 0.01,
+            "near vs far spatial distance must audibly modulate stream, diff={spatial_diff:.4}"
+        );
+        let director_diff = slice_rms_diff(&singing_stream, &far_stream);
+        assert!(
+            director_diff > 0.01,
+            "switching singing -> authority director must audibly alter stream, diff={director_diff:.4}"
+        );
     }
 
     #[test]
@@ -1393,7 +1499,10 @@ mod tests {
         engine.set_gas_medium("air").expect("reset to air");
         engine.set_age(8.0);
         let child_len = engine.profile().anatomy.tract_length_cm;
-        assert!(child_len < 15.0, "expected shorter child tract, got {child_len}");
+        assert!(
+            child_len < 15.0,
+            "expected shorter child tract, got {child_len}"
+        );
         let child_stream = render_stream(&mut engine, 32);
         assert_finite_bounded(&child_stream, "age_child");
 
@@ -1414,7 +1523,11 @@ mod tests {
     #[test]
     fn graft_presets_combines_orthogonal_traits_and_renders() {
         let mut engine = WasmEngine::new(44_100);
-        assert!(engine.graft_presets("female", "unknown", "narrator").is_err());
+        assert!(
+            engine
+                .graft_presets("female", "unknown", "narrator")
+                .is_err()
+        );
 
         engine
             .graft_presets("female", "veteran", "narrator")
@@ -1424,10 +1537,15 @@ mod tests {
         let veteran = SpeakerProfile::gravelly_veteran();
         let narrator = SpeakerProfile::crisp_narrator();
 
-        assert!((engine.profile().anatomy.tract_length_cm - female.anatomy.tract_length_cm).abs() < 1e-4);
+        assert!(
+            (engine.profile().anatomy.tract_length_cm - female.anatomy.tract_length_cm).abs()
+                < 1e-4
+        );
         assert!((engine.profile().habits.base_f0_hz - veteran.habits.base_f0_hz).abs() < 1e-4);
         assert!((engine.profile().habits.gravel - veteran.habits.gravel).abs() < 1e-4);
-        assert!((engine.profile().habits.speaking_rate - narrator.habits.speaking_rate).abs() < 1e-4);
+        assert!(
+            (engine.profile().habits.speaking_rate - narrator.habits.speaking_rate).abs() < 1e-4
+        );
 
         engine.set_target(Phoneme::Ah, engine.profile().habits.base_f0_hz, false);
         let streamed = render_stream(&mut engine, 40);
@@ -1439,13 +1557,22 @@ mod tests {
         let mut engine = WasmEngine::new(44_100);
         assert!(!engine.set_wall_material("unobtanium"));
         assert!(engine.set_wall_material("cello"));
-        assert_eq!(engine.profile().anatomy.wall_material, WallMaterial::SpruceCello);
+        assert_eq!(
+            engine.profile().anatomy.wall_material,
+            WallMaterial::SpruceCello
+        );
         assert!(engine.set_wall_material("glass"));
-        assert_eq!(engine.profile().anatomy.wall_material, WallMaterial::CrystalGlass);
+        assert_eq!(
+            engine.profile().anatomy.wall_material,
+            WallMaterial::CrystalGlass
+        );
 
         assert!(!engine.set_accent("klingon"));
         assert!(engine.set_accent("rp"));
-        assert_eq!(engine.accent(), AccentPreset::ReceivedPronunciation.setting());
+        assert_eq!(
+            engine.accent(),
+            AccentPreset::ReceivedPronunciation.setting()
+        );
         assert!(engine.set_accent("slavic"));
         assert_eq!(engine.accent(), AccentPreset::DarkSlavic.setting());
 
@@ -1662,16 +1789,7 @@ mod tests {
         assert!((h.accent_peak_alignment + 0.45).abs() < 1e-5);
         assert!((h.tempo_elasticity - 0.80).abs() < 1e-5);
 
-        engine.set_voice_dna_habits(
-            f32::NAN,
-            1.5,
-            -0.5,
-            f32::NEG_INFINITY,
-            2.5,
-            0.1,
-            2.0,
-            1.5,
-        );
+        engine.set_voice_dna_habits(f32::NAN, 1.5, -0.5, f32::NEG_INFINITY, 2.5, 0.1, 2.0, 1.5);
         let h_clamped = engine.profile().habits;
         assert!((h_clamped.voicing_onset_softness - 0.62).abs() < 1e-5);
         assert!((h_clamped.phrase_final_creak_onset - 0.95).abs() < 1e-5);
@@ -1864,7 +1982,10 @@ mod tests {
             0.0,
         );
         let safe = render_stream(&mut rigged, 16);
-        assert!(safe.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+        assert!(
+            safe.iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
 
         rigged.clear_facial_rig();
         assert!(rigged.arkit_frame().is_none());
@@ -1937,5 +2058,79 @@ mod tests {
         assert_finite_bounded(&tail, "streaming_morph_tail");
         assert!(!engine.is_streaming_morphing());
         assert!((engine.streaming_morph_progress() - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn clamps_extreme_sample_rate_and_renders_binaural_into_slice() {
+        let mut engine = WasmEngine::new(u32::MAX);
+        assert_eq!(engine.sample_rate(), 192_000);
+        engine.set_target(Phoneme::Ah, 120.0, false);
+        let mut stereo = [0.0_f32; 256];
+        for _ in 0..8 {
+            engine.render_chunk_binaural_into(&mut stereo);
+            assert!(
+                stereo
+                    .iter()
+                    .all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+                "binaural slice render must stay finite and bounded"
+            );
+        }
+    }
+
+    #[test]
+    fn rebuild_streaming_preserves_active_morph_and_frontier_controls() {
+        let mut engine = WasmEngine::new(44_100);
+        engine.set_target(Phoneme::Ah, 118.0, false);
+        engine.set_tuvan_and_syrinx(0.75, 2400.0, 0.65, 1.5);
+        engine.set_head_motion_depth(0.5);
+        assert!(engine.start_streaming_morph("female", 0.25));
+        let _ = render_stream(&mut engine, 16);
+        assert!(engine.is_streaming_morphing());
+
+        // Switching tract model triggers `rebuild_streaming()`, which must keep morphing active.
+        assert!(engine.set_tract_model("waveguide"));
+        assert!(
+            engine.is_streaming_morphing(),
+            "rebuild_streaming must preserve active timed morph instead of snapping"
+        );
+        let after = render_stream(&mut engine, 16);
+        assert_finite_bounded(&after, "rebuild_streaming_mid_morph");
+    }
+
+    #[test]
+    fn web_studio_wasm_bridge_methods_all_exist_on_wasm_engine() {
+        let html_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("web")
+            .join("index.html");
+        let html = std::fs::read_to_string(&html_path).expect("read web/index.html");
+        let lib_src = include_str!("lib.rs");
+
+        let mut called = std::collections::BTreeSet::new();
+        let needle = "wasmEngine.";
+        let mut rest = html.as_str();
+        while let Some(pos) = rest.find(needle) {
+            rest = &rest[pos + needle.len()..];
+            let ident: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !ident.is_empty() {
+                called.insert(ident);
+            }
+        }
+        assert!(
+            called.len() >= 30,
+            "expected >= 30 wasmEngine calls in web/index.html, found {}",
+            called.len()
+        );
+        for method in &called {
+            let decl = format!("pub fn {method}(");
+            assert!(
+                lib_src.contains(&decl),
+                "web/index.html calls `wasmEngine.{method}` which is missing from WasmEngine"
+            );
+        }
     }
 }
