@@ -1,6 +1,6 @@
-//! WebAssembly and Web Audio host wrapper around [`phonate_core`].
+//! WebAssembly and Web Audio host wrapper around [`xovox_core`].
 //!
-//! By default this crate compiles as strictly safe, zero-external-dependency Rust (`phonate-core`
+//! By default this crate compiles as strictly safe, zero-external-dependency Rust (`xovox-core`
 //! only), exposing [`WasmEngine`] for embedding in WebAssembly hosts or native Rust callers.
 //! Enable the optional `wasm-bindings` feature to export JavaScript-facing bindings via
 //! `wasm-bindgen`.
@@ -9,21 +9,21 @@
 
 use std::fmt::Write as _;
 
-use phonate_core::articulator::ArkitFaceFrame;
-use phonate_core::director::NeuromuscularSynergy;
-use phonate_core::lf_glottis::GlottalManifold;
-use phonate_core::profile::VoiceAlgebraSpec;
-use phonate_core::stream::MpeVoiceState;
-use phonate_core::wav::{decode_wav, encode_wav_i16, encode_wav_stereo_i16};
-use phonate_core::{
+#[cfg(feature = "wasm-bindings")]
+use wasm_bindgen::prelude::wasm_bindgen;
+use xovox_core::articulator::ArkitFaceFrame;
+use xovox_core::director::NeuromuscularSynergy;
+use xovox_core::lf_glottis::GlottalManifold;
+use xovox_core::profile::VoiceAlgebraSpec;
+use xovox_core::stream::MpeVoiceState;
+use xovox_core::wav::{decode_wav, encode_wav_i16, encode_wav_stereo_i16};
+use xovox_core::{
     AccentPreset, ArticulatorySetting, BinauralConfig, BiometricState, DirectorState,
     DirectorTrack, EmotionPreset, FacialRig, GasMedium, GlottisKind, MicProfile, Phoneme,
     SpatialConfig, SpeakerProfile, StoredGlottalSource, StreamingSynthesizer, SynthConfig,
     Synthesizer, TractModel, VoiceProfile, WallMaterial, clone_voice_from_samples,
     text_to_utterance,
 };
-#[cfg(feature = "wasm-bindings")]
-use wasm_bindgen::prelude::wasm_bindgen;
 
 /// Stateful speech synthesis engine tailored for WebAssembly and Web Audio hosts.
 ///

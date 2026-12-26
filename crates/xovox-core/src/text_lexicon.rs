@@ -7525,6 +7525,7 @@ const LEX_W: &[LexEntry] = &[
 
 const LEX_X: &[LexEntry] = &[
     lex2("xenon", &[Z, Ee, N, Ah, N], 0, 1),
+    lex2("xovox", &[Z, Oh, Uu, V, Ah, K, S], 0, 2),
     lex2("xray", &[Eh, K, S, R, Eh, Ee], 0, 1),
     lex2("xylophone", &[Z, Ah, Ee, L, Schwa, F, Oh, Uu, N], 0, 3),
 ];

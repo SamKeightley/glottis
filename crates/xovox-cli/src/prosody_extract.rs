@@ -1,6 +1,6 @@
 //! Original-performance prosody analysis for the CLI.
 
-use phonate_core::{ANALYSIS_SR_HZ, analyze_wav_world_for_sr};
+use xovox_core::{ANALYSIS_SR_HZ, analyze_wav_world_for_sr};
 
 struct Prosody {
     duration_s: f32,
@@ -239,7 +239,7 @@ pub(super) fn run(input: &str, output: &str) -> Result<(), String> {
         return Err("error: prosody JSON output must not overwrite the input WAV".into());
     }
     let wav =
-        phonate_core::wav::read_wav(input).map_err(|e| format!("error reading `{input}`: {e}"))?;
+        xovox_core::wav::read_wav(input).map_err(|e| format!("error reading `{input}`: {e}"))?;
     let result = Prosody::analyze(&wav.samples, wav.sample_rate)?;
     std::fs::write(output, result.json()).map_err(|e| format!("error writing `{output}`: {e}"))
 }

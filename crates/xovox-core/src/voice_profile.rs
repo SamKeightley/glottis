@@ -13,8 +13,10 @@ use crate::lf_glottis::{GlottalManifold, GlottalWavetable, GlottalWavetableBank}
 use crate::profile::SpeakerProfile;
 use crate::vowel_table::{SPEAKER_VOWELS, SpeakerVowel, SpeakerVowelTable};
 
-/// Marks the binary unit bank stored after the text profile.
-const UNITS_MARKER: &[u8] = b"\nunits_pbank_v1=";
+/// Marks the binary unit bank stored after the text profile in `.xvx` files.
+const UNITS_MARKER: &[u8] = b"\nunits_xbank_v1=";
+/// Legacy embedded unit-bank marker accepted when loading `.phonate` profiles.
+const LEGACY_PHONATE_UNITS_MARKER: &[u8] = b"\nunits_pbank_v1=";
 /// Legacy embedded unit-bank marker accepted when loading pre-rename `.glottis` profiles.
 const LEGACY_UNITS_MARKER: &[u8] = b"\nunits_gbank_v1=";
 
@@ -48,9 +50,9 @@ pub struct VoiceProfile {
     pub consonants: SpeakerConsonantTable,
     /// Median internal pause measured from the reference voice, in seconds. `0.0` keeps defaults.
     pub pause_median_s: f32,
-    /// Optional speaker unit inventory embedded directly after the text profile (`units_gbank_v1`).
+    /// Optional speaker unit inventory embedded directly after the text profile (`units_xbank_v1`).
     pub units: Option<DiphoneBank>,
-    /// Optional path to this speaker's own Multisyn `.gbank` unit bank (never a foreign speaker).
+    /// Optional path to this speaker's own Multisyn `.xbank` (or legacy `.pbank`/`.gbank`) unit bank.
     pub unit_bank: Option<String>,
 }
 
@@ -101,7 +103,7 @@ impl VoiceProfile {
         self
     }
 
-    /// Attaches a speaker-owned `.gbank` unit bank path (sanitizing whitespace/newlines).
+    /// Attaches a speaker-owned `.xbank` (or legacy `.pbank`/`.gbank`) unit bank path (sanitizing whitespace/newlines).
     #[must_use]
     pub fn with_unit_bank(mut self, path: impl Into<String>) -> Self {
         let cleaned = path.into().replace(['\r', '\n'], "").trim().to_owned();
@@ -250,6 +252,10 @@ impl VoiceProfile {
 fn split_units(bytes: &[u8]) -> Result<(&[u8], Option<DiphoneBank>), String> {
     let Some((marker_at, marker)) = find_marker(bytes, UNITS_MARKER)
         .map(|pos| (pos, UNITS_MARKER))
+        .or_else(|| {
+            find_marker(bytes, LEGACY_PHONATE_UNITS_MARKER)
+                .map(|pos| (pos, LEGACY_PHONATE_UNITS_MARKER))
+        })
         .or_else(|| find_marker(bytes, LEGACY_UNITS_MARKER).map(|pos| (pos, LEGACY_UNITS_MARKER)))
     else {
         return Ok((bytes, None));
@@ -814,13 +820,20 @@ mod tests {
 
         let bank = DiphoneBank::from_units(crate::BankSpeakerMeta::default(), Vec::new());
         let bank_bytes = bank.save_to_bytes();
-        let mut legacy_embedded = base.into_bytes();
-        legacy_embedded.extend_from_slice(LEGACY_UNITS_MARKER);
-        legacy_embedded.extend_from_slice(bank_bytes.len().to_string().as_bytes());
-        legacy_embedded.push(b'\n');
-        legacy_embedded.extend_from_slice(&bank_bytes);
-        let loaded = VoiceProfile::from_profile_bytes(&legacy_embedded)
-            .expect("legacy units_gbank_v1 embedded bank loads");
-        assert!(loaded.units.is_some());
+
+        for marker in [
+            UNITS_MARKER,
+            LEGACY_PHONATE_UNITS_MARKER,
+            LEGACY_UNITS_MARKER,
+        ] {
+            let mut embedded = base.clone().into_bytes();
+            embedded.extend_from_slice(marker);
+            embedded.extend_from_slice(bank_bytes.len().to_string().as_bytes());
+            embedded.push(b'\n');
+            embedded.extend_from_slice(&bank_bytes);
+            let loaded = VoiceProfile::from_profile_bytes(&embedded)
+                .expect("xbank/pbank/gbank embedded profile markers all load");
+            assert!(loaded.units.is_some());
+        }
     }
 }

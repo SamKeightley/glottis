@@ -1,0 +1,14 @@
+[package]
+name = "xovox-core"
+description = "Zero-dependency safe Rust physical vocal-tract speech synthesizer core for XOVOX"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Intentionally empty: xovox-core is strictly dependency-free safe Rust.

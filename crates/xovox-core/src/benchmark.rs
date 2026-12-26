@@ -121,7 +121,7 @@ impl IntelligibilityReport {
     #[must_use]
     pub fn format_summary(&self) -> String {
         let mut out = String::with_capacity(2048);
-        let _ = writeln!(out, "=== Phonate Automated Intelligibility Benchmark ===");
+        let _ = writeln!(out, "=== XOVOX Automated Intelligibility Benchmark ===");
         let _ = writeln!(
             out,
             "{:<7} {:>20} {:>20} {:>10}",
@@ -761,7 +761,7 @@ impl ReferenceComparisonReport {
         let r = &self.reference;
         let _ = writeln!(
             out,
-            "=== Phonate Real-Recording Acoustic Forensic Comparison ==="
+            "=== XOVOX Real-Recording Acoustic Forensic Comparison ==="
         );
         let _ = writeln!(
             out,

@@ -1189,7 +1189,7 @@ impl VocalTract {
     /// Advances the waveguide by one sample, injecting `glottal_excitation` at the glottis
     /// and returning the radiated acoustic pressure at the lips and nostrils.
     ///
-    /// Preserves exact numerical parity with the `phonate-gpu` 1D branched WGSL shader.
+    /// Preserves exact numerical parity with the `xovox-gpu` 1D branched WGSL shader.
     pub fn step(
         &mut self,
         glottal_excitation: f32,

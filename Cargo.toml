@@ -1,18 +1,18 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/phonate-core",
-    "crates/phonate-gpu",
-    "crates/phonate-cli",
-    "crates/phonate-wasm",
+    "crates/xovox-core",
+    "crates/xovox-gpu",
+    "crates/xovox-cli",
+    "crates/xovox-wasm",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-authors = ["Phonate contributors"]
-repository = "https://github.com/SamKeightley/Phonate"
+authors = ["XOVOX contributors"]
+repository = "https://github.com/SamKeightley/xovox"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

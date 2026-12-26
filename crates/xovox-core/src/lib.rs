@@ -1,6 +1,6 @@
 //! Zero-dependency safe Rust physical vocal-tract speech synthesis engine.
 //!
-//! `phonate-core` implements the full CPU reference pipeline:
+//! `xovox-core` implements the full CPU reference pipeline:
 //! - [`profile`]: Speaker anatomy and motor-habit profiles.
 //! - [`clone`]: Pure-Rust DSP acoustic analyzer and anatomical voice cloner from reference audio.
 //! - [`convert`]: Physical speech-to-speech (voice-to-voice) conversion onto a target [`SpeakerProfile`].
@@ -30,9 +30,6 @@ pub mod diphone;
 pub mod director;
 pub mod formant;
 pub mod glottis;
-pub mod ptrack;
-/// Backward-compatible module alias for [`ptrack`].
-pub use ptrack as gtrack;
 pub mod lf_glottis;
 mod loudness;
 pub mod lungs;
@@ -55,6 +52,11 @@ pub mod vocoder;
 pub mod voice_profile;
 pub mod vowel_table;
 pub mod wav;
+pub mod xtrack;
+/// Backward-compatible module alias for [`xtrack`].
+pub use xtrack as gtrack;
+/// Backward-compatible module alias for [`xtrack`].
+pub use xtrack as ptrack;
 
 pub use acoustic_frame::{
     ANALYSIS_SR_HZ, AP_BANDS, AcousticFrame, BankSpeakerMeta, FRAME_HOP_S, FRAME_HOP_SAMPLES_16K,
@@ -90,10 +92,10 @@ pub use consonant_table::{SpeakerConsonant, SpeakerConsonantTable};
 pub use convert::{StreamingConverter, convert_voice};
 pub use diphone::{
     DiphoneBank, DiphoneSelectStats, DiphoneSymbol, DiphoneUnit, GBANK_MAGIC, GBANK_VERSION,
-    LEGACY_GBANK_MAGIC, LabSegment, PBANK_MAGIC, PBANK_VERSION, SelectedDiphone, TargetSegment,
-    forced_align_confidence, forced_align_text, forced_align_utterance, parse_alignment_file,
-    parse_cmu_arctic_lab, parse_praat_textgrid, text_to_diphone_symbols,
-    utterance_to_diphone_targets,
+    LEGACY_GBANK_MAGIC, LEGACY_PBANK_MAGIC, LabSegment, PBANK_MAGIC, PBANK_VERSION,
+    SelectedDiphone, TargetSegment, XBANK_MAGIC, XBANK_VERSION, forced_align_confidence,
+    forced_align_text, forced_align_utterance, parse_alignment_file, parse_cmu_arctic_lab,
+    parse_praat_textgrid, text_to_diphone_symbols, utterance_to_diphone_targets,
 };
 pub use director::{DirectorState, DirectorTrack, EmotionPreset, NeuromuscularSynergy};
 pub use formant::{
@@ -118,9 +120,6 @@ pub use prosody::{
     Allophone, ArticulationPhase, ClauseKind, DiphthongKind, DiscourseMelody, EventDirectorMod,
     Phoneme, PhonemeEvent, ScheduledPhoneme, Utterance, VocalEventKind, accent_code_from_name,
 };
-pub use ptrack::{
-    DEFAULT_TRACK_HOP_S, GlottisTrack, PhonateTrack, TrackFrame, phoneme_from_code, phoneme_to_code,
-};
 pub use qta::{
     PitchTarget, QtaContour, QtaDimensionFilter, QtaState, build_qta_targets,
     build_qta_targets_from_scheduled,
@@ -143,3 +142,7 @@ pub use vocoder::{
 };
 pub use voice_profile::{StoredGlottalSource, VoiceProfile};
 pub use vowel_table::{SpeakerVowel, SpeakerVowelTable};
+pub use xtrack::{
+    DEFAULT_TRACK_HOP_S, GlottisTrack, PhonateTrack, TrackFrame, XovoxTrack, phoneme_from_code,
+    phoneme_to_code,
+};
