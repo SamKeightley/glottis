@@ -4050,8 +4050,20 @@ fn main() -> ExitCode {
             if let Some((ref bank_path, ref bank)) = active_bank {
                 let sched_preview =
                     phonate_core::prosody::schedule_utterance(&utterance, &profile.habits);
+                let qta_preview = phonate_core::qta::build_qta_targets_from_scheduled(
+                    &sched_preview,
+                    &profile.habits,
+                );
                 let targets_preview = utterance_to_diphone_targets(&utterance, &sched_preview);
-                let (sel_preview, stats) = bank.select_units_viterbi_with_stats(&targets_preview);
+                let own_speaker = bank.meta.name == profile.name
+                    || profile.name.strip_prefix("clone:") == Some(bank.meta.name.as_str());
+                let preview_f0 = if own_speaker && bank.meta.base_f0_hz > 40.0 {
+                    bank.meta.base_f0_hz
+                } else {
+                    profile.habits.base_f0_hz
+                };
+                let (sel_preview, stats) =
+                    bank.select_units_viterbi_with_qta(&targets_preview, &qta_preview, preview_f0);
                 if std::env::var("PHONATE_SEL_DUMP").is_ok()
                     || std::env::var("GLOTTIS_SEL_DUMP").is_ok()
                 {
