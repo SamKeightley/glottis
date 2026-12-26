@@ -1466,7 +1466,7 @@ fn render_voiced_span_lpc_psola(
     let mut prev_x = if ctx_start > 0 {
         run_f64[ctx_start - 1]
     } else {
-        run_f64[ctx_start]
+        0.0
     };
     for (dst, &x) in pre.iter_mut().zip(&run_f64[ctx_start..ctx_end]) {
         *dst = x - LPC_PRE_EMPH * prev_x;
@@ -1561,8 +1561,9 @@ fn estimate_parcor_frame(
     let half = win_len / 2;
     let mut win_buf = vec![0.0_f64; win_len];
     for (i, &w) in hann.iter().enumerate() {
-        let src_i = (center + i).saturating_sub(half);
-        if src_i < pre.len() {
+        if let Some(src_i) = (center + i).checked_sub(half)
+            && src_i < pre.len()
+        {
             win_buf[i] = pre[src_i] * w;
         }
     }
