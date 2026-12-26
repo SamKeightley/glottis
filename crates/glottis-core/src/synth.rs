@@ -25,10 +25,10 @@ use crate::glottis::{
 };
 use crate::gtrack::{DEFAULT_TRACK_HOP_S, GlottisTrack};
 use crate::lf_glottis::{GlottalManifold, GlottalWavetable, GlottalWavetableBank, LfGlottis};
-use crate::lungs::{LungModel, NonSpeechKind, evaluate_non_speech};
 use crate::loudness::{
     normalize_mono as normalize_mono_loudness, normalize_stereo as normalize_stereo_loudness,
 };
+use crate::lungs::{LungModel, NonSpeechKind, evaluate_non_speech};
 use crate::profile::{Anatomy, SpeakerProfile, SpeakingHabits};
 use crate::prosody::{
     Allophone, ArticulationPhase, Phoneme, Utterance, VocalEventKind, schedule_utterance,
@@ -149,6 +149,13 @@ impl GlottisSource {
     pub(crate) fn set_wavetable_manifold(&mut self, manifold: &GlottalManifold) {
         if let Self::Lf(g) = self {
             g.set_wavetable_manifold(manifold);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_wavetable_manifold(&mut self) {
+        if let Self::Lf(g) = self {
+            g.clear_wavetable_manifold();
         }
     }
 
@@ -453,6 +460,40 @@ impl Synthesizer {
         mono
     }
 
+    /// Synthesizes mono speech from an [`Utterance`] by playing back the speaker's own recorded
+    /// waveforms from a [`crate::psola::WaveformPool`] (`.gwav`) synchronized with `bank`, using
+    /// unbroken contiguous multi-phone runs, GCI-synchronous `TD-PSOLA` pitch/duration control,
+    /// and phase-aligned `WSOLA` splices instead of a parametric vocoder.
+    #[must_use]
+    pub fn synthesize_with_diphone_bank_psola(
+        &self,
+        utterance: &Utterance,
+        bank: &DiphoneBank,
+        pool: &crate::psola::WaveformPool,
+    ) -> Vec<f32> {
+        let scheduled = schedule_utterance(utterance, &self.profile.habits);
+        if scheduled.is_empty() {
+            return Vec::new();
+        }
+        let sample_rate = self.config.sample_rate.max(8_000);
+        let mut working_profile = self.profile.clone();
+        working_profile.habits.speaking_rate =
+            (working_profile.habits.speaking_rate * 0.78).clamp(0.45, 2.2);
+        let qta_contour = build_qta_targets_from_scheduled(&scheduled, &working_profile.habits);
+        let targets = utterance_to_diphone_targets(utterance, &scheduled);
+        let mut mono = crate::psola::synthesize_diphone_psola(
+            bank,
+            pool,
+            &targets,
+            &qta_contour,
+            &working_profile,
+            sample_rate,
+            self.config.seed,
+        );
+        normalize_mono_loudness(&mut mono, sample_rate as f32);
+        mono
+    }
+
     /// Full Phase A–D 3D binaural stereo synthesis rendering `[left, right]` frames via
     /// Woodworth spherical-head ITD, near-field-modulated frequency-dependent head-shadow ILD,
     /// pinna elevation cues, speaker directivity, and diotic cranial bone-conduction self-voice.
@@ -603,16 +644,16 @@ impl Synthesizer {
         working_profile.habits.speaking_rate =
             (working_profile.habits.speaking_rate * 0.78).clamp(0.45, 2.2);
         if lombard_f0_st > 1e-3 {
-            working_profile.habits.base_f0_hz =
-                (working_profile.habits.base_f0_hz * 2.0_f32.powf(lombard_f0_st / 12.0))
-                    .clamp(35.0, 680.0);
+            working_profile.habits.base_f0_hz = (working_profile.habits.base_f0_hz
+                * 2.0_f32.powf(lombard_f0_st / 12.0))
+            .clamp(35.0, 680.0);
         }
 
         // Apply optional Klatt spectral-tilt / open-quotient overrides onto Rd & breathiness.
         if self.config.voice_quality.tilt_db > 0.05 {
-            working_profile.habits.glottal_rd =
-                (working_profile.habits.glottal_rd + self.config.voice_quality.tilt_db * 0.03)
-                    .clamp(0.3, 2.7);
+            working_profile.habits.glottal_rd = (working_profile.habits.glottal_rd
+                + self.config.voice_quality.tilt_db * 0.03)
+                .clamp(0.3, 2.7);
         }
         if let Some(oq) = self.config.voice_quality.oq_override {
             working_profile.habits.glottal_rd =
@@ -648,7 +689,9 @@ impl Synthesizer {
                 continue;
             }
 
-            let event_accent = active_sched.director.accent_code
+            let event_accent = active_sched
+                .director
+                .accent_code
                 .and_then(|code| AccentPreset::all().get(code as usize).copied())
                 .map_or(base_accent, AccentPreset::setting)
                 .clamped();
@@ -851,16 +894,21 @@ impl Synthesizer {
         mut mono_out: Option<&mut Vec<f32>>,
         mut stereo_out: Option<&mut Vec<[f32; 2]>>,
     ) {
-        if track.frames.is_empty() || track.duration_s <= 0.0 {
+        if track.frames.is_empty()
+            || !track.duration_s.is_finite()
+            || track.duration_s <= 0.0
+            || track.duration_s > 3600.0
+        {
             return;
         }
-        let sample_rate = self.config.sample_rate.max(8_000);
+        let sample_rate = self.config.sample_rate.clamp(8_000, 192_000);
         let sample_rate_hz = sample_rate as f32;
         let dt = 1.0 / sample_rate_hz;
         let oversample = resolve_oversample(self.config.oversample);
         let sub_sr = sample_rate_hz * (oversample as f32);
         let sub_dt = 1.0 / sub_sr;
-        let total_samples = (track.duration_s * sample_rate_hz).ceil() as usize;
+        let max_samples = (sample_rate as usize).saturating_mul(3600);
+        let total_samples = ((track.duration_s * sample_rate_hz).ceil() as usize).min(max_samples);
 
         if let Some(ref mut buf) = mono_out {
             buf.reserve(total_samples);
@@ -926,9 +974,10 @@ impl Synthesizer {
             } else {
                 self.profile.clone()
             };
-            sample_profile.anatomy.larynx_height =
-                (sample_profile.anatomy.larynx_height + tf.larynx_offset + base_accent.larynx_bias * 0.45)
-                    .clamp(-1.0, 1.0);
+            sample_profile.anatomy.larynx_height = (sample_profile.anatomy.larynx_height
+                + tf.larynx_offset
+                + base_accent.larynx_bias * 0.45)
+                .clamp(-1.0, 1.0);
             sample_profile.anatomy.epilarynx_twang =
                 (sample_profile.anatomy.epilarynx_twang + tf.twang_offset).clamp(0.0, 1.0);
             sample_profile.habits.breathiness =
@@ -947,9 +996,9 @@ impl Synthesizer {
                 is_breathing,
                 dt,
             );
-            sample_profile.habits.breathiness =
-                (sample_profile.habits.breathiness + lung_out.breathiness_boost * 0.45)
-                    .clamp(0.0, 0.75);
+            sample_profile.habits.breathiness = (sample_profile.habits.breathiness
+                + lung_out.breathiness_boost * 0.45)
+                .clamp(0.0, 0.75);
             sample_profile.habits.fry_tendency =
                 (sample_profile.habits.fry_tendency + lung_out.fry_boost * 0.35).clamp(0.0, 0.85);
 
@@ -1267,9 +1316,9 @@ impl Synthesizer {
             // Event-boundary physiological triggers: inhalations & close-mic oral micro-transients.
             if event_idx != prev_event_idx {
                 let prev_silent = prev_event_idx == usize::MAX
-                    || scheduled.get(prev_event_idx).is_some_and(|p| {
-                        matches!(p.phoneme, Phoneme::Silence | Phoneme::Breath)
-                    });
+                    || scheduled
+                        .get(prev_event_idx)
+                        .is_some_and(|p| matches!(p.phoneme, Phoneme::Silence | Phoneme::Breath));
                 if active.phoneme == Phoneme::Breath
                     || active.director.vocal_kind == VocalEventKind::Gasp
                 {
@@ -1333,26 +1382,25 @@ impl Synthesizer {
             let mut dir_state = DirectorState::from_event_mod(active.director);
             if let Some(track) = director {
                 let track_state = track.evaluate(t_s);
-                dir_state.larynx_height_offset =
-                    (dir_state.larynx_height_offset + track_state.larynx_height_offset)
-                        .clamp(-1.0, 1.0);
-                dir_state.epilarynx_twang_offset =
-                    (dir_state.epilarynx_twang_offset + track_state.epilarynx_twang_offset)
-                        .clamp(-0.5, 1.0);
+                dir_state.larynx_height_offset = (dir_state.larynx_height_offset
+                    + track_state.larynx_height_offset)
+                    .clamp(-1.0, 1.0);
+                dir_state.epilarynx_twang_offset = (dir_state.epilarynx_twang_offset
+                    + track_state.epilarynx_twang_offset)
+                    .clamp(-0.5, 1.0);
                 dir_state.false_fold_engagement = dir_state
                     .false_fold_engagement
                     .max(track_state.false_fold_engagement);
-                dir_state.effort = f32::midpoint(dir_state.effort, track_state.effort).clamp(0.0, 1.0);
+                dir_state.effort =
+                    f32::midpoint(dir_state.effort, track_state.effort).clamp(0.0, 1.0);
                 dir_state.smile = (dir_state.smile + track_state.smile).clamp(-1.0, 1.0);
                 dir_state.tremor = dir_state.tremor.max(track_state.tremor);
                 dir_state.vibrato_depth = dir_state.vibrato_depth.max(track_state.vibrato_depth);
                 dir_state.precision = (dir_state.precision * track_state.precision).clamp(0.4, 1.6);
                 dir_state.exertion = dir_state.exertion.max(track_state.exertion);
-                dir_state.register_tension = (dir_state.register_tension
-                    + track_state.register_tension)
-                    .clamp(-1.0, 1.0);
-                dir_state.nasality =
-                    (dir_state.nasality + track_state.nasality).clamp(-0.5, 0.5);
+                dir_state.register_tension =
+                    (dir_state.register_tension + track_state.register_tension).clamp(-1.0, 1.0);
+                dir_state.nasality = (dir_state.nasality + track_state.nasality).clamp(-0.5, 0.5);
                 if (dir_state.mic_distance_m - crate::prosody::NEUTRAL_MIC_DISTANCE_M).abs() < 1e-3
                 {
                     dir_state.mic_distance_m = track_state.mic_distance_m;
@@ -1366,20 +1414,22 @@ impl Synthesizer {
             }
 
             // Apply cardiac/adrenaline/shiver physiological tremor & accent larynx bias.
-            dir_state.tremor = dir_state.tremor.max(cardiac_fx.tremor_depth).clamp(0.0, 1.0);
-            dir_state.larynx_height_offset =
-                (dir_state.larynx_height_offset + active_accent.larynx_bias * 0.45).clamp(-1.0, 1.0);
+            dir_state.tremor = dir_state
+                .tremor
+                .max(cardiac_fx.tremor_depth)
+                .clamp(0.0, 1.0);
+            dir_state.larynx_height_offset = (dir_state.larynx_height_offset
+                + active_accent.larynx_bias * 0.45)
+                .clamp(-1.0, 1.0);
 
             // Resolve active spatial configuration (combining caller config with inline tags).
-            let effective_mic_dist = if (dir_state.mic_distance_m
-                - crate::prosody::NEUTRAL_MIC_DISTANCE_M)
-                .abs()
-                > 1e-3
-            {
-                dir_state.mic_distance_m
-            } else {
-                spatial_cfg.mic_distance_m
-            };
+            let effective_mic_dist =
+                if (dir_state.mic_distance_m - crate::prosody::NEUTRAL_MIC_DISTANCE_M).abs() > 1e-3
+                {
+                    dir_state.mic_distance_m
+                } else {
+                    spatial_cfg.mic_distance_m
+                };
             let effective_head_angle = if dir_state.head_angle_deg.abs() > 1e-3 {
                 dir_state.head_angle_deg
             } else {
@@ -1577,12 +1627,14 @@ impl Synthesizer {
                 // Dynamic stress-linked lung pressure + vocal effort scaling.
                 let effort_pressure_scale = 0.72 + 0.56 * sample_profile.habits.vocal_effort;
                 if active.phoneme.is_vowel() {
-                    target.lung_pressure_pa *= (0.72 + 0.48 * active.stress) * effort_pressure_scale;
+                    target.lung_pressure_pa *=
+                        (0.72 + 0.48 * active.stress) * effort_pressure_scale;
                 } else if active.phase == ArticulationPhase::Normal
                     && active.phoneme != Phoneme::Silence
                     && active.phoneme != Phoneme::Breath
                 {
-                    target.lung_pressure_pa *= (0.80 + 0.26 * active.stress) * effort_pressure_scale;
+                    target.lung_pressure_pa *=
+                        (0.80 + 0.26 * active.stress) * effort_pressure_scale;
                 }
 
                 if active.whisper {
@@ -1778,8 +1830,7 @@ impl Synthesizer {
                     was_hybrid_locked = true;
                 } else {
                     if was_hybrid_locked {
-                        hybrid_unlock_samples =
-                            ((sample_rate_hz * 0.012).round() as u32).max(16);
+                        hybrid_unlock_samples = ((sample_rate_hz * 0.012).round() as u32).max(16);
                         was_hybrid_locked = false;
                     }
                     if hybrid_unlock_samples > 0 {
@@ -1849,9 +1900,9 @@ impl Synthesizer {
                 is_breathing,
                 dt,
             );
-            sample_profile.habits.breathiness =
-                (sample_profile.habits.breathiness + lung_out.breathiness_boost * 0.45)
-                    .clamp(0.0, 0.75);
+            sample_profile.habits.breathiness = (sample_profile.habits.breathiness
+                + lung_out.breathiness_boost * 0.45)
+                .clamp(0.0, 0.75);
             sample_profile.habits.fry_tendency =
                 (sample_profile.habits.fry_tendency + lung_out.fry_boost * 0.35).clamp(0.0, 0.85);
             if active.gravel_boost > 0.0 && sample_profile.habits.gravel > 0.05 {
@@ -1860,14 +1911,13 @@ impl Synthesizer {
                     .clamp(0.0, 1.0);
             }
 
-            let rad = if use_formant_tract
-                && let Some(ref g_track) = dense_track
-            {
+            let rad = if use_formant_tract && let Some(ref g_track) = dense_track {
                 // High-resolution dense 2 ms GlottisTrack + 8-formant oversampled Klatt–Fant
                 // cascade–parallel vocal tract with intra-cycle ΔB1/ΔB2 & subglottal coupling.
                 let tf = g_track.sample_at(t_s);
                 let mut f_frame = tf.formant;
-                if active.phoneme == Phoneme::H && !active.whisper
+                if active.phoneme == Phoneme::H
+                    && !active.whisper
                     && active.director.vocal_kind == VocalEventKind::Speech
                 {
                     f_frame.av = f_frame.av.max(active_accent.h_voicing * 0.4);
@@ -2211,8 +2261,12 @@ impl Synthesizer {
             // Close-mic oral micro-transients scaled by throat hydration (drier = stickier clicks).
             let is_pause = active.phoneme == Phoneme::Silence;
             let micro_sample = if effective_spatial.oral_micro_transients {
-                oral_micro.step(is_pause, effective_spatial.mic_distance_m, &mut rng, sample_rate_hz)
-                    * hyd_fx.click_gain_mult
+                oral_micro.step(
+                    is_pause,
+                    effective_spatial.mic_distance_m,
+                    &mut rng,
+                    sample_rate_hz,
+                ) * hyd_fx.click_gain_mult
             } else {
                 0.0
             };
@@ -2244,16 +2298,10 @@ impl Synthesizer {
                     r + micro_sample,
                     morph_u,
                 );
-                let out_l = mic_filter_l.process(
-                    eq_l,
-                    sample_profile.anatomy.mic_profile,
-                    sample_rate_hz,
-                );
-                let out_r = mic_filter_r.process(
-                    eq_r,
-                    sample_profile.anatomy.mic_profile,
-                    sample_rate_hz,
-                );
+                let out_l =
+                    mic_filter_l.process(eq_l, sample_profile.anatomy.mic_profile, sample_rate_hz);
+                let out_r =
+                    mic_filter_r.process(eq_r, sample_profile.anatomy.mic_profile, sample_rate_hz);
                 buf.push([out_l, out_r]);
             } else if let Some(buf) = mono_out.as_deref_mut() {
                 let spatial_sample = spatial_radiator.process_with_self_voice(
@@ -2355,7 +2403,11 @@ fn causal_boxcar_smooth(src: &[f32], win: usize, dst: &mut [f32]) {
     let head = f64::from(src[0]);
     let mut sum = head * (win as f64);
     for i in 0..n {
-        let leaving = if i >= win { f64::from(src[i - win]) } else { head };
+        let leaving = if i >= win {
+            f64::from(src[i - win])
+        } else {
+            head
+        };
         sum += f64::from(src[i]) - leaving;
         dst[i] = (sum * inv_win).clamp(0.0, 1.0) as f32;
     }
@@ -2438,7 +2490,11 @@ mod tests {
         let synth = Synthesizer::new(SpeakerProfile::neutral_male(), SynthConfig::default());
         let audio = synth.synthesize(&Utterance::demo_phrase());
         assert!(audio.len() > 20_000);
-        assert!(audio.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+        assert!(
+            audio
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
         let rms = (audio.iter().map(|s| s * s).sum::<f32>() / (audio.len() as f32)).sqrt();
         assert!(rms > 0.01, "expected audible RMS energy, got {rms}");
     }
@@ -2464,7 +2520,10 @@ mod tests {
             let rms = test_buffer_rms(&audio);
             assert!(audio.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
             assert!(peak <= 0.91, "true-peak ceiling, peak={peak:.4}");
-            assert!(rms > 0.02 && rms < 0.7, "unexpected normalized RMS={rms:.4}");
+            assert!(
+                rms > 0.02 && rms < 0.7,
+                "unexpected normalized RMS={rms:.4}"
+            );
         }
     }
 
@@ -2488,13 +2547,22 @@ mod tests {
                 events: vec![h, PhonemeEvent::with_duration(Phoneme::Ah, 0.5, 0.12)],
                 is_question: false,
             };
-            let config = SynthConfig { tract_model: model, ..SynthConfig::default() };
+            let config = SynthConfig {
+                tract_model: model,
+                ..SynthConfig::default()
+            };
             let accent = ArticulatorySetting {
                 h_voicing: voice_bias,
                 ..ArticulatorySetting::neutral()
             };
             Synthesizer::new(SpeakerProfile::neutral_male(), config).synthesize_full(
-                &utterance, None, SpatialConfig::default(), BiometricState::healthy(), accent, 0.0, None,
+                &utterance,
+                None,
+                SpatialConfig::default(),
+                BiometricState::healthy(),
+                accent,
+                0.0,
+                None,
             )
         };
         for model in [TractModel::Formant, TractModel::Waveguide] {
@@ -2535,19 +2603,24 @@ mod tests {
         };
 
         let config = SynthConfig::default();
-        let audio = Synthesizer::new(SpeakerProfile::neutral_male(), config)
-            .synthesize(&long_utterance);
+        let audio =
+            Synthesizer::new(SpeakerProfile::neutral_male(), config).synthesize(&long_utterance);
         assert!(
             audio.len() >= (config.sample_rate as usize) * 10,
             "expected >= 10 seconds of audio, got {} samples",
             audio.len()
         );
         assert!(
-            audio.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+            audio
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
             "10-second utterance produced non-finite or unbounded output"
         );
         let rms = (audio.iter().map(|s| s * s).sum::<f32>() / (audio.len() as f32)).sqrt();
-        assert!(rms > 0.01, "expected audible RMS in 10s utterance, got {rms}");
+        assert!(
+            rms > 0.01,
+            "expected audible RMS in 10s utterance, got {rms}"
+        );
 
         // Extreme short high-F0 tract (13.0 cm).
         let mut short_high = SpeakerProfile::neutral_female();
@@ -2577,7 +2650,9 @@ mod tests {
             let out = Synthesizer::new(profile.clone(), config).synthesize(&short_utterance);
             assert!(
                 !out.is_empty()
-                    && out.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+                    && out
+                        .iter()
+                        .all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
                 "extreme profile `{}` produced unstable output",
                 profile.name
             );
@@ -2689,7 +2764,10 @@ mod tests {
         .synthesize(&utt);
         for sig in [&cello, &glass] {
             assert_eq!(sig.len(), mucosa.len());
-            assert!(sig.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+            assert!(
+                sig.iter()
+                    .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+            );
             let diff = (mucosa
                 .iter()
                 .zip(sig.iter())
@@ -2697,7 +2775,10 @@ mod tests {
                 .sum::<f32>()
                 / (mucosa.len() as f32))
                 .sqrt();
-            assert!(diff > 0.005, "metamaterial wall should audibly color voice: diff={diff}");
+            assert!(
+                diff > 0.005,
+                "metamaterial wall should audibly color voice: diff={diff}"
+            );
         }
 
         // 2. Biometrics + accent + bone-conduction self-voice render cleanly and differ from baseline.
@@ -2711,7 +2792,11 @@ mod tests {
             None,
         );
         assert_eq!(bio_audio.len(), mucosa.len());
-        assert!(bio_audio.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+        assert!(
+            bio_audio
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
 
         // 3. Full 3D stereo binaural synthesis pans -75 deg louder to the Left ear than Right ear.
         let stereo_left = Synthesizer::new(SpeakerProfile::neutral_male(), config)
@@ -2727,9 +2812,10 @@ mod tests {
                 None,
             );
         assert_eq!(stereo_left.len(), mucosa.len());
-        assert!(stereo_left
-            .iter()
-            .all(|&[l, r]| l.is_finite() && r.is_finite() && (-1.0..=1.0).contains(&l) && (-1.0..=1.0).contains(&r)));
+        assert!(stereo_left.iter().all(|&[l, r]| l.is_finite()
+            && r.is_finite()
+            && (-1.0..=1.0).contains(&l)
+            && (-1.0..=1.0).contains(&r)));
         let rms_l = (stereo_left.iter().map(|&[l, _]| l * l).sum::<f32>()
             / (stereo_left.len() as f32))
             .sqrt();
@@ -2744,9 +2830,7 @@ mod tests {
 
     #[test]
     fn formant_and_waveguide_tracts_both_render_cleanly_without_burst_glitches() {
-        let utt = crate::text::text_to_utterance(
-            "Hello world! Pay the time and take the key.",
-        );
+        let utt = crate::text::text_to_utterance("Hello world! Pay the time and take the key.");
         let male = SpeakerProfile::neutral_male();
 
         let formant_audio = Synthesizer::new(
@@ -2767,8 +2851,16 @@ mod tests {
         .synthesize(&utt);
 
         assert_eq!(formant_audio.len(), waveguide_audio.len());
-        assert!(formant_audio.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
-        assert!(waveguide_audio.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+        assert!(
+            formant_audio
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
+        assert!(
+            waveguide_audio
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
 
         // Verify the Klatt–Fant formant engine has zero 4.5 kHz laser-zap sample discontinuities.
         let max_diff = formant_audio
@@ -2795,7 +2887,11 @@ mod tests {
         let synth = Synthesizer::new(male, config_96k);
         let audio = synth.synthesize(&utt);
         assert!(audio.len() > 150_000, "expected 96 kHz audio buffer");
-        assert!(audio.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+        assert!(
+            audio
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
 
         let track = synth.compile_track(&utt, None);
         let roundtripped = GlottisTrack::from_text(&track.to_text()).expect("gtrack parse");
@@ -2808,12 +2904,17 @@ mod tests {
             None,
         );
         assert!(rendered.len() > 150_000);
-        assert!(rendered.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+        assert!(
+            rendered
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
         let rms = (rendered.iter().map(|s| s * s).sum::<f32>() / (rendered.len() as f32)).sqrt();
         assert!(rms > 0.05, "expected audible gtrack render, rms={rms:.4}");
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn lookahead_studio_limiter_preserves_sine_purity_bounds_transients_and_preserves_stereo_ild() {
         let sr = 44_100.0_f32;
         let f_hz = 440.0_f32;
@@ -2837,7 +2938,8 @@ mod tests {
         normalize_mono_loudness(&mut buf, sr);
         let peak = buf.iter().copied().fold(0.0_f32, |a, s| a.max(s.abs()));
         assert!(
-            buf.iter().all(|s| s.is_finite() && (-0.98..=0.98).contains(s)),
+            buf.iter()
+                .all(|s| s.is_finite() && (-0.98..=0.98).contains(s)),
             "look-ahead limiter must keep all samples strictly within [-0.98, 0.98], peak={peak}"
         );
         assert!(
@@ -2916,7 +3018,12 @@ mod tests {
             .collect();
         normalize_stereo_loudness(&mut stereo, sr);
         for &[l, r] in &stereo {
-            assert!(l.is_finite() && r.is_finite() && (-0.98..=0.98).contains(&l) && (-0.98..=0.98).contains(&r));
+            assert!(
+                l.is_finite()
+                    && r.is_finite()
+                    && (-0.98..=0.98).contains(&l)
+                    && (-0.98..=0.98).contains(&r)
+            );
             if l.abs() > 1e-4 {
                 let ratio = r / l;
                 assert!(
@@ -2947,8 +3054,15 @@ mod tests {
         .synthesize(&utt);
 
         assert_eq!(flat.len(), broadcast.len());
-        assert!(flat.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
-        assert!(broadcast.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+        assert!(
+            flat.iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
+        assert!(
+            broadcast
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
 
         let measure_warmth_db = |sig: &[f32]| -> f64 {
             let win_len = 1_764_usize;
@@ -3010,7 +3124,9 @@ mod tests {
             audio.len()
         );
         assert!(
-            audio.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+            audio
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
             "TwoMass + Formant tract produced non-finite or unbounded audio"
         );
         let rms = (audio.iter().map(|s| s * s).sum::<f32>() / (audio.len() as f32)).sqrt();
@@ -3061,7 +3177,8 @@ mod tests {
                 sig.len()
             );
             assert!(
-                sig.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+                sig.iter()
+                    .all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
                 "{label} audio produced non-finite or unbounded samples"
             );
             let rms = (sig.iter().map(|s| s * s).sum::<f32>() / (sig.len() as f32)).sqrt();
@@ -3132,11 +3249,16 @@ mod tests {
         ] {
             assert!(audio.len() > 15_000, "{label} unexpectedly short");
             assert!(
-                audio.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+                audio
+                    .iter()
+                    .all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
                 "{label} produced non-finite or unbounded audio"
             );
             let rms = (audio.iter().map(|s| s * s).sum::<f32>() / (audio.len() as f32)).sqrt();
-            assert!(rms > 0.04, "{label} produced unexpectedly quiet RMS={rms:.4}");
+            assert!(
+                rms > 0.04,
+                "{label} produced unexpectedly quiet RMS={rms:.4}"
+            );
             let max_step = audio
                 .windows(2)
                 .map(|w| (w[1] - w[0]).abs())
@@ -3212,11 +3334,15 @@ mod tests {
         ] {
             assert!(sig.len() > 15_000, "{label} unexpectedly short");
             assert!(
-                sig.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+                sig.iter()
+                    .all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
                 "{label} produced non-finite or unbounded audio"
             );
             let rms = (sig.iter().map(|s| s * s).sum::<f32>() / (sig.len() as f32)).sqrt();
-            assert!(rms > 0.04, "{label} produced unexpectedly quiet RMS={rms:.4}");
+            assert!(
+                rms > 0.04,
+                "{label} produced unexpectedly quiet RMS={rms:.4}"
+            );
             let max_step = sig
                 .windows(2)
                 .map(|w| (w[1] - w[0]).abs())
@@ -3318,10 +3444,21 @@ mod tests {
             ArticulatorySetting::neutral(),
             0.0,
         );
-        assert!(mono.len() > 8_000, "expected mono diphone audio, got {}", mono.len());
-        assert!(mono.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+        assert!(
+            mono.len() > 8_000,
+            "expected mono diphone audio, got {}",
+            mono.len()
+        );
+        assert!(
+            mono.iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+        );
         let rms = (mono.iter().map(|s| s * s).sum::<f32>() / (mono.len() as f32)).sqrt();
-        assert!(rms > 0.05, "expected audible diphone speech RMS, got {rms:.4}");
+        let peak = mono.iter().copied().fold(0.0_f32, |a, s| a.max(s.abs()));
+        assert!(
+            rms > 0.02 && peak <= 0.91,
+            "expected audible -23 LUFS diphone speech (rms={rms:.4}, peak={peak:.4})"
+        );
 
         let binaural = synth.synthesize_binaural_with_diphone_bank(
             &utt,
@@ -3335,10 +3472,61 @@ mod tests {
             ArticulatorySetting::neutral(),
         );
         assert_eq!(binaural.len(), mono.len());
-        assert!(
-            binaural
-                .iter()
-                .all(|f| f[0].is_finite() && f[1].is_finite() && f[0].abs() <= 1.0 && f[1].abs() <= 1.0)
-        );
+        assert!(binaural.iter().all(|f| f[0].is_finite()
+            && f[1].is_finite()
+            && f[0].abs() <= 1.0
+            && f[1].abs() <= 1.0));
+    }
+
+    #[test]
+    fn end_to_end_synthesis_and_streaming_are_bit_identical_for_fixed_seed() {
+        let utt = crate::text::text_to_utterance("Hello world.");
+        let profile = SpeakerProfile::neutral_male();
+
+        for (glottis, tract_model) in [
+            (GlottisKind::Lf, TractModel::Formant),
+            (GlottisKind::TwoMass, TractModel::Waveguide),
+        ] {
+            let cfg = SynthConfig {
+                sample_rate: 22_050,
+                glottis,
+                tract_model,
+                seed: 0xDEAD_BEEF_CAFE_BABE,
+                ..SynthConfig::default()
+            };
+            let run_a = Synthesizer::new(profile.clone(), cfg).synthesize(&utt);
+            let run_b = Synthesizer::new(profile.clone(), cfg).synthesize(&utt);
+            assert_eq!(run_a.len(), run_b.len());
+            assert!(
+                run_a
+                    .iter()
+                    .zip(&run_b)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "offline synthesis ({glottis:?}, {tract_model:?}) must be bit-identical across runs"
+            );
+        }
+
+        let stream_cfg = SynthConfig {
+            sample_rate: 22_050,
+            seed: 0x1234_5678_9ABC_DEF0,
+            ..SynthConfig::default()
+        };
+        let mut s_a = crate::stream::StreamingSynthesizer::new(profile.clone(), stream_cfg);
+        let mut s_b = crate::stream::StreamingSynthesizer::new(profile, stream_cfg);
+        s_a.set_target(Phoneme::Ah, 122.0, false);
+        s_b.set_target(Phoneme::Ah, 122.0, false);
+        let mut buf_a = [0.0_f32; 512];
+        let mut buf_b = [0.0_f32; 512];
+        for _ in 0..8 {
+            s_a.render_chunk(&mut buf_a);
+            s_b.render_chunk(&mut buf_b);
+            assert!(
+                buf_a
+                    .iter()
+                    .zip(&buf_b)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "streaming synthesis must be bit-identical across runs"
+            );
+        }
     }
 }

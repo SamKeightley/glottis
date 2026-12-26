@@ -32,10 +32,19 @@ fn rms(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
     }
-    (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+    let mean_sq = samples
+        .iter()
+        .map(|&s| {
+            let v = f64::from(s);
+            v * v
+        })
+        .sum::<f64>()
+        / samples.len() as f64;
+    mean_sq.sqrt() as f32
 }
 
 impl Prosody {
+    #[allow(clippy::too_many_lines)]
     fn analyze(samples: &[f32], sample_rate: u32) -> Result<Self, String> {
         if sample_rate < 100 || samples.is_empty() {
             return Err("error: prosody extraction requires nonempty audio at >= 100 Hz".into());

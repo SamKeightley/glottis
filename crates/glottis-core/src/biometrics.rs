@@ -430,7 +430,11 @@ pub fn apply_nasal_congestion(nasal_areas: &mut [f32], congestion: f32) {
 
     let last_f = (len - 1).max(1) as f32;
     for (idx, area) in nasal_areas.iter_mut().enumerate() {
-        let u = if len == 1 { 0.65 } else { (idx as f32) / last_f };
+        let u = if len == 1 {
+            0.65
+        } else {
+            (idx as f32) / last_f
+        };
         // Anterior/middle turbinate engorgement peaks around u = 0.65 along the nasal tract.
         let dist = (u - 0.65) / 0.32;
         let turbinate_bell = (-1.6 * dist * dist).exp();
@@ -1129,7 +1133,10 @@ mod tests {
             Some(AccentPreset::UkrainianZone)
         );
         assert_eq!(AccentPreset::UkrainianZone.as_str(), "ukrainian-zone");
-        assert_eq!(AccentPreset::all().last(), Some(&AccentPreset::UkrainianZone));
+        assert_eq!(
+            AccentPreset::all().last(),
+            Some(&AccentPreset::UkrainianZone)
+        );
 
         let setting = AccentPreset::UkrainianZone.setting();
         assert!((-1.0..=1.0).contains(&setting.tongue_backing));
@@ -1150,7 +1157,8 @@ mod tests {
             vot_scale: -1.0,
             h_voicing: f32::NAN,
             ..setting
-        }.clamped();
+        }
+        .clamped();
         assert_eq!(out_of_bounds.lateral_velarization, 1.0);
         assert_eq!(out_of_bounds.vot_scale, 0.5);
         assert_eq!(out_of_bounds.h_voicing, 0.0);
@@ -1160,7 +1168,8 @@ mod tests {
             vot_scale: 2.0,
             h_voicing: 2.0,
             ..setting
-        }.clamped();
+        }
+        .clamped();
         assert_eq!(opposite.lateral_velarization, 0.0);
         assert_eq!(opposite.vot_scale, 1.5);
         assert_eq!(opposite.h_voicing, 1.0);
@@ -1170,14 +1179,19 @@ mod tests {
             vot_scale: f32::NAN,
             h_voicing: f32::NEG_INFINITY,
             ..setting
-        }.clamped();
+        }
+        .clamped();
         assert_eq!(nonfinite.lateral_velarization, 0.0);
         assert_eq!(nonfinite.vot_scale, 1.0);
         assert_eq!(nonfinite.h_voicing, 0.0);
 
         let mut neutral_areas = *mri_area_table(Phoneme::Ah);
         let mut backed_areas = neutral_areas;
-        apply_articulatory_setting(&mut neutral_areas, Phoneme::Ah, &ArticulatorySetting::neutral());
+        apply_articulatory_setting(
+            &mut neutral_areas,
+            Phoneme::Ah,
+            &ArticulatorySetting::neutral(),
+        );
         apply_articulatory_setting(
             &mut backed_areas,
             Phoneme::Ah,
@@ -1284,8 +1298,14 @@ mod tests {
     fn exertion_preset_scales_heart_rate_adrenaline_dryness_and_shiver() {
         let rest = BiometricState::exertion_preset(0.0);
         assert_eq!(rest, BiometricState::healthy());
-        assert_eq!(BiometricState::exertion_preset(-0.5), BiometricState::healthy());
-        assert_eq!(BiometricState::exertion_preset(f32::NAN), BiometricState::healthy());
+        assert_eq!(
+            BiometricState::exertion_preset(-0.5),
+            BiometricState::healthy()
+        );
+        assert_eq!(
+            BiometricState::exertion_preset(f32::NAN),
+            BiometricState::healthy()
+        );
 
         let jog = BiometricState::exertion_preset(0.5);
         let sprint = BiometricState::exertion_preset(1.0);

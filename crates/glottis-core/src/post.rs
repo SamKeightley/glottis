@@ -11,6 +11,10 @@ use crate::{BiometricState, LungModel};
 
 /// Required output sample rate for post-processed audio.
 pub const POST_SAMPLE_RATE_HZ: u32 = 48_000;
+const MIN_POST_INPUT_SR_HZ: u32 = 1_000;
+const MAX_POST_INPUT_SR_HZ: u32 = 768_000;
+/// Maximum output length (1 hour at 48 kHz), preventing unbounded allocations on hostile inputs.
+const MAX_POST_OUTPUT_SAMPLES: usize = POST_SAMPLE_RATE_HZ as usize * 3_600;
 const FRAME_HOP_MS: usize = 5;
 const FRAME_HOP: usize = POST_SAMPLE_RATE_HZ as usize * FRAME_HOP_MS / 1_000;
 const ANALYSIS_WINDOW: usize = POST_SAMPLE_RATE_HZ as usize * 30 / 1_000;
@@ -174,8 +178,12 @@ pub fn process(input: &[f32], sample_rate: u32, config: &PostConfig) -> Vec<f32>
         recombined.push(bright + subharmonic + residual);
     }
 
-    let cavity_audio = apply_respirator(&recombined, config.respirator, biometric);
-    master(&cavity_audio, config.target_lufs)
+    if config.respirator == Respirator::None {
+        master(&recombined, config.target_lufs)
+    } else {
+        let cavity_audio = apply_respirator(&recombined, config.respirator, biometric);
+        master(&cavity_audio, config.target_lufs)
+    }
 }
 
 /// Parses common biometric presets or a flat JSON object of numeric `BiometricState` fields.
@@ -301,21 +309,22 @@ fn analyze_voicing(audio: &[f32], pitch_anchor_hz: Option<f32>) -> Vec<VoicingFr
     // Close the 5 ms confidence gaps at voiced onsets and offsets with a 10 ms cosine ramp.
     let ramp_frames = (10 / FRAME_HOP_MS).max(1);
     let original = frames.clone();
-    for index in 0..frames.len() {
-        if original[index].confidence == 0.0 {
+    for (index, orig) in original.iter().enumerate() {
+        if orig.confidence == 0.0 {
             continue;
         }
         for distance in 1..=ramp_frames {
             let weight =
                 f32::midpoint(1.0, (PI * distance as f32 / (ramp_frames + 1) as f32).cos());
+            let candidate = orig.confidence * weight * 0.5;
             for neighbor in [index.checked_sub(distance), index.checked_add(distance)] {
                 if let Some(neighbor) = neighbor.filter(|value| *value < frames.len())
-                    && original[neighbor].confidence < original[index].confidence * weight
+                    && frames[neighbor].confidence < candidate
                 {
-                    frames[neighbor].confidence = original[index].confidence * weight * 0.5;
+                    frames[neighbor].confidence = candidate;
                     if frames[neighbor].f0_hz == 0.0 {
-                        frames[neighbor].f0_hz = original[index].f0_hz;
-                        frames[neighbor].aperiodicity = original[index].aperiodicity;
+                        frames[neighbor].f0_hz = orig.f0_hz;
+                        frames[neighbor].aperiodicity = orig.aperiodicity;
                     }
                 }
             }
@@ -431,18 +440,7 @@ impl Biquad {
 }
 
 fn true_peak(input: &[f32]) -> f32 {
-    input
-        .windows(2)
-        .flat_map(|pair| {
-            let delta = pair[1] - pair[0];
-            (1..4).map(move |phase| (pair[0] + delta * phase as f32 / 4.0).abs())
-        })
-        .fold(
-            input
-                .iter()
-                .fold(0.0_f32, |peak, sample| peak.max(sample.abs())),
-            f32::max,
-        )
+    crate::loudness::mono_true_peak(input) as f32
 }
 
 fn sanitize_biometrics(mut state: BiometricState) -> BiometricState {
@@ -464,13 +462,26 @@ fn finite_clamp(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
 }
 
 fn resample(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
-    if input.is_empty() || from_rate == 0 || from_rate == to_rate {
-        return input
+    if input.is_empty()
+        || !(MIN_POST_INPUT_SR_HZ..=MAX_POST_INPUT_SR_HZ).contains(&from_rate)
+        || to_rate == 0
+    {
+        return Vec::new();
+    }
+    if from_rate == to_rate {
+        let len = input.len().min(MAX_POST_OUTPUT_SAMPLES);
+        return input[..len]
             .iter()
             .map(|value| finite_clamp(*value, -1.0, 1.0, 0.0))
             .collect();
     }
-    let output_len = (input.len() as u64 * u64::from(to_rate) / u64::from(from_rate)) as usize;
+    let Some(scaled) = (input.len() as u64).checked_mul(u64::from(to_rate)) else {
+        return Vec::new();
+    };
+    let Ok(raw_len) = usize::try_from(scaled / u64::from(from_rate)) else {
+        return Vec::new();
+    };
+    let output_len = raw_len.min(MAX_POST_OUTPUT_SAMPLES);
     (0..output_len)
         .map(|index| {
             let position = index as f64 * f64::from(from_rate) / f64::from(to_rate);
@@ -593,5 +604,15 @@ mod tests {
         assert_eq!(parsed.jaw_clench, 1.0);
         assert_eq!(parsed.hydration, 0.3);
         assert!(parse_biometrics(r#"{"other": 1}"#).is_err());
+    }
+
+    #[test]
+    fn out_of_range_sample_rates_fail_closed_without_oom() {
+        assert_eq!(process(&[0.5; 64], 1, &PostConfig::default()).len(), 0);
+        assert_eq!(process(&[0.5; 64], 999, &PostConfig::default()).len(), 0);
+        assert_eq!(
+            process(&[0.5; 64], 1_000_000, &PostConfig::default()).len(),
+            0
+        );
     }
 }

@@ -171,8 +171,8 @@ impl QtaSegment {
         let dur_s = (end_s - start_s).max(1e-9);
         let slope = sanitize_f64(target.slope_st_per_s, 0.0).clamp(-240.0, 240.0);
         let intercept = sanitize_f64(target.intercept_st, 0.0).clamp(-48.0, 48.0);
-        let lambda = sanitize_f64(target.lambda_hz, DEFAULT_LAMBDA_HZ)
-            .clamp(MIN_LAMBDA_HZ, MAX_LAMBDA_HZ);
+        let lambda =
+            sanitize_f64(target.lambda_hz, DEFAULT_LAMBDA_HZ).clamp(MIN_LAMBDA_HZ, MAX_LAMBDA_HZ);
 
         // Local coordinate target `y(τ) = slope * τ + b0` hits `y(dur_s) = intercept`.
         let b0 = intercept - slope * dur_s;
@@ -260,13 +260,7 @@ fn sanitize_f32(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
 /// inside `|x - center| <= limit`, smoothly compressing via `tanh` asymptotically toward
 /// `center ± 1.35 * limit` outside, with exact chain-rule derivatives `(x, dx, ddx)`.
 #[inline]
-fn apply_c2_soft_bound(
-    pos: f64,
-    vel: f64,
-    acc: f64,
-    center: f64,
-    limit: f64,
-) -> (f64, f64, f64) {
+fn apply_c2_soft_bound(pos: f64, vel: f64, acc: f64, center: f64, limit: f64) -> (f64, f64, f64) {
     let delta = pos - center;
     let abs_d = delta.abs();
     if abs_d <= limit || limit <= 0.0 {
@@ -606,13 +600,7 @@ const fn intrinsic_vowel_f0_st(phoneme: Phoneme) -> f32 {
 const fn is_voiced_obstruent(phoneme: Phoneme) -> bool {
     matches!(
         phoneme,
-        Phoneme::B
-            | Phoneme::D
-            | Phoneme::G
-            | Phoneme::V
-            | Phoneme::Dh
-            | Phoneme::Z
-            | Phoneme::Zh
+        Phoneme::B | Phoneme::D | Phoneme::G | Phoneme::V | Phoneme::Dh | Phoneme::Z | Phoneme::Zh
     )
 }
 
@@ -1103,8 +1091,8 @@ fn assign_clause_targets(
 
     for (idx, syl) in syllables.iter().enumerate() {
         if let Some(sing_hz) = syl.sing_f0_hz {
-            let locked_st = 12.0 * (sing_hz.clamp(MIN_F0_HZ, MAX_F0_HZ) / base_f0).log2()
-                + syl.f0_shift_st;
+            let locked_st =
+                12.0 * (sing_hz.clamp(MIN_F0_HZ, MAX_F0_HZ) / base_f0).log2() + syl.f0_shift_st;
             out.push(PitchTarget {
                 start_s: syl.start_s,
                 end_s: syl.end_s,
@@ -1184,8 +1172,7 @@ fn assign_clause_targets(
         // smoothly downward from an earlier anchor) so consecutive frames never lock flat.
         if is_subordinated_bridge {
             let bridge_scale = ((syl.prominence - 0.45) / 0.30).clamp(0.35, 1.0);
-            let decl_ref =
-                clause_base_decl_st(clause_kind, role.progress, decl_slope, range_scale);
+            let decl_ref = clause_base_decl_st(clause_kind, role.progress, decl_slope, range_scale);
             let accent_bump = raw_intercept - decl_ref;
             if accent_bump > 0.0 {
                 raw_intercept = decl_ref + accent_bump * bridge_scale;
@@ -1226,7 +1213,8 @@ fn assign_clause_targets(
             && !role.is_post_focus
             && !(clause_kind == ClauseKind::YesNoQuestion && progress >= 0.65)
         {
-            let is_anacrusis = role.is_first && idx + 1 < count && syllables[idx + 1].stress >= 0.55;
+            let is_anacrusis =
+                role.is_first && idx + 1 < count && syllables[idx + 1].stress >= 0.55;
             let is_valley_scoop_into_accent = idx > 0
                 && syllables[idx - 1].stress < 0.55
                 && idx + 1 < count
@@ -1382,10 +1370,9 @@ fn assign_clause_targets(
                             + if0_st
                             + syl.f0_shift_st)
                             .clamp(-36.0, 36.0);
-                        let rise_st = (5.2 * melody_scale - clause_phrase_mean_st
-                            + if0_st
-                            + syl.f0_shift_st)
-                            .clamp(-36.0, 36.0);
+                        let rise_st =
+                            (5.2 * melody_scale - clause_phrase_mean_st + if0_st + syl.f0_shift_st)
+                                .clamp(-36.0, 36.0);
                         out.push(PitchTarget {
                             start_s: syl.start_s,
                             end_s: dip_end,
@@ -1439,9 +1426,8 @@ fn assign_clause_targets(
                 }
                 DiscourseMelody::ContrastTarget => {
                     if is_focus || is_stressed_accent || role.is_single {
-                        let prom_lift = 1.85
-                            * (syl.prominence - 0.75).max(0.0)
-                            * range_scale.clamp(0.80, 1.45);
+                        let prom_lift =
+                            1.85 * (syl.prominence - 0.75).max(0.0) * range_scale.clamp(0.80, 1.45);
                         slope = (7.5 + 3.0 * syl.focus_boost) * range_scale;
                         raw_intercept =
                             (base_decl + 2.8 + 0.6 * syl.focus_boost) * range_scale + prom_lift;
@@ -1558,19 +1544,17 @@ fn assign_clause_targets(
                 } else {
                     base_decl + 1.60
                 };
-                let peak_st = (peak_base * dyn_scale - clause_phrase_mean_st
-                    + if0_st
-                    + syl.f0_shift_st)
-                    .clamp(-36.0, 36.0);
+                let peak_st =
+                    (peak_base * dyn_scale - clause_phrase_mean_st + if0_st + syl.f0_shift_st)
+                        .clamp(-36.0, 36.0);
                 let fall_base = if is_excl {
                     (-3.9 - 1.1 * decl_slope).clamp(-5.9, -3.7)
                 } else {
                     (-4.6 - 1.2 * decl_slope).clamp(-6.5, -4.4)
                 };
-                let fall_st = (fall_base * dyn_scale - clause_phrase_mean_st
-                    + if0_st
-                    + syl.f0_shift_st)
-                    .clamp(-36.0, 36.0);
+                let fall_st =
+                    (fall_base * dyn_scale - clause_phrase_mean_st + if0_st + syl.f0_shift_st)
+                        .clamp(-36.0, 36.0);
                 push_syllable_span_with_onset_dip(
                     syl,
                     split_s,
@@ -1677,11 +1661,9 @@ fn assign_clause_targets(
             } else {
                 2.8 * syl.focus_boost * range_scale
             };
-            let peak_intercept = (raw_intercept.max(-clause_phrase_mean_st)
-                + focus_lift
-                + if0_st
-                + syl.f0_shift_st)
-                .clamp(-36.0, 36.0);
+            let peak_intercept =
+                (raw_intercept.max(-clause_phrase_mean_st) + focus_lift + if0_st + syl.f0_shift_st)
+                    .clamp(-36.0, 36.0);
             out.push(PitchTarget {
                 start_s: syl.start_s,
                 end_s: peak_end,
@@ -1736,11 +1718,7 @@ fn find_focus_syllable(syllables: &[SyllableSpan], clause_kind: ClauseKind) -> O
         .iter()
         .enumerate()
         .filter(|(_, s)| s.focus_boost > 0.05)
-        .max_by(|(ia, a), (ib, b)| {
-            a.stress
-                .total_cmp(&b.stress)
-                .then_with(|| ia.cmp(ib))
-        })
+        .max_by(|(ia, a), (ib, b)| a.stress.total_cmp(&b.stress).then_with(|| ia.cmp(ib)))
     {
         return Some(idx);
     }
@@ -1748,11 +1726,7 @@ fn find_focus_syllable(syllables: &[SyllableSpan], clause_kind: ClauseKind) -> O
         .iter()
         .enumerate()
         .filter(|(_, s)| s.discourse_melody == DiscourseMelody::ContrastTarget)
-        .max_by(|(ia, a), (ib, b)| {
-            a.stress
-                .total_cmp(&b.stress)
-                .then_with(|| ia.cmp(ib))
-        })
+        .max_by(|(ia, a), (ib, b)| a.stress.total_cmp(&b.stress).then_with(|| ia.cmp(ib)))
     {
         return Some(idx);
     }
@@ -1881,8 +1855,7 @@ pub fn build_qta_targets_from_scheduled(
         return QtaContour::from_targets(Vec::new(), 0.0);
     }
 
-    let f0_range_active =
-        habits.f0_range_semitones.is_finite() && habits.f0_range_semitones > 1e-4;
+    let f0_range_active = habits.f0_range_semitones.is_finite() && habits.f0_range_semitones > 1e-4;
 
     // Partition `scheduled` into alternating speech-clause runs and pause/breath/non-speech spans.
     let mut raw_targets: Vec<PitchTarget> = Vec::with_capacity(scheduled.len());
@@ -2066,7 +2039,11 @@ mod tests {
         let mut cursor = 0.0_f32;
         for idx in 0_usize..200 {
             let dur = 0.14_f32;
-            let sign = if idx.is_multiple_of(2) { 1.0_f32 } else { -1.0_f32 };
+            let sign = if idx.is_multiple_of(2) {
+                1.0_f32
+            } else {
+                -1.0_f32
+            };
             targets.push(PitchTarget {
                 start_s: cursor,
                 end_s: cursor + dur,
@@ -2201,7 +2178,10 @@ mod tests {
             ev.director.f0_shift_st = 4.0;
         }
         let base_sched = schedule_utterance(&base_utt, &habits);
-        let mid_t = f32::midpoint(base_sched[1].start_s, base_sched[base_sched.len() - 2].end_s);
+        let mid_t = f32::midpoint(
+            base_sched[1].start_s,
+            base_sched[base_sched.len() - 2].end_s,
+        );
         let base_qta = build_qta_targets(&base_utt, &habits);
         let shifted_qta = build_qta_targets(&shifted_utt, &habits);
         let diff = shifted_qta.semitones_at(mid_t) - base_qta.semitones_at(mid_t);
@@ -2247,11 +2227,7 @@ mod tests {
         // Verify reset clears state cleanly.
         filter.reset(-0.5);
         let state = filter.state();
-        assert!(
-            (state.x - (-0.5)).abs() < 1e-6
-                && state.dx.abs() < 1e-6
-                && state.ddx.abs() < 1e-6
-        );
+        assert!((state.x - (-0.5)).abs() < 1e-6 && state.dx.abs() < 1e-6 && state.ddx.abs() < 1e-6);
     }
 
     #[test]
@@ -2505,7 +2481,8 @@ mod tests {
     }
 
     #[test]
-    fn whalen_levitt_if0_orders_high_over_low_scales_with_dynamics_and_disables_when_flat_or_sung() {
+    fn whalen_levitt_if0_orders_high_over_low_scales_with_dynamics_and_disables_when_flat_or_sung()
+    {
         let base_habits = SpeakerProfile::neutral_male().habits;
         let make_carrier = |vowel: Phoneme, sing_hz: Option<f32>| {
             let mut v_ev = PhonemeEvent::with_duration(vowel, 0.85, 0.16);
@@ -2549,8 +2526,10 @@ mod tests {
         calm.prosodic_dynamics = 0.6;
         let mut vivid = base_habits;
         vivid.prosodic_dynamics = 1.4;
-        let calm_gap = 12.0 * (eval_f0(Phoneme::Oo, &calm, None) / eval_f0(Phoneme::Ae, &calm, None)).log2();
-        let vivid_gap = 12.0 * (eval_f0(Phoneme::Oo, &vivid, None) / eval_f0(Phoneme::Ae, &vivid, None)).log2();
+        let calm_gap =
+            12.0 * (eval_f0(Phoneme::Oo, &calm, None) / eval_f0(Phoneme::Ae, &calm, None)).log2();
+        let vivid_gap =
+            12.0 * (eval_f0(Phoneme::Oo, &vivid, None) / eval_f0(Phoneme::Ae, &vivid, None)).log2();
         assert!(
             vivid_gap > calm_gap + 0.6,
             "IF0 gap must scale smoothly with prosodic_dynamics: calm={calm_gap:.2}, vivid={vivid_gap:.2}"
@@ -2614,7 +2593,8 @@ mod tests {
 
         let decl_text =
             "The morning sun rose slowly over the quiet valley while clear water flowed below.";
-        let excl_text = "Hello world! This is glottis speaking with calibrated vocal tract physics!";
+        let excl_text =
+            "Hello world! This is glottis speaking with calibrated vocal tract physics!";
         let ques_text = "Is the vocal tract clear and natural today?";
 
         for profile in &profiles {
@@ -2622,7 +2602,8 @@ mod tests {
             let decl_f0 = sample_voiced_f0s(decl_text, habits);
             let median_f0 = percentile(&decl_f0, 0.50);
             let rel_err = ((median_f0 - habits.base_f0_hz) / habits.base_f0_hz).abs();
-            let decl_span_st = 12.0 * (percentile(&decl_f0, 0.95) / percentile(&decl_f0, 0.05)).log2();
+            let decl_span_st =
+                12.0 * (percentile(&decl_f0, 0.95) / percentile(&decl_f0, 0.05)).log2();
             assert!(
                 rel_err <= 0.08,
                 "profile `{}` declarative median F0 drifted: median={median_f0:.1} Hz vs base={:.1} Hz ({:.1}%)",
@@ -2637,7 +2618,8 @@ mod tests {
             );
 
             let excl_f0 = sample_voiced_f0s(excl_text, habits);
-            let excl_span_st = 12.0 * (percentile(&excl_f0, 0.95) / percentile(&excl_f0, 0.05)).log2();
+            let excl_span_st =
+                12.0 * (percentile(&excl_f0, 0.95) / percentile(&excl_f0, 0.05)).log2();
             assert!(
                 (6.0..=15.0).contains(&excl_span_st),
                 "profile `{}` exclamation p95-p05 span must stay in 6.0..=15.0 st, got {excl_span_st:.2} st",
@@ -2645,7 +2627,8 @@ mod tests {
             );
 
             let ques_f0 = sample_voiced_f0s(ques_text, habits);
-            let ques_span_st = 12.0 * (percentile(&ques_f0, 0.95) / percentile(&ques_f0, 0.05)).log2();
+            let ques_span_st =
+                12.0 * (percentile(&ques_f0, 0.95) / percentile(&ques_f0, 0.05)).log2();
             assert!(
                 (6.0..=15.0).contains(&ques_span_st),
                 "profile `{}` question p95-p05 span must stay in 6.0..=15.0 st, got {ques_span_st:.2} st",
@@ -2669,8 +2652,14 @@ mod tests {
         let qta_flat = build_qta_targets_from_scheduled(&sched, &flat_decl);
         let qta_steep = build_qta_targets_from_scheduled(&sched, &steep_decl);
 
-        let first_v = sched.iter().find(|s| s.phoneme.is_vowel()).expect("first vowel");
-        let last_v = sched.iter().rfind(|s| s.phoneme.is_vowel()).expect("last vowel");
+        let first_v = sched
+            .iter()
+            .find(|s| s.phoneme.is_vowel())
+            .expect("first vowel");
+        let last_v = sched
+            .iter()
+            .rfind(|s| s.phoneme.is_vowel())
+            .expect("last vowel");
         let flat_drop = qta_flat.semitones_at(f32::midpoint(first_v.start_s, first_v.end_s))
             - qta_flat.semitones_at(last_v.end_s - 0.01);
         let steep_drop = qta_steep.semitones_at(f32::midpoint(first_v.start_s, first_v.end_s))
@@ -2779,20 +2768,56 @@ mod tests {
 
         // (a) Parenthetical drops median F0 cleanly below surrounding main-clause words.
         let mut paren_events = Vec::new();
-        push_syl(&mut paren_events, Phoneme::Ah, 0.85, DiscourseMelody::Normal, 0.85);
-        push_syl(&mut paren_events, Phoneme::Eh, 0.85, DiscourseMelody::Normal, 0.85);
+        push_syl(
+            &mut paren_events,
+            Phoneme::Ah,
+            0.85,
+            DiscourseMelody::Normal,
+            0.85,
+        );
+        push_syl(
+            &mut paren_events,
+            Phoneme::Eh,
+            0.85,
+            DiscourseMelody::Normal,
+            0.85,
+        );
         paren_events.push(
             PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.14)
                 .with_clause_kind(ClauseKind::Continuation),
         );
-        push_syl(&mut paren_events, Phoneme::Ah, 0.85, DiscourseMelody::Parenthetical, 0.40);
-        push_syl(&mut paren_events, Phoneme::Eh, 0.75, DiscourseMelody::Parenthetical, 0.40);
+        push_syl(
+            &mut paren_events,
+            Phoneme::Ah,
+            0.85,
+            DiscourseMelody::Parenthetical,
+            0.40,
+        );
+        push_syl(
+            &mut paren_events,
+            Phoneme::Eh,
+            0.75,
+            DiscourseMelody::Parenthetical,
+            0.40,
+        );
         paren_events.push(
             PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.14)
                 .with_clause_kind(ClauseKind::Continuation),
         );
-        push_syl(&mut paren_events, Phoneme::Ah, 0.85, DiscourseMelody::Normal, 0.85);
-        push_syl(&mut paren_events, Phoneme::Eh, 0.85, DiscourseMelody::Normal, 0.85);
+        push_syl(
+            &mut paren_events,
+            Phoneme::Ah,
+            0.85,
+            DiscourseMelody::Normal,
+            0.85,
+        );
+        push_syl(
+            &mut paren_events,
+            Phoneme::Eh,
+            0.85,
+            DiscourseMelody::Normal,
+            0.85,
+        );
         paren_events.push(
             PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.16)
                 .with_clause_kind(ClauseKind::Statement),
@@ -2822,19 +2847,49 @@ mod tests {
 
         // (b) ListItem rises cleanly above preceding baseline with H- continuation step.
         let mut list_events = Vec::new();
-        push_syl(&mut list_events, Phoneme::Ah, 0.85, DiscourseMelody::Normal, 0.75);
-        push_syl(&mut list_events, Phoneme::Eh, 0.85, DiscourseMelody::ListItem, 0.90);
+        push_syl(
+            &mut list_events,
+            Phoneme::Ah,
+            0.85,
+            DiscourseMelody::Normal,
+            0.75,
+        );
+        push_syl(
+            &mut list_events,
+            Phoneme::Eh,
+            0.85,
+            DiscourseMelody::ListItem,
+            0.90,
+        );
         list_events.push(
             PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.14)
                 .with_clause_kind(ClauseKind::Continuation),
         );
-        push_syl(&mut list_events, Phoneme::Ah, 0.85, DiscourseMelody::ListItem, 0.90);
+        push_syl(
+            &mut list_events,
+            Phoneme::Ah,
+            0.85,
+            DiscourseMelody::ListItem,
+            0.90,
+        );
         list_events.push(
             PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.14)
                 .with_clause_kind(ClauseKind::Continuation),
         );
-        push_syl(&mut list_events, Phoneme::Ah, 0.85, DiscourseMelody::ListFinal, 1.05);
-        push_syl(&mut list_events, Phoneme::Eh, 0.30, DiscourseMelody::ListFinal, 0.75);
+        push_syl(
+            &mut list_events,
+            Phoneme::Ah,
+            0.85,
+            DiscourseMelody::ListFinal,
+            1.05,
+        );
+        push_syl(
+            &mut list_events,
+            Phoneme::Eh,
+            0.30,
+            DiscourseMelody::ListFinal,
+            0.75,
+        );
         list_events.push(
             PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.16)
                 .with_clause_kind(ClauseKind::Statement),
@@ -2845,10 +2900,8 @@ mod tests {
         };
         let list_sched = schedule_utterance(&list_utt, &habits);
         let list_qta = build_qta_targets_from_scheduled(&list_sched, &habits);
-        let list_vowels: Vec<&ScheduledPhoneme> = list_sched
-            .iter()
-            .filter(|s| s.phoneme.is_vowel())
-            .collect();
+        let list_vowels: Vec<&ScheduledPhoneme> =
+            list_sched.iter().filter(|s| s.phoneme.is_vowel()).collect();
         let list_item_tail_st = list_qta.semitones_at(list_vowels[2].end_s - 0.01);
         let list_final_peak_st = list_qta.semitones_at(list_vowels[3].end_s - 0.01);
         let list_final_drop_st = list_qta.semitones_at(list_vowels[4].end_s - 0.01);
@@ -2878,10 +2931,8 @@ mod tests {
             };
             let sched = schedule_utterance(&utt, &habits);
             let qta = build_qta_targets_from_scheduled(&sched, &habits);
-            let vowels: Vec<ScheduledPhoneme> = sched
-                .into_iter()
-                .filter(|s| s.phoneme.is_vowel())
-                .collect();
+            let vowels: Vec<ScheduledPhoneme> =
+                sched.into_iter().filter(|s| s.phoneme.is_vowel()).collect();
             (qta, vowels)
         };
         let (neut_qta, neut_v) = build_contrast_case(DiscourseMelody::Normal, 0.75);
@@ -2901,13 +2952,31 @@ mod tests {
 
         // (d) TagQuestion dips briefly then rises strongly at sentence end.
         let mut tag_events = Vec::new();
-        push_syl(&mut tag_events, Phoneme::Ah, 0.85, DiscourseMelody::Vocative, 0.90);
-        push_syl(&mut tag_events, Phoneme::Eh, 0.40, DiscourseMelody::Vocative, 0.80);
+        push_syl(
+            &mut tag_events,
+            Phoneme::Ah,
+            0.85,
+            DiscourseMelody::Vocative,
+            0.90,
+        );
+        push_syl(
+            &mut tag_events,
+            Phoneme::Eh,
+            0.40,
+            DiscourseMelody::Vocative,
+            0.80,
+        );
         tag_events.push(
             PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.14)
                 .with_clause_kind(ClauseKind::Continuation),
         );
-        push_syl(&mut tag_events, Phoneme::Ah, 0.85, DiscourseMelody::TagQuestion, 1.00);
+        push_syl(
+            &mut tag_events,
+            Phoneme::Ah,
+            0.85,
+            DiscourseMelody::TagQuestion,
+            1.00,
+        );
         tag_events.push(
             PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.16)
                 .with_clause_kind(ClauseKind::YesNoQuestion),
@@ -2918,10 +2987,8 @@ mod tests {
         };
         let tag_sched = schedule_utterance(&tag_utt, &habits);
         let tag_qta = build_qta_targets_from_scheduled(&tag_sched, &habits);
-        let tag_vowels: Vec<&ScheduledPhoneme> = tag_sched
-            .iter()
-            .filter(|s| s.phoneme.is_vowel())
-            .collect();
+        let tag_vowels: Vec<&ScheduledPhoneme> =
+            tag_sched.iter().filter(|s| s.phoneme.is_vowel()).collect();
         let voc_onset_st = tag_qta.semitones_at(tag_vowels[0].end_s - 0.01);
         let voc_settle_st = tag_qta.semitones_at(tag_vowels[1].end_s - 0.01);
         let tag_pre_st = tag_qta.semitones_at(tag_vowels[2].start_s + 0.02);
@@ -2998,7 +3065,8 @@ mod tests {
             "Unstressed connecting syllables must glide softly (-0.65 st, 11..=14 Hz): got ({unstressed_int}, {unstressed_lam})"
         );
 
-        let (_, _, stressed_lam) = spoken_syllable_target(ClauseKind::Statement, base_role, 1.0, 1.0);
+        let (_, _, stressed_lam) =
+            spoken_syllable_target(ClauseKind::Statement, base_role, 1.0, 1.0);
         assert!(
             (14.0..=19.0).contains(&stressed_lam),
             "Routine non-focal stressed beats must use sweeping 14..=19 Hz stiffness, got {stressed_lam}"
@@ -3100,7 +3168,13 @@ mod tests {
                 PhonemeEvent::with_duration(Phoneme::Silence, 0.0, 0.16)
                     .with_clause_kind(ClauseKind::Statement),
             );
-            let sched = schedule_utterance(&Utterance { events, is_question: false }, &habits);
+            let sched = schedule_utterance(
+                &Utterance {
+                    events,
+                    is_question: false,
+                },
+                &habits,
+            );
             let qta = build_qta_targets_from_scheduled(&sched, &habits);
             let vowels: Vec<ScheduledPhoneme> =
                 sched.into_iter().filter(|s| s.phoneme.is_vowel()).collect();
@@ -3166,7 +3240,10 @@ mod tests {
         let p05 = f0s[((f0s.len() - 1) as f32 * 0.05).round() as usize];
         let p95 = f0s[((f0s.len() - 1) as f32 * 0.95).round() as usize];
         let span_st = 12.0 * (p95 / p05).log2();
-        assert!(span_st >= 6.0, "expected >= 6.0 st span, got {span_st:.2} st");
+        assert!(
+            span_st >= 6.0,
+            "expected >= 6.0 st span, got {span_st:.2} st"
+        );
 
         for contour in [&arched_qta, &qta] {
             for pair in contour.segments.windows(2) {

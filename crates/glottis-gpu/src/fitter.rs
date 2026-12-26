@@ -191,7 +191,8 @@ pub fn fit_voice_dna_gpu(
         return profile;
     }
 
-    let scoring_ctx = build_dna_scoring_context(initial, &init_cand, reference_samples, sample_rate_hz);
+    let scoring_ctx =
+        build_dna_scoring_context(initial, &init_cand, reference_samples, sample_rate_hz);
     let mut evaluator = BatchEvaluator::new(pop_size);
     let mut rng = Rng::new(config.seed);
 
@@ -287,9 +288,11 @@ fn build_dna_scoring_context(
         120.0
     };
 
-    let ref_peak = reference_samples
-        .iter()
-        .fold(0.0_f32, |acc, &s| if s.is_finite() { acc.max(s.abs()) } else { acc });
+    let ref_peak =
+        reference_samples.iter().fold(
+            0.0_f32,
+            |acc, &s| if s.is_finite() { acc.max(s.abs()) } else { acc },
+        );
     let target_ltas_db = if reference_samples.len() >= 64
         && sample_rate_hz.is_finite()
         && sample_rate_hz >= 8_000.0
@@ -312,12 +315,12 @@ fn build_dna_scoring_context(
 fn clamp_voice_dna(mut cand: VoiceDnaCandidate) -> VoiceDnaCandidate {
     let finite_or = |val: f32, fallback: f32| if val.is_finite() { val } else { fallback };
     cand.anatomy = clamp_anatomy(cand.anatomy);
-    cand.anatomy.piriform_asymmetry_cm =
-        finite_or(cand.anatomy.piriform_asymmetry_cm, 0.34).clamp(PIRIFORM_ASYM_MIN, PIRIFORM_ASYM_MAX);
-    cand.anatomy.vallecula_depth_cm =
-        finite_or(cand.anatomy.vallecula_depth_cm, 1.30).clamp(VALLECULA_DEPTH_MIN, VALLECULA_DEPTH_MAX);
-    cand.anatomy.epilarynx_twang =
-        finite_or(cand.anatomy.epilarynx_twang, 0.24).clamp(EPILARYNX_TWANG_MIN, EPILARYNX_TWANG_MAX);
+    cand.anatomy.piriform_asymmetry_cm = finite_or(cand.anatomy.piriform_asymmetry_cm, 0.34)
+        .clamp(PIRIFORM_ASYM_MIN, PIRIFORM_ASYM_MAX);
+    cand.anatomy.vallecula_depth_cm = finite_or(cand.anatomy.vallecula_depth_cm, 1.30)
+        .clamp(VALLECULA_DEPTH_MIN, VALLECULA_DEPTH_MAX);
+    cand.anatomy.epilarynx_twang = finite_or(cand.anatomy.epilarynx_twang, 0.24)
+        .clamp(EPILARYNX_TWANG_MIN, EPILARYNX_TWANG_MAX);
     cand.glottal_rd = finite_or(cand.glottal_rd, 0.95).clamp(GLOTTAL_RD_MIN, GLOTTAL_RD_MAX);
     cand
 }
@@ -480,7 +483,10 @@ fn apply_epilarynx_twang(areas_cm2: &mut [f32], twang_raw: f32) {
 
 /// Builds per-voice tract and nasal area arrays for a population of candidate anatomies,
 /// applying each candidate's 4-mode `tract_eigenmodes` and optional `epilarynx_twang` shaping.
-fn build_population_areas_impl(population: &[Anatomy], include_twang: bool) -> (Vec<f32>, Vec<f32>) {
+fn build_population_areas_impl(
+    population: &[Anatomy],
+    include_twang: bool,
+) -> (Vec<f32>, Vec<f32>) {
     let neutral = ArticulatorTarget::neutral();
     let base_nasal = default_nasal_areas(DEFAULT_NASAL_SEGMENTS);
 
@@ -653,34 +659,33 @@ fn evaluate_population_cpu_impl(population: &[Anatomy], include_twang: bool) -> 
 /// Computes the candidate's effective waveguide sample rate and positive-frequency FFT magnitude
 /// spectrum (`FFT_SIZE / 2` bins) with candidate wall-damping differential decay and Hann window.
 fn compute_candidate_spectrum(candidate: Anatomy, ir: &[f32]) -> (f32, [f32; FFT_SIZE / 2]) {
-    let sound_speed = if candidate.gas_sound_speed_cm_s.is_finite()
-        && candidate.gas_sound_speed_cm_s > 0.0
-    {
-        candidate.gas_sound_speed_cm_s.clamp(8_000.0, 150_000.0)
-    } else {
-        SOUND_SPEED_CM_S
-    };
+    let sound_speed =
+        if candidate.gas_sound_speed_cm_s.is_finite() && candidate.gas_sound_speed_cm_s > 0.0 {
+            candidate.gas_sound_speed_cm_s.clamp(8_000.0, 150_000.0)
+        } else {
+            SOUND_SPEED_CM_S
+        };
     let fs_eff =
         (sound_speed * (DEFAULT_TRACT_SEGMENTS as f32)) / (2.0 * candidate.tract_length_cm);
 
     let damp_delta = (candidate.wall_damping - BASE_WALL_DAMPING).clamp(-0.025, 0.025);
     let step_decay = (1.0 - damp_delta).clamp(0.96, 1.04);
 
-    let mut re = [0.0_f32; FFT_SIZE];
-    let mut im = [0.0_f32; FFT_SIZE];
+    let mut re = [0.0_f64; FFT_SIZE];
+    let mut im = [0.0_f64; FFT_SIZE];
     let len = ir.len().min(FFT_SIZE);
     let mut env = 1.0_f32;
     for i in 0..len {
         let hann = f32::midpoint(1.0, (PI * (i as f32) / (len as f32)).cos());
-        re[i] = ir[i] * hann * env;
+        re[i] = f64::from(ir[i] * hann * env);
         env *= step_decay;
     }
 
-    fft_in_place(&mut re, &mut im);
+    glottis_core::vocoder::fft_in_place(&mut re, &mut im);
 
     let mut mag = [0.0_f32; FFT_SIZE / 2];
     for k in 0..(FFT_SIZE / 2) {
-        mag[k] = re[k].hypot(im[k]);
+        mag[k] = re[k].hypot(im[k]) as f32;
     }
     (fs_eff, mag)
 }
@@ -720,11 +725,7 @@ fn score_candidate(
 /// Scores a 12-D Voice DNA candidate jointly on waveguide formant accuracy (`F1/F2/F3`) and
 /// 13-band Byrne LTAS spectral-envelope accuracy (modeling piriform split notches, vallecula dip,
 /// epilaryngeal `2.8–3.2 kHz` twang cluster, and Fant `Rd` high-frequency tilt).
-fn score_voice_dna_candidate(
-    cand: &VoiceDnaCandidate,
-    ir: &[f32],
-    ctx: &DnaScoringContext,
-) -> f32 {
+fn score_voice_dna_candidate(cand: &VoiceDnaCandidate, ir: &[f32], ctx: &DnaScoringContext) -> f32 {
     let (fs_eff, mag) = compute_candidate_spectrum(cand.anatomy, ir);
     let [f1, f2, f3] = extract_formants_from_spectrum(&mag, fs_eff);
 
@@ -755,7 +756,8 @@ fn score_voice_dna_candidate(
 
     let tract_prior_err =
         ((cand.anatomy.tract_length_cm - ctx.prior.anatomy.tract_length_cm) / 1.2).abs();
-    let nasal_ratio_err = ((cand.anatomy.nasal_length_cm / cand.anatomy.tract_length_cm) - 0.70).abs();
+    let nasal_ratio_err =
+        ((cand.anatomy.nasal_length_cm / cand.anatomy.tract_length_cm) - 0.70).abs();
     let damping_prior_err =
         ((cand.anatomy.wall_damping - ctx.prior.anatomy.wall_damping) / 0.02).abs();
     let eigen_norm = cand
@@ -765,7 +767,8 @@ fn score_voice_dna_candidate(
         .map(|&m| m * m)
         .sum::<f32>()
         .sqrt();
-    let dna_prior_err = ((cand.anatomy.piriform_asymmetry_cm - ctx.prior.anatomy.piriform_asymmetry_cm)
+    let dna_prior_err = ((cand.anatomy.piriform_asymmetry_cm
+        - ctx.prior.anatomy.piriform_asymmetry_cm)
         / 0.85)
         .abs()
         + ((cand.anatomy.vallecula_depth_cm - ctx.prior.anatomy.vallecula_depth_cm) / 1.70).abs()
@@ -851,7 +854,8 @@ fn predict_13band_ltas_db(
     let vall_len_scale = (REF_TRACT_LENGTH_CM / cand.anatomy.tract_length_cm)
         .powf(0.25)
         .clamp(0.75, 1.35);
-    let vall_zero_hz = ((gas_c / (4.0 * vall_depth * 1.95)) * vall_len_scale).clamp(1_400.0, 7_500.0);
+    let vall_zero_hz =
+        ((gas_c / (4.0 * vall_depth * 1.95)) * vall_len_scale).clamp(1_400.0, 7_500.0);
     let vall_pole_hz = vall_zero_hz * 1.03;
 
     // Epilaryngeal `2.8–3.2 kHz` twang resonance cluster & high-shelf boost.
@@ -873,11 +877,7 @@ fn predict_13band_ltas_db(
     let source_corner_hz = (1.8 * f0_ref_hz).clamp(160.0, 650.0);
 
     // Three symmetric log-spaced probes inside each 1/3-octave band (-1/9, 0, +1/9 octave).
-    let probe_scales: [f32; 3] = [
-        2.0_f32.powf(-1.0 / 9.0),
-        1.0,
-        2.0_f32.powf(1.0 / 9.0),
-    ];
+    let probe_scales: [f32; 3] = [2.0_f32.powf(-1.0 / 9.0), 1.0, 2.0_f32.powf(1.0 / 9.0)];
 
     let mut raw_db = [0.0_f32; 13];
     let mut sum_db = 0.0_f32;
@@ -905,7 +905,8 @@ fn predict_13band_ltas_db(
         let base_source_db = -10.0 * (1.0 + (fc / source_corner_hz).powi(2)).log10();
         let rd_tilt_db = -10.0 * (1.0 + (fc / fa_hz).powi(2)).log10();
 
-        let total_db = tract_db + piri_db + vall_db + epi_db + sub_f0_rolloff + base_source_db + rd_tilt_db;
+        let total_db =
+            tract_db + piri_db + vall_db + epi_db + sub_f0_rolloff + base_source_db + rd_tilt_db;
         raw_db[band_idx] = total_db;
         sum_db += total_db;
     }
@@ -958,55 +959,6 @@ fn find_peak_hz(mag: &[f32], bin_hz: f32, min_hz: f32, max_hz: f32, fallback_hz:
         0.0
     };
     ((peak_bin as f32) + delta) * bin_hz
-}
-
-/// In-place radix-2 Cooley–Tukey FFT for power-of-two lengths.
-fn fft_in_place(re: &mut [f32], im: &mut [f32]) {
-    let n = re.len();
-    let mut j = 0_usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-
-    let mut len = 2_usize;
-    while len <= n {
-        let half = len / 2;
-        let angle_step = -TAU / (len as f32);
-        let (w_step_im, w_step_re) = angle_step.sin_cos();
-
-        let mut start = 0_usize;
-        while start < n {
-            let mut w_re = 1.0_f32;
-            let mut w_im = 0.0_f32;
-            for k in 0..half {
-                let u_idx = start + k;
-                let v_idx = u_idx + half;
-                let t_re = w_re * re[v_idx] - w_im * im[v_idx];
-                let t_im = w_re * im[v_idx] + w_im * re[v_idx];
-
-                re[v_idx] = re[u_idx] - t_re;
-                im[v_idx] = im[u_idx] - t_im;
-                re[u_idx] += t_re;
-                im[u_idx] += t_im;
-
-                let next_re = w_re * w_step_re - w_im * w_step_im;
-                let next_im = w_re * w_step_im + w_im * w_step_re;
-                w_re = next_re;
-                w_im = next_im;
-            }
-            start += len;
-        }
-        len <<= 1;
-    }
 }
 
 #[cfg(test)]
@@ -1174,8 +1126,7 @@ mod tests {
             anatomy: initial.profile.anatomy,
             glottal_rd: initial.profile.habits.glottal_rd,
         });
-        let scoring_ctx =
-            build_dna_scoring_context(&initial, &init_cand, &ref_samples, 44_100.0);
+        let scoring_ctx = build_dna_scoring_context(&initial, &init_cand, &ref_samples, 44_100.0);
         assert!(
             scoring_ctx.target_ltas_db.is_some(),
             "expected active reference audio to produce a 13-band Byrne LTAS target"
@@ -1233,11 +1184,11 @@ mod tests {
             fitted.habits.glottal_rd
         );
 
-        let extra_dna_delta = (anat.piriform_asymmetry_cm - init_cand.anatomy.piriform_asymmetry_cm)
-            .abs()
-            + (anat.vallecula_depth_cm - init_cand.anatomy.vallecula_depth_cm).abs()
-            + (anat.epilarynx_twang - init_cand.anatomy.epilarynx_twang).abs()
-            + (fitted.habits.glottal_rd - init_cand.glottal_rd).abs();
+        let extra_dna_delta =
+            (anat.piriform_asymmetry_cm - init_cand.anatomy.piriform_asymmetry_cm).abs()
+                + (anat.vallecula_depth_cm - init_cand.anatomy.vallecula_depth_cm).abs()
+                + (anat.epilarynx_twang - init_cand.anatomy.epilarynx_twang).abs()
+                + (fitted.habits.glottal_rd - init_cand.glottal_rd).abs();
         assert!(
             extra_dna_delta > 1e-3,
             "expected 12D Voice DNA fitter to evolve piriform/vallecula/twang/Rd dimensions"
@@ -1276,9 +1227,16 @@ mod tests {
             },
         );
         assert!(fitted.anatomy.tract_length_cm.is_finite());
-        assert!((PIRIFORM_ASYM_MIN..=PIRIFORM_ASYM_MAX).contains(&fitted.anatomy.piriform_asymmetry_cm));
-        assert!((VALLECULA_DEPTH_MIN..=VALLECULA_DEPTH_MAX).contains(&fitted.anatomy.vallecula_depth_cm));
-        assert!((EPILARYNX_TWANG_MIN..=EPILARYNX_TWANG_MAX).contains(&fitted.anatomy.epilarynx_twang));
+        assert!(
+            (PIRIFORM_ASYM_MIN..=PIRIFORM_ASYM_MAX).contains(&fitted.anatomy.piriform_asymmetry_cm)
+        );
+        assert!(
+            (VALLECULA_DEPTH_MIN..=VALLECULA_DEPTH_MAX)
+                .contains(&fitted.anatomy.vallecula_depth_cm)
+        );
+        assert!(
+            (EPILARYNX_TWANG_MIN..=EPILARYNX_TWANG_MAX).contains(&fitted.anatomy.epilarynx_twang)
+        );
         assert!((GLOTTAL_RD_MIN..=GLOTTAL_RD_MAX).contains(&fitted.habits.glottal_rd));
 
         // Verify multi-chunk dispatch + partial final chunk padding matches unchunked evaluation.

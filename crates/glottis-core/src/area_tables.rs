@@ -14,7 +14,6 @@ use std::f32::consts::{PI, TAU};
 
 use crate::profile::Anatomy;
 use crate::prosody::{Allophone, ArticulationPhase, Phoneme};
-use crate::tract::DEFAULT_TRACT_SEGMENTS;
 
 /// Number of segments in each canonical MRI vocal-tract area table (glottis `0` to lips `43`).
 pub const MRI_SEGMENTS: usize = 44;
@@ -29,7 +28,7 @@ pub const NOMINAL_PHARYNX_RATIO: f32 = 0.48;
 /// Minimum clamped area (cm²) when converting to log-area space to prevent `-inf` or `NaN`.
 const MIN_AREA_CM2: f32 = 1e-4;
 
-/// Neutral initial log-area matching [`crate::tract::VocalTract::new`]'s `2.0 cm²` uniform tube.
+/// Neutral initial log-area matching `VocalTract::new`'s `2.0 cm²` uniform tube.
 const NEUTRAL_AREA_CM2: f32 = 2.0;
 
 /// Minimum allowed vowel area (cm²) to stay clear of accidental Reynolds turbulence (`0.35 cm²`).
@@ -77,272 +76,272 @@ pub const ALL_PHONEMES: [Phoneme; 36] = [
 
 /// Relaxed neutral vocal tract used during silence/pause.
 const AREA_SILENCE: [f32; MRI_SEGMENTS] = [
-    1.10, 1.22, 1.36, 1.52, 1.70, 1.92, 2.10, 2.22, 2.28, 2.32, 2.34, 2.35, 2.35, 2.35, 2.35,
-    2.35, 2.35, 2.35, 2.40, 2.40, 2.45, 2.45, 2.45, 2.45, 2.45, 2.45, 2.45, 2.40, 2.40, 2.35,
-    2.35, 2.35, 2.30, 2.30, 2.30, 2.25, 2.25, 2.25, 2.20, 2.20, 2.15, 2.10, 2.15, 2.25,
+    1.10, 1.22, 1.36, 1.52, 1.70, 1.92, 2.10, 2.22, 2.28, 2.32, 2.34, 2.35, 2.35, 2.35, 2.35, 2.35,
+    2.35, 2.35, 2.40, 2.40, 2.45, 2.45, 2.45, 2.45, 2.45, 2.45, 2.45, 2.40, 2.40, 2.35, 2.35, 2.35,
+    2.30, 2.30, 2.30, 2.25, 2.25, 2.25, 2.20, 2.20, 2.15, 2.10, 2.15, 2.25,
 ];
 
 /// Open relaxed inhalation tract for audible breath segments.
 const AREA_BREATH: [f32; MRI_SEGMENTS] = [
-    1.18, 1.34, 1.54, 1.78, 2.05, 2.35, 2.65, 2.85, 3.00, 3.08, 3.13, 3.18, 3.20, 3.20, 3.20,
-    3.20, 3.25, 3.25, 3.30, 3.35, 3.40, 3.45, 3.50, 3.55, 3.60, 3.65, 3.70, 3.75, 3.80, 3.80,
-    3.80, 3.75, 3.70, 3.65, 3.60, 3.55, 3.50, 3.45, 3.40, 3.35, 3.25, 3.20, 3.25, 3.40,
+    1.18, 1.34, 1.54, 1.78, 2.05, 2.35, 2.65, 2.85, 3.00, 3.08, 3.13, 3.18, 3.20, 3.20, 3.20, 3.20,
+    3.25, 3.25, 3.30, 3.35, 3.40, 3.45, 3.50, 3.55, 3.60, 3.65, 3.70, 3.75, 3.80, 3.80, 3.80, 3.75,
+    3.70, 3.65, 3.60, 3.55, 3.50, 3.45, 3.40, 3.35, 3.25, 3.20, 3.25, 3.40,
 ];
 
 /// `/a/` ("father"): narrow pharynx (`8..18`), wide open oral cavity & flared lips (`26..43`).
 /// Target formants: `F1 ≈ 730 Hz`, `F2 ≈ 1090 Hz`, `F3 ≈ 2440 Hz`.
 const AREA_AH: [f32; MRI_SEGMENTS] = [
-    1.05, 1.08, 1.10, 1.06, 0.98, 0.92, 0.88, 0.84, 0.78, 0.72, 0.66, 0.62, 0.60, 0.60, 0.62,
-    0.66, 0.74, 0.84, 0.98, 1.18, 1.45, 1.85, 2.45, 3.35, 4.40, 5.25, 5.95, 6.50, 6.90, 7.15,
-    7.25, 7.20, 7.05, 6.82, 6.55, 6.29, 6.02, 5.80, 5.65, 5.55, 5.18, 5.05, 5.12, 5.28,
+    1.05, 1.08, 1.10, 1.06, 0.98, 0.92, 0.88, 0.84, 0.78, 0.72, 0.66, 0.62, 0.60, 0.60, 0.62, 0.66,
+    0.74, 0.84, 0.98, 1.18, 1.45, 1.85, 2.45, 3.35, 4.40, 5.25, 5.95, 6.50, 6.90, 7.15, 7.25, 7.20,
+    7.05, 6.82, 6.55, 6.29, 6.02, 5.80, 5.65, 5.55, 5.18, 5.05, 5.12, 5.28,
 ];
 
 /// `/æ/` ("cat"): narrow lower pharynx, arched front-palatal oral posture, wide open jaw & lips.
 /// Target formants: `F1 ≈ 660 Hz`, `F2 ≈ 1720 Hz`, `F3 ≈ 2410 Hz`.
 const AREA_AE: [f32; MRI_SEGMENTS] = [
-    1.05, 1.08, 1.10, 1.08, 1.04, 1.00, 0.96, 0.92, 0.90, 0.92, 0.98, 1.08, 1.24, 1.48, 1.82,
-    2.25, 2.75, 3.25, 3.68, 3.95, 4.05, 3.95, 3.70, 3.35, 2.98, 2.65, 2.42, 2.30, 2.28, 2.38,
-    2.58, 2.88, 3.25, 3.68, 4.12, 4.55, 4.92, 5.20, 5.42, 5.55, 5.58, 5.55, 5.62, 5.75,
+    1.05, 1.08, 1.10, 1.08, 1.04, 1.00, 0.96, 0.92, 0.90, 0.92, 0.98, 1.08, 1.24, 1.48, 1.82, 2.25,
+    2.75, 3.25, 3.68, 3.95, 4.05, 3.95, 3.70, 3.35, 2.98, 2.65, 2.42, 2.30, 2.28, 2.38, 2.58, 2.88,
+    3.25, 3.68, 4.12, 4.55, 4.92, 5.20, 5.42, 5.55, 5.58, 5.55, 5.62, 5.75,
 ];
 
 /// `/i/` ("see"): wide pharynx (`6..20`), narrow palatal constriction (`27..35`), spread lips.
 /// Target formants: `F1 ≈ 270 Hz`, `F2 ≈ 2290 Hz`, `F3 ≈ 3010 Hz`.
 const AREA_EE: [f32; MRI_SEGMENTS] = [
-    1.12, 1.26, 1.44, 1.70, 2.10, 2.75, 3.55, 4.15, 4.55, 4.85, 5.05, 5.20, 5.30, 5.35, 5.30,
-    5.15, 4.90, 4.55, 4.15, 3.75, 3.45, 2.95, 2.35, 1.75, 1.25, 0.90, 0.68, 0.54, 0.44, 0.39,
-    0.37, 0.38, 0.41, 0.46, 0.54, 0.64, 0.82, 1.10, 1.45, 1.80, 2.05, 2.18, 2.30, 2.45,
+    1.12, 1.26, 1.44, 1.70, 2.10, 2.75, 3.55, 4.15, 4.55, 4.85, 5.05, 5.20, 5.30, 5.35, 5.30, 5.15,
+    4.90, 4.55, 4.15, 3.75, 3.45, 2.95, 2.35, 1.75, 1.25, 0.90, 0.68, 0.54, 0.44, 0.39, 0.37, 0.38,
+    0.41, 0.46, 0.54, 0.64, 0.82, 1.10, 1.45, 1.80, 2.05, 2.18, 2.30, 2.45,
 ];
 
 /// `/ɪ/` ("sit"): wide pharynx, moderate palatal constriction, medium spread lips.
 /// Target formants: `F1 ≈ 390 Hz`, `F2 ≈ 1990 Hz`, `F3 ≈ 2550 Hz`.
 const AREA_IH: [f32; MRI_SEGMENTS] = [
-    1.10, 1.22, 1.38, 1.58, 1.88, 2.30, 2.80, 3.30, 3.65, 3.90, 4.05, 4.15, 4.20, 4.15, 4.05,
-    3.90, 3.70, 3.45, 3.15, 2.85, 2.55, 2.25, 1.95, 1.68, 1.45, 1.28, 1.15, 1.05, 0.98, 0.95,
-    0.96, 1.00, 1.08, 1.18, 1.32, 1.48, 1.68, 1.88, 2.05, 2.18, 2.28, 2.35, 2.45, 2.60,
+    1.10, 1.22, 1.38, 1.58, 1.88, 2.30, 2.80, 3.30, 3.65, 3.90, 4.05, 4.15, 4.20, 4.15, 4.05, 3.90,
+    3.70, 3.45, 3.15, 2.85, 2.55, 2.25, 1.95, 1.68, 1.45, 1.28, 1.15, 1.05, 0.98, 0.95, 0.96, 1.00,
+    1.08, 1.18, 1.32, 1.48, 1.68, 1.88, 2.05, 2.18, 2.28, 2.35, 2.45, 2.60,
 ];
 
 /// `/e/` ("bed"): moderately open upper pharynx, gentle palatal narrowing, open front and lips.
 /// Target formants: `F1 ≈ 530 Hz`, `F2 ≈ 1840 Hz`, `F3 ≈ 2480 Hz`.
 const AREA_EH: [f32; MRI_SEGMENTS] = [
-    1.08, 1.16, 1.26, 1.38, 1.54, 1.75, 2.02, 2.32, 2.60, 2.82, 2.98, 3.08, 3.12, 3.10, 3.02,
-    2.90, 2.74, 2.55, 2.35, 2.15, 1.96, 1.78, 1.62, 1.50, 1.42, 1.36, 1.32, 1.30, 1.34, 1.42,
-    1.56, 1.76, 2.02, 2.32, 2.65, 2.96, 3.24, 3.48, 3.65, 3.76, 3.82, 3.85, 3.92, 4.05,
+    1.08, 1.16, 1.26, 1.38, 1.54, 1.75, 2.02, 2.32, 2.60, 2.82, 2.98, 3.08, 3.12, 3.10, 3.02, 2.90,
+    2.74, 2.55, 2.35, 2.15, 1.96, 1.78, 1.62, 1.50, 1.42, 1.36, 1.32, 1.30, 1.34, 1.42, 1.56, 1.76,
+    2.02, 2.32, 2.65, 2.96, 3.24, 3.48, 3.65, 3.76, 3.82, 3.85, 3.92, 4.05,
 ];
 
 /// `/ʌ/` ("cup"): slightly narrow pharynx, moderately open oral cavity, neutral-open lips.
 /// Target formants: `F1 ≈ 640 Hz`, `F2 ≈ 1190 Hz`, `F3 ≈ 2390 Hz`.
 const AREA_UH: [f32; MRI_SEGMENTS] = [
-    1.06, 1.12, 1.18, 1.24, 1.28, 1.32, 1.34, 1.36, 1.34, 1.30, 1.24, 1.18, 1.14, 1.14, 1.18,
-    1.28, 1.42, 1.60, 1.84, 2.12, 2.44, 2.76, 3.06, 3.32, 3.56, 3.76, 3.92, 4.02, 4.10, 4.14,
-    4.12, 4.06, 3.98, 3.88, 3.78, 3.68, 3.58, 3.50, 3.42, 3.36, 3.32, 3.30, 3.38, 3.50,
+    1.06, 1.12, 1.18, 1.24, 1.28, 1.32, 1.34, 1.36, 1.34, 1.30, 1.24, 1.18, 1.14, 1.14, 1.18, 1.28,
+    1.42, 1.60, 1.84, 2.12, 2.44, 2.76, 3.06, 3.32, 3.56, 3.76, 3.92, 4.02, 4.10, 4.14, 4.12, 4.06,
+    3.98, 3.88, 3.78, 3.68, 3.58, 3.50, 3.42, 3.36, 3.32, 3.30, 3.38, 3.50,
 ];
 
 /// `/u/` ("blue"): wide pharynx (`6..15`), narrow velar constriction (`18..25`), wide front cavity
 /// (`28..38`), tight rounded lips (`40..43`).
 /// Target formants: `F1 ≈ 300 Hz`, `F2 ≈ 870 Hz`, `F3 ≈ 2240 Hz`.
 const AREA_OO: [f32; MRI_SEGMENTS] = [
-    1.12, 1.26, 1.42, 1.66, 2.02, 2.65, 3.45, 3.95, 4.28, 4.45, 4.50, 4.48, 4.40, 4.28, 4.10,
-    3.85, 3.10, 1.95, 0.85, 0.78, 0.68, 0.58, 0.50, 0.48, 0.55, 0.78, 1.70, 2.95, 4.15, 4.78,
-    5.25, 5.58, 5.78, 5.82, 5.68, 5.32, 4.82, 4.30, 4.00, 1.95, 0.62, 0.48, 0.45, 0.48,
+    1.12, 1.26, 1.42, 1.66, 2.02, 2.65, 3.45, 3.95, 4.28, 4.45, 4.50, 4.48, 4.40, 4.28, 4.10, 3.85,
+    3.10, 1.95, 0.85, 0.78, 0.68, 0.58, 0.50, 0.48, 0.55, 0.78, 1.70, 2.95, 4.15, 4.78, 5.25, 5.58,
+    5.78, 5.82, 5.68, 5.32, 4.82, 4.30, 4.00, 1.95, 0.62, 0.48, 0.45, 0.48,
 ];
 
 /// `/ʊ/` ("book"): moderately wide pharynx, moderate velar constriction, rounded lips.
 /// Target formants: `F1 ≈ 440 Hz`, `F2 ≈ 1020 Hz`, `F3 ≈ 2240 Hz`.
 const AREA_UU: [f32; MRI_SEGMENTS] = [
-    1.10, 1.20, 1.34, 1.50, 1.72, 2.02, 2.40, 2.80, 3.10, 3.30, 3.40, 3.40, 3.30, 3.10, 2.80,
-    2.40, 1.95, 1.55, 1.25, 1.08, 0.98, 0.95, 0.98, 1.08, 1.25, 1.52, 1.95, 2.50, 3.05, 3.50,
-    3.85, 4.05, 4.15, 4.12, 4.00, 3.80, 3.50, 3.10, 2.60, 2.00, 1.45, 1.18, 1.08, 1.18,
+    1.10, 1.20, 1.34, 1.50, 1.72, 2.02, 2.40, 2.80, 3.10, 3.30, 3.40, 3.40, 3.30, 3.10, 2.80, 2.40,
+    1.95, 1.55, 1.25, 1.08, 0.98, 0.95, 0.98, 1.08, 1.25, 1.52, 1.95, 2.50, 3.05, 3.50, 3.85, 4.05,
+    4.15, 4.12, 4.00, 3.80, 3.50, 3.10, 2.60, 2.00, 1.45, 1.18, 1.08, 1.18,
 ];
 
 /// `/o/` ("go"): mid-back rounded with low-velar constriction, wide front cavity, rounded lips.
 /// Target formants: `F1 ≈ 480 Hz`, `F2 ≈ 900 Hz`, `F3 ≈ 2400 Hz`.
 const AREA_OH: [f32; MRI_SEGMENTS] = [
-    1.08, 1.16, 1.26, 1.38, 1.52, 1.66, 1.82, 1.98, 2.10, 2.14, 2.08, 1.95, 1.75, 1.50, 1.25,
-    1.05, 0.92, 0.84, 0.82, 0.86, 0.96, 1.15, 1.48, 1.95, 2.55, 3.25, 3.90, 4.45, 4.88, 5.15,
-    5.30, 5.32, 5.20, 4.98, 4.68, 4.30, 3.82, 3.25, 2.60, 1.95, 1.38, 1.08, 0.98, 1.12,
+    1.08, 1.16, 1.26, 1.38, 1.52, 1.66, 1.82, 1.98, 2.10, 2.14, 2.08, 1.95, 1.75, 1.50, 1.25, 1.05,
+    0.92, 0.84, 0.82, 0.86, 0.96, 1.15, 1.48, 1.95, 2.55, 3.25, 3.90, 4.45, 4.88, 5.15, 5.30, 5.32,
+    5.20, 4.98, 4.68, 4.30, 3.82, 3.25, 2.60, 1.95, 1.38, 1.08, 0.98, 1.12,
 ];
 
 /// `/ɔ/` ("thought"): narrow back-pharyngeal/velar posture, wide front oral cavity, rounded lips.
 /// Target formants: `F1 ≈ 570 Hz`, `F2 ≈ 880 Hz`, `F3 ≈ 2410 Hz`.
 const AREA_AW: [f32; MRI_SEGMENTS] = [
-    1.06, 1.12, 1.18, 1.22, 1.24, 1.22, 1.18, 1.12, 1.04, 0.94, 0.84, 0.76, 0.70, 0.68, 0.70,
-    0.76, 0.88, 1.08, 1.38, 1.82, 2.40, 3.10, 3.85, 4.55, 5.15, 5.65, 6.02, 6.25, 6.35, 6.32,
-    6.18, 5.95, 5.62, 5.20, 4.70, 4.15, 3.55, 2.95, 2.35, 1.85, 1.48, 1.28, 1.22, 1.32,
+    1.06, 1.12, 1.18, 1.22, 1.24, 1.22, 1.18, 1.12, 1.04, 0.94, 0.84, 0.76, 0.70, 0.68, 0.70, 0.76,
+    0.88, 1.08, 1.38, 1.82, 2.40, 3.10, 3.85, 4.55, 5.15, 5.65, 6.02, 6.25, 6.35, 6.32, 6.18, 5.95,
+    5.62, 5.20, 4.70, 4.15, 3.55, 2.95, 2.35, 1.85, 1.48, 1.28, 1.22, 1.32,
 ];
 
 /// `/ɝ/` ("bird"): classic three-constriction rhotic (pharyngeal `6..12`, bunched palatal
 /// `24..28`, rounded lips `40..43`) with a wide sublingual cavity (`32..38`) that pulls
 /// `F3` cleanly below `1680 Hz` while maintaining clear `F1 ≈ 460 Hz` and `F2 ≈ 1200 Hz`.
 const AREA_ER: [f32; MRI_SEGMENTS] = [
-    1.05, 1.08, 1.10, 1.08, 1.04, 0.96, 0.88, 0.82, 0.78, 0.76, 0.78, 0.86, 1.04, 1.38, 1.85,
-    2.35, 2.80, 3.15, 3.30, 3.20, 2.88, 2.35, 1.72, 1.15, 0.72, 0.48, 0.40, 0.39, 0.46, 0.68,
-    1.18, 2.25, 3.75, 5.20, 6.20, 6.65, 6.65, 6.10, 4.90, 3.25, 1.92, 1.38, 1.24, 1.35,
+    1.05, 1.08, 1.10, 1.08, 1.04, 0.96, 0.88, 0.82, 0.78, 0.76, 0.78, 0.86, 1.04, 1.38, 1.85, 2.35,
+    2.80, 3.15, 3.30, 3.20, 2.88, 2.35, 1.72, 1.15, 0.72, 0.48, 0.40, 0.39, 0.46, 0.68, 1.18, 2.25,
+    3.75, 5.20, 6.20, 6.65, 6.65, 6.10, 4.90, 3.25, 1.92, 1.38, 1.24, 1.35,
 ];
 
 /// `/ə/` (schwa): nearly uniform neutral vowel tube with relaxed conversational epilarynx.
 /// Target formants: `F1 ≈ 500 Hz`, `F2 ≈ 1500 Hz`, `F3 ≈ 2500 Hz`.
 const AREA_SCHWA: [f32; MRI_SEGMENTS] = [
-    1.12, 1.25, 1.42, 1.62, 1.85, 2.15, 2.38, 2.50, 2.55, 2.58, 2.60, 2.60, 2.60, 2.60, 2.60,
-    2.60, 2.62, 2.62, 2.64, 2.64, 2.66, 2.66, 2.66, 2.66, 2.66, 2.66, 2.65, 2.65, 2.64, 2.64,
-    2.62, 2.62, 2.60, 2.60, 2.58, 2.58, 2.56, 2.56, 2.55, 2.55, 2.54, 2.54, 2.56, 2.62,
+    1.12, 1.25, 1.42, 1.62, 1.85, 2.15, 2.38, 2.50, 2.55, 2.58, 2.60, 2.60, 2.60, 2.60, 2.60, 2.60,
+    2.62, 2.62, 2.64, 2.64, 2.66, 2.66, 2.66, 2.66, 2.66, 2.66, 2.65, 2.65, 2.64, 2.64, 2.62, 2.62,
+    2.60, 2.60, 2.58, 2.58, 2.56, 2.56, 2.55, 2.55, 2.54, 2.54, 2.56, 2.62,
 ];
 
 /// `/m/`: bilabial nasal with open pharynx/oral side-branch and tight lip closure (`41..43`).
 const AREA_M: [f32; MRI_SEGMENTS] = [
-    1.12, 1.26, 1.44, 1.66, 1.92, 2.22, 2.52, 2.75, 2.90, 2.96, 3.00, 3.00, 3.00, 3.00, 3.00,
-    3.00, 3.02, 3.05, 3.08, 3.10, 3.12, 3.15, 3.18, 3.20, 3.22, 3.25, 3.25, 3.25, 3.22, 3.18,
-    3.12, 3.05, 2.95, 2.80, 2.60, 2.30, 1.90, 1.40, 0.85, 0.35, 0.08, 0.01, 0.01, 0.01,
+    1.12, 1.26, 1.44, 1.66, 1.92, 2.22, 2.52, 2.75, 2.90, 2.96, 3.00, 3.00, 3.00, 3.00, 3.00, 3.00,
+    3.02, 3.05, 3.08, 3.10, 3.12, 3.15, 3.18, 3.20, 3.22, 3.25, 3.25, 3.25, 3.22, 3.18, 3.12, 3.05,
+    2.95, 2.80, 2.60, 2.30, 1.90, 1.40, 0.85, 0.35, 0.08, 0.01, 0.01, 0.01,
 ];
 
 /// `/n/`: alveolar nasal with open pharynx and tight alveolar closure (`35..38`).
 const AREA_N: [f32; MRI_SEGMENTS] = [
-    1.12, 1.26, 1.44, 1.66, 1.92, 2.24, 2.55, 2.78, 2.92, 3.00, 3.04, 3.05, 3.05, 3.05, 3.05,
-    3.02, 2.98, 2.95, 2.90, 2.85, 2.80, 2.75, 2.70, 2.65, 2.60, 2.55, 2.50, 2.42, 2.30, 2.12,
-    1.85, 1.45, 0.95, 0.45, 0.12, 0.01, 0.01, 0.01, 0.01, 0.45, 1.25, 1.80, 2.00, 2.15,
+    1.12, 1.26, 1.44, 1.66, 1.92, 2.24, 2.55, 2.78, 2.92, 3.00, 3.04, 3.05, 3.05, 3.05, 3.05, 3.02,
+    2.98, 2.95, 2.90, 2.85, 2.80, 2.75, 2.70, 2.65, 2.60, 2.55, 2.50, 2.42, 2.30, 2.12, 1.85, 1.45,
+    0.95, 0.45, 0.12, 0.01, 0.01, 0.01, 0.01, 0.45, 1.25, 1.80, 2.00, 2.15,
 ];
 
 /// `/ŋ/`: velar nasal with open pharynx and tight velar closure (`22..25`).
 const AREA_NG: [f32; MRI_SEGMENTS] = [
-    1.12, 1.26, 1.46, 1.70, 1.98, 2.32, 2.64, 2.88, 3.02, 3.10, 3.15, 3.18, 3.18, 3.12, 3.02,
-    2.88, 2.65, 2.30, 1.80, 1.15, 0.52, 0.12, 0.01, 0.01, 0.01, 0.01, 0.25, 0.95, 1.75, 2.35,
-    2.68, 2.82, 2.88, 2.88, 2.85, 2.80, 2.75, 2.68, 2.60, 2.50, 2.40, 2.35, 2.40, 2.50,
+    1.12, 1.26, 1.46, 1.70, 1.98, 2.32, 2.64, 2.88, 3.02, 3.10, 3.15, 3.18, 3.18, 3.12, 3.02, 2.88,
+    2.65, 2.30, 1.80, 1.15, 0.52, 0.12, 0.01, 0.01, 0.01, 0.01, 0.25, 0.95, 1.75, 2.35, 2.68, 2.82,
+    2.88, 2.88, 2.85, 2.80, 2.75, 2.68, 2.60, 2.50, 2.40, 2.35, 2.40, 2.50,
 ];
 
 /// `/l/`: alveolar lateral approximant with mild pharyngeal backing and alveolar lateral bypass.
 const AREA_L: [f32; MRI_SEGMENTS] = [
-    1.08, 1.16, 1.26, 1.38, 1.50, 1.62, 1.74, 1.82, 1.82, 1.74, 1.62, 1.52, 1.46, 1.45, 1.50,
-    1.62, 1.82, 2.10, 2.45, 2.80, 3.10, 3.32, 3.45, 3.50, 3.48, 3.40, 3.28, 3.10, 2.85, 2.50,
-    2.08, 1.60, 1.15, 0.82, 0.64, 0.56, 0.55, 0.60, 0.72, 1.15, 1.75, 2.15, 2.35, 2.55,
+    1.08, 1.16, 1.26, 1.38, 1.50, 1.62, 1.74, 1.82, 1.82, 1.74, 1.62, 1.52, 1.46, 1.45, 1.50, 1.62,
+    1.82, 2.10, 2.45, 2.80, 3.10, 3.32, 3.45, 3.50, 3.48, 3.40, 3.28, 3.10, 2.85, 2.50, 2.08, 1.60,
+    1.15, 0.82, 0.64, 0.56, 0.55, 0.60, 0.72, 1.15, 1.75, 2.15, 2.35, 2.55,
 ];
 
 /// `/ɹ/`: postalveolar/bunched rhotic approximant with pharyngeal narrowing (`6..12`), bunched
 /// palatal constriction (`24..28`), wide sublingual cavity (`32..38`), and labial rounding
 /// (`40..43`), pulling `F3` cleanly below `1650 Hz`.
 const AREA_R: [f32; MRI_SEGMENTS] = [
-    1.05, 1.08, 1.10, 1.08, 1.02, 0.94, 0.86, 0.80, 0.74, 0.72, 0.74, 0.84, 1.02, 1.38, 1.88,
-    2.45, 2.95, 3.35, 3.50, 3.40, 3.05, 2.45, 1.75, 1.12, 0.68, 0.44, 0.37, 0.36, 0.43, 0.64,
-    1.15, 2.30, 3.85, 5.40, 6.45, 6.90, 6.90, 6.30, 5.00, 3.15, 1.72, 1.16, 1.02, 1.12,
+    1.05, 1.08, 1.10, 1.08, 1.02, 0.94, 0.86, 0.80, 0.74, 0.72, 0.74, 0.84, 1.02, 1.38, 1.88, 2.45,
+    2.95, 3.35, 3.50, 3.40, 3.05, 2.45, 1.75, 1.12, 0.68, 0.44, 0.37, 0.36, 0.43, 0.64, 1.15, 2.30,
+    3.85, 5.40, 6.45, 6.90, 6.90, 6.30, 5.00, 3.15, 1.72, 1.16, 1.02, 1.12,
 ];
 
 /// `/w/`: labio-velar glide (tighter `/u/` posture).
 const AREA_W: [f32; MRI_SEGMENTS] = [
-    1.12, 1.26, 1.42, 1.66, 2.00, 2.55, 3.25, 3.72, 4.05, 4.30, 4.45, 4.45, 4.30, 4.05, 3.65,
-    3.15, 2.20, 1.30, 0.60, 0.46, 0.40, 0.38, 0.40, 0.46, 0.60, 0.95, 1.85, 3.10, 4.25, 4.85,
-    5.25, 5.45, 5.50, 5.42, 5.20, 4.85, 4.35, 3.70, 2.85, 1.55, 0.52, 0.42, 0.38, 0.44,
+    1.12, 1.26, 1.42, 1.66, 2.00, 2.55, 3.25, 3.72, 4.05, 4.30, 4.45, 4.45, 4.30, 4.05, 3.65, 3.15,
+    2.20, 1.30, 0.60, 0.46, 0.40, 0.38, 0.40, 0.46, 0.60, 0.95, 1.85, 3.10, 4.25, 4.85, 5.25, 5.45,
+    5.50, 5.42, 5.20, 4.85, 4.35, 3.70, 2.85, 1.55, 0.52, 0.42, 0.38, 0.44,
 ];
 
 /// `/j/` ("yes"): palatal glide (tighter `/i/` posture).
 const AREA_Y: [f32; MRI_SEGMENTS] = [
-    1.12, 1.26, 1.46, 1.74, 2.16, 2.85, 3.80, 4.35, 4.75, 5.05, 5.25, 5.40, 5.48, 5.48, 5.40,
-    5.22, 4.95, 4.60, 4.18, 3.75, 3.30, 2.75, 2.15, 1.55, 1.05, 0.72, 0.54, 0.44, 0.39, 0.36,
-    0.36, 0.37, 0.40, 0.46, 0.52, 0.68, 0.95, 1.30, 1.65, 1.92, 2.08, 2.18, 2.28, 2.40,
+    1.12, 1.26, 1.46, 1.74, 2.16, 2.85, 3.80, 4.35, 4.75, 5.05, 5.25, 5.40, 5.48, 5.48, 5.40, 5.22,
+    4.95, 4.60, 4.18, 3.75, 3.30, 2.75, 2.15, 1.55, 1.05, 0.72, 0.54, 0.44, 0.39, 0.36, 0.36, 0.37,
+    0.40, 0.46, 0.52, 0.68, 0.95, 1.30, 1.65, 1.92, 2.08, 2.18, 2.28, 2.40,
 ];
 
 /// `/f/`: voiceless labiodental fricative (`39..42`: `0.18–0.28 cm²`).
 const AREA_F: [f32; MRI_SEGMENTS] = [
-    1.12, 1.24, 1.38, 1.56, 1.78, 2.04, 2.26, 2.42, 2.52, 2.58, 2.60, 2.60, 2.60, 2.60, 2.60,
-    2.62, 2.64, 2.66, 2.68, 2.70, 2.72, 2.74, 2.75, 2.75, 2.75, 2.74, 2.72, 2.68, 2.64, 2.58,
-    2.50, 2.40, 2.26, 2.08, 1.85, 1.55, 1.18, 0.80, 0.46, 0.24, 0.18, 0.20, 0.28, 0.65,
+    1.12, 1.24, 1.38, 1.56, 1.78, 2.04, 2.26, 2.42, 2.52, 2.58, 2.60, 2.60, 2.60, 2.60, 2.60, 2.62,
+    2.64, 2.66, 2.68, 2.70, 2.72, 2.74, 2.75, 2.75, 2.75, 2.74, 2.72, 2.68, 2.64, 2.58, 2.50, 2.40,
+    2.26, 2.08, 1.85, 1.55, 1.18, 0.80, 0.46, 0.24, 0.18, 0.20, 0.28, 0.65,
 ];
 
 /// `/v/`: voiced labiodental fricative (`39..42`: `0.22–0.30 cm²`, slightly expanded pharynx).
 const AREA_V: [f32; MRI_SEGMENTS] = [
-    1.12, 1.26, 1.44, 1.66, 1.92, 2.24, 2.52, 2.74, 2.88, 2.96, 3.00, 3.00, 3.00, 2.98, 2.95,
-    2.92, 2.90, 2.88, 2.86, 2.85, 2.84, 2.84, 2.82, 2.82, 2.80, 2.78, 2.75, 2.70, 2.65, 2.58,
-    2.50, 2.40, 2.26, 2.08, 1.85, 1.55, 1.20, 0.84, 0.50, 0.28, 0.22, 0.24, 0.30, 0.72,
+    1.12, 1.26, 1.44, 1.66, 1.92, 2.24, 2.52, 2.74, 2.88, 2.96, 3.00, 3.00, 3.00, 2.98, 2.95, 2.92,
+    2.90, 2.88, 2.86, 2.85, 2.84, 2.84, 2.82, 2.82, 2.80, 2.78, 2.75, 2.70, 2.65, 2.58, 2.50, 2.40,
+    2.26, 2.08, 1.85, 1.55, 1.20, 0.84, 0.50, 0.28, 0.22, 0.24, 0.30, 0.72,
 ];
 
 /// `/θ/` ("think"): voiceless dental fricative (`38..41`: `0.20–0.30 cm²`).
 const AREA_TH: [f32; MRI_SEGMENTS] = [
-    1.12, 1.24, 1.38, 1.56, 1.78, 2.04, 2.26, 2.42, 2.52, 2.58, 2.60, 2.60, 2.60, 2.58, 2.56,
-    2.55, 2.54, 2.52, 2.50, 2.48, 2.46, 2.44, 2.42, 2.40, 2.38, 2.35, 2.30, 2.24, 2.16, 2.05,
-    1.90, 1.70, 1.45, 1.15, 0.85, 0.58, 0.40, 0.30, 0.24, 0.20, 0.22, 0.30, 0.95, 1.65,
+    1.12, 1.24, 1.38, 1.56, 1.78, 2.04, 2.26, 2.42, 2.52, 2.58, 2.60, 2.60, 2.60, 2.58, 2.56, 2.55,
+    2.54, 2.52, 2.50, 2.48, 2.46, 2.44, 2.42, 2.40, 2.38, 2.35, 2.30, 2.24, 2.16, 2.05, 1.90, 1.70,
+    1.45, 1.15, 0.85, 0.58, 0.40, 0.30, 0.24, 0.20, 0.22, 0.30, 0.95, 1.65,
 ];
 
 /// `/ð/` ("this"): voiced dental fricative (`38..41`: `0.24–0.32 cm²`, slightly expanded pharynx).
 const AREA_DH: [f32; MRI_SEGMENTS] = [
-    1.12, 1.26, 1.44, 1.66, 1.92, 2.24, 2.52, 2.74, 2.88, 2.96, 3.00, 3.00, 2.98, 2.95, 2.90,
-    2.85, 2.80, 2.75, 2.70, 2.65, 2.60, 2.55, 2.50, 2.46, 2.42, 2.38, 2.32, 2.26, 2.18, 2.08,
-    1.94, 1.74, 1.50, 1.22, 0.92, 0.65, 0.46, 0.34, 0.28, 0.24, 0.26, 0.32, 1.05, 1.75,
+    1.12, 1.26, 1.44, 1.66, 1.92, 2.24, 2.52, 2.74, 2.88, 2.96, 3.00, 3.00, 2.98, 2.95, 2.90, 2.85,
+    2.80, 2.75, 2.70, 2.65, 2.60, 2.55, 2.50, 2.46, 2.42, 2.38, 2.32, 2.26, 2.18, 2.08, 1.94, 1.74,
+    1.50, 1.22, 0.92, 0.65, 0.46, 0.34, 0.28, 0.24, 0.26, 0.32, 1.05, 1.75,
 ];
 
 /// `/s/`: voiceless alveolar fricative (`35..38`: `0.18–0.26 cm²`, short front cavity).
 const AREA_S: [f32; MRI_SEGMENTS] = [
-    1.12, 1.26, 1.46, 1.70, 2.02, 2.40, 2.76, 3.02, 3.22, 3.34, 3.38, 3.40, 3.38, 3.32, 3.22,
-    3.10, 2.95, 2.78, 2.60, 2.42, 2.24, 2.06, 1.88, 1.70, 1.52, 1.35, 1.18, 1.02, 0.86, 0.72,
-    0.58, 0.46, 0.36, 0.28, 0.23, 0.20, 0.18, 0.19, 0.26, 0.85, 1.55, 1.95, 2.15, 2.30,
+    1.12, 1.26, 1.46, 1.70, 2.02, 2.40, 2.76, 3.02, 3.22, 3.34, 3.38, 3.40, 3.38, 3.32, 3.22, 3.10,
+    2.95, 2.78, 2.60, 2.42, 2.24, 2.06, 1.88, 1.70, 1.52, 1.35, 1.18, 1.02, 0.86, 0.72, 0.58, 0.46,
+    0.36, 0.28, 0.23, 0.20, 0.18, 0.19, 0.26, 0.85, 1.55, 1.95, 2.15, 2.30,
 ];
 
 /// `/z/`: voiced alveolar fricative (`35..38`: `0.20–0.28 cm²`, slightly expanded pharynx).
 const AREA_Z: [f32; MRI_SEGMENTS] = [
-    1.12, 1.28, 1.50, 1.78, 2.14, 2.58, 2.98, 3.28, 3.52, 3.66, 3.72, 3.75, 3.72, 3.65, 3.55,
-    3.40, 3.22, 3.02, 2.82, 2.62, 2.42, 2.22, 2.02, 1.82, 1.64, 1.46, 1.28, 1.10, 0.94, 0.78,
-    0.64, 0.50, 0.40, 0.32, 0.26, 0.22, 0.20, 0.22, 0.28, 0.90, 1.60, 2.00, 2.20, 2.35,
+    1.12, 1.28, 1.50, 1.78, 2.14, 2.58, 2.98, 3.28, 3.52, 3.66, 3.72, 3.75, 3.72, 3.65, 3.55, 3.40,
+    3.22, 3.02, 2.82, 2.62, 2.42, 2.22, 2.02, 1.82, 1.64, 1.46, 1.28, 1.10, 0.94, 0.78, 0.64, 0.50,
+    0.40, 0.32, 0.26, 0.22, 0.20, 0.22, 0.28, 0.90, 1.60, 2.00, 2.20, 2.35,
 ];
 
 /// `/ʃ/` ("ship"): voiceless postalveolar fricative (`32..36`: `0.20–0.28 cm²`), sublingual cavity
 /// and mild lip rounding.
 const AREA_SH: [f32; MRI_SEGMENTS] = [
-    1.12, 1.28, 1.48, 1.74, 2.06, 2.48, 2.86, 3.12, 3.32, 3.44, 3.50, 3.52, 3.50, 3.42, 3.30,
-    3.15, 2.95, 2.72, 2.48, 2.22, 1.96, 1.70, 1.45, 1.22, 1.00, 0.80, 0.64, 0.50, 0.40, 0.32,
-    0.27, 0.24, 0.22, 0.20, 0.21, 0.24, 0.28, 1.85, 2.45, 2.55, 2.05, 1.60, 1.45, 1.65,
+    1.12, 1.28, 1.48, 1.74, 2.06, 2.48, 2.86, 3.12, 3.32, 3.44, 3.50, 3.52, 3.50, 3.42, 3.30, 3.15,
+    2.95, 2.72, 2.48, 2.22, 1.96, 1.70, 1.45, 1.22, 1.00, 0.80, 0.64, 0.50, 0.40, 0.32, 0.27, 0.24,
+    0.22, 0.20, 0.21, 0.24, 0.28, 1.85, 2.45, 2.55, 2.05, 1.60, 1.45, 1.65,
 ];
 
 /// `/ʒ/` ("measure"): voiced postalveolar fricative (`32..36`: `0.22–0.30 cm²`), expanded pharynx.
 const AREA_ZH: [f32; MRI_SEGMENTS] = [
-    1.12, 1.28, 1.52, 1.82, 2.20, 2.66, 3.08, 3.40, 3.64, 3.78, 3.85, 3.88, 3.85, 3.75, 3.62,
-    3.45, 3.22, 2.98, 2.70, 2.42, 2.15, 1.88, 1.60, 1.35, 1.12, 0.90, 0.72, 0.56, 0.44, 0.36,
-    0.30, 0.26, 0.24, 0.22, 0.23, 0.26, 0.30, 1.95, 2.50, 2.60, 2.10, 1.65, 1.50, 1.70,
+    1.12, 1.28, 1.52, 1.82, 2.20, 2.66, 3.08, 3.40, 3.64, 3.78, 3.85, 3.88, 3.85, 3.75, 3.62, 3.45,
+    3.22, 2.98, 2.70, 2.42, 2.15, 1.88, 1.60, 1.35, 1.12, 0.90, 0.72, 0.56, 0.44, 0.36, 0.30, 0.26,
+    0.24, 0.22, 0.23, 0.26, 0.30, 1.95, 2.50, 2.60, 2.10, 1.65, 1.50, 1.70,
 ];
 
 /// `/h/`: voiceless glottal fricative with narrow glottal/epilaryngeal constriction (`0..4`:
 /// `0.24–0.32 cm²`) and open neutral vocal tract.
 const AREA_H: [f32; MRI_SEGMENTS] = [
-    0.24, 0.26, 0.28, 0.30, 0.32, 0.95, 1.80, 2.35, 2.65, 2.80, 2.90, 2.95, 2.98, 3.00, 3.00,
-    3.00, 3.02, 3.02, 3.04, 3.04, 3.05, 3.05, 3.05, 3.05, 3.05, 3.05, 3.05, 3.04, 3.04, 3.02,
-    3.02, 3.00, 3.00, 2.98, 2.98, 2.96, 2.96, 2.95, 2.95, 2.94, 2.92, 2.92, 2.95, 3.05,
+    0.24, 0.26, 0.28, 0.30, 0.32, 0.95, 1.80, 2.35, 2.65, 2.80, 2.90, 2.95, 2.98, 3.00, 3.00, 3.00,
+    3.02, 3.02, 3.04, 3.04, 3.05, 3.05, 3.05, 3.05, 3.05, 3.05, 3.05, 3.04, 3.04, 3.02, 3.02, 3.00,
+    3.00, 2.98, 2.98, 2.96, 2.96, 2.95, 2.95, 2.94, 2.92, 2.92, 2.95, 3.05,
 ];
 
 /// `/p/`: voiceless bilabial stop with complete lip closure (`41..43`: `0.01 cm²`).
 const AREA_P: [f32; MRI_SEGMENTS] = [
-    1.12, 1.24, 1.38, 1.56, 1.78, 2.04, 2.26, 2.42, 2.52, 2.58, 2.60, 2.60, 2.60, 2.60, 2.60,
-    2.62, 2.64, 2.66, 2.68, 2.70, 2.72, 2.74, 2.76, 2.78, 2.80, 2.80, 2.80, 2.78, 2.75, 2.70,
-    2.62, 2.52, 2.38, 2.20, 1.98, 1.70, 1.35, 0.95, 0.55, 0.22, 0.05, 0.01, 0.01, 0.01,
+    1.12, 1.24, 1.38, 1.56, 1.78, 2.04, 2.26, 2.42, 2.52, 2.58, 2.60, 2.60, 2.60, 2.60, 2.60, 2.62,
+    2.64, 2.66, 2.68, 2.70, 2.72, 2.74, 2.76, 2.78, 2.80, 2.80, 2.80, 2.78, 2.75, 2.70, 2.62, 2.52,
+    2.38, 2.20, 1.98, 1.70, 1.35, 0.95, 0.55, 0.22, 0.05, 0.01, 0.01, 0.01,
 ];
 
 /// `/b/`: voiced bilabial stop with complete lip closure (`41..43`) and expanded pharynx.
 const AREA_B: [f32; MRI_SEGMENTS] = [
-    1.12, 1.26, 1.46, 1.70, 1.98, 2.34, 2.66, 2.90, 3.06, 3.13, 3.18, 3.20, 3.20, 3.18, 3.15,
-    3.12, 3.08, 3.05, 3.02, 3.00, 2.98, 2.98, 2.96, 2.96, 2.95, 2.94, 2.92, 2.88, 2.84, 2.78,
-    2.70, 2.58, 2.44, 2.26, 2.04, 1.76, 1.40, 1.00, 0.58, 0.24, 0.05, 0.01, 0.01, 0.01,
+    1.12, 1.26, 1.46, 1.70, 1.98, 2.34, 2.66, 2.90, 3.06, 3.13, 3.18, 3.20, 3.20, 3.18, 3.15, 3.12,
+    3.08, 3.05, 3.02, 3.00, 2.98, 2.98, 2.96, 2.96, 2.95, 2.94, 2.92, 2.88, 2.84, 2.78, 2.70, 2.58,
+    2.44, 2.26, 2.04, 1.76, 1.40, 1.00, 0.58, 0.24, 0.05, 0.01, 0.01, 0.01,
 ];
 
 /// `/t/`: voiceless alveolar stop with complete alveolar closure (`35..38`: `0.01 cm²`).
 const AREA_T: [f32; MRI_SEGMENTS] = [
-    1.12, 1.24, 1.40, 1.58, 1.82, 2.08, 2.32, 2.48, 2.58, 2.64, 2.66, 2.68, 2.68, 2.65, 2.62,
-    2.58, 2.54, 2.50, 2.46, 2.42, 2.38, 2.34, 2.30, 2.26, 2.22, 2.18, 2.12, 2.05, 1.95, 1.80,
-    1.58, 1.25, 0.82, 0.38, 0.10, 0.01, 0.01, 0.01, 0.01, 0.45, 1.25, 1.80, 2.00, 2.15,
+    1.12, 1.24, 1.40, 1.58, 1.82, 2.08, 2.32, 2.48, 2.58, 2.64, 2.66, 2.68, 2.68, 2.65, 2.62, 2.58,
+    2.54, 2.50, 2.46, 2.42, 2.38, 2.34, 2.30, 2.26, 2.22, 2.18, 2.12, 2.05, 1.95, 1.80, 1.58, 1.25,
+    0.82, 0.38, 0.10, 0.01, 0.01, 0.01, 0.01, 0.45, 1.25, 1.80, 2.00, 2.15,
 ];
 
 /// `/d/`: voiced alveolar stop with complete alveolar closure (`35..38`) and expanded pharynx.
 const AREA_D: [f32; MRI_SEGMENTS] = [
-    1.12, 1.26, 1.46, 1.72, 2.02, 2.38, 2.70, 2.94, 3.10, 3.18, 3.22, 3.25, 3.22, 3.18, 3.12,
-    3.05, 2.98, 2.90, 2.82, 2.74, 2.66, 2.58, 2.50, 2.42, 2.34, 2.26, 2.18, 2.10, 1.98, 1.82,
-    1.60, 1.28, 0.85, 0.40, 0.10, 0.01, 0.01, 0.01, 0.01, 0.48, 1.30, 1.85, 2.05, 2.20,
+    1.12, 1.26, 1.46, 1.72, 2.02, 2.38, 2.70, 2.94, 3.10, 3.18, 3.22, 3.25, 3.22, 3.18, 3.12, 3.05,
+    2.98, 2.90, 2.82, 2.74, 2.66, 2.58, 2.50, 2.42, 2.34, 2.26, 2.18, 2.10, 1.98, 1.82, 1.60, 1.28,
+    0.85, 0.40, 0.10, 0.01, 0.01, 0.01, 0.01, 0.48, 1.30, 1.85, 2.05, 2.20,
 ];
 
 /// `/k/`: voiceless velar stop with complete velar closure (`22..25`: `0.01 cm²`).
 const AREA_K: [f32; MRI_SEGMENTS] = [
-    1.12, 1.26, 1.42, 1.62, 1.88, 2.16, 2.42, 2.60, 2.72, 2.80, 2.84, 2.85, 2.82, 2.76, 2.66,
-    2.50, 2.28, 1.95, 1.50, 0.95, 0.42, 0.10, 0.01, 0.01, 0.01, 0.01, 0.28, 1.00, 1.80, 2.38,
-    2.70, 2.84, 2.88, 2.88, 2.85, 2.80, 2.75, 2.68, 2.60, 2.50, 2.40, 2.35, 2.40, 2.50,
+    1.12, 1.26, 1.42, 1.62, 1.88, 2.16, 2.42, 2.60, 2.72, 2.80, 2.84, 2.85, 2.82, 2.76, 2.66, 2.50,
+    2.28, 1.95, 1.50, 0.95, 0.42, 0.10, 0.01, 0.01, 0.01, 0.01, 0.28, 1.00, 1.80, 2.38, 2.70, 2.84,
+    2.88, 2.88, 2.85, 2.80, 2.75, 2.68, 2.60, 2.50, 2.40, 2.35, 2.40, 2.50,
 ];
 
 /// `/ɡ/`: voiced velar stop with complete velar closure (`22..25`) and expanded pharynx.
 const AREA_G: [f32; MRI_SEGMENTS] = [
-    1.12, 1.28, 1.48, 1.76, 2.08, 2.46, 2.80, 3.06, 3.22, 3.32, 3.36, 3.38, 3.34, 3.26, 3.12,
-    2.92, 2.64, 2.24, 1.70, 1.05, 0.45, 0.10, 0.01, 0.01, 0.01, 0.01, 0.30, 1.05, 1.85, 2.42,
-    2.74, 2.88, 2.92, 2.92, 2.88, 2.82, 2.76, 2.70, 2.62, 2.52, 2.42, 2.38, 2.42, 2.52,
+    1.12, 1.28, 1.48, 1.76, 2.08, 2.46, 2.80, 3.06, 3.22, 3.32, 3.36, 3.38, 3.34, 3.26, 3.12, 2.92,
+    2.64, 2.24, 1.70, 1.05, 0.45, 0.10, 0.01, 0.01, 0.01, 0.01, 0.30, 1.05, 1.85, 2.42, 2.74, 2.88,
+    2.92, 2.92, 2.88, 2.82, 2.76, 2.70, 2.62, 2.52, 2.42, 2.38, 2.42, 2.52,
 ];
 
 /// Returns the canonical 44-segment MRI cross-sectional area table (cm²) for `phoneme`,
@@ -391,11 +390,7 @@ pub const fn mri_area_table(phoneme: Phoneme) -> &'static [f32; MRI_SEGMENTS] {
 
 /// Resamples an arbitrary 44-segment MRI area table into `out` (in cm²) using
 /// piecewise-linear `pharynx_ratio` warping and linear interpolation in **log-area space**.
-pub fn resample_area_table(
-    table: &[f32; MRI_SEGMENTS],
-    pharynx_ratio: f32,
-    out: &mut [f32],
-) {
+pub fn resample_area_table(table: &[f32; MRI_SEGMENTS], pharynx_ratio: f32, out: &mut [f32]) {
     let len = out.len();
     if len == 0 {
         return;
@@ -586,7 +581,8 @@ pub fn resample_custom_mri_area_with_anatomy(
         } else {
             0.0
         };
-        let eig_delta = 0.42 * (eig[0] * phi0 + eig[1] * phi1 + eig[2] * phi2) + 0.55 * eig[3] * phi3;
+        let eig_delta =
+            0.42 * (eig[0] * phi0 + eig[1] * phi1 + eig[2] * phi2) + 0.55 * eig[3] * phi3;
         log_a += eig_delta * open_mask;
 
         // 4. Dark velarized `/ɫ/` (coda "world"/"deal"): dorsal/uvular back-tongue retraction
@@ -1187,9 +1183,9 @@ pub const fn consonant_gesture(
 ///
 /// When `gesture.strength <= 0.0`, `out` receives an exact copy of `vowel_areas`.
 pub fn superimpose_consonant_on_vowel(
-    vowel_areas: &[f32; DEFAULT_TRACT_SEGMENTS],
+    vowel_areas: &[f32; MRI_SEGMENTS],
     gesture: ConsonantGesture,
-    out: &mut [f32; DEFAULT_TRACT_SEGMENTS],
+    out: &mut [f32; MRI_SEGMENTS],
 ) {
     let s = if gesture.strength.is_finite() {
         gesture.strength.clamp(0.0, 1.0)
@@ -1222,9 +1218,9 @@ pub fn superimpose_consonant_on_vowel(
         0.0
     };
 
-    let inv_last = 1.0 / ((DEFAULT_TRACT_SEGMENTS - 1) as f32);
+    let inv_last = 1.0 / ((MRI_SEGMENTS - 1) as f32);
 
-    for i in 0..DEFAULT_TRACT_SEGMENTS {
+    for i in 0..MRI_SEGMENTS {
         let x = (i as f32) * inv_last;
         let g = (-LN_16 * ((x - place_norm) / width).powi(2)).exp();
         let raw_v = if vowel_areas[i].is_finite() {
@@ -1252,8 +1248,8 @@ pub fn superimpose_consonant_on_vowel(
 /// over the moving vocalic stream without staircasing.
 #[derive(Debug, Clone)]
 pub struct VowelSubstrate {
-    log_areas: [f32; DEFAULT_TRACT_SEGMENTS],
-    areas: [f32; DEFAULT_TRACT_SEGMENTS],
+    log_areas: [f32; MRI_SEGMENTS],
+    areas: [f32; MRI_SEGMENTS],
 }
 
 impl Default for VowelSubstrate {
@@ -1265,10 +1261,10 @@ impl Default for VowelSubstrate {
 impl VowelSubstrate {
     /// Creates a new [`VowelSubstrate`] initialized at `neutral` cross-sectional areas (cm²).
     #[must_use]
-    pub fn new(neutral: [f32; DEFAULT_TRACT_SEGMENTS]) -> Self {
-        let mut log_areas = [0.0_f32; DEFAULT_TRACT_SEGMENTS];
-        let mut areas = [NEUTRAL_AREA_CM2; DEFAULT_TRACT_SEGMENTS];
-        for i in 0..DEFAULT_TRACT_SEGMENTS {
+    pub fn new(neutral: [f32; MRI_SEGMENTS]) -> Self {
+        let mut log_areas = [0.0_f32; MRI_SEGMENTS];
+        let mut areas = [NEUTRAL_AREA_CM2; MRI_SEGMENTS];
+        for i in 0..MRI_SEGMENTS {
             let safe = if neutral[i].is_finite() {
                 neutral[i].clamp(0.05, 14.0)
             } else {
@@ -1281,8 +1277,8 @@ impl VowelSubstrate {
     }
 
     /// Immediately snaps the vowel substrate to `areas` (cm²) in log-area space.
-    pub fn reset(&mut self, areas: [f32; DEFAULT_TRACT_SEGMENTS]) {
-        for i in 0..DEFAULT_TRACT_SEGMENTS {
+    pub fn reset(&mut self, areas: [f32; MRI_SEGMENTS]) {
+        for i in 0..MRI_SEGMENTS {
             let safe = if areas[i].is_finite() {
                 areas[i].clamp(0.05, 14.0)
             } else {
@@ -1295,12 +1291,7 @@ impl VowelSubstrate {
 
     /// Smoothly relaxes the vowel substrate toward `target_vowel` in log-area space over
     /// timestep `dt` (seconds) with exponential corner rate `rate_hz` (Hz).
-    pub fn step_toward_vowel(
-        &mut self,
-        target_vowel: &[f32; DEFAULT_TRACT_SEGMENTS],
-        rate_hz: f32,
-        dt: f32,
-    ) {
+    pub fn step_toward_vowel(&mut self, target_vowel: &[f32; MRI_SEGMENTS], rate_hz: f32, dt: f32) {
         let dt_safe = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         if dt_safe <= 0.0 {
             return;
@@ -1312,7 +1303,7 @@ impl VowelSubstrate {
         };
         let alpha = (1.0 - (-TAU * rate_safe * dt_safe).exp()).clamp(0.0, 1.0);
 
-        for i in 0..DEFAULT_TRACT_SEGMENTS {
+        for i in 0..MRI_SEGMENTS {
             let raw = target_vowel[i];
             if raw.is_finite() {
                 let target_log = raw.clamp(0.05, 14.0).ln();
@@ -1324,7 +1315,7 @@ impl VowelSubstrate {
 
     /// Returns the current smooth underlying vowel-substrate cross-sectional areas (cm²).
     #[must_use]
-    pub const fn current(&self) -> &[f32; DEFAULT_TRACT_SEGMENTS] {
+    pub const fn current(&self) -> &[f32; MRI_SEGMENTS] {
         &self.areas
     }
 
@@ -1334,7 +1325,7 @@ impl VowelSubstrate {
         &self,
         gesture: Option<ConsonantGesture>,
         consonant_blend: f32,
-        out: &mut [f32; DEFAULT_TRACT_SEGMENTS],
+        out: &mut [f32; MRI_SEGMENTS],
     ) {
         let blend = if consonant_blend.is_finite() {
             consonant_blend.clamp(0.0, 1.0)
@@ -1792,7 +1783,8 @@ pub fn lock_area_to_formants(
             let gain = step * trust_scale;
             for idx in 0..count {
                 let updated = f64::from(work[idx]) * (gain * smooth_delta[idx]).exp();
-                cand[idx] = (updated as f32).clamp(SENSITIVITY_MIN_AREA_CM2, SENSITIVITY_MAX_AREA_CM2);
+                cand[idx] =
+                    (updated as f32).clamp(SENSITIVITY_MIN_AREA_CM2, SENSITIVITY_MAX_AREA_CM2);
             }
             let f_cand = find_webster_formants(&cand, count, len_cm, gas_c);
             if rel_err(f_cand) < err_cur {
@@ -1955,7 +1947,10 @@ mod tests {
             out[42],
             out[22]
         );
-        assert!(out.iter().all(|v| v.is_finite() && (1.0..=4.01).contains(v)));
+        assert!(
+            out.iter()
+                .all(|v| v.is_finite() && (1.0..=4.01).contains(v))
+        );
     }
 
     #[test]
@@ -2051,13 +2046,25 @@ mod tests {
         println!("/u/ (Oo): F1 = {oo_f1:.0} Hz, F2 = {oo_f2:.0} Hz, F3 = {oo_f3:.0} Hz");
 
         assert!(ah_f1 > 550.0, "/a/ F1 too low: {ah_f1}");
-        assert!(ah_f2 < 1400.0 && ah_f2 > ah_f1, "/a/ F2 out of range: {ah_f2}");
+        assert!(
+            ah_f2 < 1400.0 && ah_f2 > ah_f1,
+            "/a/ F2 out of range: {ah_f2}"
+        );
 
-        assert!(ee_f1 > 150.0 && ee_f1 < 420.0, "/i/ F1 out of range: {ee_f1}");
+        assert!(
+            ee_f1 > 150.0 && ee_f1 < 420.0,
+            "/i/ F1 out of range: {ee_f1}"
+        );
         assert!(ee_f2 > 1850.0, "/i/ F2 too low: {ee_f2}");
 
-        assert!(oo_f1 > 150.0 && oo_f1 < 480.0, "/u/ F1 out of range: {oo_f1}");
-        assert!(oo_f2 < 1200.0 && oo_f2 > oo_f1, "/u/ F2 out of range: {oo_f2}");
+        assert!(
+            oo_f1 > 150.0 && oo_f1 < 480.0,
+            "/u/ F1 out of range: {oo_f1}"
+        );
+        assert!(
+            oo_f2 < 1200.0 && oo_f2 > oo_f1,
+            "/u/ F2 out of range: {oo_f2}"
+        );
     }
 
     #[test]
@@ -2079,7 +2086,10 @@ mod tests {
         for ph in vowels {
             let (f1, f2, f3) = measure_formants(ph);
             println!("{ph:?}: F1 = {f1:.0} Hz, F2 = {f2:.0} Hz, F3 = {f3:.0} Hz");
-            assert!(f1 > 180.0 && f2 > f1 && f3 > f2, "invalid formants for {ph:?}: ({f1}, {f2}, {f3})");
+            assert!(
+                f1 > 180.0 && f2 > f1 && f3 > f2,
+                "invalid formants for {ph:?}: ({f1}, {f2}, {f3})"
+            );
         }
 
         let (er_f1, er_f2, er_f3) = measure_formants(Phoneme::Er);
@@ -2143,7 +2153,11 @@ mod tests {
         eig_anat.tract_eigenmodes = [0.35, -0.25, 0.20, -0.30];
         let mut a_eig = [0.0_f32; MRI_SEGMENTS];
         resample_mri_area_with_anatomy(Phoneme::Ah, &eig_anat, false, &mut a_eig);
-        assert!(a_eig.iter().all(|&v| v.is_finite() && v >= MIN_VOWEL_AREA_CM2));
+        assert!(
+            a_eig
+                .iter()
+                .all(|&v| v.is_finite() && v >= MIN_VOWEL_AREA_CM2)
+        );
     }
 
     #[test]
@@ -2156,9 +2170,9 @@ mod tests {
             strength: 0.0,
             lip_protrusion: 0.65,
         };
-        let mut out = [0.0_f32; DEFAULT_TRACT_SEGMENTS];
+        let mut out = [0.0_f32; MRI_SEGMENTS];
         superimpose_consonant_on_vowel(vowel, gesture, &mut out);
-        for i in 0..DEFAULT_TRACT_SEGMENTS {
+        for i in 0..MRI_SEGMENTS {
             assert_eq!(
                 out[i].to_bits(),
                 vowel[i].to_bits(),
@@ -2177,13 +2191,13 @@ mod tests {
         let vowel_ee = mri_area_table(Phoneme::Ee);
         let vowel_ah = mri_area_table(Phoneme::Ah);
 
-        let mut p_on_ee = [0.0_f32; DEFAULT_TRACT_SEGMENTS];
-        let mut p_on_ah = [0.0_f32; DEFAULT_TRACT_SEGMENTS];
+        let mut p_on_ee = [0.0_f32; MRI_SEGMENTS];
+        let mut p_on_ah = [0.0_f32; MRI_SEGMENTS];
         superimpose_consonant_on_vowel(vowel_ee, p_closure, &mut p_on_ee);
         superimpose_consonant_on_vowel(vowel_ah, p_closure, &mut p_on_ah);
 
         // Both /p/ on /i/ and /p/ on /a/ seal the lips cleanly (< 0.1 cm² on segments 42..44).
-        for seg in 42..DEFAULT_TRACT_SEGMENTS {
+        for seg in 42..MRI_SEGMENTS {
             assert!(
                 p_on_ee[seg] < 0.1,
                 "/p/ on /i/ failed to seal lip seg {seg}: {}",
@@ -2236,9 +2250,12 @@ mod tests {
             consonant_gesture(Phoneme::P, Allophone::Default, ArticulationPhase::Closure).unwrap();
         let p_burst =
             consonant_gesture(Phoneme::P, Allophone::Default, ArticulationPhase::Burst).unwrap();
-        let p_asp =
-            consonant_gesture(Phoneme::P, Allophone::Default, ArticulationPhase::Aspiration)
-                .unwrap();
+        let p_asp = consonant_gesture(
+            Phoneme::P,
+            Allophone::Default,
+            ArticulationPhase::Aspiration,
+        )
+        .unwrap();
         assert!(p_close.min_area_cm2 < p_burst.min_area_cm2);
         assert!(p_burst.min_area_cm2 < p_asp.min_area_cm2);
         assert!(p_close.strength > p_burst.strength && p_burst.strength > p_asp.strength);
@@ -2265,7 +2282,7 @@ mod tests {
         let mut substrate = VowelSubstrate::new(ah);
 
         // Monotonic log-area glide from /a/ toward /i/ with zero NaN/Inf.
-        let mut prev_log_err: Vec<f32> = (0..DEFAULT_TRACT_SEGMENTS)
+        let mut prev_log_err: Vec<f32> = (0..MRI_SEGMENTS)
             .map(|i| (substrate.current()[i].ln() - ee[i].ln()).abs())
             .collect();
         for _ in 0..120 {
@@ -2292,11 +2309,11 @@ mod tests {
         // Blending a consonant at 0.0 returns exact substrate; at 1.0 seals the constriction.
         let k_gesture =
             consonant_gesture(Phoneme::K, Allophone::Default, ArticulationPhase::Closure);
-        let mut out_zero = [0.0_f32; DEFAULT_TRACT_SEGMENTS];
-        let mut out_full = [0.0_f32; DEFAULT_TRACT_SEGMENTS];
+        let mut out_zero = [0.0_f32; MRI_SEGMENTS];
+        let mut out_full = [0.0_f32; MRI_SEGMENTS];
         substrate.blend_consonant(k_gesture, 0.0, &mut out_zero);
         substrate.blend_consonant(k_gesture, 1.0, &mut out_full);
-        for i in 0..DEFAULT_TRACT_SEGMENTS {
+        for i in 0..MRI_SEGMENTS {
             assert_eq!(out_zero[i].to_bits(), substrate.current()[i].to_bits());
             assert!(out_full[i].is_finite() && out_full[i] >= 0.01);
         }
@@ -2308,8 +2325,13 @@ mod tests {
         );
 
         // Reset restores cleanly even after non-finite step inputs.
-        substrate.step_toward_vowel(&[f32::NAN; DEFAULT_TRACT_SEGMENTS], f32::INFINITY, f32::NAN);
-        assert!(substrate.current().iter().all(|a| a.is_finite() && *a > 0.0));
+        substrate.step_toward_vowel(&[f32::NAN; MRI_SEGMENTS], f32::INFINITY, f32::NAN);
+        assert!(
+            substrate
+                .current()
+                .iter()
+                .all(|a| a.is_finite() && *a > 0.0)
+        );
         substrate.reset(ah);
         for (i, &expected) in ah.iter().enumerate() {
             assert!((substrate.current()[i] - expected).abs() < 1e-5);
@@ -2368,7 +2390,8 @@ mod tests {
             );
             for (seg, &area) in areas.iter().enumerate() {
                 assert!(
-                    area.is_finite() && (SENSITIVITY_MIN_AREA_CM2..=SENSITIVITY_MAX_AREA_CM2).contains(&area),
+                    area.is_finite()
+                        && (SENSITIVITY_MIN_AREA_CM2..=SENSITIVITY_MAX_AREA_CM2).contains(&area),
                     "{label} seg {seg} area out of physical bounds: {area}"
                 );
             }

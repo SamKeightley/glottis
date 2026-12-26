@@ -1,6 +1,5 @@
 //! Speaker fricative spectra stored in a profile and applied while speaking.
 
-use crate::formant::FormantFrame;
 use crate::prosody::Phoneme;
 
 /// Fricatives whose noise spectrum identifies a speaker.
@@ -42,6 +41,12 @@ impl SpeakerConsonantTable {
         self.slots.iter().filter(|slot| slot.is_some()).count()
     }
 
+    /// True when no fricatives are stored.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        !self.is_present()
+    }
+
     /// Spectrum stored for this phoneme, including its voiced partner.
     #[must_use]
     pub fn get(&self, phoneme: Phoneme) -> Option<SpeakerConsonant> {
@@ -75,34 +80,6 @@ impl SpeakerConsonantTable {
             .copied()
             .find(|phoneme| Self::key(*phoneme) == Some(key))
     }
-
-    /// Moves a fricative frame's noise peaks toward the stored speaker spectrum.
-    pub fn apply_to_frame(&self, frame: &mut FormantFrame) {
-        let Some(target) = self.get(frame.phoneme) else {
-            return;
-        };
-        let anchor = match frame.phoneme {
-            Phoneme::S | Phoneme::Z => frame.parallel_f[4],
-            Phoneme::Sh | Phoneme::Zh => frame.parallel_f[2],
-            Phoneme::F | Phoneme::V | Phoneme::Th | Phoneme::Dh => frame.parallel_f[3],
-            _ => return,
-        };
-        if anchor < 200.0 || target.peak_hz < 800.0 {
-            return;
-        }
-        let scale = (target.peak_hz / anchor).clamp(0.72, 1.55);
-        let constriction_index = match frame.phoneme {
-            Phoneme::S | Phoneme::Z => 4,
-            Phoneme::Sh | Phoneme::Zh => 2,
-            Phoneme::F | Phoneme::V | Phoneme::Th | Phoneme::Dh => 3,
-            _ => return,
-        };
-        frame.parallel_f[constriction_index] =
-            (frame.parallel_f[constriction_index] * scale).clamp(400.0, 12_000.0);
-        if frame.fric_zero_hz > 1.0 {
-            frame.fric_zero_hz = (frame.fric_zero_hz * scale).clamp(400.0, 11_000.0);
-        }
-    }
 }
 
 fn consonant_index(phoneme: Phoneme) -> Option<usize> {
@@ -116,64 +93,4 @@ fn consonant_index(phoneme: Phoneme) -> Option<usize> {
     SPEAKER_CONSONANTS
         .iter()
         .position(|candidate| *candidate == key)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stored_sibilant_peak_moves_the_noise_resonators() {
-        let mut frame = FormantFrame::canonical_for_phoneme(Phoneme::S, false);
-        let before = frame.parallel_f[4];
-        let mut table = SpeakerConsonantTable::empty();
-        table.set(
-            Phoneme::S,
-            SpeakerConsonant {
-                peak_hz: before * 1.12,
-                centroid_hz: before,
-                frames: 9,
-            },
-        );
-        table.apply_to_frame(&mut frame);
-        assert!(frame.parallel_f[4] > before + 200.0);
-    }
-
-    #[test]
-    fn a_high_band_sibilant_can_move_past_the_old_scale_cap() {
-        let mut frame = FormantFrame::canonical_for_phoneme(Phoneme::S, false);
-        let before = frame.parallel_f[4];
-        let mut table = SpeakerConsonantTable::empty();
-        table.set(
-            Phoneme::S,
-            SpeakerConsonant {
-                peak_hz: 9_000.0,
-                centroid_hz: 8_600.0,
-                frames: 12,
-            },
-        );
-        table.apply_to_frame(&mut frame);
-        assert!(
-            frame.parallel_f[4] > before * 1.30,
-            "high /s/ stayed capped at {}",
-            frame.parallel_f[4]
-        );
-    }
-
-    #[test]
-    fn shifting_a_sibilant_preserves_lower_cavity_resonators() {
-        let mut frame = FormantFrame::canonical_for_phoneme(Phoneme::S, false);
-        let lower_cavity = frame.parallel_f[..4].to_vec();
-        let mut table = SpeakerConsonantTable::empty();
-        table.set(
-            Phoneme::S,
-            SpeakerConsonant {
-                peak_hz: frame.parallel_f[4] * 1.12,
-                centroid_hz: frame.parallel_f[4],
-                frames: 9,
-            },
-        );
-        table.apply_to_frame(&mut frame);
-        assert_eq!(&frame.parallel_f[..4], lower_cavity.as_slice());
-    }
 }
