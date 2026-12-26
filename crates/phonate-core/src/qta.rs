@@ -1040,13 +1040,12 @@ fn spoken_syllable_target(
 }
 
 #[inline]
-fn push_syllable_span_with_onset_cf0(
+fn push_syllable_span_target(
     syl: &SyllableSpan,
     end_s: f32,
     slope: f32,
     intercept: f32,
     lambda: f32,
-    _cf0_scale: f32,
     out: &mut Vec<PitchTarget>,
 ) {
     out.push(PitchTarget {
@@ -1524,15 +1523,7 @@ fn assign_clause_targets(
                 let peak_st =
                     (raw_intercept + 2.2 * exc_w + if0_st + syl.f0_shift_st).clamp(-36.0, 36.0);
                 let crest_st = (peak_st - 2.6 * exc_w).clamp(-36.0, 36.0);
-                push_syllable_span_with_onset_cf0(
-                    syl,
-                    split_s,
-                    12.0 * exc_w,
-                    peak_st,
-                    30.0,
-                    if0_scale,
-                    out,
-                );
+                push_syllable_span_target(syl, split_s, 12.0 * exc_w, peak_st, 30.0, out);
                 out.push(PitchTarget {
                     start_s: split_s,
                     end_s: syl.end_s,
@@ -1558,13 +1549,12 @@ fn assign_clause_targets(
                     + syl.f0_shift_st)
                     .clamp(-36.0, 36.0);
                 let plunge_lam = if role.is_post_focus { 30.0 } else { 28.0 };
-                push_syllable_span_with_onset_cf0(
+                push_syllable_span_target(
                     syl,
                     syl.end_s,
                     -22.0 * dyn_scale,
                     plunge_st,
                     plunge_lam,
-                    if0_scale,
                     out,
                 );
                 continue;
@@ -1586,13 +1576,12 @@ fn assign_clause_targets(
                         + if0_st
                         + syl.f0_shift_st)
                         .clamp(-36.0, 36.0);
-                    push_syllable_span_with_onset_cf0(
+                    push_syllable_span_target(
                         syl,
                         syl.end_s,
                         -18.0 * dyn_scale,
                         pfc_fall,
                         28.0,
-                        if0_scale,
                         out,
                     );
                     continue;
@@ -1617,15 +1606,7 @@ fn assign_clause_targets(
                 let fall_st =
                     (fall_base * dyn_scale - clause_phrase_mean_st + if0_st + syl.f0_shift_st)
                         .clamp(-36.0, 36.0);
-                push_syllable_span_with_onset_cf0(
-                    syl,
-                    split_s,
-                    10.0 * dyn_scale,
-                    peak_st,
-                    28.0,
-                    if0_scale,
-                    out,
-                );
+                push_syllable_span_target(syl, split_s, 10.0 * dyn_scale, peak_st, 28.0, out);
                 out.push(PitchTarget {
                     start_s: split_s,
                     end_s: syl.end_s,
@@ -1680,9 +1661,7 @@ fn assign_clause_targets(
                 let peak_st =
                     (raw_intercept + peak_lift + if0_st + syl.f0_shift_st).clamp(-36.0, 36.0);
                 let crest_st = (peak_st - crest_drop).clamp(-36.0, 36.0);
-                push_syllable_span_with_onset_cf0(
-                    syl, split_s, slope_1, peak_st, lam_1, if0_scale, out,
-                );
+                push_syllable_span_target(syl, split_s, slope_1, peak_st, lam_1, out);
                 out.push(PitchTarget {
                     start_s: split_s,
                     end_s: syl.end_s,
@@ -1758,7 +1737,7 @@ fn assign_clause_targets(
         }
 
         let intercept = (raw_intercept + if0_st + syl.f0_shift_st).clamp(-36.0, 36.0);
-        push_syllable_span_with_onset_cf0(syl, syl.end_s, slope, intercept, lambda, if0_scale, out);
+        push_syllable_span_target(syl, syl.end_s, slope, intercept, lambda, out);
     }
 
     if clause_has_list_final
@@ -2032,7 +2011,8 @@ pub fn build_qta_targets_from_scheduled(
         raw_targets,
         first_speech_st,
         phrase_commands,
-    );
+    )
+    .with_cf0_impulses(cf0_impulses);
     if f0_range_active && !has_singing {
         let limit_st = f64::from((1.40 * habits.f0_range_semitones).clamp(8.5, 11.0));
         let center_st = if spoken_syl_count > 0 {
@@ -2040,9 +2020,7 @@ pub fn build_qta_targets_from_scheduled(
         } else {
             0.0
         };
-        contour
-            .with_cf0_impulses(cf0_impulses)
-            .with_soft_bound(center_st, limit_st)
+        contour.with_soft_bound(center_st, limit_st)
     } else {
         contour
     }

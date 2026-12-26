@@ -1870,8 +1870,8 @@ impl FormantTract {
             let delta_b3 = (4.0 + 5.0 * breath_c) * open_damping * fs_sqrt * coup_factor;
             let delta_b4 = (5.0 + 4.0 * breath_c) * open_damping * fs_sqrt * coup_factor;
             let delta_b5 = (6.0 + 4.0 * breath_c) * open_damping * fs_sqrt * coup_factor;
-            b[0] = (b[0] + delta_b1).clamp(48.0, 900.0);
-            b[1] = (b[1] + delta_b2).clamp(65.0, 1_200.0);
+            b[0] = (b[0] + delta_b1).clamp(42.0, 900.0);
+            b[1] = (b[1] + delta_b2).clamp(58.0, 1_200.0);
             b[2] = (b[2] + delta_b3).clamp(90.0, 1_400.0);
             b[3] = (b[3] + delta_b4).clamp(120.0, 1_600.0);
             b[4] = (b[4] + delta_b5).clamp(160.0, 1_800.0);

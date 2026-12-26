@@ -5640,100 +5640,129 @@ mod tests {
     }
 
     #[test]
-    fn klatt_diphthong_and_sonorant_coda_voicing_plus_four_syllable_compression() {
+    fn klatt_diphthong_and_tautosyllabic_sonorant_coda_voicing() {
+        use Phoneme::{Ah, B, D, Ee, Eh, Er, Ih, N, S, T, W};
+
         let habits = SpeakerProfile::neutral_male().habits;
         let mut word_init = EventDirectorMod::neutral();
         word_init.word_initial = true;
-
-        // 1. Full diphthong pre-fortis clipping: "bite" (B Ah Ee T) < "bide" (B Ah Ee D).
-        let mk_diph = |coda: Phoneme| Utterance {
-            events: vec![
-                PhonemeEvent::new(Phoneme::B, 0.25).with_director(word_init),
-                PhonemeEvent::new(Phoneme::Ah, 0.85),
-                PhonemeEvent::new(Phoneme::Ee, 0.30),
-                PhonemeEvent::new(coda, 0.25),
-            ],
+        let mk_word = |segs: &[(Phoneme, f32)]| Utterance {
+            events: segs
+                .iter()
+                .enumerate()
+                .map(|(i, &(ph, st))| {
+                    let ev = PhonemeEvent::new(ph, st);
+                    if i == 0 {
+                        ev.with_director(word_init)
+                    } else {
+                        ev
+                    }
+                })
+                .collect(),
             is_question: false,
         };
-        let voiceless_diph = schedule_utterance(&mk_diph(Phoneme::T), &habits);
-        let voiced_diph = schedule_utterance(&mk_diph(Phoneme::D), &habits);
-        let diph_dur = |sc: &[ScheduledPhoneme]| -> f32 {
+        let sum_dur = |sc: &[ScheduledPhoneme], keep: fn(Phoneme) -> bool| -> f32 {
             sc.iter()
-                .filter(|s| s.phoneme.is_vowel())
+                .filter(|s| keep(s.phoneme))
                 .map(|s| s.end_s - s.start_s)
                 .sum()
         };
-        let ratio_diph = diph_dur(&voiced_diph) / diph_dur(&voiceless_diph);
+
+        let fortis_diph = schedule_utterance(
+            &mk_word(&[(B, 0.25), (Ah, 0.85), (Ee, 0.30), (T, 0.25)]),
+            &habits,
+        );
+        let lenis_diph = schedule_utterance(
+            &mk_word(&[(B, 0.25), (Ah, 0.85), (Ee, 0.30), (D, 0.25)]),
+            &habits,
+        );
+        let ratio_diph =
+            sum_dur(&lenis_diph, Phoneme::is_vowel) / sum_dur(&fortis_diph, Phoneme::is_vowel);
+        assert!(ratio_diph > 1.45, "bide/bite ratio={ratio_diph:.3}");
+
+        let fortis_son = schedule_utterance(
+            &mk_word(&[(S, 0.25), (Eh, 0.85), (N, 0.30), (T, 0.25)]),
+            &habits,
+        );
+        let lenis_son = schedule_utterance(
+            &mk_word(&[(S, 0.25), (Eh, 0.85), (N, 0.30), (D, 0.25)]),
+            &habits,
+        );
         assert!(
-            ratio_diph > 1.45,
-            "bide diphthong must lengthen ~1.57x over bite: ratio={ratio_diph:.3}"
+            sum_dur(&lenis_son, |p| matches!(p, Eh | N))
+                > sum_dur(&fortis_son, |p| matches!(p, Eh | N)) * 1.25
         );
 
-        // 2. Sonorant+obstruent coda cluster ("sent" < "send"): both vowel and /n/ lengthen before /d/.
-        let mk_son_coda = |coda: Phoneme| Utterance {
-            events: vec![
-                PhonemeEvent::new(Phoneme::S, 0.25).with_director(word_init),
-                PhonemeEvent::new(Phoneme::Eh, 0.85),
-                PhonemeEvent::new(Phoneme::N, 0.30),
-                PhonemeEvent::new(coda, 0.25),
-            ],
-            is_question: false,
-        };
-        let voiceless_son = schedule_utterance(&mk_son_coda(Phoneme::T), &habits);
-        let voiced_son = schedule_utterance(&mk_son_coda(Phoneme::D), &habits);
-        let rime_dur = |sc: &[ScheduledPhoneme]| -> f32 {
-            sc.iter()
-                .filter(|s| matches!(s.phoneme, Phoneme::Eh | Phoneme::N))
-                .map(|s| s.end_s - s.start_s)
-                .sum()
-        };
-        assert!(
-            rime_dur(&voiced_son) > rime_dur(&voiceless_son) * 1.25,
-            "`send` vowel+nasal rime ({:.4}) must exceed `sent` ({:.4}) by >1.25x",
-            rime_dur(&voiced_son),
-            rime_dur(&voiceless_son)
+        let medial_fortis = schedule_utterance(
+            &mk_word(&[(W, 0.25), (Ih, 0.85), (N, 0.30), (T, 0.25), (Er, 0.25)]),
+            &habits,
         );
+        let medial_lenis = schedule_utterance(
+            &mk_word(&[(W, 0.25), (Ih, 0.85), (N, 0.30), (D, 0.25), (Er, 0.25)]),
+            &habits,
+        );
+        let medial_ratio = sum_dur(&medial_lenis, |p| matches!(p, Ih | N))
+            / sum_dur(&medial_fortis, |p| matches!(p, Ih | N));
+        assert!(
+            (medial_ratio - 1.0).abs() < 0.08,
+            "heterosyllabic medial onset must stay neutral: ratio={medial_ratio:.3}"
+        );
+    }
 
-        // 3. 4-syllable word compresses stressed nucleus further than 3-syllable word (0.75 vs 0.81).
-        let three_syl = Utterance {
-            events: vec![
-                PhonemeEvent::new(Phoneme::M, 0.25).with_director(word_init),
-                PhonemeEvent::new(Phoneme::Ae, 0.85),
-                PhonemeEvent::new(Phoneme::N, 0.25),
-                PhonemeEvent::new(Phoneme::Schwa, 0.25),
-                PhonemeEvent::new(Phoneme::L, 0.25),
-                PhonemeEvent::new(Phoneme::Ee, 0.30),
-                PhonemeEvent::new(Phoneme::M, 0.25).with_director(word_init),
-                PhonemeEvent::new(Phoneme::Ah, 0.85),
-            ],
-            is_question: false,
+    #[test]
+    fn klatt_four_syllable_word_compresses_further_than_three_syllable() {
+        use Phoneme::{Ae, Ah, D, Ee, L, M, N, Schwa};
+
+        let habits = SpeakerProfile::neutral_male().habits;
+        let mut word_init = EventDirectorMod::neutral();
+        word_init.word_initial = true;
+        let mk_poly = |segs: &[(Phoneme, f32)]| {
+            let mut events: Vec<PhonemeEvent> = segs
+                .iter()
+                .enumerate()
+                .map(|(i, &(ph, st))| {
+                    let ev = PhonemeEvent::new(ph, st);
+                    if i == 0 {
+                        ev.with_director(word_init)
+                    } else {
+                        ev
+                    }
+                })
+                .collect();
+            events.push(PhonemeEvent::new(M, 0.25).with_director(word_init));
+            events.push(PhonemeEvent::new(Ah, 0.85));
+            Utterance {
+                events,
+                is_question: false,
+            }
         };
-        let four_syl = Utterance {
-            events: vec![
-                PhonemeEvent::new(Phoneme::M, 0.25).with_director(word_init),
-                PhonemeEvent::new(Phoneme::Ae, 0.85),
-                PhonemeEvent::new(Phoneme::N, 0.25),
-                PhonemeEvent::new(Phoneme::Schwa, 0.25),
-                PhonemeEvent::new(Phoneme::D, 0.25),
-                PhonemeEvent::new(Phoneme::Schwa, 0.25),
-                PhonemeEvent::new(Phoneme::L, 0.25),
-                PhonemeEvent::new(Phoneme::Ee, 0.30),
-                PhonemeEvent::new(Phoneme::M, 0.25).with_director(word_init),
-                PhonemeEvent::new(Phoneme::Ah, 0.85),
-            ],
-            is_question: false,
+        let three_syl = mk_poly(&[
+            (M, 0.25),
+            (Ae, 0.85),
+            (N, 0.25),
+            (Schwa, 0.25),
+            (L, 0.25),
+            (Ee, 0.30),
+        ]);
+        let four_syl = mk_poly(&[
+            (M, 0.25),
+            (Ae, 0.85),
+            (N, 0.25),
+            (Schwa, 0.25),
+            (D, 0.25),
+            (Schwa, 0.25),
+            (L, 0.25),
+            (Ee, 0.30),
+        ]);
+        let ae_dur = |utt: &Utterance| -> f32 {
+            let ae = schedule_utterance(utt, &habits)
+                .into_iter()
+                .find(|s| s.phoneme == Ae)
+                .expect("Ae");
+            ae.end_s - ae.start_s
         };
-        let ae_3 = schedule_utterance(&three_syl, &habits)
-            .into_iter()
-            .find(|s| s.phoneme == Phoneme::Ae)
-            .expect("Ae3");
-        let ae_4 = schedule_utterance(&four_syl, &habits)
-            .into_iter()
-            .find(|s| s.phoneme == Phoneme::Ae)
-            .expect("Ae4");
-        assert!(
-            (ae_4.end_s - ae_4.start_s) < (ae_3.end_s - ae_3.start_s) * 0.95,
-            "4-syllable stressed vowel must compress further (~0.75x vs 0.81x)"
-        );
+        let ae_3 = ae_dur(&three_syl);
+        let ae_4 = ae_dur(&four_syl);
+        assert!(ae_4 < ae_3 * 0.95, "4-syl ({ae_4:.4}) vs 3-syl ({ae_3:.4})");
     }
 }

@@ -1247,11 +1247,13 @@ impl DiphoneBank {
     /// Prunes mislabeled forced-alignment outlier units in place using Witt & Young (2000)
     /// Goodness-of-Pronunciation (`GOP`) diagonal-Gaussian core-frame models trained on this
     /// bank, keeping at least `min_variants_per_pair` units in every populated `(left, right)`
-    /// bucket and compacting `frame_pool`. Returns the number of pruned units.
+    /// bucket while leaving `frame_pool` offsets (and any paired `WaveformPool` alignment)
+    /// strictly intact. Returns the number of pruned units.
     pub fn prune_gop_outliers(&mut self, min_variants_per_pair: usize) -> usize {
         if self.units.len() < 8 || self.frame_pool.is_empty() {
             return 0;
         }
+        let prev_excluded = self.excluded_utt;
         let before = self.units.len();
         let mut buckets: Vec<Vec<HarvestedCandidate>> =
             (0..NUM_DIPHONE_PAIRS).map(|_| Vec::new()).collect();
@@ -1269,8 +1271,14 @@ impl DiphoneBank {
             retained.extend(bucket.into_iter().map(|c| c.unit));
         }
         let pruned = before.saturating_sub(retained.len());
-        let compact_pool = compact_frame_pool(&self.frame_pool, &mut retained, None);
-        *self = Self::from_pool_and_units(self.meta.clone(), compact_pool, retained);
+        if pruned == 0 {
+            retained.sort_by_key(|u| (u.left as u8, u.right as u8, u.utt_id, u.seg_idx));
+            self.units = retained;
+            return 0;
+        }
+        let pool = std::mem::take(&mut self.frame_pool);
+        *self = Self::from_pool_and_units(self.meta.clone(), pool, retained);
+        self.excluded_utt = prev_excluded;
         pruned
     }
 
@@ -4666,7 +4674,7 @@ fn half_mislabel_excess(
     models: &[SymbolAcousticModel; NUM_DIPHONE_SYMBOLS],
     observed: &[bool; NUM_DIPHONE_SYMBOLS],
 ) -> (f32, f32) {
-    if sym == DiphoneSymbol::Pau || half.is_empty() {
+    if sym == DiphoneSymbol::Pau || half.is_empty() || !observed[sym.index()] {
         return (0.0, 0.0);
     }
     let core = steady_half_core(half, is_left_half);
@@ -6920,42 +6928,26 @@ Object class = \"TextGrid\"
 
     #[test]
     fn prune_gop_outliers_removes_mislabeled_units_without_emptying_buckets() {
-        let vowel_aa = |e: f32| {
+        let mk_frame = |shape: [f32; 4], voiced: bool, f0_hz: f32, log_energy: f32| {
             let mut mcep = [0.0_f32; MCEP_ORDER];
-            mcep[1..5].copy_from_slice(&[1.8, -0.9, 0.4, 0.1]);
+            mcep[1..5].copy_from_slice(&shape);
+            let ap = if voiced {
+                [0.05, 0.08, 0.12, 0.25, 0.35]
+            } else {
+                [0.92, 0.94, 0.95, 0.97, 0.98]
+            };
             AcousticFrame {
                 mcep,
-                ap: [0.05, 0.08, 0.12, 0.25, 0.35],
-                f0_hz: 115.0,
-                log_energy: e,
-                voiced: true,
+                ap,
+                f0_hz,
+                log_energy,
+                voiced,
                 tilt_db: 0.0,
             }
         };
-        let vowel_iy = |e: f32| {
-            let mut mcep = [0.0_f32; MCEP_ORDER];
-            mcep[1..5].copy_from_slice(&[-1.7, 1.4, -0.8, 0.3]);
-            AcousticFrame {
-                mcep,
-                ap: [0.05, 0.07, 0.10, 0.22, 0.30],
-                f0_hz: 122.0,
-                log_energy: e,
-                voiced: true,
-                tilt_db: 0.0,
-            }
-        };
-        let fric_s = |e: f32| {
-            let mut mcep = [0.0_f32; MCEP_ORDER];
-            mcep[1..5].copy_from_slice(&[-1.9, -0.8, 0.6, -0.2]);
-            AcousticFrame {
-                mcep,
-                ap: [0.92, 0.94, 0.95, 0.97, 0.98],
-                f0_hz: 0.0,
-                log_energy: e,
-                voiced: false,
-                tilt_db: 0.0,
-            }
-        };
+        let vowel_aa = |e: f32| mk_frame([1.8, -0.9, 0.4, 0.1], true, 115.0, e);
+        let vowel_iy = |e: f32| mk_frame([-1.7, 1.4, -0.8, 0.3], true, 122.0, e);
+        let fric_s = |e: f32| mk_frame([-1.9, -0.8, 0.6, -0.2], false, 0.0, e);
 
         let mut units = Vec::new();
         for u in 0..4u16 {
@@ -7016,11 +7008,21 @@ Object class = \"TextGrid\"
         ));
 
         let mut bank = DiphoneBank::from_units(BankSpeakerMeta::default(), units);
+        let orig_pool_len = bank.frame_pool.len();
+        bank.set_excluded_utterance(Some(42));
         let pruned = bank.prune_gop_outliers(2);
         assert_eq!(
             pruned, 2,
             "expected both cross-class and intra-class GOP outliers pruned"
         );
+        assert_eq!(
+            bank.frame_pool.len(),
+            orig_pool_len,
+            "post-hoc GOP pruning must preserve frame_pool length for companion WaveformPool parity"
+        );
+        assert_eq!(bank.excluded_utt, Some(42));
+        assert_eq!(bank.prune_gop_outliers(2), 0);
+        assert_eq!(bank.excluded_utt, Some(42));
         let kept_aa_s = bank.units_for_pair(DiphoneSymbol::Aa, DiphoneSymbol::S);
         assert_eq!(kept_aa_s.len(), 4);
         assert!(kept_aa_s.iter().all(|u| u.utt_id < 90));
